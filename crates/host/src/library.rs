@@ -303,6 +303,9 @@ struct Library {
         (String, crate::catalog::activity::FeedbackChannel),
         crate::catalog::activity::FeedbackStatus,
     >,
+    // The current snapshot remains in state.sessions. Unpersisted terminal calls stay
+    // pinned by awaiting_feedback until the write succeeds or shutdown hands them off.
+    history_retries: BTreeMap<String, std::time::Instant>,
     cleared_history: BTreeSet<String>,
     next_detail_expiry: Option<SystemTime>,
     loaded_tasks: activity::HistoryRead<(Option<String>, Option<u32>)>,
@@ -371,21 +374,9 @@ impl Library {
                 // 撤销动作注册可能早于进程回收。先读线程状态，再取快照，
                 // 保证窗口收到了在途任务的最终状态才停止观察。
                 observing |= !session.is_finished();
+                observing |= self.force_awaits_exit(id);
                 let mut revision = self.state.sessions.get(id).map_or(0, |s| s.revision);
                 if let Some(snapshot) = session.snapshot_if_changed(&mut revision) {
-                    if let Err(err) = catalog.observe_executions(id, &snapshot) {
-                        self.state.notice = Some(Err(format!("保存任务状态失败：{err}")));
-                        changed = true;
-                        if self.exit_started.is_none() || !session.exited_for_shutdown() {
-                            continue;
-                        }
-                        self.state.activity.exit_history_errors.sessions.insert(
-                            id.clone(),
-                            exit::ExitHistoryError::new(&snapshot, err.to_string()),
-                        );
-                    } else {
-                        self.state.activity.exit_history_errors.sessions.remove(id);
-                    }
                     if self
                         .state
                         .sessions
@@ -399,23 +390,53 @@ impl Library {
                             SessionPhase::Exited { .. } => "PLUGIN_EXITED",
                             SessionPhase::Failed(_) => "PLUGIN_FAILED",
                         };
-                        let _ = catalog.diagnostic(id, category);
+                        let _ = catalog.session_diagnostic(id, category);
                     }
                     if let Some(record) = self.state.force_uninstalls.get_mut(id) {
                         record.observe(&snapshot);
                     }
-                    Self::collect_feedback(
-                        &mut self.awaiting_feedback,
-                        &mut self.feedback_sequence,
-                        &mut self.state.activity,
-                        &self.state.packages,
-                        id,
-                        &snapshot,
-                    );
                     self.state.sessions.insert(id.clone(), snapshot);
                     changed = true;
+                } else if !self.history_retries.contains_key(id) {
+                    continue;
                 }
-                observing |= self.force_awaits_exit(id);
+                let snapshot = &self.state.sessions[id];
+                let errors = &mut self.state.activity.exit_history_errors.sessions;
+                let final_snapshot = self.exit_started.is_some() && session.exited_for_shutdown();
+                let final_attempt_due =
+                    final_snapshot && !errors.get(id).is_some_and(|e| e.matches(snapshot));
+                if !final_attempt_due
+                    && self
+                        .history_retries
+                        .get(id)
+                        .is_some_and(|at| *at > std::time::Instant::now())
+                {
+                    continue;
+                }
+                if let Err(error) = catalog.observe_executions(id, snapshot) {
+                    let retry_at = std::time::Instant::now() + Duration::from_secs(1);
+                    if self.history_retries.insert(id.clone(), retry_at).is_none() {
+                        self.state.notice = Some(Err(format!("保存任务状态失败：{error}")));
+                        changed = true;
+                    }
+                    if !final_snapshot {
+                        continue;
+                    }
+                    let failure = exit::ExitHistoryError::new(snapshot, error.to_string());
+                    changed |= errors.get(id) != Some(&failure);
+                    errors.insert(id.clone(), failure);
+                } else {
+                    changed |= self.history_retries.remove(id).is_some();
+                    errors.remove(id);
+                }
+                Self::collect_feedback(
+                    &mut self.awaiting_feedback,
+                    &mut self.feedback_sequence,
+                    &mut self.state.activity,
+                    &self.state.packages,
+                    id,
+                    snapshot,
+                );
             }
             if self.exit_started.is_none() {
                 changed |= self.advance_stops(catalog);
@@ -459,6 +480,9 @@ impl Library {
                 .filter(|_| !updates.is_closed())
                 .map_or(poll, |until| poll.min(until));
             let wait = retry_feedback.map_or(wait, |at| {
+                wait.min(at.saturating_duration_since(std::time::Instant::now()))
+            });
+            let wait = self.history_retries.values().min().map_or(wait, |at| {
                 wait.min(at.saturating_duration_since(std::time::Instant::now()))
             });
             let command = match requests.recv_timeout(wait) {
@@ -574,12 +598,13 @@ impl Library {
         self.close_upgrade_workers();
         for (id, mut session) in self.live {
             let result = session.shutdown_with_snapshot().and_then(|snapshot| {
-                let already_saved = !self
-                    .state
-                    .activity
-                    .exit_history_errors
-                    .sessions
-                    .contains_key(&id)
+                let already_saved = !self.history_retries.contains_key(&id)
+                    && !self
+                        .state
+                        .activity
+                        .exit_history_errors
+                        .sessions
+                        .contains_key(&id)
                     && self.state.sessions.get(&id).is_some_and(|saved| {
                         saved.runtime_id == snapshot.runtime_id
                             && saved.revision == snapshot.revision
@@ -634,6 +659,8 @@ impl Library {
                 self.state.issues.remove(id);
             }
             self.live.remove(id);
+            self.history_retries.remove(id);
+            self.state.activity.exit_history_errors.sessions.remove(id);
             self.state.sessions.remove(id);
             let history = self.state.previous.entry(id.to_owned()).or_default();
             history.extend(snapshot.executions);

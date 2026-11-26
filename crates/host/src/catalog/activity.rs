@@ -563,7 +563,7 @@ impl Catalog {
         if snapshot.executions.is_empty() {
             return Ok(());
         }
-        let mut db = self.connection()?;
+        let mut db = self.connection_with_timeout(std::time::Duration::ZERO)?;
         let tx = db.transaction()?;
         let mut changed = false;
         let mut diagnostic = false;
@@ -888,7 +888,19 @@ impl Catalog {
         Ok(deleted)
     }
     pub(crate) fn diagnostic(&self, id: &str, category: &str) -> CatalogResult<()> {
-        self.connection()?.execute(
+        self.insert_diagnostic(&self.connection()?, id, category)
+    }
+
+    pub(crate) fn session_diagnostic(&self, id: &str, category: &str) -> CatalogResult<()> {
+        self.insert_diagnostic(
+            &self.connection_with_timeout(std::time::Duration::ZERO)?,
+            id,
+            category,
+        )
+    }
+
+    fn insert_diagnostic(&self, db: &Connection, id: &str, category: &str) -> CatalogResult<()> {
+        db.execute(
             "INSERT INTO diagnostic_events(plugin_id, category) VALUES(?1,?2)",
             params![id, category],
         )?;

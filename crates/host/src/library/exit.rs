@@ -118,7 +118,16 @@ impl Library {
                 // the final snapshot before finishing or asking about unsaved history.
                 ready &= session.inspect_exit(|s| {
                     self.state.sessions.get(plugin).is_some_and(|seen| {
-                        seen.runtime_id == s.runtime_id && seen.revision == s.revision
+                        seen.runtime_id == s.runtime_id
+                            && seen.revision == s.revision
+                            && (!self.history_retries.contains_key(plugin)
+                                || self
+                                    .state
+                                    .activity
+                                    .exit_history_errors
+                                    .sessions
+                                    .get(plugin)
+                                    .is_some_and(|error| error.matches(s)))
                     })
                 });
             }
@@ -180,7 +189,10 @@ impl Library {
             .retain(|plugin, failure| {
                 let snapshot = &self.state.sessions[plugin];
                 match catalog.observe_executions(plugin, snapshot) {
-                    Ok(()) => false,
+                    Ok(()) => {
+                        self.history_retries.remove(plugin);
+                        false
+                    }
                     Err(error) => {
                         *failure = ExitHistoryError::new(snapshot, error.to_string());
                         true
