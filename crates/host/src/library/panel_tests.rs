@@ -239,10 +239,23 @@ fn selection_preflight_rechecks_denial_binding_and_installation() {
     for trigger in [&hotkey, &wheel] {
         assert!(trigger.selection_needed(&library.state).unwrap());
     }
+    let mut permits = selection::SelectionPermits::default();
+    let permit = permits
+        .issue(&library.state, hotkey.clone())
+        .unwrap()
+        .unwrap();
+    assert!(permit.ready_now());
+    permits.suspend();
+    assert!(!permit.ready_now());
+    permits.revalidate(&library.state);
+    assert!(permit.ready_now());
+    permits.suspend();
     Arc::make_mut(&mut library.state.activity.prefs)
         .get_mut(PLUGIN)
         .unwrap()
         .risk = "deny".into();
+    permits.revalidate(&library.state);
+    assert!(!permit.ready_now());
     for trigger in [&hotkey, &wheel] {
         assert_eq!(
             trigger.selection_needed(&library.state).unwrap_err(),
@@ -262,6 +275,12 @@ fn selection_preflight_rechecks_denial_binding_and_installation() {
             .unwrap_err(),
         activity::RISK_DENIED
     );
+    Arc::make_mut(&mut library.state.activity.prefs)
+        .get_mut(PLUGIN)
+        .unwrap()
+        .risk = "allow".into();
+    permits.revalidate(&library.state);
+    assert!(!permit.ready_now());
     Arc::make_mut(&mut library.state.activity.bindings).clear();
     assert!(
         hotkey

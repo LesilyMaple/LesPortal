@@ -290,7 +290,7 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
             .unwrap();
         response.recv_timeout(Duration::from_secs(5)).unwrap()
     };
-    assert!(!check_selection().unwrap());
+    assert!(check_selection().unwrap().is_none());
     let mut draft = state.wheel.as_ref().clone();
     draft.slots.get_mut(APP).unwrap().remove(&0);
     save(&conn, draft);

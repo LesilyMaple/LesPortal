@@ -2,7 +2,7 @@ use super::{
     hotkey,
     selection::{NativeSelection, Stamp, TrayWatch},
 };
-use crate::library::{Command, ContextFields, PanelContext, SelectionTrigger};
+use crate::library::{Command, ContextFields, PanelContext, SelectionPermit, SelectionTrigger};
 use std::{
     cell::Cell,
     sync::{Arc, Mutex, TryLockError, mpsc},
@@ -256,14 +256,14 @@ impl SelectionAuthority {
         Self { commands, trigger }
     }
 
-    fn needed(&self, deadline: Instant) -> Result<bool, String> {
+    fn permit(self, deadline: Instant) -> Result<Option<SelectionPermit>, String> {
         if Instant::now() >= deadline {
             return Err(lesportal_ui::zh!("context.timedOut").into());
         }
         let (reply, response) = mpsc::sync_channel(1);
         self.commands
             .send(Command::SelectionNeeded {
-                trigger: self.trigger.clone(),
+                trigger: self.trigger,
                 reply,
             })
             .map_err(|_| lesportal_ui::zh!("context.serviceFailed"))?;
@@ -498,14 +498,17 @@ fn selection_jobs(requests: mpsc::Receiver<(Stamp, Request)>) {
     let mut session = None;
     for (stamp, request) in requests {
         let result = (|| {
-            if let Some(authority) = &request.authorize
-                && !authority.needed(request.deadline)?
-            {
-                return Ok(None);
-            }
+            let permit = if let Some(authority) = request.authorize {
+                let Some(permit) = authority.permit(request.deadline)? else {
+                    return Ok(None);
+                };
+                Some(permit)
+            } else {
+                None
+            };
             let reader = SelectionApi::get(&mut session, request.deadline)?;
             let anchor = reader.anchor(stamp)?;
-            reader.text(&anchor, || stamp.current(), true, request.authorize)
+            reader.text(&anchor, || stamp.current(), true, permit)
         })();
         let _ = request.reply.try_send(result);
     }
@@ -663,9 +666,13 @@ impl SelectionRead<'_> {
         anchor: &Anchor,
         current: impl Fn() -> bool,
         require_foreground_focus: bool,
-        authorize: Option<SelectionAuthority>,
+        permit: Option<SelectionPermit>,
     ) -> ReadResult {
         let changed = lesportal_ui::zh!("context.changedDuring");
+        let protected = || {
+            self.call(changed, || unsafe { anchor.element.CurrentIsPassword() })
+                .map(|value| value.as_bool())
+        };
         let check = || -> Result<(), String> {
             if !current() {
                 return Err(changed.into());
@@ -681,10 +688,7 @@ impl SelectionRead<'_> {
                     return Err(changed.into());
                 }
             }
-            if self
-                .call(changed, || unsafe { anchor.element.CurrentIsPassword() })?
-                .as_bool()
-            {
+            if protected()? {
                 return Err(lesportal_ui::zh!("context.protected").into());
             }
             let selected = self.single_range(&anchor.pattern)?;
@@ -697,28 +701,35 @@ impl SelectionRead<'_> {
             }
             Ok(())
         };
-        check()?;
-        if let Some(authority) = &authorize {
-            // The UIA verification itself can be slow. Check the binding and policy
-            // again immediately before reading, then reject any native source change.
-            if !authority.needed(self.deadline)? {
+        let value = loop {
+            if let Some(permit) = &permit
+                && !permit.wait_ready(self.deadline)?
+            {
                 return Ok(None);
+            }
+            check()?;
+            if protected()? {
+                return Err(lesportal_ui::zh!("context.protected").into());
             }
             if !current() {
                 return Err(changed.into());
             }
-            if self
-                .call(changed, || unsafe { anchor.element.CurrentIsPassword() })?
-                .as_bool()
-            {
-                return Err(lesportal_ui::zh!("context.protected").into());
+            anchor.stamp.ensure_readable()?;
+            // SetConnectionTimeout and provider checks can themselves stall. Claim
+            // the read locally inside the callback, immediately before GetText.
+            let value = self.call(lesportal_ui::zh!("context.readFailed"), || {
+                if permit.as_ref().is_some_and(|permit| !permit.ready_now()) {
+                    return Ok(None);
+                }
+                // The extra UTF-16 unit distinguishes a complete result from truncation.
+                unsafe { anchor.range.GetText(4097) }.map(Some)
+            })?;
+            if let Some(value) = value {
+                break value;
             }
-        }
-        anchor.stamp.ensure_readable()?;
-        // One extra UTF-16 code unit distinguishes a complete result from truncation.
-        let value = self.call(lesportal_ui::zh!("context.readFailed"), || unsafe {
-            anchor.range.GetText(4097)
-        })?;
+            // A manager mutation overlapped source verification. Recheck both
+            // sources after the new policy settles within the original budget.
+        };
         if value.len() > 4096 {
             return Err(lesportal_ui::zh!("context.tooLong").into());
         }
@@ -726,8 +737,8 @@ impl SelectionRead<'_> {
             return Err(lesportal_ui::zh!("context.empty").into());
         }
         check()?;
-        if let Some(authorize) = authorize
-            && !authorize.needed(self.deadline)?
+        if let Some(permit) = permit
+            && !permit.wait_ready(self.deadline)?
         {
             return Ok(None);
         }

@@ -1,4 +1,6 @@
 mod panel;
+mod selection;
+pub(crate) use selection::SelectionPermit;
 mod wheel;
 #[cfg(test)]
 mod wheel_tests;
@@ -48,7 +50,7 @@ pub(crate) enum Command {
     Wheel(WheelCommand),
     SelectionNeeded {
         trigger: SelectionTrigger,
-        reply: mpsc::SyncSender<Result<bool, String>>,
+        reply: mpsc::SyncSender<Result<Option<SelectionPermit>, String>>,
     },
     Governance(GovernanceCommand),
     Activity(ActivityCommand),
@@ -351,6 +353,7 @@ impl Library {
     ) -> io::Result<()> {
         let mut changed = true;
         let mut service_closed = false;
+        let mut selection_permits = selection::SelectionPermits::default();
         let mut retry_feedback: Option<std::time::Instant> = None;
         loop {
             let mut observing = false;
@@ -494,7 +497,26 @@ impl Library {
             let wait = self.history_retries.values().min().map_or(wait, |at| {
                 wait.min(at.saturating_duration_since(std::time::Instant::now()))
             });
-            let command = match requests.recv_timeout(wait) {
+            // Publish eligibility only between mutations. Read-only queries can share
+            // this idle interval and do not restart the deadline for scheduled work.
+            selection_permits.revalidate(&self.state);
+            let until = std::time::Instant::now() + wait;
+            let next_command = loop {
+                match requests
+                    .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+                {
+                    Ok(Command::SelectionNeeded { trigger, reply }) => {
+                        let _ = reply.try_send(selection_permits.issue(&self.state, trigger));
+                        if std::time::Instant::now() >= until {
+                            break Err(RecvTimeoutError::Timeout);
+                        }
+                    }
+                    other => break other,
+                }
+            };
+            // Includes autonomous runtime/upgrade/exit progress on a timer tick.
+            selection_permits.suspend();
+            let command = match next_command {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -506,11 +528,6 @@ impl Library {
                 service_closed = true;
                 self.begin_exit(false);
                 changed = true;
-                continue;
-            }
-            if let Command::SelectionNeeded { trigger, reply } = command {
-                let needed = trigger.selection_needed(&self.state);
-                let _ = reply.try_send(needed);
                 continue;
             }
             if let Command::FeedbackPresented(through) = command {
