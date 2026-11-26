@@ -112,12 +112,7 @@ impl LibraryWindow {
             .sessions
             .get(&self.selected)
             .and_then(|s| s.executions.last())
-            && self
-                .state
-                .activity
-                .latest_results
-                .get(&self.selected)
-                .is_some_and(|result| result.current(&latest.id))
+            && latest.result_current()
             && let ExecutionState::Succeeded(value) = &latest.state
         {
             body = body.child(
@@ -139,7 +134,12 @@ impl LibraryWindow {
                 body.child(Label::new(lesportal_ui::zh!("host.library.sessionRecords")).text_lg());
         }
         for (index, record) in records.take(100).enumerate() {
-            let status = record.state.label();
+            let status = match &record.state {
+                ExecutionState::Failed { code, .. } if !record.result_current() => {
+                    format!(lesportal_ui::zh!("feedback.errorCode"), code = code)
+                }
+                state => state.label(),
+            };
             body = body.child(
                 div()
                     .id(("record", index))

@@ -166,7 +166,6 @@ pub(crate) struct FeedbackItem {
 
 #[derive(Clone, Default)]
 pub(crate) struct ActivityState {
-    pub latest_results: sum_tree::TreeMap<String, crate::catalog::activity::SessionResult>,
     pub filter: Option<String>,
     pub failed_feedback_page: Option<u32>,
     pub more_failed_feedback: bool,
@@ -367,10 +366,11 @@ impl Library {
     fn next_visible_result_expiry(&self) -> Option<SystemTime> {
         let now = SystemTime::now();
         self.state
-            .activity
-            .latest_results
-            .iter()
-            .filter_map(|(_, result)| result.expires_at())
+            .sessions
+            .values()
+            .flat_map(|session| &session.executions)
+            .chain(self.state.previous.values().flatten())
+            .filter_map(|record| record.result.as_ref()?.expires_at())
             .filter(|at| *at > now)
             .min()
     }
@@ -658,20 +658,8 @@ impl Library {
                     .map_err(|e| e.to_string())?;
             }
             ActivityCommand::SetPolicy { plugin, risk, days } => {
-                let latest = c
-                    .set_activity_preferences(
-                        &plugin,
-                        days,
-                        &risk,
-                        self.state.activity.latest_results.get(&plugin),
-                    )
+                c.set_activity_preferences(&plugin, days, &risk)
                     .map_err(|e| e.to_string())?;
-                let results = &mut self.state.activity.latest_results;
-                if let Some(latest) = latest {
-                    results.insert(plugin, latest);
-                } else {
-                    results.remove(&plugin);
-                }
                 self.state.activity.prompt = None;
             }
             ActivityCommand::Dismiss(token) => {
@@ -718,7 +706,6 @@ impl Library {
                     )
                     .collect();
                 let deleted = c.clear_history(&id, cached).map_err(|e| e.to_string())?;
-                self.state.activity.latest_results.remove(&id);
                 self.awaiting_feedback
                     .retain(|execution| !deleted.contains(execution));
                 Arc::make_mut(&mut self.state.activity.feedback)

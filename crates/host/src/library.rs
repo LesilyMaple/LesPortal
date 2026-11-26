@@ -634,7 +634,6 @@ impl Library {
                 self.state.issues.remove(id);
             }
             self.live.remove(id);
-            self.state.activity.latest_results.remove(&id.to_owned());
             self.state.sessions.remove(id);
             let history = self.state.previous.entry(id.to_owned()).or_default();
             history.extend(snapshot.executions);

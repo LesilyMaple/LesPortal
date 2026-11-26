@@ -7,13 +7,17 @@ use std::{
     fs,
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{
+        Arc, Mutex, RwLock, Weak,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 #[derive(Default)]
 pub(super) struct ActivityRevisions {
     tasks: std::sync::atomic::AtomicU64,
     events: std::sync::atomic::AtomicU64,
+    retention: Mutex<BTreeMap<String, RetentionLimits>>,
     feedback_scopes: Mutex<BTreeMap<String, Arc<RwLock<bool>>>>,
 }
 
@@ -110,20 +114,70 @@ fn before_deadline(stamp: i64) -> bool {
     })
 }
 
-/// Visibility of the latest session result on the plugin page, independent of history pagination.
-#[derive(Clone)]
+// Executions submitted under the same retention policy share an upper bound.
+// Extending the policy starts a new group so older results never regain lifetime.
+struct RetentionLimits {
+    current: Arc<AtomicI64>,
+    earlier: Vec<Weak<AtomicI64>>,
+}
+
+impl Default for RetentionLimits {
+    fn default() -> Self {
+        Self {
+            current: Arc::new(AtomicI64::new(30)),
+            earlier: Vec::new(),
+        }
+    }
+}
+
+impl RetentionLimits {
+    fn limit(&mut self, days: i64) {
+        self.earlier.retain(|weak| {
+            if let Some(limit) = weak.upgrade() {
+                limit.fetch_min(days, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        });
+        if self.current.fetch_min(days, Ordering::AcqRel) < days {
+            self.earlier.push(Arc::downgrade(&self.current));
+            self.current = Arc::new(AtomicI64::new(days));
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct SessionResult {
-    pub id: String,
+    submitted: i64,
     expires: Option<i64>,
+    days_limit: Arc<AtomicI64>,
+}
+
+impl PartialEq for SessionResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.submitted == other.submitted
+            && self.expires == other.expires
+            && Arc::ptr_eq(&self.days_limit, &other.days_limit)
+    }
 }
 
 impl SessionResult {
-    pub(crate) fn current(&self, id: &str) -> bool {
-        self.id == id && self.expires.is_none_or(before_deadline)
+    fn deadline(&self) -> Option<i64> {
+        let days = self.days_limit.load(Ordering::Acquire);
+        if days < 0 {
+            return Some(0); // Clearing history includes session-only and unfinished results.
+        }
+        self.expires
+            .map(|at| at.min(self.submitted.saturating_add(days * 86400)))
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.deadline().is_none_or(before_deadline)
     }
 
     pub(crate) fn expires_at(&self) -> Option<std::time::SystemTime> {
-        let seconds = u64::try_from(self.expires?).ok()?;
+        let seconds = u64::try_from(self.deadline()?).ok()?;
         std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
     }
 }
@@ -247,12 +301,22 @@ impl Catalog {
         plugin: &str,
         tx: rusqlite::Transaction<'_>,
     ) -> rusqlite::Result<()> {
+        self.commit_feedback_update(plugin, tx, || {})
+    }
+
+    fn commit_feedback_update(
+        &self,
+        plugin: &str,
+        tx: rusqlite::Transaction<'_>,
+        committed: impl FnOnce(),
+    ) -> rusqlite::Result<()> {
         // This transaction already owns SQLite's writer reservation. Wait for this
         // plugin's in-flight delivery before taking the registry lock shared by other plugins.
         let scope = self.feedback_scope(plugin);
         let mut valid = scope.write().unwrap();
         let mut scopes = self.activity_revisions.feedback_scopes.lock().unwrap();
         tx.commit()?;
+        committed();
         *valid = false;
         scopes.remove(plugin);
         Ok(())
@@ -316,8 +380,7 @@ impl Catalog {
         id: &str,
         days: i64,
         risk: &str,
-        latest: Option<&SessionResult>,
-    ) -> CatalogResult<Option<SessionResult>> {
+    ) -> CatalogResult<()> {
         if !(0..=30).contains(&days) || !["confirm", "allow", "deny"].contains(&risk) {
             return Err("无效的历史期限或风险策略".into());
         }
@@ -326,17 +389,14 @@ impl Catalog {
         tx.execute("INSERT INTO activity_preferences(plugin_id,detail_days,risk) VALUES (?1,?2,?3) ON CONFLICT(plugin_id) DO UPDATE SET detail_days=excluded.detail_days,risk=excluded.risk",params![id,days,risk])?;
         tx.execute("UPDATE task_history SET expires=min(expires,submitted+?2*86400) WHERE plugin_id=?1 AND expires IS NOT NULL",params![id,days])?;
         Self::expire_details(&tx)?;
-        let visible = if let Some(result) = latest {
-            tx.query_row(
-                "SELECT expires FROM task_history WHERE plugin_id=?1 AND id=?2 AND NOT detail_expired",
-                params![id, result.id], |row| Ok(SessionResult { id: result.id.clone(), expires: row.get(0)? }),
-            ).optional()?
-        } else {
-            None
-        };
-        self.commit_feedback_change(id, tx)?;
+        let mut retention = self.activity_revisions.retention.lock().unwrap();
+        self.commit_feedback_update(id, tx, || {
+            if let Some(limits) = retention.get_mut(id) {
+                limits.limit(days);
+            }
+        })?;
         self.activity_revisions.changed(true, false);
-        Ok(visible)
+        Ok(())
     }
     fn expire_details(db: &Connection) -> rusqlite::Result<usize> {
         db.execute("UPDATE task_history SET detail_input=NULL,detail_output=NULL,expires=NULL,detail_expired=1 WHERE expires<=unixepoch()",[])
@@ -368,11 +428,21 @@ impl Catalog {
             )?;
             let detail = (days > 0 && !action.input.contains_sensitive_value(input))
                 .then(|| redact(input).to_string());
+            // Keep the policy group and submission in the same SQLite writer interval.
+            let days_limit = self
+                .activity_revisions
+                .retention
+                .lock()
+                .unwrap()
+                .entry(plugin.to_owned())
+                .or_default()
+                .current
+                .clone();
             let receipt = tx.query_row("INSERT INTO task_history(id,plugin_id,action_id,root,parent,status,detail_input,expires,config_id,origin_hash,origin_source)
                 SELECT ?1,plugin_id,?3,?4,?5,'等待调度',?6,CASE WHEN ?7>0 THEN unixepoch()+?7*86400 END,?8,content_hash,source
-                FROM installations WHERE plugin_id=?2 RETURNING rowid, expires",
+                FROM installations WHERE plugin_id=?2 RETURNING rowid, submitted, expires",
                 params![execution,plugin,action.action_id,root,parent,detail,days,config],
-                |row| Ok((row.get(0)?, SessionResult { id: execution.to_owned(), expires: row.get(1)? })),
+                |row| Ok((row.get(0)?, SessionResult { submitted: row.get(1)?, expires: row.get(2)?, days_limit })),
             ).optional()?.ok_or("对应插件已移除，无法登记动作。")?;
             tx.commit()?;
             self.activity_revisions.changed(true, false);
@@ -724,7 +794,12 @@ impl Catalog {
             [id],
         )?;
         tx.execute("DELETE FROM diagnostic_events WHERE plugin_id=?1", [id])?;
-        self.commit_feedback_change(id, tx)?;
+        let mut retention = self.activity_revisions.retention.lock().unwrap();
+        self.commit_feedback_update(id, tx, || {
+            if let Some(mut limits) = retention.remove(id) {
+                limits.limit(-1);
+            }
+        })?;
         self.activity_revisions.changed(true, true);
         Ok(deleted)
     }

@@ -254,7 +254,7 @@ impl Library {
                 Ok(receipt)
             },
         );
-        let (rowid, latest) = match result {
+        let rowid = match result {
             Ok(receipt) => receipt,
             Err(error) => {
                 if persisted
@@ -271,10 +271,6 @@ impl Library {
             }
         };
         self.awaiting_feedback.insert(execution.clone());
-        self.state
-            .activity
-            .latest_results
-            .insert(id.to_owned(), latest);
         let usage = Arc::make_mut(&mut self.state.usage);
         let target = TargetId {
             plugin: id.into(),

@@ -601,7 +601,7 @@ impl LibraryWindow {
                 .into_iter()
                 .flat_map(|s| &s.executions)
                 .chain(self.state.previous.get(&task.plugin).into_iter().flatten())
-                .find(|e| e.id == id && task.session_feedback_current())
+                .find(|e| e.id == id && e.result_current() && task.session_feedback_current())
         };
         let saved = || {
             task.saved_feedback
@@ -744,6 +744,7 @@ impl LibraryWindow {
             if same_package
                 && item.permit.try_present(|| {
                     if let ExecutionState::Succeeded(value) = &e.state
+                        && e.result_current()
                         && mode == "copy"
                         && item.mode == "copy"
                         && let Some(text) = result_text(value)
@@ -756,7 +757,7 @@ impl LibraryWindow {
                             status,
                         });
                     }
-                    if mode == "window" && item.mode == "window" {
+                    if mode == "window" && item.mode == "window" && e.result_current() {
                         if (self.state.activity.closing && !self.state.activity.choosing_exit)
                             || !show_feedback_window(&title, e, cx)
                         {

@@ -758,7 +758,7 @@ impl LibraryWindow {
                 .into_iter()
                 .flat_map(|s| &s.executions)
                 .chain(self.state.previous.get(&task.plugin).into_iter().flatten())
-                .find(|e| result_current && e.id == task.id);
+                .find(|e| result_current && e.id == task.id && e.result_current());
             if let Some(execution) = execution {
                 row = row.child(feedback::task_result(execution, cx));
             } else if !result_current && task.status == "已完成" {

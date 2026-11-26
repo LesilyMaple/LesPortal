@@ -109,7 +109,14 @@ impl ExecutionState {
 pub(crate) struct Execution {
     pub id: String,
     pub action_id: String,
+    pub result: Option<crate::catalog::activity::SessionResult>,
     pub state: ExecutionState,
+}
+
+impl Execution {
+    pub(crate) fn result_current(&self) -> bool {
+        self.result.as_ref().is_some_and(|result| result.current())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -530,7 +537,7 @@ impl Session {
         Some(snapshot.clone())
     }
 
-    pub(crate) fn submit<T>(
+    pub(crate) fn submit(
         &mut self,
         id: &str,
         action_id: &str,
@@ -538,8 +545,11 @@ impl Session {
         policy: &str,
         global_queued: usize,
         awaiting_feedback: &std::collections::BTreeSet<String>,
-        persist: impl FnOnce(&ActionDefinition, &Value) -> Result<T, String>,
-    ) -> Result<T, String> {
+        persist: impl FnOnce(
+            &ActionDefinition,
+            &Value,
+        ) -> Result<(i64, crate::catalog::activity::SessionResult), String>,
+    ) -> Result<i64, String> {
         let action =
             find_action(&self.actions, action_id).ok_or("ACTION_UNAVAILABLE · 未注册的动作")?;
         action
@@ -600,7 +610,7 @@ impl Session {
         // All submissions use the manager's exclusive Session reference. Only the
         // IPC worker can advance existing executions while the database is busy.
         drop(snapshot);
-        let receipt = persist(action, &input)?;
+        let (receipt, result) = persist(action, &input)?;
         let mut snapshot = self.state.lock().unwrap();
         if !accepting(&snapshot) {
             return Err("ACTION_UNAVAILABLE · 插件已停止接单".into());
@@ -630,6 +640,7 @@ impl Session {
             Execution {
                 id: id.into(),
                 action_id: action_id.into(),
+                result: Some(result),
                 state: ExecutionState::Queued,
             },
             awaiting_feedback,
@@ -647,6 +658,7 @@ impl Session {
             Execution {
                 id: id.into(),
                 action_id: action.into(),
+                result: None,
                 state: ExecutionState::platform_error("DISPATCH_FAILED", "运行实例未接收此调用"),
             },
             awaiting_feedback,

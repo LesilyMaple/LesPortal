@@ -70,33 +70,36 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
                 None,
                 &json!({}),
             )
-            .map(|(_, result)| result)
+            .map(|(_, result)| (id, result))
     };
-    let session_only = submit()?;
-    catalog.set_activity_preferences(PLUGIN, 1, "confirm", None)?;
-    let retained = submit()?;
+    let (session_id, session_only) = submit()?;
+    catalog.set_activity_preferences(PLUGIN, 1, "confirm")?;
+    let (retained_id, retained) = submit()?;
+    let (_, another) = submit()?;
     db.execute(
         "UPDATE task_history SET status='已完成',finished=unixepoch()",
         [],
     )?;
-    assert!(retained.current(&retained.id));
-    assert!(
-        catalog
-            .set_activity_preferences(PLUGIN, 0, "confirm", Some(&retained))?
-            .is_none()
-    );
+    assert!(retained.current());
+    catalog.set_activity_preferences(PLUGIN, 0, "confirm")?;
+    catalog.set_activity_preferences(PLUGIN, 30, "confirm")?;
+    assert!(!retained.current());
+    assert!(!another.current());
+    assert!(session_only.current());
+    let (_, newest) = submit()?;
+    assert!(newest.current());
     assert!(
         !catalog
             .task_rows(Some(PLUGIN))?
             .into_iter()
-            .find(|row| row.id == retained.id)
+            .find(|row| row.id == retained_id)
             .unwrap()
             .session_feedback_current()
     );
     let value = json!("synthetic result");
     assert!(
         catalog
-            .deliver(&retained.id, Some((root.path(), &value)))
+            .deliver(&retained_id, Some((root.path(), &value)))
             .is_err()
     );
     assert_eq!(
@@ -106,11 +109,11 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
     );
     assert!(
         catalog
-            .deliver(&session_only.id, Some((root.path(), &value)))?
+            .deliver(&session_id, Some((root.path(), &value)))?
             .is_file()
     );
 
-    let key = (session_only.id.clone(), FeedbackChannel::Copy);
+    let key = (session_id.clone(), FeedbackChannel::Copy);
     catalog.write_feedback_outcomes(
         &BTreeMap::from([(key.clone(), FeedbackStatus::Retryable)]),
         false,
@@ -124,6 +127,9 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].copy_status, FeedbackStatus::UnsupportedText);
     assert!(catalog.feedback_task(PLUGIN, &key.0, key.1).is_err());
+    catalog.clear_history(PLUGIN, Default::default())?;
+    assert!(!session_only.current());
+    assert!(!newest.current());
     Ok(())
 }
 
