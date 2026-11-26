@@ -18,26 +18,93 @@ pub(super) struct ActivityRevisions {
     tasks: std::sync::atomic::AtomicU64,
     events: std::sync::atomic::AtomicU64,
     retention: Mutex<BTreeMap<String, RetentionLimits>>,
-    feedback_scopes: Mutex<BTreeMap<String, Arc<RwLock<bool>>>>,
+    feedback_scopes: Mutex<BTreeMap<String, Arc<RwLock<FeedbackVersions>>>>,
+}
+
+// The manifest permits only task/window defaults. An action that declares a window
+// can keep that channel when the user changes between "auto" and "window".
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FeedbackVersions {
+    copy: u64,
+    window: u64,
+    declared_window: u64,
+    notification: u64,
+    retired: bool,
+}
+
+impl FeedbackVersions {
+    pub(super) fn change_mode(&mut self, mode: &str) {
+        if mode != "copy" {
+            self.copy += 1;
+        }
+        if mode != "window" {
+            self.window += 1;
+        }
+        if !matches!(mode, "window" | "auto") {
+            self.declared_window += 1;
+        }
+    }
+
+    pub(super) fn change_notification(&mut self, notify: bool) {
+        if !notify {
+            self.notification += 1;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct FeedbackPermit(Weak<RwLock<bool>>);
+pub(crate) struct FeedbackPermit {
+    scope: Weak<RwLock<FeedbackVersions>>,
+    issued: FeedbackVersions,
+}
+
+pub(crate) struct FeedbackAccess {
+    pub copy: bool,
+    pub window: bool,
+    pub declared_window: bool,
+    pub notification: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum PermitError {
+    Updating,
+    Revoked,
+}
 
 impl FeedbackPermit {
-    /// A concurrent policy commit can decline a retry without blocking the UI.
-    pub(crate) fn try_present(&self, present: impl FnOnce()) -> bool {
-        let Some(scope) = self.0.upgrade() else {
-            return false;
-        };
-        let Ok(valid) = scope.try_read() else {
-            return false;
-        };
-        if !*valid {
-            return false;
+    pub(crate) fn present<R>(
+        &self,
+        present: impl FnOnce(FeedbackAccess) -> R,
+    ) -> Result<R, PermitError> {
+        let scope = self.scope.upgrade().ok_or(PermitError::Revoked)?;
+        let current = scope.try_read().map_err(|e| match e {
+            std::sync::TryLockError::WouldBlock => PermitError::Updating,
+            std::sync::TryLockError::Poisoned(_) => PermitError::Revoked,
+        })?;
+        if current.retired {
+            return Err(PermitError::Revoked);
         }
-        present();
-        true
+        Ok(present(FeedbackAccess {
+            copy: self.issued.copy == current.copy,
+            window: self.issued.window == current.window,
+            declared_window: self.issued.declared_window == current.declared_window,
+            notification: self.issued.notification == current.notification,
+        }))
+    }
+
+    pub(crate) fn try_retry(&self, channel: FeedbackChannel, present: impl FnOnce()) -> bool {
+        self.present(|access| {
+            let permitted = match channel {
+                FeedbackChannel::Copy => access.copy,
+                FeedbackChannel::Notification => access.notification,
+                // A user may explicitly reopen a failed window in the task center.
+                FeedbackChannel::Window => true,
+            };
+            if permitted {
+                present();
+            }
+            permitted
+        }) == Ok(true)
     }
 }
 impl ActivityRevisions {
@@ -96,6 +163,7 @@ pub(crate) struct TaskRow {
     pub code: Option<String>,
     pub delivery: String,
     pub saved_feedback: Option<String>,
+    retry_result: Option<SessionResult>,
     expires: Option<i64>,
     detail_expired: bool,
     pub copy_status: FeedbackStatus,
@@ -197,6 +265,10 @@ impl TaskRow {
 
     pub(crate) fn detail_current(&self) -> bool {
         self.expires.is_some_and(before_deadline)
+            && self
+                .retry_result
+                .as_ref()
+                .is_none_or(SessionResult::current)
     }
 }
 
@@ -282,44 +354,56 @@ fn redact(value: &Value) -> Value {
 }
 
 impl Catalog {
-    fn feedback_scope(&self, plugin: &str) -> Arc<RwLock<bool>> {
+    fn feedback_scope(&self, plugin: &str) -> Arc<RwLock<FeedbackVersions>> {
         let mut scopes = self.activity_revisions.feedback_scopes.lock().unwrap();
-        scopes
-            .entry(plugin.to_owned())
-            .or_insert_with(|| Arc::new(RwLock::new(true)))
-            .clone()
+        scopes.entry(plugin.to_owned()).or_default().clone()
     }
 
     fn feedback_permit(&self, plugin: &str) -> FeedbackPermit {
-        FeedbackPermit(Arc::downgrade(&self.feedback_scope(plugin)))
+        let scope = self.feedback_scope(plugin);
+        let issued = *scope.read().unwrap();
+        FeedbackPermit {
+            scope: Arc::downgrade(&scope),
+            issued,
+        }
     }
 
-    // Page and sort changes leave these leases valid. A clear, policy change or
-    // replacement of this plugin revokes pending UI reads at the storage commit.
+    // Clear/replacement retires the installation. Settings only advance the channels revoked
+    // by that change. Hold the scope across commit so the UI can finish an admitted delivery.
     pub(super) fn commit_feedback_change(
         &self,
         plugin: &str,
         tx: rusqlite::Transaction<'_>,
     ) -> rusqlite::Result<()> {
-        self.commit_feedback_update(plugin, tx, || {})
+        self.commit_feedback_update(plugin, tx, |versions| versions.retired = true)
     }
 
-    fn commit_feedback_update(
+    pub(super) fn commit_feedback_update(
         &self,
         plugin: &str,
         tx: rusqlite::Transaction<'_>,
-        committed: impl FnOnce(),
+        committed: impl FnOnce(&mut FeedbackVersions),
     ) -> rusqlite::Result<()> {
-        // This transaction already owns SQLite's writer reservation. Wait for this
-        // plugin's in-flight delivery before taking the registry lock shared by other plugins.
         let scope = self.feedback_scope(plugin);
-        let mut valid = scope.write().unwrap();
+        let mut versions = scope.write().unwrap();
         let mut scopes = self.activity_revisions.feedback_scopes.lock().unwrap();
         tx.commit()?;
-        committed();
-        *valid = false;
-        scopes.remove(plugin);
+        committed(&mut versions);
+        if versions.retired {
+            scopes.remove(plugin);
+        }
         Ok(())
+    }
+
+    fn result_days_limit(&self, plugin: &str) -> Arc<AtomicI64> {
+        self.activity_revisions
+            .retention
+            .lock()
+            .unwrap()
+            .entry(plugin.to_owned())
+            .or_default()
+            .current
+            .clone()
     }
 
     pub(crate) fn activity_revisions(&self) -> (u64, u64) {
@@ -390,7 +474,7 @@ impl Catalog {
         tx.execute("UPDATE task_history SET expires=min(expires,submitted+?2*86400) WHERE plugin_id=?1 AND expires IS NOT NULL",params![id,days])?;
         Self::expire_details(&tx)?;
         let mut retention = self.activity_revisions.retention.lock().unwrap();
-        self.commit_feedback_update(id, tx, || {
+        self.commit_feedback_update(id, tx, |_| {
             if let Some(limits) = retention.get_mut(id) {
                 limits.limit(days);
             }
@@ -429,15 +513,7 @@ impl Catalog {
             let detail = (days > 0 && !action.input.contains_sensitive_value(input))
                 .then(|| redact(input).to_string());
             // Keep the policy group and submission in the same SQLite writer interval.
-            let days_limit = self
-                .activity_revisions
-                .retention
-                .lock()
-                .unwrap()
-                .entry(plugin.to_owned())
-                .or_default()
-                .current
-                .clone();
+            let days_limit = self.result_days_limit(plugin);
             let receipt = tx.query_row("INSERT INTO task_history(id,plugin_id,action_id,root,parent,status,detail_input,expires,config_id,origin_hash,origin_source)
                 SELECT ?1,plugin_id,?3,?4,?5,'等待调度',?6,CASE WHEN ?7>0 THEN unixepoch()+?7*86400 END,?8,content_hash,source
                 FROM installations WHERE plugin_id=?2 RETURNING rowid, submitted, expires",
@@ -665,6 +741,7 @@ impl Catalog {
         channel: FeedbackChannel,
     ) -> CatalogResult<(TaskRow, FeedbackPermit)> {
         let scope = self.feedback_permit(plugin);
+        let days_limit = self.result_days_limit(plugin);
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let mut task = Self::query_tasks(&tx, None, None, Some(id))?
@@ -698,6 +775,11 @@ impl Catalog {
             }
             FeedbackChannel::Window => {}
         }
+        task.retry_result = Some(SessionResult {
+            submitted: task.timestamp,
+            expires: task.expires,
+            days_limit,
+        });
         if channel != FeedbackChannel::Notification && task.detail_current() {
             task.saved_feedback = tx.query_row(
                 "SELECT CASE WHEN expires>unixepoch() THEN detail_output END FROM task_history WHERE id=?1",
@@ -745,6 +827,7 @@ impl Catalog {
                     detail: r.get(9)?,
                     config: r.get(10)?,
                     saved_feedback: None,
+                    retry_result: None,
                     expires: r.get(16)?,
                     copy_status: match r.get::<_, i64>(17)? {
                         0 => FeedbackStatus::NoFailure,
@@ -795,7 +878,8 @@ impl Catalog {
         )?;
         tx.execute("DELETE FROM diagnostic_events WHERE plugin_id=?1", [id])?;
         let mut retention = self.activity_revisions.retention.lock().unwrap();
-        self.commit_feedback_update(id, tx, || {
+        self.commit_feedback_update(id, tx, |versions| {
+            versions.retired = true;
             if let Some(mut limits) = retention.remove(id) {
                 limits.limit(-1);
             }

@@ -34,7 +34,7 @@ impl Catalog {
         if changed == 0 {
             return Err(lesportal_ui::zh!("feedback.staleSetting").into());
         }
-        self.commit_feedback_change(plugin, tx)?;
+        self.commit_feedback_update(plugin, tx, |versions| versions.change_mode(mode))?;
         Ok(())
     }
 
@@ -50,7 +50,7 @@ impl Catalog {
         if changed == 0 {
             return Err(lesportal_ui::zh!("feedback.removed").into());
         }
-        self.commit_feedback_change(plugin, tx)?;
+        self.commit_feedback_update(plugin, tx, |versions| versions.change_notification(notify))?;
         Ok(())
     }
 }

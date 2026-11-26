@@ -47,13 +47,23 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
     )?;
     catalog.set_feedback_notify(PLUGIN, true)?;
     let first = permit()?;
-    assert!(first.try_present(|| {}));
+    assert!(first.present(|access| access.copy && access.notification) == Ok(true));
+    catalog.set_feedback_notify(PLUGIN, false)?;
+    catalog.set_feedback_notify(PLUGIN, true)?;
+    catalog.set_activity_preferences(PLUGIN, 1, "deny")?;
+    assert!(first.present(|access| access.copy && !access.notification) == Ok(true));
+    catalog.set_activity_preferences(PLUGIN, 0, "confirm")?;
     catalog.set_feedback_mode(PLUGIN, "example-hash", "local", "task")?;
-    assert!(!first.try_present(|| panic!("revoked first delivery")));
+    assert!(first.present(|access| access.copy) == Ok(false));
     catalog.set_feedback_mode(PLUGIN, "example-hash", "local", "copy")?;
+    assert!(first.present(|access| access.copy) == Ok(false));
     let second = permit()?;
     catalog.clear_history(PLUGIN, Default::default())?;
-    assert!(!second.try_present(|| panic!("cleared first delivery")));
+    assert!(
+        second
+            .present(|_| panic!("cleared first delivery"))
+            .is_err()
+    );
 
     let definition = &packages[0].manifest.actions[0];
     let mut connection = None;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::activity::{FeedbackChannel, FeedbackStatus};
+use crate::catalog::activity::{FeedbackChannel, FeedbackStatus, PermitError};
 use crate::{library::ActivityCommand, session::Execution};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::{App, WindowBounds, WindowOptions, px, size};
@@ -565,7 +565,7 @@ impl LibraryWindow {
                         if !view.state.activity.closing {
                             match task {
                                 Ok((task, permit)) => {
-                                    if !permit.try_present(|| {
+                                    if !permit.try_retry(channel, || {
                                         view.send_feedback_retry(task, channel, window, cx)
                                     }) {
                                         view.local_error =
@@ -711,7 +711,6 @@ impl LibraryWindow {
         {
             let plugin = &item.plugin;
             let e = &item.execution;
-            self.feedback_through = item.sequence;
             let pref = self.state.activity.prefs.get(plugin);
             let pkg = self
                 .state
@@ -741,84 +740,77 @@ impl LibraryWindow {
                 })
                 .unwrap_or_else(|| format!(zh!("feedback.plugin"), plugin, e.action_id));
             let mode = self.state.activity.feedback_mode(plugin, action);
-            if same_package
-                && item.permit.try_present(|| {
-                    if let ExecutionState::Succeeded(value) = &e.state
-                        && e.result_current()
-                        && mode == "copy"
-                        && item.mode == "copy"
-                        && let Some(text) = result_text(value)
-                        && let Err((status, reason)) = copy_feedback(window, text)
-                    {
-                        self.local_error = Some(reason.into());
-                        let _ = self.commands.send(Command::FeedbackOutcome {
-                            execution: e.id.clone(),
-                            channel: FeedbackChannel::Copy,
-                            status,
-                        });
-                    }
-                    if mode == "window" && item.mode == "window" && e.result_current() {
-                        if (self.state.activity.closing && !self.state.activity.choosing_exit)
-                            || !show_feedback_window(&title, e, cx)
-                        {
-                            self.local_error = Some(zh!("feedback.windowFailed").into());
-                            let _ = self.commands.send(Command::FeedbackOutcome {
-                                execution: e.id.clone(),
-                                channel: FeedbackChannel::Window,
-                                status: FeedbackStatus::Retryable,
-                            });
-                        }
-                    }
-                    if item.notify && pref.is_none_or(|p| p.notify) {
-                        let status = match &e.state {
-                            ExecutionState::Failed { code, .. } => {
-                                format!(lesportal_ui::zh!("feedback.errorCode"), code = code)
-                            }
-                            state => state.label(),
-                        };
-                        if !self.desktop.as_ref().is_some_and(|desktop| {
-                            desktop.show_notification(
-                                &title,
-                                &format!("{status} · {}", format_args!(zh!("feedback.id"), e.id)),
-                            )
-                        }) {
-                            self.local_error = Some(zh!("feedback.unavailable").into());
-                            let _ = self.commands.send(Command::FeedbackOutcome {
-                                execution: e.id.clone(),
-                                channel: FeedbackChannel::Notification,
-                                status: FeedbackStatus::Retryable,
-                            });
-                        }
-                    }
-                })
-            {
+            if !same_package {
+                self.local_error = Some(zh!("feedback.sourceChanged").into());
+                self.feedback_through = item.sequence;
                 continue;
             }
-            self.local_error = Some(
-                if same_package {
-                    zh!("feedback.retryChanged")
-                } else {
-                    zh!("feedback.sourceChanged")
-                }
-                .into(),
-            );
-            for (requested, channel) in [
-                (
-                    item.mode == "copy"
-                        && matches!(&e.state, ExecutionState::Succeeded(v) if result_text(v).is_some()),
-                    FeedbackChannel::Copy,
-                ),
-                (item.mode == "window", FeedbackChannel::Window),
-                (item.notify, FeedbackChannel::Notification),
-            ] {
-                if requested {
+            let presented = item.permit.present(|access| {
+                if let ExecutionState::Succeeded(value) = &e.state
+                    && e.result_current()
+                    && access.copy
+                    && mode == "copy"
+                    && item.mode == "copy"
+                    && let Some(text) = result_text(value)
+                    && let Err((status, reason)) = copy_feedback(window, text)
+                {
+                    self.local_error = Some(reason.into());
                     let _ = self.commands.send(Command::FeedbackOutcome {
                         execution: e.id.clone(),
-                        channel,
-                        status: FeedbackStatus::Retryable,
+                        channel: FeedbackChannel::Copy,
+                        status,
                     });
                 }
+                let window_permitted =
+                    if action.and_then(|a| a.feedback.as_deref()) == Some("window") {
+                        access.declared_window
+                    } else {
+                        access.window
+                    };
+                if mode == "window"
+                    && item.mode == "window"
+                    && window_permitted
+                    && e.result_current()
+                {
+                    if (self.state.activity.closing && !self.state.activity.choosing_exit)
+                        || !show_feedback_window(&title, e, cx)
+                    {
+                        self.local_error = Some(zh!("feedback.windowFailed").into());
+                        let _ = self.commands.send(Command::FeedbackOutcome {
+                            execution: e.id.clone(),
+                            channel: FeedbackChannel::Window,
+                            status: FeedbackStatus::Retryable,
+                        });
+                    }
+                }
+                if item.notify && access.notification && pref.is_none_or(|p| p.notify) {
+                    let status = match &e.state {
+                        ExecutionState::Failed { code, .. } => {
+                            format!(lesportal_ui::zh!("feedback.errorCode"), code = code)
+                        }
+                        state => state.label(),
+                    };
+                    if !self.desktop.as_ref().is_some_and(|desktop| {
+                        desktop.show_notification(
+                            &title,
+                            &format!("{status} · {}", format_args!(zh!("feedback.id"), e.id)),
+                        )
+                    }) {
+                        self.local_error = Some(zh!("feedback.unavailable").into());
+                        let _ = self.commands.send(Command::FeedbackOutcome {
+                            execution: e.id.clone(),
+                            channel: FeedbackChannel::Notification,
+                            status: FeedbackStatus::Retryable,
+                        });
+                    }
+                }
+            });
+            if presented == Err(PermitError::Updating) {
+                // A settings/upgrade commit is in progress. Its next published snapshot
+                // will revisit this untouched item, preserving the exit feedback barrier.
+                break;
             }
+            self.feedback_through = item.sequence;
         }
         if self.feedback_through != before {
             let _ = self
