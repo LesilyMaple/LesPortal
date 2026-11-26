@@ -516,7 +516,13 @@ unsafe extern "system" fn window_proc(
                 unsafe {
                     GetCursorPos(&mut pt);
                     // Return to Explorer before entering TrackPopupMenu's modal loop.
-                    PostMessageW(hwnd, OPEN_TRAY_MENU, pt.x as WPARAM, pt.y as LPARAM);
+                    if PostMessageW(hwnd, OPEN_TRAY_MENU, pt.x as WPARAM, pt.y as LPARAM) == 0 {
+                        WINDOWS.with_borrow_mut(|map| {
+                            if let Some(r) = map.get_mut(&key) {
+                                r.tray_context.take();
+                            }
+                        });
+                    }
                 }
             }
             _ => {}
@@ -533,7 +539,9 @@ unsafe extern "system" fn window_proc(
             ))
         });
         if let Some((context, open_panel, commands)) = route {
-            let context = context.unwrap_or_else(|| PanelRequest::pinned(None));
+            let context = context
+                .and_then(PanelRequest::menu_opened)
+                .unwrap_or_else(|| PanelRequest::pinned(None));
             match track_tray_menu(hwnd, w as i32, l as i32) {
                 TRAY_LIBRARY => {
                     let _ = commands.try_send(TrayCommand::Manage);
@@ -585,6 +593,13 @@ unsafe extern "system" fn window_proc(
         }
         return 0;
     }
+    if matches!(msg, WM_CANCELMODE | WM_CAPTURECHANGED) {
+        WINDOWS.with_borrow_mut(|map| {
+            if let Some(r) = map.get_mut(&key) {
+                r.tray_context.take();
+            }
+        });
+    }
     if msg == WM_NCDESTROY {
         WINDOWS.with_borrow_mut(|m| {
             if let Some(r) = m.remove(&key) {
@@ -610,6 +625,7 @@ unsafe extern "system" fn window_proc(
         let available = add_icon(hwnd);
         WINDOWS.with_borrow_mut(|m| {
             if let Some(r) = m.get_mut(&key) {
+                r.tray_context.take();
                 r.icon = available;
             }
         });

@@ -41,11 +41,12 @@ impl From<TargetContext> for PanelContext {
     }
 }
 pub(super) const CAPTURE_BUDGET: Duration = Duration::from_millis(250);
+const TRAY_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct PanelRequest {
     fields: ContextFields,
     target: Option<hotkey::Target>,
-    tray: bool,
+    open_menu_by: Option<Instant>,
     application: Option<String>,
     tray_selection: Option<TraySource>,
 }
@@ -55,18 +56,19 @@ impl PanelRequest {
         Self {
             fields: PANEL_FIELDS.get(),
             target,
-            tray: false,
+            open_menu_by: None,
             application: None,
             tray_selection: None,
         }
     }
 
     pub(super) fn tray() -> Self {
+        let open_menu_by = Instant::now() + TRAY_OPEN_TIMEOUT;
         let target = hotkey::Target::foreground();
         let fields = PANEL_FIELDS.get();
         let tray_selection = target
             .filter(|_| fields.selection)
-            .and_then(|t| TraySource::pin(t.stamp?, t.captured));
+            .and_then(|t| TraySource::pin(t.stamp?, t.captured, open_menu_by));
         let application = if fields.app {
             target.and_then(|t| process_name(t.pid))
         } else {
@@ -75,10 +77,22 @@ impl PanelRequest {
         Self {
             fields,
             target,
-            tray: true,
+            open_menu_by: Some(open_menu_by),
             application,
             tray_selection,
         }
+    }
+
+    pub(super) fn menu_opened(mut self) -> Option<Self> {
+        if Instant::now() >= self.open_menu_by? {
+            return None;
+        }
+        // Only pre-menu waiting expires. A live menu owns the source until the
+        // user chooses an item, dismisses it or the window closes.
+        self.tray_selection = self
+            .tray_selection
+            .filter(|source| source.opened.try_send(()).is_ok());
+        Some(self)
     }
 
     pub(crate) async fn resolve(self) -> Option<TargetContext> {
@@ -88,7 +102,7 @@ impl PanelRequest {
             selection: self.fields.selection && current.selection,
         };
         let (tx, rx) = async_channel::bounded(1);
-        if self.tray {
+        if self.open_menu_by.is_some() {
             let mut snapshot = TargetContext::default();
             if fields.app {
                 snapshot.application = self.application;
@@ -411,26 +425,32 @@ fn selected_text(
 // Keep UIA objects in their original MTA. Opening the menu captures only the
 // element and range. Dropping the sender on dismissal immediately releases them.
 struct TraySource {
+    opened: mpsc::SyncSender<()>,
     read: mpsc::SyncSender<Request>,
 }
 
 struct TrayPin {
+    opened: mpsc::Receiver<()>,
+    open_menu_by: Instant,
     watch: Arc<TrayWatch>,
     deadline: Instant,
     read: mpsc::Receiver<Request>,
 }
 
 impl TraySource {
-    fn pin(stamp: Stamp, started: Instant) -> Option<Self> {
+    fn pin(stamp: Stamp, started: Instant, open_menu_by: Instant) -> Option<Self> {
         static PINS: Worker<TrayPin> = Worker::new("lesportal-tray-selection", 1, tray_jobs);
+        let (opened, opening) = mpsc::sync_channel(1);
         let (read, requests) = mpsc::sync_channel(1);
         PINS.enqueue(TrayPin {
+            opened: opening,
+            open_menu_by,
             watch: TrayWatch::start(stamp),
             deadline: started + CAPTURE_BUDGET,
             read: requests,
         })
         .ok()?;
-        Some(Self { read })
+        Some(Self { opened, read })
     }
 }
 
@@ -512,6 +532,13 @@ fn tray_jobs(requests: mpsc::Receiver<TrayPin>) {
                 })
             }
         };
+        if pin
+            .opened
+            .recv_timeout(pin.open_menu_by.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
+            continue;
+        }
         let Ok(request) = pin.read.recv() else {
             continue;
         };
