@@ -58,6 +58,40 @@ impl<K: PartialEq> HistoryRead<K> {
     }
 }
 
+pub(super) const RISK_DENIED: &str = "按此插件的高风险策略拒绝执行";
+#[derive(Clone)]
+pub(crate) enum SelectionTrigger {
+    Wheel(WheelTrigger),
+    Hotkey(Binding, String),
+}
+
+impl SelectionTrigger {
+    pub(super) fn selection_needed(&self, state: &LibraryState) -> Result<bool, String> {
+        let (pkg, action, input, explicit) = match self {
+            Self::Wheel(trigger) => {
+                let (pkg, action, input) = trigger.resolve(state)?;
+                (pkg, action, input, trigger.binding.target.config.is_some())
+            }
+            Self::Hotkey(binding, contract) => {
+                if !state.activity.bindings.contains(binding) {
+                    return Err("快捷键绑定已改变。".into());
+                }
+                let resolved = state
+                    .resolve_binding(binding)
+                    .ok_or("快捷键对应的动作或配置不可用。")?;
+                if super::panel::selection_contract(resolved.0, resolved.1) != *contract {
+                    return Err(lesportal_ui::zh!("invoke.replaced").into());
+                }
+                resolved
+            }
+        };
+        if state.activity.risk_policy(&pkg.manifest.plugin_id, action) == "deny" {
+            return Err(RISK_DENIED.into());
+        }
+        Ok(ContextFields::for_action(pkg, action, input, explicit).selection)
+    }
+}
+
 pub(crate) enum ActivityCommand {
     Filter(Option<String>),
     FailedFeedbackPage(Option<u32>),
@@ -154,6 +188,20 @@ pub(crate) struct ActivityState {
     pub exit_history_decision: bool,
 }
 impl ActivityState {
+    pub(super) fn risk_policy(
+        &self,
+        plugin: &str,
+        action: &lesportal_protocol::ActionDefinition,
+    ) -> &str {
+        if matches!(action.risk.as_str(), "privileged" | "destructive") {
+            self.prefs
+                .get(plugin)
+                .map_or("confirm", |p| p.risk.as_str())
+        } else {
+            "allow"
+        }
+    }
+
     pub(super) fn set_bindings(&mut self, bindings: Vec<Binding>) {
         if *self.bindings != bindings {
             self.bindings = Arc::new(bindings);
@@ -448,36 +496,28 @@ impl Library {
             .find(|a| a.action_id == action)
             .ok_or("动作不可用")?;
         a.input.validate(&input).map_err(|e| e.to_string())?;
-        if matches!(a.risk.as_str(), "privileged" | "destructive") {
-            match self
-                .state
-                .activity
-                .prefs
-                .get(&plugin)
-                .map(|p| p.risk.as_str())
-            {
-                Some("deny") => {
-                    let _ = c.diagnostic(&plugin, "RISK_DENIED");
-                    return Err("按此插件的高风险策略拒绝执行".into());
+        match self.state.activity.risk_policy(&plugin, a) {
+            "deny" => {
+                let _ = c.diagnostic(&plugin, "RISK_DENIED");
+                return Err(RISK_DENIED.into());
+            }
+            "allow" => {}
+            _ => {
+                if self.state.activity.prompt.is_some() {
+                    return Err("请先处理已有的动作确认".into());
                 }
-                Some("allow") => {}
-                _ => {
-                    if self.state.activity.prompt.is_some() {
-                        return Err("请先处理已有的动作确认".into());
-                    }
-                    let token = uuid::Uuid::new_v4().to_string();
-                    self.state.activity.prompt = Some(RiskPrompt {
-                        token: token.clone(),
-                        from_panel,
-                        config,
-                        plugin,
-                        action,
-                        input,
-                        hash: pkg.content_hash.clone(),
-                        source: pkg.source.clone(),
-                    });
-                    return Ok(PanelReceipt::Confirmation(token));
-                }
+                let token = uuid::Uuid::new_v4().to_string();
+                self.state.activity.prompt = Some(RiskPrompt {
+                    token: token.clone(),
+                    from_panel,
+                    config,
+                    plugin,
+                    action,
+                    input,
+                    hash: pkg.content_hash.clone(),
+                    source: pkg.source.clone(),
+                });
+                return Ok(PanelReceipt::Confirmation(token));
             }
         }
         self.invoke_runtime(c, &plugin, &action, input, config.as_deref())

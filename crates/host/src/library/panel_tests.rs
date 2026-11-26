@@ -142,6 +142,81 @@ fn m3_panel_three_instances_and_definition_keep_identity_after_rename_and_restar
 }
 
 #[test]
+fn selection_preflight_rechecks_denial_binding_and_installation() {
+    let (_root, catalog, mut library) = catalog_fixture("readOnly");
+    let action = "print-selection";
+    catalog
+        .bind_action(PLUGIN, action, "1.0.0", None, false, Some("Ctrl+Alt+Q"))
+        .unwrap();
+    library.read_activity(&catalog).unwrap();
+    library.state.packages[0]
+        .manifest
+        .actions
+        .iter_mut()
+        .find(|def| def.action_id == action)
+        .unwrap()
+        .risk = "destructive".into();
+    let key = library.state.activity.bindings[0].clone();
+    let entry = library
+        .state
+        .panel_entries()
+        .into_iter()
+        .find(|entry| entry.target.action == action)
+        .unwrap();
+    let binding = entry.wheel_binding();
+    Arc::make_mut(&mut library.state.wheel)
+        .slots
+        .entry(String::new())
+        .or_default()
+        .insert(0, Some(binding.clone()));
+    let hotkey = SelectionTrigger::Hotkey(key, entry.contract.clone());
+    let wheel = SelectionTrigger::Wheel(WheelTrigger {
+        source: String::new(),
+        slot: 0,
+        binding,
+        contract: entry.contract.clone(),
+    });
+    for trigger in [&hotkey, &wheel] {
+        assert!(trigger.selection_needed(&library.state).unwrap());
+    }
+    Arc::make_mut(&mut library.state.activity.prefs)
+        .get_mut(PLUGIN)
+        .unwrap()
+        .risk = "deny".into();
+    for trigger in [&hotkey, &wheel] {
+        assert_eq!(
+            trigger.selection_needed(&library.state).unwrap_err(),
+            activity::RISK_DENIED
+        );
+    }
+    assert_eq!(
+        library
+            .prepare_target(
+                &catalog,
+                entry.target,
+                Some(&entry.contract),
+                None,
+                PanelContext::default(),
+                false
+            )
+            .unwrap_err(),
+        activity::RISK_DENIED
+    );
+    Arc::make_mut(&mut library.state.activity.bindings).clear();
+    assert!(
+        hotkey
+            .selection_needed(&library.state)
+            .unwrap_err()
+            .contains("绑定已改变")
+    );
+    library.state.packages[0].content_hash = "replacement".into();
+    assert_eq!(
+        wheel.selection_needed(&library.state).unwrap_err(),
+        lesportal_ui::zh!("invoke.replaced")
+    );
+}
+
+#[test]
 fn queued_hotkey_rejects_replacement_with_compatible_action_version() {
     let (_root, c, mut lib) = catalog_fixture("readOnly");
     c.bind_action(PLUGIN, "echo", "1.0.0", None, false, Some("Ctrl+Alt+Q"))

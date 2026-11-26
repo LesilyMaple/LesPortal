@@ -2,7 +2,7 @@ use super::{
     hotkey,
     selection::{NativeSelection, Stamp, TrayWatch},
 };
-use crate::library::{ContextFields, PanelContext};
+use crate::library::{Command, ContextFields, PanelContext, SelectionTrigger};
 use std::{
     cell::Cell,
     sync::{Arc, Mutex, TryLockError, mpsc},
@@ -110,7 +110,7 @@ impl PanelRequest {
                 },
             );
         } else {
-            TargetContext::at_trigger(fields, self.target, move |result| {
+            TargetContext::at_trigger(fields, self.target, None, move |result| {
                 let _ = tx.try_send(result);
             });
         }
@@ -125,6 +125,7 @@ impl TargetContext {
     pub(super) fn at_trigger(
         fields: ContextFields,
         target: Option<hotkey::Target>,
+        authorize: Option<SelectionAuthority>,
         done: impl FnOnce(Self) + Send + 'static,
     ) {
         let mut snapshot = Self::default();
@@ -154,39 +155,24 @@ impl TargetContext {
             done(snapshot);
             return;
         };
-        Self::read_pinned(snapshot, stamp, target.captured, done);
+        Self::read_pinned(snapshot, stamp, target.captured, authorize, done);
     }
 
     pub(super) fn read_pinned(
         snapshot: Self,
         stamp: Stamp,
         started: Instant,
+        authorize: Option<SelectionAuthority>,
         done: impl FnOnce(Self) + Send + 'static,
     ) {
-        Self::read_selection(snapshot, Source::Focused(stamp), started, None, done);
-    }
-
-    pub(super) fn read_pinned_if(
-        snapshot: Self,
-        stamp: Stamp,
-        started: Instant,
-        authorize: impl Fn(Instant) -> Result<bool, String> + Send + 'static,
-        done: impl FnOnce(Self) + Send + 'static,
-    ) {
-        Self::read_selection(
-            snapshot,
-            Source::Focused(stamp),
-            started,
-            Some(Box::new(authorize)),
-            done,
-        );
+        Self::read_selection(snapshot, Source::Focused(stamp), started, authorize, done);
     }
 
     fn read_selection(
         snapshot: Self,
         source: Source,
         started: Instant,
-        authorize: Option<Authorize>,
+        authorize: Option<SelectionAuthority>,
         done: impl FnOnce(Self) + Send + 'static,
     ) {
         let job = CaptureWork {
@@ -232,7 +218,7 @@ impl TargetContext {
 }
 struct CaptureWork {
     source: Source,
-    authorize: Option<Authorize>,
+    authorize: Option<SelectionAuthority>,
     snapshot: TargetContext,
     started: Instant,
     done: Box<dyn FnOnce(TargetContext) + Send>,
@@ -246,7 +232,35 @@ impl CaptureWork {
         (self.done)(self.snapshot);
     }
 }
-type Authorize = Box<dyn Fn(Instant) -> Result<bool, String> + Send>;
+pub(super) struct SelectionAuthority {
+    commands: mpsc::Sender<Command>,
+    trigger: SelectionTrigger,
+}
+
+impl SelectionAuthority {
+    pub(super) fn new(commands: mpsc::Sender<Command>, trigger: SelectionTrigger) -> Self {
+        Self { commands, trigger }
+    }
+
+    fn needed(&self, deadline: Instant) -> Result<bool, String> {
+        if Instant::now() >= deadline {
+            return Err(lesportal_ui::zh!("context.timedOut").into());
+        }
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(Command::SelectionNeeded {
+                trigger: self.trigger.clone(),
+                reply,
+            })
+            .map_err(|_| lesportal_ui::zh!("context.serviceFailed"))?;
+        response
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => lesportal_ui::zh!("context.timedOut"),
+                mpsc::RecvTimeoutError::Disconnected => lesportal_ui::zh!("context.serviceFailed"),
+            })?
+    }
+}
 type ReadResult = Result<Option<String>, String>;
 
 enum Source {
@@ -362,11 +376,15 @@ fn capture_jobs(jobs: mpsc::Receiver<CaptureWork>) {
 
 struct Request {
     deadline: Instant,
-    authorize: Option<Authorize>,
+    authorize: Option<SelectionAuthority>,
     reply: mpsc::SyncSender<ReadResult>,
 }
 
-fn selected_text(source: &Source, deadline: Instant, authorize: Option<Authorize>) -> ReadResult {
+fn selected_text(
+    source: &Source,
+    deadline: Instant,
+    authorize: Option<SelectionAuthority>,
+) -> ReadResult {
     static WORK: Worker<(Stamp, Request)> = Worker::new("lesportal-selection", 1, selection_jobs);
     let (tx, rx) = mpsc::sync_channel(1);
     let request = Request {
@@ -460,6 +478,11 @@ fn selection_jobs(requests: mpsc::Receiver<(Stamp, Request)>) {
     let mut session = None;
     for (stamp, request) in requests {
         let result = (|| {
+            if let Some(authority) = &request.authorize
+                && !authority.needed(request.deadline)?
+            {
+                return Ok(None);
+            }
             let reader = SelectionApi::get(&mut session, request.deadline)?;
             let anchor = reader.anchor(stamp)?;
             reader.text(&anchor, || stamp.current(), true, request.authorize)
@@ -613,7 +636,7 @@ impl SelectionRead<'_> {
         anchor: &Anchor,
         current: impl Fn() -> bool,
         require_foreground_focus: bool,
-        authorize: Option<Authorize>,
+        authorize: Option<SelectionAuthority>,
     ) -> ReadResult {
         let changed = lesportal_ui::zh!("context.changedDuring");
         let check = || -> Result<(), String> {
@@ -648,13 +671,21 @@ impl SelectionRead<'_> {
             Ok(())
         };
         check()?;
-        if let Some(authorize) = &authorize {
-            if !authorize(self.deadline)? {
+        if let Some(authority) = &authorize {
+            // The UIA verification itself can be slow. Check the binding and policy
+            // again immediately before reading, then reject any native source change.
+            if !authority.needed(self.deadline)? {
                 return Ok(None);
             }
-            // The authority may have queued our request. Revalidate the actual
-            // UIA element, protection flag and range before touching its body.
-            check()?;
+            if !current() {
+                return Err(changed.into());
+            }
+            if self
+                .call(changed, || unsafe { anchor.element.CurrentIsPassword() })?
+                .as_bool()
+            {
+                return Err(lesportal_ui::zh!("context.protected").into());
+            }
         }
         anchor.stamp.ensure_readable()?;
         // One extra UTF-16 code unit distinguishes a complete result from truncation.
@@ -669,7 +700,7 @@ impl SelectionRead<'_> {
         }
         check()?;
         if let Some(authorize) = authorize
-            && !authorize(self.deadline)?
+            && !authorize.needed(self.deadline)?
         {
             return Ok(None);
         }

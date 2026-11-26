@@ -283,8 +283,8 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
     let check_selection = || {
         let (reply, response) = mpsc::sync_channel(1);
         conn.commands
-            .send(Command::WheelSelectionNeeded {
-                trigger: trigger.clone(),
+            .send(Command::SelectionNeeded {
+                trigger: SelectionTrigger::Wheel(trigger.clone()),
                 reply,
             })
             .unwrap();

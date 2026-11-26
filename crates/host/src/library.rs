@@ -12,7 +12,7 @@ mod upgrade;
 pub(crate) use governance::GovernanceCommand;
 mod activity;
 mod exit;
-pub(crate) use activity::ActivityCommand;
+pub(crate) use activity::{ActivityCommand, SelectionTrigger};
 pub(crate) use exit::{ExitHistoryErrors, ExitTarget};
 mod runtime;
 pub(crate) use runtime::{RuntimeCommand, RuntimeState, TaskForceTarget};
@@ -46,8 +46,8 @@ pub(crate) enum Command {
     },
     Panel(PanelCommand),
     Wheel(WheelCommand),
-    WheelSelectionNeeded {
-        trigger: WheelTrigger,
+    SelectionNeeded {
+        trigger: SelectionTrigger,
         reply: mpsc::SyncSender<Result<bool, String>>,
     },
     Governance(GovernanceCommand),
@@ -475,10 +475,8 @@ impl Library {
                 changed = true;
                 continue;
             }
-            if let Command::WheelSelectionNeeded { trigger, reply } = command {
-                let needed = trigger
-                    .current_entry(&self.state)
-                    .map(|entry| entry.context_fields().selection);
+            if let Command::SelectionNeeded { trigger, reply } = command {
+                let needed = trigger.selection_needed(&self.state);
                 let _ = reply.try_send(needed);
                 continue;
             }
@@ -865,7 +863,7 @@ impl Library {
             _ => {}
         }
         match command {
-            Command::WheelSelectionNeeded { .. } => {
+            Command::SelectionNeeded { .. } => {
                 unreachable!("read-only preflight handled by serve")
             }
             Command::FeedbackOutcome { .. }

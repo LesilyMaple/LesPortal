@@ -365,6 +365,11 @@ impl Library {
         if contract.is_some_and(|v| v != selection_contract(pkg, action)) {
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
+        // Report a denied invocation even when it requires context that we did not collect.
+        if self.state.activity.risk_policy(&target.plugin, action) == "deny" {
+            let _ = c.diagnostic(&target.plugin, "RISK_DENIED");
+            return Err(super::activity::RISK_DENIED.into());
+        }
         let explicit = edited.is_some() || target.config.is_some();
         let mut input = edited.unwrap_or_else(|| saved.clone());
         for (source, field) in &action.context_inputs {

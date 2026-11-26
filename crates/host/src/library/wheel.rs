@@ -11,15 +11,27 @@ pub(crate) struct WheelTrigger {
 }
 
 impl WheelTrigger {
-    pub(super) fn current_entry(&self, state: &LibraryState) -> Result<PanelEntry, String> {
+    pub(super) fn resolve<'a>(
+        &self,
+        state: &'a LibraryState,
+    ) -> Result<
+        (
+            &'a InstalledPackage,
+            &'a lesportal_protocol::ActionDefinition,
+            &'a Value,
+        ),
+        String,
+    > {
         if state.wheel.effective(&self.source, self.slot).0 != Some(&self.binding) {
             return Err("此槽位的生效绑定已改变，请重新唤起轮盘。".into());
         }
-        let entry = state.wheel_entry(&self.binding)?;
-        if entry.contract != self.contract {
+        let (pkg, action, input) = state.resolve_target(&self.binding.target)?;
+        if super::panel::selection_contract(pkg, action) != self.contract
+            || self.binding.contract.split('.').next() != action.contract_version.split('.').next()
+        {
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
-        Ok(entry)
+        Ok((pkg, action, input))
     }
 }
 
@@ -115,7 +127,7 @@ impl Library {
                 reply,
             } => {
                 let result = (|| {
-                    trigger.current_entry(&self.state)?;
+                    trigger.resolve(&self.state)?;
                     self.prepare_target(
                         c,
                         trigger.binding.target,

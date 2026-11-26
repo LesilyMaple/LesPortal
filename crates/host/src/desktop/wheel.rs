@@ -9,7 +9,10 @@ mod timing;
 use super::{TargetContext, context, selection::Stamp};
 use crate::{
     catalog::wheel::{WheelBinding, WheelLayout, app_key},
-    library::{Command, ContextFields, LibraryState, PanelReceipt, WheelCommand, WheelTrigger},
+    library::{
+        Command, ContextFields, LibraryState, PanelReceipt, SelectionTrigger, WheelCommand,
+        WheelTrigger,
+    },
 };
 use geometry::{CancelInput, CancelKey, Geometry, Phase, Point, Release, after, scroll_source};
 use lesportal_ui::{Appearance, zh};
@@ -154,25 +157,15 @@ impl Dispatch {
         let Some(stamp) = self.stamp else {
             return Ok((self.trigger, self.context));
         };
-        let deadline = self.selected_at + context::CAPTURE_BUDGET;
-        match selection_needed(commands, &self.trigger, deadline) {
-            Ok(true) => {}
-            Ok(false) => return Ok((self.trigger, self.context)),
-            Err(reason) => {
-                self.context.unavailable = Some(reason);
-                return Ok((self.trigger, self.context));
-            }
-        }
-        // Selection metadata and the provider can both be slow. Recheck the
-        // same frozen trigger just before the provider is asked for its text.
         let (ready, response) = mpsc::sync_channel(1);
-        let authority = commands.clone();
-        let trigger = self.trigger.clone();
-        TargetContext::read_pinned_if(
+        TargetContext::read_pinned(
             self.context,
             stamp,
             self.selected_at,
-            move |deadline| selection_needed(&authority, &trigger, deadline),
+            Some(context::SelectionAuthority::new(
+                commands.clone(),
+                SelectionTrigger::Wheel(self.trigger.clone()),
+            )),
             move |result| {
                 let _ = ready.try_send(result);
             },
@@ -184,28 +177,6 @@ impl Dispatch {
     }
 }
 
-fn selection_needed(
-    commands: &mpsc::Sender<Command>,
-    trigger: &WheelTrigger,
-    deadline: Instant,
-) -> Result<bool, String> {
-    if Instant::now() >= deadline {
-        return Err(zh!("context.timedOut").into());
-    }
-    let (reply, response) = mpsc::sync_channel(1);
-    commands
-        .send(Command::WheelSelectionNeeded {
-            trigger: trigger.clone(),
-            reply,
-        })
-        .map_err(|_| zh!("wheel.runtime.stopped"))?;
-    response
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|error| match error {
-            mpsc::RecvTimeoutError::Timeout => zh!("context.timedOut"),
-            mpsc::RecvTimeoutError::Disconnected => zh!("wheel.runtime.stopped"),
-        })?
-}
 fn dispatch_worker(
     commands: mpsc::Sender<Command>,
     notices: Notices,

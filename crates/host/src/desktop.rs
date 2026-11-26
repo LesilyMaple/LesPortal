@@ -5,7 +5,7 @@ mod preferences;
 mod selection;
 mod wheel;
 use crate::catalog::activity::Binding;
-use crate::library::{ActivityCommand, Command, ContextFields, LibraryState};
+use crate::library::{ActivityCommand, Command, ContextFields, LibraryState, SelectionTrigger};
 pub(crate) use clipboard::{CopyError, copy_result};
 pub(crate) use context::{PanelRequest, TargetContext};
 pub(crate) use preferences::{
@@ -571,7 +571,11 @@ unsafe extern "system" fn window_proc(
                     let _ = open.try_send(PanelRequest::pinned(target));
                 }
                 Destination::Action(binding, contract, fields) => {
-                    TargetContext::at_trigger(fields, target, move |target| {
+                    let authority = context::SelectionAuthority::new(
+                        commands.clone(),
+                        SelectionTrigger::Hotkey(binding.clone(), contract.clone()),
+                    );
+                    TargetContext::at_trigger(fields, target, Some(authority), move |target| {
                         let _ = commands.send(Command::Activity(
                             ActivityCommand::HotkeyWithContext(binding, contract, target.into()),
                         ));
