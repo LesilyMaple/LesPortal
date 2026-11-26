@@ -1,0 +1,182 @@
+mod scaffold;
+mod simulate;
+
+use lesportal_protocol::{
+    MAX_MANIFEST_BYTES, Manifest,
+    package::{MAX_EXECUTABLE_BYTES, entry_path, validate_pe},
+};
+use std::{
+    env,
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+    process::ExitCode,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, MoveFileW,
+};
+
+const USAGE: &str = "lesportal-sdk new <action|background|window> <pluginId> <新工程目录>\nlesportal-sdk check <manifest.json>\nlesportal-sdk package <manifest.json> <编译后的 EXE> <新插件目录>\nlesportal-sdk simulate <插件目录> <公开动作 ID> <合成输入 JSON 文件> <日志父目录> [--interrupt-after-accept]";
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+fn source_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let attr = file.metadata()?;
+    if !attr.is_file() || attr.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid(format!("需要普通本地文件：{}", path.display())));
+    }
+    Ok(file)
+}
+fn limited(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    source_file(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(invalid(format!("文件超过 {max} 字节：{}", path.display())));
+    }
+    Ok(bytes)
+}
+fn checked(path: &Path) -> io::Result<(Manifest, Vec<u8>)> {
+    let bytes = limited(path, MAX_MANIFEST_BYTES)?;
+    let manifest = Manifest::parse(&bytes)?;
+    entry_path(&manifest.entrypoint)?;
+    Ok((manifest, bytes))
+}
+fn executable(path: &Path) -> io::Result<File> {
+    let mut f = source_file(path)?;
+    let length = f.metadata()?.len();
+    if !(1..=MAX_EXECUTABLE_BYTES).contains(&length) {
+        return Err(invalid("入口程序必须在 1 字节到 128 MiB 之间"));
+    }
+    validate_pe(&mut f)?;
+    Ok(f)
+}
+fn new_directory(
+    destination: &Path,
+    build: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let name = destination
+        .file_name()
+        .ok_or_else(|| invalid("输出需指定新目录名"))?;
+    let destination = parent.join(name);
+    if destination.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("输出已存在：{}", destination.display()),
+        ));
+    }
+    let work = tempfile::Builder::new()
+        .prefix(".lesportal-sdk-")
+        .tempdir_in(parent)?;
+    build(work.path())?;
+    let wide = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    // MoveFileW publishes the complete tree on the same volume and never replaces an existing destination.
+    if unsafe { MoveFileW(wide(work.path()).as_ptr(), wide(&destination).as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+fn write(root: &Path, name: &Path, data: &[u8]) -> io::Result<()> {
+    let p = root.join(name);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(p, data)
+}
+fn package(manifest: &Path, exe: &Path, out: &Path) -> io::Result<()> {
+    let (m, bytes) = checked(manifest)?;
+    let entry = entry_path(&m.entrypoint)?;
+    let mut program = executable(exe)?;
+    new_directory(out, |stage| {
+        write(stage, Path::new("manifest.json"), &bytes)?;
+        let dest = stage.join(entry);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        let mut writer = File::create_new(dest)?;
+        io::copy(&mut program, &mut writer)?;
+        writer.sync_all()
+    })?;
+    println!(
+        "正式插件目录 {} · {} v{} · 清单与公开动作契约通过 · 模拟场景未作为打包门禁执行",
+        out.display(),
+        m.plugin_id,
+        m.version
+    );
+    Ok(())
+}
+fn string(value: &OsString) -> io::Result<&str> {
+    value
+        .to_str()
+        .ok_or_else(|| invalid("命令参数需要有效 Unicode"))
+}
+fn run() -> io::Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [cmd] if cmd == "help" || cmd == "--help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        [cmd, kind, id, dest] if cmd == "new" => {
+            scaffold::create(string(kind)?, string(id)?, Path::new(dest))
+        }
+        [cmd, path] if cmd == "check" => {
+            let (m, _) = checked(Path::new(path))?;
+            println!(
+                "{} v{} · 清单及 {} 个公开动作契约通过",
+                m.plugin_id,
+                m.version,
+                m.actions
+                    .iter()
+                    .filter(|a| a.visibility == "public")
+                    .count()
+            );
+            Ok(())
+        }
+        [cmd, manifest, exe, out] if cmd == "package" => {
+            package(Path::new(manifest), Path::new(exe), Path::new(out))
+        }
+        [cmd, pkg, action, input, logs, rest @ ..]
+            if cmd == "simulate"
+                && (rest.is_empty()
+                    || (rest.len() == 1 && rest[0] == "--interrupt-after-accept")) =>
+        {
+            simulate::run(
+                Path::new(pkg),
+                string(action)?,
+                Path::new(input),
+                Path::new(logs),
+                !rest.is_empty(),
+            )
+        }
+        _ => Err(invalid(USAGE)),
+    }
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("SDK 错误 · {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

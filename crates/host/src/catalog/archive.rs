@@ -1,0 +1,214 @@
+use super::{CatalogResult, package_files::file_handle};
+use lesportal_protocol::{MAX_MANIFEST_BYTES, Manifest, package::MAX_EXECUTABLE_BYTES};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+const LIMIT: u64 = MAX_EXECUTABLE_BYTES + 8 * 1024 * 1024;
+fn u16at(b: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes([b[i], b[i + 1]])
+}
+fn u32at(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+}
+struct Entry {
+    raw: Vec<u8>,
+    flags: u16,
+    method: u16,
+    crc: u32,
+    packed: u32,
+    size: u32,
+    offset: u32,
+}
+pub(super) struct PackageZip {
+    file: File,
+    entries: BTreeMap<String, Entry>,
+    manifest: String,
+    central: u64,
+}
+
+impl PackageZip {
+    pub(super) fn open(path: &Path) -> CatalogResult<Self> {
+        if !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
+        {
+            return Err("请选择 .zip 插件包或开发目录".into());
+        }
+        let mut file = file_handle(path)?;
+        let size = file.metadata()?.len();
+        if !(22..=LIMIT).contains(&size) {
+            return Err("ZIP 文件大小不在可接受范围".into());
+        }
+        let tail_len = size.min(65557);
+        file.seek(SeekFrom::End(-(tail_len as i64)))?;
+        let mut tail = vec![0; tail_len as usize];
+        file.read_exact(&mut tail)?;
+        let end = (0..=tail.len() - 22)
+            .rev()
+            .find(|&i| {
+                tail[i..].starts_with(b"PK\x05\x06")
+                    && i + 22 + u16at(&tail, i + 20) as usize == tail.len()
+            })
+            .ok_or("无法读取 ZIP 目录尾部")?;
+        let e = &tail[end..];
+        let count = u16at(e, 10);
+        let central = u64::from(u32at(e, 16));
+        let central_end = size - tail_len + end as u64;
+        if u32at(e, 4) != 0
+            || count != u16at(e, 8)
+            || !(1..=256).contains(&count)
+            || central + u64::from(u32at(e, 12)) != central_end
+        {
+            return Err("不支持分卷、ZIP64 或异常的插件目录".into());
+        }
+        file.seek(SeekFrom::Start(central))?;
+        let mut entries = BTreeMap::new();
+        let mut names = std::collections::BTreeSet::new();
+        for _ in 0..count {
+            let mut b = [0; 46];
+            file.read_exact(&mut b)?;
+            if &b[..4] != b"PK\x01\x02" || u16at(&b, 34) != 0 {
+                return Err("ZIP 中央目录无效".into());
+            }
+            let n = usize::from(u16at(&b, 28));
+            if !(1..=1024).contains(&n) {
+                return Err("ZIP 路径超长或为空".into());
+            }
+            let mut raw = vec![0; n];
+            file.read_exact(&mut raw)?;
+            let name = std::str::from_utf8(&raw)?.replace('\\', "/");
+            let normalized = name.trim_end_matches('/');
+            if normalized.is_empty()
+                || normalized.split('/').any(|s| {
+                    s.is_empty()
+                        || s == "."
+                        || s == ".."
+                        || s.ends_with([' ', '.'])
+                        || s.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c))
+                })
+                || !names.insert(normalized.to_lowercase())
+            {
+                return Err("ZIP 包含重复或不安全的路径".into());
+            }
+            let flags = u16at(&b, 8);
+            let method = u16at(&b, 10);
+            let unix_kind = (u32at(&b, 38) >> 16) & 0xf000;
+            if flags & !0x080e != 0
+                || !matches!(method, 0 | 8)
+                || !matches!(unix_kind, 0 | 0x4000 | 0x8000)
+                || u32at(&b, 38) & 0x400 != 0
+            {
+                return Err("不支持加密、链接或此压缩格式".into());
+            }
+            file.seek_relative(i64::from(u16at(&b, 30)) + i64::from(u16at(&b, 32)))?;
+            if !name.ends_with('/') {
+                entries.insert(
+                    name,
+                    Entry {
+                        raw,
+                        flags,
+                        method,
+                        crc: u32at(&b, 16),
+                        packed: u32at(&b, 20),
+                        size: u32at(&b, 24),
+                        offset: u32at(&b, 42),
+                    },
+                );
+            }
+        }
+        if file.stream_position()? != central_end {
+            return Err("ZIP 中央目录长度不一致".into());
+        }
+        let manifests: Vec<_> = entries
+            .keys()
+            .filter(|n| n.rsplit('/').next() == Some("manifest.json"))
+            .cloned()
+            .collect();
+        let [manifest] = manifests.as_slice() else {
+            return Err("每个 ZIP 必须恰好有一份 manifest.json".into());
+        };
+        Ok(Self {
+            file,
+            entries,
+            manifest: manifest.clone(),
+            central,
+        })
+    }
+    fn copy(&mut self, name: &str, limit: u64, out: &mut impl Write) -> CatalogResult<()> {
+        let e = self.entries.get(name).ok_or("ZIP 缺少清单指定的文件")?;
+        if u64::from(e.size) > limit {
+            return Err("ZIP 解压内容超出限制".into());
+        }
+        self.file.seek(SeekFrom::Start(u64::from(e.offset)))?;
+        let mut h = [0; 30];
+        self.file.read_exact(&mut h)?;
+        if &h[..4] != b"PK\x03\x04"
+            || u16at(&h, 6) != e.flags
+            || u16at(&h, 8) != e.method
+            || u16at(&h, 26) as usize != e.raw.len()
+        {
+            return Err("ZIP 本地文件头不一致".into());
+        }
+        let mut raw = vec![0; e.raw.len()];
+        self.file.read_exact(&mut raw)?;
+        if raw != e.raw {
+            return Err("ZIP 本地路径不一致".into());
+        }
+        self.file.seek_relative(i64::from(u16at(&h, 28)))?;
+        if self.file.stream_position()? + u64::from(e.packed) > self.central {
+            return Err("ZIP 数据越界".into());
+        }
+        let input = (&mut self.file).take(u64::from(e.packed));
+        let mut source: Box<dyn Read + '_> = match e.method {
+            0 => Box::new(input),
+            8 => Box::new(flate2::read::DeflateDecoder::new(input)),
+            _ => unreachable!(),
+        };
+        let mut n = 0u64;
+        let mut hash = crc32fast::Hasher::new();
+        let mut buf = [0u8; 32768];
+        loop {
+            let read = source.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            n += read as u64;
+            if n > u64::from(e.size) {
+                return Err("ZIP 实际解压内容超过声明".into());
+            }
+            hash.update(&buf[..read]);
+            out.write_all(&buf[..read])?;
+        }
+        if n != u64::from(e.size) || hash.finalize() != e.crc {
+            return Err("ZIP 文件长度或 CRC 校验失败".into());
+        }
+        Ok(())
+    }
+    pub(super) fn manifest(&mut self) -> CatalogResult<(Vec<u8>, Manifest)> {
+        let mut bytes = Vec::new();
+        self.copy(
+            &self.manifest.clone(),
+            MAX_MANIFEST_BYTES as u64,
+            &mut bytes,
+        )?;
+        let manifest = Manifest::parse(&bytes)?;
+        Ok((bytes, manifest))
+    }
+    pub(super) fn executable(&mut self, entry: &str, output: &mut File) -> CatalogResult<()> {
+        if self.entries.len() != 2 {
+            return Err("正式插件 ZIP 只包含 manifest.json 与清单声明的 EXE".into());
+        }
+        let folder = self.manifest.strip_suffix("manifest.json").unwrap_or("");
+        self.copy(
+            &format!("{folder}{}", entry.replace('\\', "/")),
+            MAX_EXECUTABLE_BYTES,
+            output,
+        )?;
+        output.flush().map_err(io::Error::other)?;
+        Ok(())
+    }
+}

@@ -1,0 +1,857 @@
+use super::*;
+use crate::catalog::activity::{FeedbackChannel, FeedbackStatus};
+use crate::{library::ActivityCommand, session::Execution};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::{App, WindowBounds, WindowOptions, px, size};
+use lesportal_ui::{
+    Appearance, MaterialPreference, Mode, ScrollContainer, window_material_status, zh,
+};
+use std::{
+    io,
+    path::{Component as PathComponent, Path, PathBuf, Prefix},
+};
+
+fn appearance_path() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?
+        .with_file_name("data")
+        .join("platform")
+        .join("appearance.json"))
+}
+
+type SaveRequest = (Appearance, async_channel::Sender<io::Result<()>>);
+
+#[derive(Clone)]
+pub(crate) struct AppearanceWrites(async_channel::Sender<SaveRequest>);
+
+impl gpui_kit::Global for AppearanceWrites {}
+
+impl AppearanceWrites {
+    pub(crate) fn start() -> (Self, Option<std::thread::JoinHandle<()>>) {
+        let (tx, rx) = async_channel::unbounded::<SaveRequest>();
+        let worker = std::thread::Builder::new()
+            .name("lesportal-appearance".into())
+            .spawn(move || {
+                while let Ok(mut latest) = rx.recv_blocking() {
+                    while let Ok(next) = rx.try_recv() {
+                        latest = next;
+                    }
+                    let (prefs, reply) = latest;
+                    let _ = reply.try_send(save_appearance(prefs));
+                }
+            })
+            .inspect_err(|e| {
+                crate::plugin_process::host_log(format_args!(
+                    "event=appearance_worker_unavailable error={e}"
+                ))
+            })
+            .ok();
+        (Self(tx), worker)
+    }
+
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+}
+
+pub(crate) fn init_theme(
+    writes: AppearanceWrites,
+    cx: &mut App,
+    ready: impl FnOnce(&mut App) + 'static,
+) {
+    cx.set_global(writes);
+    lesportal_ui::when_appearance_ready(appearance_path().ok(), cx, ready);
+}
+
+fn save_appearance(prefs: Appearance) -> io::Result<()> {
+    use std::io::Write;
+    let path = appearance_path()?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other(lesportal_ui::zh!("feedback.missingDirectory")))?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(prefs.json().to_string().as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+pub(super) struct MaterialStrengthControls {
+    pending: Option<Appearance>,
+    revision: u64,
+    gaussian: Entity<SliderState>,
+    frosted: Entity<SliderState>,
+    pub(super) editing: Option<MaterialPreference>,
+}
+
+impl MaterialStrengthControls {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
+        let mut slider = |material, min: u8, max: u8, field: fn(&mut Appearance) -> &mut u8| {
+            let value = *field(&mut Appearance::current());
+            let state = cx.new(|_| {
+                SliderState::new()
+                    .min(f32::from(min))
+                    .max(f32::from(max))
+                    .step(1.)
+                    .default_value(f32::from(value))
+            });
+            cx.subscribe_in(
+                &state,
+                window,
+                move |view, _, event: &SliderEvent, window, cx| {
+                    let mut prefs = view.requested_appearance();
+                    if view.page != ShellPage::Settings || prefs.material != material {
+                        return;
+                    }
+                    match event {
+                        SliderEvent::Change(_) => {
+                            view.material_strength.editing = Some(material);
+                            cx.notify();
+                        }
+                        SliderEvent::Release(value) => {
+                            view.material_strength.editing = None;
+                            let next = value.end().round() as u8;
+                            if *field(&mut prefs) != next {
+                                *field(&mut prefs) = next;
+                                view.change_appearance(prefs, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    }
+                },
+            )
+            .detach();
+            state
+        };
+        Self {
+            gaussian: slider(
+                MaterialPreference::Gaussian,
+                Appearance::MIN_GAUSSIAN_SIGMA_DIP,
+                Appearance::MAX_GAUSSIAN_SIGMA_DIP,
+                |prefs| &mut prefs.gaussian_sigma_dip,
+            ),
+            frosted: slider(
+                MaterialPreference::Frosted,
+                Appearance::MIN_FROSTED_OPACITY_PERCENT,
+                Appearance::MAX_FROSTED_OPACITY_PERCENT,
+                |prefs| &mut prefs.frosted_opacity_percent,
+            ),
+            pending: None,
+            revision: 0,
+            editing: None,
+        }
+    }
+
+    fn row(
+        &self,
+        prefs: Appearance,
+        window: &mut Window,
+        cx: &mut Context<LibraryWindow>,
+    ) -> Option<gpui_kit::Div> {
+        let (slider, label, saved) = match prefs.material {
+            MaterialPreference::Solid => return None,
+            MaterialPreference::Gaussian => (
+                &self.gaussian,
+                zh!("host.theme.gaussianStrength"),
+                prefs.gaussian_sigma_dip,
+            ),
+            MaterialPreference::Frosted => (
+                &self.frosted,
+                zh!("host.theme.frostedOpacity"),
+                prefs.frosted_opacity_percent,
+            ),
+        };
+        let mut value = slider.read(cx).value().end().round() as u8;
+        if self.editing != Some(prefs.material) && value != saved {
+            slider.update(cx, |s, cx| s.set_value(f32::from(saved), window, cx));
+            value = saved;
+        }
+        let display = if prefs.material == MaterialPreference::Gaussian {
+            format!(zh!("host.theme.gaussianValue"), value)
+        } else {
+            format!(zh!("host.theme.frostedValue"), value)
+        };
+        let mut row = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new(label))
+                    .child(Label::new(display)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(320.))
+                    .px_2()
+                    .child(Slider::new(slider).accessibility_label(label)),
+            );
+        if prefs.material == MaterialPreference::Frosted {
+            row = row.child(
+                Label::new(zh!("host.theme.frostedOpacityHint"))
+                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_color(cx.theme().muted_foreground),
+            );
+        }
+        Some(row)
+    }
+}
+
+fn result_text(output: &Value) -> Option<&str> {
+    output
+        .as_str()
+        .or_else(|| output.get("text").and_then(Value::as_str))
+}
+
+fn copy_feedback(window: &Window, text: &str) -> Result<(), (FeedbackStatus, &'static str)> {
+    crate::desktop::copy_result(window, text).map_err(|error| match error {
+        crate::desktop::CopyError::ClipboardUnavailable => {
+            (FeedbackStatus::Retryable, zh!("feedback.copyFailed"))
+        }
+        crate::desktop::CopyError::EmbeddedNul => (
+            FeedbackStatus::UnsupportedText,
+            zh!("feedback.copyUnsupported"),
+        ),
+    })
+}
+
+fn result_file(output: &Value) -> Option<PathBuf> {
+    let path = Path::new(output.get("file")?.as_str()?);
+    if path.is_absolute()
+        && matches!(path.components().next(), Some(PathComponent::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    {
+        Some(path.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn result_body(execution: &Execution) -> String {
+    match &execution.state {
+        ExecutionState::Succeeded(output) => result_text(output)
+            .map(String::from)
+            .or_else(|| result_file(output).map(|p| p.display().to_string()))
+            .unwrap_or_else(|| output.to_string()),
+        other => other.label(),
+    }
+}
+
+pub(super) fn task_result(execution: &Execution, cx: &mut Context<LibraryWindow>) -> gpui_kit::Div {
+    let mut row = div().flex().flex_col();
+    if matches!(
+        execution.state,
+        ExecutionState::Succeeded(_) | ExecutionState::Failed { .. }
+    ) {
+        row = row
+            .child(Label::new(result_body(execution)).text_size(lesportal_ui::SECONDARY_TEXT_SIZE));
+    }
+    if let ExecutionState::Succeeded(value) = &execution.state
+        && let Some(path) = result_file(value)
+    {
+        row = row.child(
+            Button::new("reveal-result")
+                .outline()
+                .label(zh!("feedback.file"))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if path.is_file() {
+                        cx.reveal_path(&path);
+                    } else {
+                        view.local_error = Some(zh!("feedback.missing").into());
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+    row
+}
+
+struct ResultWindow {
+    title: String,
+    id: String,
+    body: String,
+    file: Option<PathBuf>,
+}
+impl Render for ResultWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut content = div()
+            .id("result-scroll")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .text_color(cx.theme().foreground)
+            .child(Label::new(self.title.clone()).text_lg())
+            .child(Label::new(self.body.clone()))
+            .child(
+                Label::new(format!(zh!("feedback.id"), self.id))
+                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_color(cx.theme().muted_foreground),
+            );
+        if let Some(path) = self.file.clone() {
+            content = content.child(
+                Button::new("result-file")
+                    .outline()
+                    .label(zh!("feedback.file"))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if path.is_file() {
+                            cx.reveal_path(&path);
+                        } else {
+                            view.body = zh!("feedback.missing").into();
+                            view.file = None;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        ScrollContainer::vertical(content)
+    }
+}
+
+impl LibraryWindow {
+    fn requested_appearance(&self) -> Appearance {
+        self.material_strength
+            .pending
+            .unwrap_or_else(Appearance::current)
+    }
+
+    pub(super) fn presentation_settings(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let prefs = self.requested_appearance();
+        let mut themes = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Label::new(zh!("host.theme.mode")));
+        for (i, (mode, label)) in [
+            (Mode::System, zh!("theme.system")),
+            (Mode::Light, zh!("theme.light")),
+            (Mode::Dark, zh!("theme.dark")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            themes = themes.child(
+                Button::new(("theme", i))
+                    .outline()
+                    .selected(prefs.mode == mode)
+                    .toggled(prefs.mode == mode)
+                    .label(label)
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.change_appearance(
+                            Appearance {
+                                mode,
+                                ..v.requested_appearance()
+                            },
+                            window,
+                            cx,
+                        )
+                    })),
+            );
+        }
+        let mut materials = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Label::new(zh!("host.theme.material")));
+        for (i, (material, label)) in [
+            (MaterialPreference::Solid, zh!("host.theme.solid")),
+            (MaterialPreference::Frosted, zh!("host.theme.frosted")),
+            (MaterialPreference::Gaussian, zh!("host.theme.gaussian")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            materials = materials.child(
+                Button::new(("window-material", i))
+                    .outline()
+                    .selected(prefs.material == material)
+                    .toggled(prefs.material == material)
+                    .label(label)
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.material_strength.editing = None;
+                        v.change_appearance(
+                            Appearance {
+                                material,
+                                ..v.requested_appearance()
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        let status = window_material_status(window);
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new(zh!("theme.title")).text_lg())
+            .child(themes)
+            .child(materials)
+            .children(self.material_strength.row(prefs, window, cx))
+            .child(Label::new(format!(
+                zh!("host.theme.currentEffect"),
+                status.label()
+            )));
+        if let Some(reason) = status.reason() {
+            content = content.child(
+                Label::new(reason)
+                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_color(cx.theme().muted_foreground),
+            );
+        }
+        content
+    }
+
+    fn change_appearance(
+        &mut self,
+        prefs: Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.material_strength.revision.wrapping_add(1);
+        let (reply, saved) = async_channel::bounded(1);
+        if cx
+            .global::<AppearanceWrites>()
+            .0
+            .try_send((prefs, reply))
+            .is_err()
+        {
+            self.local_error = Some(zh!("theme.saveFailed").into());
+            cx.notify();
+            return;
+        }
+        self.material_strength.revision = id;
+        self.material_strength.pending = Some(prefs);
+        cx.spawn_in(window, async move |view, cx| {
+            let result = saved.recv().await;
+            let _ = cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    if view.material_strength.revision != id {
+                        return;
+                    }
+                    view.material_strength.pending = None;
+                    match result {
+                        Ok(Ok(())) => {
+                            prefs.apply(cx);
+                            window.refresh();
+                        }
+                        Ok(Err(e)) => {
+                            view.local_error = Some(format!("{} · {e}", zh!("theme.saveFailed")))
+                        }
+                        Err(_) => view.local_error = Some(zh!("theme.saveFailed").into()),
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn feedback_settings(&self, plugin: &str, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let pref = self.state.activity.prefs.get(plugin);
+        let mode = pref.map_or("auto", |p| p.feedback.as_str());
+        let notify = pref.is_none_or(|p| p.notify);
+        let mut row = div().flex().flex_wrap().items_center().gap_2();
+        for (i, (value, title)) in [
+            ("auto", zh!("feedback.auto")),
+            ("task", zh!("feedback.task")),
+            ("window", zh!("feedback.window")),
+            ("copy", zh!("feedback.copy")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let plugin = plugin.to_string();
+            row = row.child(
+                Button::new(("feedback-mode", i))
+                    .outline()
+                    .selected(mode == value)
+                    .toggled(mode == value)
+                    .label(title)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.send(
+                            Command::Activity(ActivityCommand::Feedback {
+                                plugin: plugin.clone(),
+                                mode: value.into(),
+                                notify,
+                            }),
+                            cx,
+                        )
+                    })),
+            );
+        }
+        let plugin = plugin.to_string();
+        let mode = mode.to_string();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new(zh!("feedback.title")))
+            .child(row)
+            .child(
+                Label::new(zh!("feedback.copyScope")).text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+            )
+            .child(
+                Button::new("feedback-notify")
+                    .outline()
+                    .selected(notify)
+                    .toggled(notify)
+                    .label(zh!("feedback.notify"))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.send(
+                            Command::Activity(ActivityCommand::Feedback {
+                                plugin: plugin.clone(),
+                                mode: mode.clone(),
+                                notify: !notify,
+                            }),
+                            cx,
+                        )
+                    })),
+            )
+    }
+
+    pub(super) fn retry_feedback(
+        &mut self,
+        plugin: &str,
+        id: &str,
+        channel: FeedbackChannel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (id.to_owned(), channel);
+        if self.feedback_retried.contains(&key) || !self.feedback_loading.insert(key.clone()) {
+            return;
+        }
+        let (reply, receiver) = async_channel::bounded(1);
+        if self
+            .commands
+            .send(Command::Activity(ActivityCommand::PrepareFeedback {
+                plugin: plugin.to_owned(),
+                id: id.to_owned(),
+                channel,
+                reply,
+            }))
+            .is_err()
+        {
+            self.feedback_loading.remove(&key);
+            self.local_error = Some(zh!("palette.disconnected").into());
+        } else {
+            cx.spawn_in(window, async move |view, cx| {
+                let task = receiver
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err(zh!("palette.disconnected").into()));
+                let _ = cx.update(|window, app| {
+                    view.update(app, |view, cx| {
+                        view.feedback_loading.remove(&key);
+                        if !view.state.activity.closing {
+                            match task {
+                                Ok((task, permit)) => {
+                                    if !permit.try_present(|| {
+                                        view.send_feedback_retry(task, channel, window, cx)
+                                    }) {
+                                        view.local_error =
+                                            Some(zh!("feedback.retryChanged").into());
+                                    }
+                                }
+                                Err(reason) => view.local_error = Some(reason),
+                            }
+                        }
+                        cx.notify();
+                    })
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn send_feedback_retry(
+        &mut self,
+        task: crate::catalog::activity::TaskRow,
+        channel: FeedbackChannel,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = task.id.as_str();
+        let key = (id.to_owned(), channel);
+        let title = format!("{} / {}", task.plugin, task.action);
+        let live = || {
+            self.state
+                .sessions
+                .get(&task.plugin)
+                .into_iter()
+                .flat_map(|s| &s.executions)
+                .chain(self.state.previous.get(&task.plugin).into_iter().flatten())
+                .find(|e| e.id == id && task.session_feedback_current())
+        };
+        let saved = || {
+            task.saved_feedback
+                .as_deref()
+                .filter(|_| task.detail_current())
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        };
+        let result = match channel {
+            FeedbackChannel::Copy if task.channel_failed(channel) => {
+                let retained;
+                let output = if let Some(Execution {
+                    state: ExecutionState::Succeeded(value),
+                    ..
+                }) = live()
+                {
+                    Some(value.as_ref())
+                } else {
+                    retained = saved();
+                    retained.as_ref()
+                };
+                let Some(text) = output.and_then(result_text) else {
+                    self.local_error = Some(zh!("feedback.copyExpired").into());
+                    return;
+                };
+                copy_feedback(window, text)
+            }
+            FeedbackChannel::Window if task.window_failed => if let Some(output) = live() {
+                show_feedback_window(&title, output, cx)
+            } else if let Some(saved) = saved() {
+                let result = ResultWindow {
+                    title: title.clone(),
+                    id: id.to_owned(),
+                    body: result_text(&saved)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| saved.to_string()),
+                    file: result_file(&saved),
+                };
+                open_feedback_window(result, cx)
+            } else if task.code.is_some() {
+                open_feedback_window(
+                    ResultWindow {
+                        title: title.clone(),
+                        id: id.to_owned(),
+                        body: format!(
+                            "{} · {}",
+                            task.status,
+                            task.code.as_deref().unwrap_or_default()
+                        ),
+                        file: None,
+                    },
+                    cx,
+                )
+            } else {
+                self.local_error = Some(zh!("feedback.expiredResult").into());
+                cx.notify();
+                return;
+            }
+            .then_some(())
+            .ok_or((FeedbackStatus::Retryable, zh!("feedback.windowFailed"))),
+            FeedbackChannel::Notification if task.notification_failed => self
+                .desktop
+                .as_ref()
+                .is_some_and(|desktop| {
+                    desktop.show_notification(
+                        &title,
+                        &format!("{} · {}", task.status, format_args!(zh!("feedback.id"), id)),
+                    )
+                })
+                .then_some(())
+                .ok_or((FeedbackStatus::Retryable, zh!("feedback.unavailable"))),
+            _ => return,
+        };
+        let status = match result {
+            Ok(()) => FeedbackStatus::NoFailure,
+            Err((status, reason)) => {
+                self.local_error = Some(reason.into());
+                status
+            }
+        };
+        if status != FeedbackStatus::Retryable {
+            self.feedback_retried.insert(key);
+            if self
+                .commands
+                .send(Command::FeedbackOutcome {
+                    execution: id.into(),
+                    channel,
+                    status,
+                })
+                .is_err()
+            {
+                self.local_error = Some(zh!("palette.disconnected").into());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn present_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.feedback_through;
+        for item in self
+            .state
+            .activity
+            .feedback
+            .iter()
+            .filter(|f| f.sequence > before)
+            // Acknowledging only this prefix schedules another snapshot for the remainder.
+            .take(8)
+        {
+            let plugin = &item.plugin;
+            let e = &item.execution;
+            self.feedback_through = item.sequence;
+            let pref = self.state.activity.prefs.get(plugin);
+            let pkg = self
+                .state
+                .packages
+                .iter()
+                .find(|p| p.manifest.plugin_id == *plugin);
+            // A delayed output cannot inherit copy/window grants of a new installation.
+            let same_package = pkg.map(|p| (&p.content_hash, &p.source))
+                == item
+                    .package_scope
+                    .as_ref()
+                    .map(|(hash, source)| (hash, source));
+            let action = pkg.and_then(|p| {
+                p.manifest
+                    .actions
+                    .iter()
+                    .find(|a| a.action_id == e.action_id)
+            });
+            let title = pkg
+                .zip(action)
+                .map(|(p, a)| {
+                    format!(
+                        zh!("feedback.plugin"),
+                        p.manifest.name,
+                        p.manifest.action_title(a)
+                    )
+                })
+                .unwrap_or_else(|| format!(zh!("feedback.plugin"), plugin, e.action_id));
+            let mode = self.state.activity.feedback_mode(plugin, action);
+            if same_package
+                && item.permit.try_present(|| {
+                    if let ExecutionState::Succeeded(value) = &e.state
+                        && mode == "copy"
+                        && item.mode == "copy"
+                        && let Some(text) = result_text(value)
+                        && let Err((status, reason)) = copy_feedback(window, text)
+                    {
+                        self.local_error = Some(reason.into());
+                        let _ = self.commands.send(Command::FeedbackOutcome {
+                            execution: e.id.clone(),
+                            channel: FeedbackChannel::Copy,
+                            status,
+                        });
+                    }
+                    if mode == "window" && item.mode == "window" {
+                        if (self.state.activity.closing && !self.state.activity.choosing_exit)
+                            || !show_feedback_window(&title, e, cx)
+                        {
+                            self.local_error = Some(zh!("feedback.windowFailed").into());
+                            let _ = self.commands.send(Command::FeedbackOutcome {
+                                execution: e.id.clone(),
+                                channel: FeedbackChannel::Window,
+                                status: FeedbackStatus::Retryable,
+                            });
+                        }
+                    }
+                    if item.notify && pref.is_none_or(|p| p.notify) {
+                        let status = match &e.state {
+                            ExecutionState::Failed { code, .. } => {
+                                format!(lesportal_ui::zh!("feedback.errorCode"), code = code)
+                            }
+                            state => state.label(),
+                        };
+                        if !self.desktop.as_ref().is_some_and(|desktop| {
+                            desktop.show_notification(
+                                &title,
+                                &format!("{status} · {}", format_args!(zh!("feedback.id"), e.id)),
+                            )
+                        }) {
+                            self.local_error = Some(zh!("feedback.unavailable").into());
+                            let _ = self.commands.send(Command::FeedbackOutcome {
+                                execution: e.id.clone(),
+                                channel: FeedbackChannel::Notification,
+                                status: FeedbackStatus::Retryable,
+                            });
+                        }
+                    }
+                })
+            {
+                continue;
+            }
+            self.local_error = Some(
+                if same_package {
+                    zh!("feedback.retryChanged")
+                } else {
+                    zh!("feedback.sourceChanged")
+                }
+                .into(),
+            );
+            for (requested, channel) in [
+                (
+                    item.mode == "copy"
+                        && matches!(&e.state, ExecutionState::Succeeded(v) if result_text(v).is_some()),
+                    FeedbackChannel::Copy,
+                ),
+                (item.mode == "window", FeedbackChannel::Window),
+                (item.notify, FeedbackChannel::Notification),
+            ] {
+                if requested {
+                    let _ = self.commands.send(Command::FeedbackOutcome {
+                        execution: e.id.clone(),
+                        channel,
+                        status: FeedbackStatus::Retryable,
+                    });
+                }
+            }
+        }
+        if self.feedback_through != before {
+            let _ = self
+                .commands
+                .send(Command::FeedbackPresented(self.feedback_through));
+        }
+        self.feedback_retried.retain(|(id, channel)| {
+            self.state
+                .activity
+                .tasks
+                .iter()
+                .any(|t| t.id == *id && t.channel_failed(*channel))
+        });
+    }
+}
+
+fn show_feedback_window(
+    title: &str,
+    execution: &Execution,
+    cx: &mut Context<LibraryWindow>,
+) -> bool {
+    let result = ResultWindow {
+        title: title.into(),
+        id: execution.id.clone(),
+        body: result_body(execution),
+        file: match &execution.state {
+            ExecutionState::Succeeded(value) => result_file(value),
+            _ => None,
+        },
+    };
+    open_feedback_window(result, cx)
+}
+
+fn open_feedback_window(result: ResultWindow, cx: &mut Context<LibraryWindow>) -> bool {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(size(px(540.), px(320.)), cx)),
+        ..Default::default()
+    };
+    lesportal_ui::open_window(zh!("feedback.result"), options, cx, |_, cx| {
+        cx.new(|_| result)
+    })
+    .is_ok()
+}

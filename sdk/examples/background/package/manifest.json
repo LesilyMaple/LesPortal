@@ -1,0 +1,90 @@
+{
+  "manifestVersion": {
+    "major": 1,
+    "minor": 0
+  },
+  "pluginId": "org.lesportal.sdk.background",
+  "name": "无窗口后台计时示例",
+  "version": "0.1.0",
+  "publisher": {
+    "name": "LesPortal 开发示例"
+  },
+  "description": "授权后台服务后累积运行秒数，并通过 status 动作提供 sdk.timer 能力。",
+  "license": "LicenseRef-Development-Sample",
+  "entrypoint": "lesportal-sdk-background.exe",
+  "target": {
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "hostApi": {
+    "minInclusive": "0.1.0",
+    "maxExclusive": "0.2.0"
+  },
+  "wireProtocol": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "requiredFeatures": [
+    "actions.invoke",
+    "runtime.control"
+  ],
+  "optionalFeatures": [],
+  "roles": [
+    "actions",
+    "backgroundServices",
+    "capabilities"
+  ],
+  "actions": [
+    {
+      "actionId": "status",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.status",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "required": true
+          },
+          "seconds": {
+            "type": "integer",
+            "required": true,
+            "minimum": 0
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    }
+  ],
+  "windows": [],
+  "resources": {
+    "zh-CN": {
+      "action.status": "查看后台运行状态"
+    }
+  },
+  "dependencies": [],
+  "requestedPermissions": [],
+  "dataSchemaVersion": 0,
+  "runtime": {
+    "mode": "resident"
+  },
+  "capabilities": [
+    {
+      "capabilityId": "sdk.timer",
+      "version": "1.0.0",
+      "actionId": "status",
+      "features": [
+        "elapsed"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,202 @@
+mod json;
+mod manifest;
+pub mod package;
+#[cfg(windows)]
+pub mod pipe;
+mod schema;
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use manifest::{
+    ActionDefinition, Capability, Dependency, Manifest, PluginSetting, Publisher, WindowDefinition,
+};
+pub use schema::Schema;
+
+pub const HOST_API: &str = "0.1.0";
+pub const FEATURES: &[&str] = &[
+    "actions.invoke",
+    "windows.open",
+    "upgrade.prepare",
+    "runtime.control",
+    "actions.cancel",
+    "publicAction.invoke",
+    "settings.secret.read",
+    "capability.query",
+    "diagnostics.events",
+];
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+pub fn parse_json(bytes: &[u8]) -> io::Result<Value> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(invalid("JSON 超过 1 MiB"));
+    }
+    json::parse(bytes)
+}
+
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Frame {
+    pub protocol_major: u16,
+    pub protocol_minor: u16,
+    pub plugin_id: String,
+    pub runtime_id: String,
+    pub generation: u64,
+    pub message: Message,
+}
+
+impl Frame {
+    pub fn new(plugin_id: &str, runtime_id: &str, generation: u64, message: Message) -> Self {
+        Self {
+            protocol_major: 1,
+            protocol_minor: 0,
+            plugin_id: plugin_id.into(),
+            runtime_id: runtime_id.into(),
+            generation,
+            message,
+        }
+    }
+
+    pub fn validate_session(
+        &self,
+        plugin_id: &str,
+        runtime_id: &str,
+        generation: u64,
+    ) -> io::Result<()> {
+        if (self.protocol_major, self.protocol_minor) != (1, 0) {
+            return Err(invalid("VERSION_INCOMPATIBLE：会话协议版本不匹配"));
+        }
+        if self.plugin_id != plugin_id
+            || self.runtime_id != runtime_id
+            || self.generation != generation
+        {
+            return Err(invalid("PROTOCOL_INVALID：消息与当前插件运行代不符"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum Message {
+    #[serde(rename = "diagnostics.event")]
+    Diagnostic {
+        level: String,
+        code: String,
+        execution_id: Option<String>,
+    },
+    #[serde(rename = "capability.query")]
+    QueryCapability {
+        request_id: String,
+        capability_id: String,
+    },
+    #[serde(rename = "capability.providers")]
+    CapabilityProviders {
+        request_id: String,
+        providers: Vec<(String, String, String)>,
+    },
+    #[serde(rename = "settings.secret.read")]
+    ReadSecret { request_id: String, key: String },
+    #[serde(rename = "settings.secret.result")]
+    SecretRead {
+        request_id: String,
+        value: Option<Value>,
+    },
+    #[serde(rename = "session.hello")]
+    Hello {
+        host_api: String,
+        features: Vec<String>,
+    },
+    #[serde(rename = "registry.prepare")]
+    Register {
+        version: String,
+        actions: Vec<ActionDefinition>,
+        features: Vec<String>,
+    },
+    #[serde(rename = "upgrade.prepare")]
+    PrepareUpgrade { from_schema: u32, to_schema: u32 },
+    #[serde(rename = "upgrade.prepared")]
+    UpgradePrepared { data_schema_version: u32 },
+    #[serde(rename = "upgrade.activate")]
+    ActivateUpgrade,
+    #[serde(rename = "upgrade.rejected")]
+    UpgradeRejected { code: String },
+    #[serde(rename = "action.invoke")]
+    Invoke {
+        execution_id: String,
+        action_id: String,
+        parameters: Value,
+    },
+    #[serde(rename = "action.accepted")]
+    Accepted { execution_id: String },
+    #[serde(rename = "action.cancel")]
+    Cancel { execution_id: String },
+    #[serde(rename = "action.cancelled")]
+    Cancelled { execution_id: String },
+    #[serde(rename = "runtime.ping")]
+    Ping { sequence: u64 },
+    #[serde(rename = "runtime.pong")]
+    Pong { sequence: u64 },
+    #[serde(rename = "background.set")]
+    SetBackground { enabled: bool },
+    #[serde(rename = "background.state")]
+    BackgroundState { enabled: bool },
+    #[serde(rename = "publicAction.invoke")]
+    PublicInvoke {
+        request_id: String,
+        parent: String,
+        plugin: String,
+        action: String,
+        input: Value,
+    },
+    #[serde(rename = "publicAction.result")]
+    PublicResult {
+        request_id: String,
+        parent: String,
+        child: Option<String>,
+        output: Option<Value>,
+        error: Option<String>,
+    },
+    #[serde(rename = "action.result")]
+    Result { execution_id: String, output: Value },
+    #[serde(rename = "action.error")]
+    Error {
+        execution_id: String,
+        namespace: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    #[serde(rename = "runtime.stop")]
+    Stop,
+}
+
+pub fn read_frame(reader: &mut impl Read) -> io::Result<Frame> {
+    let mut header = [0_u8; 4];
+    reader.read_exact(&mut header)?;
+    let size = u32::from_le_bytes(header) as usize;
+    if !(1..=MAX_FRAME_BYTES).contains(&size) {
+        return Err(invalid("PROTOCOL_INVALID：帧长度越界"));
+    }
+    let mut bytes = vec![0; size];
+    reader.read_exact(&mut bytes)?;
+    let value = json::parse(&bytes).map_err(|_| invalid("PROTOCOL_INVALID：非法 JSON 帧"))?;
+    serde_json::from_value(value).map_err(|_| invalid("PROTOCOL_INVALID：消息结构无效"))
+}
+
+pub fn write_frame(writer: &mut impl Write, frame: &Frame) -> io::Result<()> {
+    let bytes = serde_json::to_vec(frame).map_err(io::Error::other)?;
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(invalid("PROTOCOL_INVALID：发送帧超过容量上限"));
+    }
+    writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    writer.write_all(&bytes)?;
+    writer.flush()
+}

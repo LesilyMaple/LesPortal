@@ -1,0 +1,176 @@
+use super::*;
+use serde_json::json;
+
+const MANIFEST: &[u8] = include_bytes!("../../../../examples/process-plugin/package/manifest.json");
+const PLUGIN: &str = "org.lesportal.example";
+
+#[test]
+fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()> {
+    use super::activity::{FeedbackChannel, FeedbackStatus};
+    let root = tempfile::tempdir()?;
+    let catalog = Catalog::open(root.path())?;
+    let db = catalog.connection()?;
+    db.execute(
+        "INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'example-hash','local')",
+        params![PLUGIN, MANIFEST],
+    )?;
+    let packages = catalog.list()?;
+    let permit = || -> CatalogResult<_> {
+        Ok(catalog
+            .activity_preferences(&packages)?
+            .remove(PLUGIN)
+            .unwrap()
+            .permit)
+    };
+    catalog.set_feedback(PLUGIN, "copy", true)?;
+    let first = permit()?;
+    assert!(first.try_present(|| {}));
+    catalog.set_feedback(PLUGIN, "task", true)?;
+    assert!(!first.try_present(|| panic!("revoked first delivery")));
+    catalog.set_feedback(PLUGIN, "copy", true)?;
+    let second = permit()?;
+    catalog.clear_history(PLUGIN, Default::default())?;
+    assert!(!second.try_present(|| panic!("cleared first delivery")));
+
+    let definition = &packages[0].manifest.actions[0];
+    let mut connection = None;
+    let mut submit = || {
+        let id = uuid::Uuid::new_v4().to_string();
+        catalog
+            .record_submission(
+                &mut connection,
+                PLUGIN,
+                definition,
+                &id,
+                &id,
+                None,
+                None,
+                &json!({}),
+            )
+            .map(|(_, result)| result)
+    };
+    let session_only = submit()?;
+    catalog.set_activity_preferences(PLUGIN, 1, "confirm", None)?;
+    let retained = submit()?;
+    db.execute(
+        "UPDATE task_history SET status='已完成',finished=unixepoch()",
+        [],
+    )?;
+    assert!(retained.current(&retained.id));
+    assert!(
+        catalog
+            .set_activity_preferences(PLUGIN, 0, "confirm", Some(&retained))?
+            .is_none()
+    );
+    assert!(
+        !catalog
+            .task_rows(Some(PLUGIN))?
+            .into_iter()
+            .find(|row| row.id == retained.id)
+            .unwrap()
+            .session_feedback_current()
+    );
+    let value = json!("synthetic result");
+    assert!(
+        catalog
+            .deliver(&retained.id, Some((root.path(), &value)))
+            .is_err()
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM delivery_outbox", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert!(
+        catalog
+            .deliver(&session_only.id, Some((root.path(), &value)))?
+            .is_file()
+    );
+
+    let key = (session_only.id.clone(), FeedbackChannel::Copy);
+    catalog.write_feedback_outcomes(
+        &BTreeMap::from([(key.clone(), FeedbackStatus::Retryable)]),
+        false,
+    )?;
+    assert!(catalog.feedback_task(PLUGIN, &key.0, key.1).is_ok());
+    catalog.write_feedback_outcomes(
+        &BTreeMap::from([(key.clone(), FeedbackStatus::UnsupportedText)]),
+        false,
+    )?;
+    let failed = Catalog::task_page(&db, Some(PLUGIN), Some(0))?.0;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].copy_status, FeedbackStatus::UnsupportedText);
+    assert!(catalog.feedback_task(PLUGIN, &key.0, key.1).is_err());
+    Ok(())
+}
+
+#[test]
+fn m3_panel_v5_records_remain_editable_and_keep_the_original_contract() -> CatalogResult<()> {
+    let root = tempfile::tempdir()?;
+    let platform = root.path().join("data/platform");
+    fs::create_dir_all(&platform)?;
+    {
+        let db = Connection::open(platform.join("platform.sqlite"))?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; CREATE TABLE installations (
+            plugin_id TEXT PRIMARY KEY NOT NULL, manifest BLOB NOT NULL, content_hash TEXT NOT NULL,
+            source TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE action_configs(plugin_id TEXT NOT NULL REFERENCES installations(plugin_id),
+            action_id TEXT NOT NULL, parameters TEXT NOT NULL, PRIMARY KEY(plugin_id,action_id));",
+        )?;
+        migrate_uninstall_schema(&db)?;
+        db.execute_batch("CREATE TABLE uninstall_processes(plugin_id TEXT PRIMARY KEY NOT NULL REFERENCES installations(plugin_id),pid INTEGER NOT NULL,creation_time INTEGER NOT NULL);")?;
+        upgrade::migrate(&db)?;
+        activity::migrate(&db)?;
+        governance::migrate(&db)?;
+        db.execute("INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'m3-fixture','local')",params![PLUGIN,MANIFEST])?;
+        db.execute(
+            "INSERT INTO action_configs VALUES(?1,'echo',?2,'1.2.3')",
+            params![PLUGIN, json!({"text":"旧参数"}).to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO action_configs VALUES(?1,'open-window','{}','7.0.0')",
+            [PLUGIN],
+        )?;
+        db.execute(
+            "INSERT INTO action_bindings VALUES(?1,'echo','1.0.0','Ctrl+Alt+Q')",
+            [PLUGIN],
+        )?;
+        db.execute_batch("PRAGMA user_version=5;")?;
+    }
+    let catalog = Catalog::open(root.path())?;
+    let pkg = catalog.list()?.pop().unwrap();
+    assert_eq!(pkg.configs["echo"], json!({"text":"旧参数"}));
+    assert!(
+        pkg.unavailable_configs["open-window"]
+            .reason
+            .contains("7.0.0")
+    );
+    let old_contract: String = catalog.connection()?.query_row(
+        "SELECT contract_version FROM action_configs WHERE plugin_id=?1 AND action_id='echo'",
+        [PLUGIN],
+        |r| r.get(0),
+    )?;
+    assert_eq!(old_contract, "1.2.3");
+    let old = catalog.bindings()?.pop().unwrap();
+    assert!(old.config.is_none() && old.use_saved);
+    let mut legacy = TargetId::action(PLUGIN, "echo");
+    legacy.config = Some("saved".into());
+    catalog.rename_config(&legacy, "旧配置")?;
+    catalog.save_config(PLUGIN, "echo", &json!({"text":"更新"}))?;
+    let package = catalog.list()?.pop().unwrap();
+    let item = package
+        .named_configs
+        .iter()
+        .find(|x| x.id == "saved" && x.action == "echo")
+        .unwrap();
+    assert_eq!(item.name, "旧配置");
+    assert_eq!(item.parameters.as_ref().unwrap(), &json!({"text":"更新"}));
+    drop(catalog);
+    let reopened = Catalog::open(root.path())?;
+    assert_eq!(
+        reopened.list()?.pop().unwrap().configs["echo"],
+        json!({"text":"更新"})
+    );
+    Ok(())
+}

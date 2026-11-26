@@ -1,0 +1,287 @@
+{
+  "manifestVersion": {
+    "major": 1,
+    "minor": 0
+  },
+  "pluginId": "org.lesportal.sdk.action",
+  "name": "无窗口动作示例",
+  "version": "0.1.0",
+  "publisher": {
+    "name": "LesPortal 开发示例"
+  },
+  "description": "回显合成文本，展示插件设置、敏感配置读取、权限确认和能力查询。",
+  "license": "LicenseRef-Development-Sample",
+  "entrypoint": "lesportal-sdk-action.exe",
+  "target": {
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "hostApi": {
+    "minInclusive": "0.1.0",
+    "maxExclusive": "0.2.0"
+  },
+  "wireProtocol": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "requiredFeatures": [
+    "actions.invoke",
+    "settings.secret.read",
+    "capability.query"
+  ],
+  "optionalFeatures": [],
+  "roles": [
+    "actions"
+  ],
+  "actions": [
+    {
+      "actionId": "echo",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.echo",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 24
+          }
+        }
+      },
+      "defaults": {
+        "text": "合成选中文字",
+        "source": "selection"
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    },
+    {
+      "actionId": "settings-summary",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.settings-summary",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "required": true
+          },
+          "enabled": {
+            "type": "boolean",
+            "required": true
+          },
+          "limit": {
+            "type": "integer",
+            "required": true
+          },
+          "secretConfigured": {
+            "type": "boolean",
+            "required": true
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    },
+    {
+      "actionId": "confirm-receipt",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.confirm-receipt",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "acknowledged": {
+            "type": "boolean",
+            "required": true
+          }
+        }
+      },
+      "risk": "destructive",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    },
+    {
+      "actionId": "providers",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.providers",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "providers": {
+            "type": "array",
+            "required": true,
+            "items": {
+              "type": "object",
+              "properties": {
+                "pluginId": {
+                  "type": "string",
+                  "required": true
+                },
+                "version": {
+                  "type": "string",
+                  "required": true
+                },
+                "actionId": {
+                  "type": "string",
+                  "required": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    },
+    {
+      "actionId": "require-timer",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.require-timer",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "providers": {
+            "type": "array",
+            "required": true,
+            "items": {
+              "type": "object",
+              "properties": {
+                "pluginId": {
+                  "type": "string",
+                  "required": true
+                },
+                "version": {
+                  "type": "string",
+                  "required": true
+                },
+                "actionId": {
+                  "type": "string",
+                  "required": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    }
+  ],
+  "windows": [],
+  "resources": {
+    "zh-CN": {
+      "action.echo": "回显选中文字",
+      "action.settings-summary": "查看设置生效状态",
+      "action.confirm-receipt": "高风险确认演示（仅回执）",
+      "action.providers": "查询可用计时能力",
+      "action.require-timer": "查看必需计时能力的提供者"
+    }
+  },
+  "dependencies": [
+    {
+      "dependencyId": "timer-provider",
+      "kind": "capability",
+      "targetId": "sdk.timer",
+      "versionRange": {
+        "minInclusive": "1.0.0",
+        "maxExclusive": "2.0.0"
+      },
+      "required": true,
+      "affectedActionIds": [
+        "require-timer"
+      ],
+      "requiredFeatures": [
+        "elapsed"
+      ]
+    }
+  ],
+  "requestedPermissions": [
+    "settings.secret.read",
+    "capability.query"
+  ],
+  "dataSchemaVersion": 0,
+  "settings": [
+    {
+      "key": "label",
+      "title": "显示名称",
+      "schema": {
+        "type": "string",
+        "maxLength": 64
+      },
+      "default": "SDK 示例"
+    },
+    {
+      "key": "enabled",
+      "title": "显示提示",
+      "schema": {
+        "type": "boolean"
+      },
+      "default": true
+    },
+    {
+      "key": "limit",
+      "title": "显示条数",
+      "schema": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "default": 10
+    },
+    {
+      "key": "access-token",
+      "title": "演示密钥",
+      "schema": {
+        "type": "string",
+        "sensitive": true,
+        "minLength": 1,
+        "maxLength": 128
+      }
+    }
+  ]
+}

@@ -1,0 +1,273 @@
+# RUNBOOK — 运行与验证手册
+
+> 更新于 2026-11-21。当前发行版为 M4 Windows x64。M2、M3 原生桌面验收仍按各自的清单执行。
+
+## 构建后同步桌面程序
+
+每次本机构建成功产出 Host 后，执行 [桌面同步脚本](scripts/Update-Desktop.ps1)。将本次构建中包含 `lesportal-host.exe` 和 `lesportal-example.exe` 的目录传给 `-BuildDirectory`。例如在项目根目录使用 M4 产物：
+
+```bat
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Update-Desktop.ps1 -BuildDirectory target\m4-build\cargo\x86_64-pc-windows-msvc\release
+```
+
+脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+
+## 当前 Release · M4 鼠标轮盘（2026-11-22 边缘就近内移）
+
+| 领取文件 | 归档成员 | ZIP SHA-256 |
+| --- | --- | --- |
+| [空平台 Host](target/m4-packages/LesPortal-releases/20261122T030742Z-4774715bb336429a88f5a52904c1d5ac/LesPortal-M4-win-x64.zip) | `lesportal-host.exe` | `25e1044845f70c2901e71b916689b6505efb6b55f0c6945c7e00aafe6278d04c` |
+| [独立回显示例](target/m4-packages/LesPortal-releases/20261122T030742Z-4774715bb336429a88f5a52904c1d5ac/LesPortal-Example-M4-win-x64.zip) | `manifest.json`、`lesportal-example.exe` | `189a2d6da936b71d29a89cfef4ea5c22b78dca7f5762c7ae3f2094fa0d267e72` |
+
+本代绝对目录为 `D:\Program\code\LesPortal\target\m4-packages\LesPortal-releases\20261122T030742Z-4774715bb336429a88f5a52904c1d5ac`，目录中的两个 ZIP 如上表。再次打包时按指针中的 `directory` 找到当次发行代。本次逐项验证归档 CRC、精确成员名、归档内 EXE 与 Release EXE 的字节，以及清单与源码的字节。[M4 指针](target/m4-packages/LesPortal-M4-latest.json) · [包及成员指纹](target/m4-verification/run-naserjup/archives.json)
+
+完全退出其他 Host，将平台包解压到新的可写目录。启动后从「桌面设置与快捷键」打开独立编辑器或导入示例 ZIP，按顺序保存甲乙、配置来源后执行。验证 v6 升级时复制整个已退出的 M3 便携目录，只替换副本中的 Host。副本首次打开在事务中升级至 v7；继续运行 M3 时使用原 v6 目录。[Win10 顺序验收清单](07_质量测试与验收/21_M4_鼠标轮盘_Win10统一验收.md)
+
+### M4 构建、打包及无界面复验
+
+在 `D:\Program\code\LesPortal` 的 `cmd.exe` 中执行下列命令。Windows 10 x64 build 19045.2006，Rust/Cargo 1.98.1，MSVC 14.44.35207、Windows SDK 10.0.26100.0、GPUI Kit 0.10.0。Cargo.lock 的 SHA-256 为 `d7146f05faccbdfd679c7cf2ee6e408545efe96185f716da80076d405efb3864`。本轮只扩展了既有 windows-sys 的 Win32 feature。新增第三方依赖数为零。[工具链记录](target/m4-build/toolchain.log) · [构建输入指纹](target/m4-build/edge-inset/source-inputs.json)
+
+```bat
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.98.1-x86_64-pc-windows-msvc build --workspace --locked --release --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -j 6
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Portable.ps1 -Milestone M4 -OutputDirectory target\m4-packages
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Update-Desktop.ps1 -BuildDirectory target\m4-build\cargo\x86_64-pc-windows-msvc\release
+python -X utf8 scripts\Verify-M4.py
+```
+
+最终工作区 Release 构建退出 0，分包退出 0。本次对 `crates/host/src/desktop/wheel/geometry.rs` 运行 `rustfmt +stable --edition 2024 --check`，退出 0。桌面同步退出 0，普通与开发两个快捷方式均已回读核对，目标 Host 的 SHA-256 均为 `aea66dfbea22dce28583c7d808abb645fc768d335721d549d1d60ceac8023d4f`。独立示例由 SDK 的生产打包命令校验清单与公开动作契约。两份旧发行指针及所指的 18 份归档与开发前的 SHA-256 全部相符。[编译](target/m4-build/edge-inset/release.log) · [打包](target/m4-build/edge-inset/package.log) · [桌面同步日志](target/m4-build/edge-inset/desktop.log) · [旧发行指纹](target/m4-build/previous-releases.json)
+
+复验驱动在 `target\m4-verification\run-*` 创建每次独立的工作目录、SQLite、插件数据和 TMP/TEMP。使用 M4 构建缓存编译测试二进制，只运行 `m4_` 过滤出的无界面用例。真实子进程只接受不会开窗的示例动作。桌面钩子、系统快捷键注册、选区读取、指针和 UI 观察由用户现场执行。[复验驱动](scripts/Verify-M4.py) · [逐 ID 覆盖与后台实录](07_质量测试与验收/22_M4_需求覆盖与后台验证.md)
+
+## 已交付 Release · M3 命令面板
+
+| 领取文件 | 用途 |
+| --- | --- |
+| [LesPortal-M3-win-x64.zip](target/m3-packages/LesPortal-releases/20261121T021447Z-03db8944a14146d59071afc09a10e852/LesPortal-M3-win-x64.zip) | 空平台。解压到新的本地可写目录，仅该包中包含的 Host 即可启动 |
+| [LesPortal-Example-M3-win-x64.zip](target/m3-packages/LesPortal-releases/20261121T021447Z-03db8944a14146d59071afc09a10e852/LesPortal-Example-M3-win-x64.zip) | 在插件库导入此 ZIP，核对来源后启用。用于三份命名配置、原选区、文件反馈及独立窗口 |
+| [LesPortal-Action-M3-win-x64.zip](target/m3-packages/LesPortal-releases/20261121T021447Z-03db8944a14146d59071afc09a10e852/LesPortal-Action-M3-win-x64.zip) | 第二个插件，用于同时注册、稳定选择、通知隔离和高风险确认 |
+| [LesPortal-SDK-M3-win-x64.zip](target/m3-packages/LesPortal-releases/20261121T021447Z-03db8944a14146d59071afc09a10e852/LesPortal-SDK-M3-win-x64.zip) | 包含生成器、窗口／动作／后台服务模板、插件分包脚本和开发指南 |
+| [完整发行目录](target/m3-packages/LesPortal-releases/20261121T021447Z-03db8944a14146d59071afc09a10e852) | 包含升级示例、后台示例、运行时 A／B／C 等其余独立 ZIP，合计九包 |
+
+平台 ZIP 的 SHA-256 为 `a160be6e093b89a78a179a7090bbf6f41ff63f225d3de4cd3eca1b588337e1e1`。再次分包后以 [M3 发行指针](target/m3-packages/LesPortal-M3-latest.json) 的 `directory` 为准。[九份归档的成员、CRC 校验与 SHA-256](target/m3-verification/contents.log)
+
+### 本轮实际执行
+
+在 `D:\Program\code\LesPortal` 的 `cmd.exe` 中使用已安装 VS 2022 x64 工具、Rust 1.98.1 和本地 Cargo 缓存。完整工作区的离线 Release 和 PowerShell 分包均返回 0。[最终编译日志](target/m3-build/release.log) · [分包日志](target/m3-build/package.log)
+
+```bat
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.98.1-x86_64-pc-windows-msvc build --workspace --locked --release --offline --target x86_64-pc-windows-msvc --target-dir target\m3-build\cargo -j 6
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Portable.ps1 -Milestone M3 -IncludeUpgradeExample -IncludeSdk -IncludeRuntimeExamples -OutputDirectory target\m3-packages
+python target\m3-verification\verify.py
+```
+
+开发时曾用 `cargo +1.98.1-x86_64-pc-windows-msvc build -p lesportal-ui --release --offline --target x86_64-pc-windows-msvc --target-dir target\m3-build\cargo -j 6` 预编译共享组件。锁定工具链未安装 rustfmt 组件，新增模块及相关 UI 文件的格式检查使用本机 `rustfmt +stable`。[格式检查命令及文件范围](target/m3-build/fmt-check.cmd)
+
+后台驱动逐一比对归档内容与 Release EXE、源码清单。它在独立目录复制源码、加入无界面验收入口，使用同一版本 Cargo 运行 Host 用例，并经正式示例验证真实 IPC。独立 SDK 模板的构建另有记录。[后台实测与逐 ID 证据](07_质量测试与验收/20_M3_Win10后台验证.md) · [Win10 统一验收清单](07_质量测试与验收/19_M3_命令面板统一验收.md)
+
+### 升级已有便携目录
+
+验证迁移时先完全退出旧 Host，将整个便携目录复制到验收位置，再在副本中替换 Host。M3 首次打开会事务迁移至 SQLite v6。继续运行 M2 时使用原 v5 目录。M3 的构建、发行和验证目录分别为 `target\m3-build`、`target\m3-packages` 和 `target\m3-verification`。[M2 完整发行指针](target/m2-complete-packages/LesPortal-M2-latest.json)
+
+### 构建依赖
+
+新增本项目工作区成员 `lesportal-ui`，Host 和独立示例共同使用已锁定的 GPUI Kit 0.10.0 与简中资源。Host 对微软官方 `windows 0.62.2` 加入直接依赖，读取 UI Automation 文本选区。`windows-sys 0.61.2` 沿用工作区版本。此批没有引入新的第三方软件包。
+
+## 环境要求的已知边界
+
+- 产品必须支持 Windows 10/11 x64，核心场景在离线条件下可用。
+- 技术路线为 Rust + GPUI；具体 Rust、GPUI、MSVC、Windows SDK 版本及 GPU 最低要求需通过后续 Gate0 确认并锁定。
+- 不得把上游产品的完整开发依赖表直接当成本项目安装清单。
+- M0 构建环境及产物记录如下。最低运行环境须由后续双平台实测确定。
+
+## 历史 Release · M2 完整开发交付
+
+在 VS 2022 x64 环境使用锁文件和已有 Cargo 缓存离线编译整个工作区。正式分包时 SDK 校验每个插件的清单、公开动作契约、入口路径和 x64 PE。开发与分包阶段未启动 Host、运行插件或执行验收用例。[编译日志](target/m2-verification/complete-host/final-build.log) · [分包日志](target/m2-verification/complete-host/final-package.log) · [文件名、成员和 SHA-256](target/m2-build/verified-contents.log)
+
+本轮后台验收涵盖实际插件进程、SDK 模拟、SQLite 迁移、文件交付和内存控件树。此次修正包括 SDK 模拟的管道名和卸载期间受管 EXE 的短暂共享冲突。平台 ZIP 的 SHA-256 为 `af81f463984dec72d99d35e07fbfcdf44786202069c9ef46696b08f5f91936ea`。[Win10 后台验证及现场步骤](07_质量测试与验收/18_M2_完整版本_Win10后台验证记录.md)
+
+```bat
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.98.1-x86_64-pc-windows-msvc build --workspace --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m2-build\cargo -j 3
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Portable.ps1 -Milestone M2 -IncludeUpgradeExample -IncludeSdk -IncludeRuntimeExamples -OutputDirectory target\m2-complete-packages
+```
+
+| 领取的压缩包 | 用途 |
+| --- | --- |
+| [LesPortal-M2-win-x64.zip](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-M2-win-x64.zip) | 平台，仅含 Host；解压到新的本地可写目录 |
+| [基础示例](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-Example-M2-win-x64.zip) 和 [升级示例](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-Example-Upgrade-M2-win-x64.zip) | 独立窗口、卸载保留与 v0.1.0 → v0.2.0 升级和回退 |
+| [动作示例](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-Action-M2-win-x64.zip) 和 [后台示例](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-Background-M2-win-x64.zip) | 声明式设置、敏感读取、高风险动作、能力依赖与后台服务 |
+| [运行时 A](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-Runtime-A-M2-win-x64.zip)、[B](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-Runtime-B-M2-win-x64.zip)、[C](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-Runtime-C-M2-win-x64.zip) | 三个独立插件，用于父子调用、故障定位、协作取消、并发和恢复 |
+| [开发者 SDK](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-SDK-M2-win-x64.zip) | 内置三种模板的 CLI、打包脚本和离线开发手册 |
+
+首次分包直接写入上述目录。后续再次发布到同一目录时，先读取 [LesPortal-M2-latest.json](target/m2-complete-packages/LesPortal-M2-latest.json) 的 `directory` 定位新一代，之前的包可继续使用。[SDK 手册](sdk/README.md)
+
+### 本次新增的直接依赖
+
+三项均沿用已有锁文件版本。维护情况取自 2026-11-20 的上游仓库记录，日期为最近推送。[来源快照](target/m2-build/dependency-sources.log)
+
+| 名称和版本 | 用途与选择原因 | 上游状态 |
+| --- | --- | --- |
+| `flate2 1.1.11` | 解压本地 ZIP 的 Deflate 条目，复用锁文件中的实现，配合 Host 限制解压产物的大小 | 仓库未归档，2026-11-18 有推送。[flate2-rs](https://github.com/rust-lang/flate2-rs) |
+| `crc32fast 1.5.5` | 核对 ZIP 条目声明的 CRC-32，沿用现有校验算法实现 | 仓库未归档，2026-11-14 有推送。[rust-crc32fast](https://github.com/srijs/rust-crc32fast) |
+| `raw-window-handle 0.6.2` | 从 GPUI 的窗口句柄接口取得对应的 HWND，供托盘和全局快捷键使用 | 仓库未归档，2026-04-05 有推送。[raw-window-handle](https://github.com/rust-windowing/raw-window-handle) |
+
+## 历史 Release · M2 第四批安全升级与失败回退
+
+2026-11-20，在 `D:\Program\code\LesPortal` 使用 `cmd.exe`、Rust 1.98.1、MSVC x64 和已有依赖缓存离线构建。预览修复后的 Release 编译和分包均返回 0。平台包仅包含 Host，两个示例包各包含示例 EXE 和清单。三个 ZIP 的成员、CRC 和文件内容均已核对。[最终编译与分包日志](target/m2-verification/batch4-intake/rebuild.log) · [最终归档与 Release 输出逐项核对](target/m2-verification/batch4-intake/release-final.log)
+
+```bat
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m2-build\cargo -j 2 -p lesportal-host -p lesportal-example
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Portable.ps1 -Milestone M2 -OutputDirectory target\m2-batch4-packages -IncludeUpgradeExample
+```
+
+| 便携包 | SHA-256 |
+| --- | --- |
+| [平台](target/m2-batch4-packages/LesPortal-M2-win-x64.zip) | `f460095fcd42447688861fc35197224006cacba1603a073c7d9852f4d212f8c4` |
+| [基线示例 v0.1.0](target/m2-batch4-packages/LesPortal-Example-M2-win-x64.zip) | `29c881ac21e130a678f0311f92f6449054bcec2e633df9c184a3186fae6de8cb` |
+| [升级示例 v0.2.0](target/m2-batch4-packages/LesPortal-Example-Upgrade-M2-win-x64.zip) | `faed5d0509fdc27c05d1fe73556b53c4f323e28faf4affd9e482ca41457aa168` |
+
+验收时将三个包分开解压，先安装基线，再从已安装插件选择升级包。两个包的 ID 均为 `org.lesportal.example`。基线数据版本为 0，候选声明支持从 0 迁到 1。用新目录或已关闭的便携目录副本验证，第四批会将平台数据库升级到 schema v4。[步骤、失败注入及预期结果](07_质量测试与验收/15_M2_安全升级与回退_Win10.md)
+
+## M2 第三批 Release · 显式强停卸载
+
+2026-11-20，Agent 在 `D:\Program\code\LesPortal` 使用 `cmd.exe`、Rust 1.98.1、MSVC x64 和本机依赖缓存完成离线 Release 构建。构建与分包均返回 0，已核对两份归档的内容。[编译日志](target/m2-build/batch3-release.log) · [打包与 SHA-256](target/m2-build/batch3-package.log)
+
+```bat
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m2-build\cargo -j 10 -p lesportal-host -p lesportal-example
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Portable.ps1 -Milestone M2 -OutputDirectory target\m2-batch3-packages
+```
+
+| 文件与归档内容 | SHA-256 |
+| --- | --- |
+| [第三批平台包](target/m2-batch3-packages/LesPortal-M2-win-x64.zip) · `lesportal-host.exe` | `a05194ff9aa2e1c4e1dabcb4b43700c40c8e52ab53d8d9712af3cea932b16809` |
+| [第三批独立示例包](target/m2-batch3-packages/LesPortal-Example-M2-win-x64.zip) · `lesportal-example.exe`、`manifest.json` | `76c18f359817a2e3f556a138c362bd5afb6fe65eaf64e416c99a713a36fa19ca` |
+
+将平台和示例分别解压到新目录。若要验证迁移，先关闭旧版 Host，复制整个便携目录，再在副本中使用第三批 Host。它会将平台库升级到 SQLite schema v3，旧版 Host 需要使用原目录。[Win10 操作步骤与预期结果](07_质量测试与验收/13_M2_强停卸载_Win10.md)
+
+## M2 第二批 Release · 在途停用
+
+2026-11-20，Agent 在 `D:\Program\code\LesPortal` 的 `cmd.exe` 中用锁定的 Rust 1.98.1、MSVC x64 和现有依赖缓存离线构建。Release 编译与打包均返回 0，已核对两个 ZIP 的成员。第二批输出写入单独的目录。[编译日志](target/m2-build/batch2-release.log) · [打包与指纹](target/m2-build/batch2-package.log)
+
+```bat
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m2-build\cargo -j 10 -p lesportal-host -p lesportal-example
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Portable.ps1 -Milestone M2 -OutputDirectory target\m2-batch2-packages
+```
+
+| 文件与归档内容 | SHA-256 |
+| --- | --- |
+| [第二批平台包](target/m2-batch2-packages/LesPortal-M2-win-x64.zip) · `lesportal-host.exe` | `f4671323f4aea1de426e11009e51096bec6d6185b254faade9308cb40bf644b4` |
+| [第二批独立示例包](target/m2-batch2-packages/LesPortal-Example-M2-win-x64.zip) · `lesportal-example.exe`、`manifest.json` | `76c18f359817a2e3f556a138c362bd5afb6fe65eaf64e416c99a713a36fa19ca` |
+
+分别解压平台与示例，使用第二批平台包中的 Host 验收在途停用。[操作步骤与预期结果](07_质量测试与验收/11_M2_在途停用_Win10.md)
+
+## M2 第一批 Release · 卸载与重装
+
+2026-11-20，Agent 在 `D:\Program\code\LesPortal` 的 `cmd.exe` 中使用现有工具链、锁文件和缓存离线构建。M2 输出写入独立目标目录，原 M1 桌面快捷方式仍指向 M1。以下构建和打包命令均返回 0。[最终编译日志](target/m2-build/release.log) · [打包日志](target/m2-build/package.log)
+
+```bat
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m2-build\cargo -j 10 -p lesportal-host -p lesportal-example
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Portable.ps1 -Milestone M2
+```
+
+| 本批文件与归档内容 | SHA-256 |
+| --- | --- |
+| [M2 平台包](target/m2-packages/LesPortal-M2-win-x64.zip) · `lesportal-host.exe` | `fe92c2018e81e01a89c8fdd3e3732d3e37a2fea32c30483b5b08ec6a5bcff0db` |
+| [M2 独立示例包](target/m2-packages/LesPortal-Example-M2-win-x64.zip) · `lesportal-example.exe`、`manifest.json` | `76c18f359817a2e3f556a138c362bd5afb6fe65eaf64e416c99a713a36fa19ca` |
+
+使用 M2 请将两包分别解压，再运行平台包中的 Host。迁移验证使用已关停的 M1 便携目录副本。首次打开时 M2 会把平台数据库迁移到版本 2，原 M1 Host 仅读取版本 1 或新建数据库。[迁移与卸载验证](07_质量测试与验收/09_M2_卸载与重装_Win10.md)
+
+## M1 Release · 首次调用（历史记录）
+
+2026-11-20，Agent 在 `D:\Program\code\LesPortal` 使用 Rust 1.98.1 x64 MSVC、VS 2022 v143、Windows SDK 10.0.26100.0 和 GPUI Kit 0.10.0 编译。下列命令在 `cmd.exe` 中返回 0。依赖第一次解析需要已缓存的包或网络；最后一次 Release 使用锁文件和本机缓存离线完成。最终增量编译耗时 5.48 秒。[依赖解析](target/m1-build/fetch.log) · [最终编译](target/m1-build/release.log) · [打包输出](target/m1-build/package.log)
+
+```bat
+cargo +1.98.1-x86_64-pc-windows-msvc fetch --target x86_64-pc-windows-msvc
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target -j 10 -p lesportal-host -p lesportal-example
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-M1.ps1
+```
+
+| 本批文件 | SHA-256 |
+| --- | --- |
+| [平台包](target/m1-packages/LesPortal-M1-win-x64.zip)，仅 `lesportal-host.exe` | `05ab5403201e3a75f21f27fbb11d8818064d8794abaf47f358dfc50451ffad61` |
+| [独立示例包](target/m1-packages/LesPortal-Example-M1-win-x64.zip)，含 `manifest.json` 与 `lesportal-example.exe` | `8db56936930a8063d8a098b0ccc9a09b678e9da9df54828d9cba3faaa96a28e5` |
+| [Host 可执行文件](target/x86_64-pc-windows-msvc/release/lesportal-host.exe) | `d9a6ed3f16dfc1a24a02960724fd596af6fbcb0e467e52df623466593752eadc` |
+| [示例可执行文件](target/x86_64-pc-windows-msvc/release/lesportal-example.exe) | `986694b8d3b1edc528c8432d065df2d9b067e4aec0f2e35985ba1f2407e64553` |
+| [示例清单](examples/process-plugin/package/manifest.json) | `085f9446d0d9033214eb536a7db54355e9f98b94edb0425c88836d764ad16d79` |
+| [工作区锁文件](Cargo.lock) | `626f488414651e2c921a4f9751dfdf2bccda7a03b966664d3020d440234009d0` |
+
+已核对 ZIP 条目。桌面“LesPortal”快捷方式指向原 Release 路径，现在启动 M1；“LesPortal 开发模式”继续进入 M0 进程探针。普通 Host 的 SQLite 和受管插件位于 **Host EXE 所在目录**的 `data\platform\platform.sqlite` 与 `plugins\<内容 SHA-256>\`。独立解压得到的便携目录有自己的数据。[本批依赖、许可与维护状态](06_数据隐私与安全/04_M1构建依赖.md)
+
+## M0 Release · GPUI Kit 0.10.0（历史记录）
+
+2026-11-19 由 Agent 在 `D:\Program\code\LesPortal` 执行。构建机为 Windows 10 x64（19045.2006），使用 Rust 1.98.1（`48a229cea`）、Cargo 1.98.1（`797e8a9bc`）、VS 2022 17.14.2、MSVC 14.44.35207 和 SDK 10.0.26100.0。Kit 的默认组件和资产已启用，GPUI 运行时锁定为 `gpui-pre 0.3.12`。桌面快捷方式直接指向本批 Release 目录。
+
+在工程目录使用 `cmd.exe`，依赖解析与构建均返回 `0`。Release 构建耗时 2 分 27 秒。[解析与下载日志](target/m0-build/kit-fetch.log) · [构建日志](target/m0-build/kit-release.log)
+
+```bat
+cargo +1.98.1-x86_64-pc-windows-msvc fetch --target x86_64-pc-windows-msvc
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc-windows-msvc --target-dir target -j 10 -p lesportal-host -p lesportal-example
+```
+
+| M0 当时构建的文件（原输出位置已用于新批次） | 历史 SHA-256 |
+| --- | --- |
+| Host | `ffb91a8cbf358f3e5f713c7e39e794fa411af6b858adaf859ce7a0774d4117b8` |
+| 示例插件 | `edfd194b318230694fbafd8b972aeea51b0e564881739f5cdde107ee39150e7b` |
+| Cargo.lock | `9262cb651b1e4452ebb2b9e67518efe74c2c259020adc8f57cc7c9ef63be660a` |
+
+## M0 首次 Release 构建（历史记录）
+
+2026-11-19 由 Agent 在 `D:\Program\code\LesPortal` 执行。构建机为 Windows 10 x64，build 19045.2006。Rust 为 1.90.0（`1159e78c4`），Cargo 为 1.90.0（`840b83a10`），GPUI 为 0.2.2。原生工具为 VS Community 2022 17.14.2、MSVC 14.44.35207、Windows SDK 10.0.26100.0（x64 `fxc.exe`）。
+
+首次解析执行了以下命令，退出码为 `0`。此批次的锁文件散列保留在下表。[解析日志](target/m0-build/resolve.log)
+
+```bat
+cargo +1.90.0-x86_64-pc-windows-msvc generate-lockfile
+```
+
+以下命令在同一 `cmd.exe` 会话中初始化本机 x64 工具环境并构建两个程序。Cargo 退出码为 `0`，耗时 2 分 37 秒。[构建日志](target/m0-build/release.log)
+
+```bat
+call D:\Program\VS\VC\Auxiliary\Build\vcvars64.bat
+cargo +1.90.0-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc-windows-msvc --target-dir target -j 10 -p lesportal-host -p lesportal-example
+```
+
+| 历史文件 | SHA-256 |
+| --- | --- |
+| Host | `f7d8bc89c0ec46b4ffa21586f0e36e2b0fe52f1be8d881a31dc3ce064eb81853` |
+| 示例插件 | `c8284d822e754a1093a01c44dc2a60c0579811aff10461d87081c70ec9ec527e` |
+| Cargo.lock | `b87438983b093ed5fa5bac41ce7cb6bc06a58f1b18a8f9d73d90be638b8cb1d0` |
+
+## 常用命令
+
+| 目的 | 当前状态 | 何时登记 |
+| --- | --- | --- |
+| 依赖解析 | 已锁定本次构建的依赖，见上文 | 重新选版时保存新锁文件与解析记录 |
+| 本地启动 | M2 发行包在 Win10 x64 创建主窗口并初始化便携数据库 | 其他环境取得实测证据后补充 |
+| 编译 | M2 第四批 Release 成功，见上文 | 更换输入或工具链时登记新的构建结果 |
+| 自动化与手动测试 | M2 三批的 Win10 实测范围与证据见本页顶部 | 继续按用例登记执行环境、结果与证据 |
+| 便携版打包 | M2 第四批已生成平台包、基线示例包和升级示例包 | 正式发行仍需 M5 核对 |
+
+不得把示例、预想命令或第三方项目命令填入“已验证命令”。未来登记应同时记录工作目录、前置条件、精确命令、执行人、环境、日期、退出结果及证据位置。
+
+## 用户执行验证的工作方式
+
+1. 开发里程碑交付时，Agent 提供变更范围、关联需求、前置条件、操作步骤和预期结果。
+2. 用户在相应 Windows 环境执行，记录失败和成功的实际证据。
+3. Agent 根据用户提供的日志和截图分析问题；不代替用户运行或重跑。
+4. 单个平台成功不能替代另一个平台的证明；文档生成不能替代编译、运行或验收。
+5. 完成验收后再把实际可执行命令和证据索引登记至本文件。
+
+## 发布
+
+尚未配置发布。MVP 发行目标为离线可运行的便携包；安装版属于后续版本。发布时必须满足许可证审查、依赖来源记录、工具链与依赖锁定、升级回退以及 Win10/11 x64 双平台验收。
+
+
+默认发布包为平台本体。验收附件中另行提供示例插件，先核对空状态，再从本地导入。用户后续按[Gate0](07_质量测试与验收/04_Rust_GPUI_Gate0实施验收清单.md)及[场景清单](07_质量测试与验收/05_V2.7_MVP场景验收.md)执行。

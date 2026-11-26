@@ -1,0 +1,109 @@
+{
+  "manifestVersion": {
+    "major": 1,
+    "minor": 0
+  },
+  "pluginId": "org.lesportal.runtime-c",
+  "name": "运行时样例 C",
+  "version": "0.1.0",
+  "publisher": {
+    "name": "LesPortal 开发示例"
+  },
+  "description": "跨插件调用链的结果与错误示例，可单独授权本地计时。",
+  "license": "LicenseRef-Development-Sample",
+  "entrypoint": "lesportal-runtime-c.exe",
+  "target": {
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "hostApi": {
+    "minInclusive": "0.1.0",
+    "maxExclusive": "0.2.0"
+  },
+  "wireProtocol": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "requiredFeatures": [
+    "actions.invoke",
+    "runtime.control"
+  ],
+  "optionalFeatures": ["diagnostics.events"],
+  "roles": [
+    "actions",
+    "backgroundServices"
+  ],
+  "actions": [
+    {
+      "actionId": "relay",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.relay",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "fail": {
+            "type": "boolean"
+          }
+        }
+      },
+      "defaults": {
+        "fail": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    },
+    {
+      "actionId": "background-status",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.background-status",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {}
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    }
+  ],
+  "windows": [],
+  "resources": {
+    "zh-CN": {
+      "action.relay": "调用链示例",
+      "action.background-status": "读取本运行代后台计数"
+    }
+  },
+  "dependencies": [],
+  "requestedPermissions": [],
+  "dataSchemaVersion": 0,
+  "runtime": {
+    "mode": "scheduled",
+    "intervalSeconds": 3
+  }
+}

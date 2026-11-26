@@ -1,0 +1,1267 @@
+mod child;
+mod dispatch;
+mod force_stop;
+mod receipts;
+use child::Child;
+pub(crate) use dispatch::PublicCall;
+use force_stop::ForceProcess;
+pub(crate) use force_stop::ForceStopState;
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::OsStr,
+    io::{self, Write},
+    os::windows::io::AsHandle,
+    process::{self, ExitStatus},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use lesportal_protocol::{
+    ActionDefinition, FEATURES, Frame, HOST_API, Manifest, Message,
+    pipe::{PIPE_PREFIX, Server},
+    read_frame, write_frame,
+};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    catalog::{ProcessIdentity, RuntimePackage},
+    plugin_process::host_log,
+};
+
+const POLL: Duration = Duration::from_millis(25);
+const HANDSHAKE: Duration = Duration::from_secs(10);
+const ACK: Duration = Duration::from_secs(3);
+const RESULT: Duration = Duration::from_secs(120);
+pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(2);
+const HISTORY_LIMIT: usize = 100;
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SessionPhase {
+    Starting,
+    Handshaking { pid: u32 },
+    Ready { pid: u32 },
+    Failed(String),
+    Exited { pid: u32, status: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ExecutionState {
+    Queued,
+    Pending,
+    Running,
+    CancelRequested,
+    Cancelled,
+    Succeeded(Arc<Value>),
+    Failed {
+        namespace: String,
+        code: String,
+        message: String,
+    },
+    Interrupted,
+    ForceStopped,
+    OutcomeUnknown,
+}
+
+impl ExecutionState {
+    pub(crate) fn active(&self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Pending | Self::Running | Self::CancelRequested
+        )
+    }
+    pub(crate) fn affected_by_force(&self) -> bool {
+        self.active() || matches!(self, Self::OutcomeUnknown)
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Queued => "排队中".into(),
+            Self::Pending => "等待接受".into(),
+            Self::Running => "执行中".into(),
+            Self::CancelRequested => "取消请求已发出，等待安全检查点".into(),
+            Self::Cancelled => "已取消".into(),
+            Self::Succeeded(_) => "已完成".into(),
+            Self::Failed { code, message, .. } => format!("失败 · {code} · {message}"),
+            Self::Interrupted => "运行环境已中断".into(),
+            Self::ForceStopped => "已强制中断".into(),
+            Self::OutcomeUnknown => "结果待核实".into(),
+        }
+    }
+
+    fn platform_error(code: &str, message: impl Into<String>) -> Self {
+        Self::Failed {
+            namespace: "platform".into(),
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Execution {
+    pub id: String,
+    pub action_id: String,
+    pub state: ExecutionState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SessionSnapshot {
+    pub revision: u64,
+    pub runtime_id: String,
+    pub generation: u64,
+    pub phase: SessionPhase,
+    pub process: Option<ProcessIdentity>,
+    pub force_stop: Option<ForceStopState>,
+    pub unresolved_process_alive: bool,
+    pub background: bool,
+    pub health: Option<String>,
+    upgrade_force: bool,
+    task_force: bool,
+    // Bind a verified process exit to the executions listed in this confirmation.
+    force_executions: Vec<String>,
+    pub executions: Vec<Execution>,
+}
+
+impl SessionSnapshot {
+    pub(crate) fn confirmed_force_for(&self, id: &str) -> bool {
+        self.force_stop == Some(ForceStopState::Stopped)
+            && self
+                .force_executions
+                .iter()
+                .any(|execution| execution == id)
+    }
+
+    pub(crate) fn task_force_result(&self) -> Option<&ForceStopState> {
+        self.task_force
+            .then_some(self.force_stop.as_ref())
+            .flatten()
+    }
+    fn add_execution(
+        &mut self,
+        execution: Execution,
+        awaiting_feedback: &std::collections::BTreeSet<String>,
+    ) {
+        // New entries are admitted only when the previous call is terminal.
+        if self.executions.len() >= HISTORY_LIMIT
+            && let Some(index) = self
+                .executions
+                .iter()
+                .position(|e| !e.state.active() && !awaiting_feedback.contains(&e.id))
+        {
+            self.executions.remove(index);
+        }
+        self.executions.push(execution);
+        self.revision += 1;
+    }
+
+    fn set_phase(&mut self, phase: SessionPhase) {
+        self.phase = phase;
+        self.revision += 1;
+    }
+
+    fn set_force_stop(&mut self, next: ForceStopState) {
+        if self.force_stop.as_ref() != Some(&next) {
+            host_log(format_args!(
+                "event={} runtime_id={} result={next:?}",
+                if self.task_force {
+                    "task_force_stop"
+                } else if self.upgrade_force {
+                    "upgrade_force_stop"
+                } else {
+                    "uninstall_force_stop"
+                },
+                self.runtime_id
+            ));
+            self.force_stop = Some(next);
+            self.revision += 1;
+        }
+    }
+}
+
+type Shared = Arc<Mutex<SessionSnapshot>>;
+
+#[derive(Default)]
+struct StopSignal {
+    preserve_after_cancel: AtomicBool,
+    desired_background: AtomicBool,
+    public_calls: Mutex<VecDeque<PublicCall>>,
+    capability_queries: Mutex<VecDeque<(String, String)>>,
+    diagnostics: Mutex<VecDeque<(String, String, Option<String>)>>,
+    public_replies: Mutex<VecDeque<Message>>,
+    probe_succeeded: AtomicBool,
+    published: AtomicBool,
+    requested: AtomicBool,
+    wait_for_exit: AtomicBool,
+    app_draining: AtomicBool,
+    unreaped: Mutex<Option<Child>>,
+    force_process: Mutex<Option<ForceProcess>>,
+}
+
+struct Invocation {
+    id: String,
+    action_id: String,
+    input: Value,
+    limit: usize,
+}
+
+pub(crate) struct Session {
+    state: Shared,
+    actions: Vec<ActionDefinition>,
+    modern: bool,
+    requests: SyncSender<Invocation>,
+    stopping: Arc<StopSignal>,
+    worker: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Session {
+    pub(crate) fn enable(package: RuntimePackage) -> io::Result<Self> {
+        Self::start(package, None, false)
+    }
+
+    pub(crate) fn standby(package: RuntimePackage) -> io::Result<Self> {
+        Self::start(package, None, true)
+    }
+
+    pub(crate) fn publish(&self) {
+        self.stopping.published.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn probe(package: RuntimePackage, from_schema: u32) -> io::Result<Self> {
+        Self::start(package, Some(from_schema), false)
+    }
+
+    pub(crate) fn probe_succeeded(&self) -> bool {
+        self.stopping.probe_succeeded.load(Ordering::Acquire)
+    }
+
+    fn start(package: RuntimePackage, probe_from: Option<u32>, standby: bool) -> io::Result<Self> {
+        let instance = Instance {
+            probe_from,
+            standby,
+            plugin_id: package.manifest.plugin_id.clone(),
+            runtime_id: Uuid::new_v4().to_string(),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+        };
+        let state = Arc::new(Mutex::new(SessionSnapshot {
+            revision: 1,
+            runtime_id: instance.runtime_id.clone(),
+            generation: instance.generation,
+            phase: SessionPhase::Starting,
+            process: None,
+            force_stop: None,
+            unresolved_process_alive: false,
+            upgrade_force: false,
+            task_force: false,
+            force_executions: Vec::new(),
+            background: false,
+            health: None,
+            executions: Vec::new(),
+        }));
+        let (requests, receiver) = mpsc::sync_channel(64);
+        let stop = Arc::new(StopSignal::default());
+        let actions = package.manifest.actions.clone();
+        let modern = package.manifest.runtime.is_some();
+        let worker_state = Arc::clone(&state);
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::Builder::new()
+            .name("plugin-session".into())
+            .spawn(move || {
+                let result =
+                    run_worker(&package, &instance, &receiver, &worker_state, &worker_stop);
+                if let Err(error) = &result {
+                    host_log(format_args!(
+                        "event=session_failed runtime_id={} error={error}",
+                        instance.runtime_id
+                    ));
+                    let mut snapshot = worker_state.lock().unwrap();
+                    snapshot.set_phase(SessionPhase::Failed(error.to_string()));
+                    end_active(&mut snapshot, ExecutionState::OutcomeUnknown);
+                }
+                end_active(
+                    &mut worker_state.lock().unwrap(),
+                    ExecutionState::Interrupted,
+                );
+                result
+            })?;
+        Ok(Self {
+            state,
+            actions,
+            modern,
+            requests,
+            stopping: stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> SessionSnapshot {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub(crate) fn has_active_execution(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .executions
+            .iter()
+            .any(|entry| entry.state.active())
+    }
+    pub(crate) fn queued_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .executions
+            .iter()
+            .filter(|e| e.state == ExecutionState::Queued)
+            .count()
+    }
+    pub(crate) fn has_execution(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .executions
+            .iter()
+            .any(|e| e.id == id && e.state.active())
+    }
+    pub(crate) fn execution_state(&self, id: &str) -> Option<ExecutionState> {
+        self.state
+            .lock()
+            .unwrap()
+            .executions
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.state.clone())
+    }
+
+    pub(crate) fn drain_for_app_exit(&self) {
+        self.stopping.app_draining.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn require_graceful_exit(&self) {
+        self.stopping.wait_for_exit.store(true, Ordering::Release);
+        self.stopping
+            .desired_background
+            .store(false, Ordering::Release);
+    }
+
+    pub(crate) fn allow_new_executions(&self) -> bool {
+        if self.stopping.requested.load(Ordering::Acquire) {
+            return false;
+        }
+        self.stopping.wait_for_exit.store(false, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn request_system_stop(&self) {
+        self.stopping.app_draining.store(false, Ordering::Release);
+        self.stopping.wait_for_exit.store(false, Ordering::Release);
+        self.stopping
+            .preserve_after_cancel
+            .store(false, Ordering::Release);
+        self.request_stop();
+    }
+
+    pub(crate) fn exited_for_shutdown(&self) -> bool {
+        self.is_finished() && matches!(self.observe_unreaped_exit(), Ok(None))
+    }
+
+    pub(crate) fn inspect_exit<T>(&self, read: impl FnOnce(&SessionSnapshot) -> T) -> T {
+        let mut snapshot = self.state.lock().unwrap();
+        self.poll_force_stop(&mut snapshot);
+        read(&snapshot)
+    }
+
+    pub(crate) fn request_stop(&self) {
+        self.stopping.requested.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn request_force_stop(
+        &mut self,
+        expected_revision: u64,
+        affected: Vec<String>,
+        on_confirmed: impl FnOnce(),
+    ) -> Result<(), String> {
+        self.force_stop(expected_revision, affected, false, false, on_confirmed)
+    }
+
+    pub(crate) fn request_upgrade_force_stop(
+        &mut self,
+        expected_revision: u64,
+        affected: Vec<String>,
+        on_confirmed: impl FnOnce(),
+    ) -> Result<(), String> {
+        self.force_stop(expected_revision, affected, true, false, on_confirmed)
+    }
+
+    pub(crate) fn request_task_force_stop(
+        &mut self,
+        revision: u64,
+        affected: Vec<String>,
+        confirmed: impl FnOnce(),
+    ) -> Result<(), String> {
+        self.force_stop(revision, affected, false, true, confirmed)
+    }
+
+    fn force_stop(
+        &mut self,
+        expected_revision: u64,
+        affected: Vec<String>,
+        upgrading: bool,
+        task: bool,
+        on_confirmed: impl FnOnce(),
+    ) -> Result<(), String> {
+        let mut snapshot = self.state.lock().unwrap();
+        if snapshot.revision != expected_revision
+            || snapshot.process.is_none()
+            || matches!(
+                snapshot.force_stop,
+                Some(ForceStopState::Requested | ForceStopState::Stopped | ForceStopState::Exited)
+            )
+        {
+            return Err("插件运行状态已变化，请重新核对强停影响。".into());
+        }
+        on_confirmed();
+        snapshot.upgrade_force = upgrading;
+        snapshot.task_force = task;
+        let mut target = self.stopping.force_process.lock().unwrap();
+        let result = target
+            .as_mut()
+            .ok_or_else(|| io::Error::other("缺少原插件的进程句柄"))
+            .and_then(ForceProcess::request);
+        let outcome = result
+            .unwrap_or_else(|error| ForceStopState::Failed(format!("FORCE_STOP_FAILED · {error}")));
+        if outcome == ForceStopState::Requested {
+            self.require_graceful_exit();
+            snapshot.force_executions = affected;
+        }
+        // A second OS denial can have identical text. Consume this confirmation
+        // even then, so a queued copy cannot authorize another termination.
+        if snapshot.force_stop.as_ref() == Some(&outcome) {
+            snapshot.revision += 1;
+        }
+        snapshot.set_force_stop(outcome);
+        Ok(())
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
+    }
+
+    fn poll_force_stop(&self, snapshot: &mut SessionSnapshot) {
+        if matches!(
+            snapshot.force_stop,
+            Some(ForceStopState::Requested | ForceStopState::Failed(_))
+        ) && let Some(target) = self.stopping.force_process.lock().unwrap().as_ref()
+        {
+            match target.poll() {
+                Ok(Some(state)) => snapshot.set_force_stop(state),
+                Ok(None) => {}
+                Err(e) => snapshot
+                    .set_force_stop(ForceStopState::Failed(format!("FORCE_STOP_FAILED · {e}"))),
+            }
+        }
+    }
+
+    pub(crate) fn original_process_alive(&self) -> bool {
+        self.stopping
+            .force_process
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|process| matches!(process.observed_exit(), Ok(None)))
+    }
+
+    pub(crate) fn snapshot_if_changed(&self, seen_revision: &mut u64) -> Option<SessionSnapshot> {
+        // A failed worker can leave its original child handle for later observation.
+        // Its final state must also reach ordinary task history before another restart.
+        let observation_error = self
+            .is_finished()
+            .then(|| self.observe_unreaped_exit().err())
+            .flatten();
+        let mut snapshot = self.state.lock().unwrap();
+        if let Some(error) = observation_error {
+            let detail = format!("PROCESS_STATUS_UNAVAILABLE · {error}");
+            if snapshot.health.as_ref() != Some(&detail) {
+                host_log(format_args!(
+                    "event=child_status_unavailable runtime_id={} error={error}",
+                    snapshot.runtime_id
+                ));
+                snapshot.health = Some(detail);
+                snapshot.revision += 1;
+            }
+        } else if snapshot
+            .health
+            .as_deref()
+            .is_some_and(|s| s.starts_with("PROCESS_STATUS_UNAVAILABLE ·"))
+        {
+            snapshot.health = None;
+            snapshot.revision += 1;
+        }
+        self.poll_force_stop(&mut snapshot);
+        // A healthy, unchanged session need not scan its display history on every poll.
+        if snapshot.revision != *seen_revision
+            || snapshot.unresolved_process_alive
+            || matches!(snapshot.phase, SessionPhase::Failed(_))
+        {
+            let unresolved_alive = !matches!(snapshot.phase, SessionPhase::Exited { .. })
+                && snapshot
+                    .executions
+                    .iter()
+                    .any(|e| e.state == ExecutionState::OutcomeUnknown)
+                && self.original_process_alive();
+            if unresolved_alive != snapshot.unresolved_process_alive {
+                snapshot.unresolved_process_alive = unresolved_alive;
+                snapshot.revision += 1;
+            }
+        }
+        if snapshot.revision == *seen_revision {
+            return None;
+        }
+        *seen_revision = snapshot.revision;
+        Some(snapshot.clone())
+    }
+
+    pub(crate) fn submit<T>(
+        &mut self,
+        id: &str,
+        action_id: &str,
+        input: Value,
+        policy: &str,
+        global_queued: usize,
+        awaiting_feedback: &std::collections::BTreeSet<String>,
+        persist: impl FnOnce(&ActionDefinition, &Value) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let action =
+            find_action(&self.actions, action_id).ok_or("ACTION_UNAVAILABLE · 未注册的动作")?;
+        action
+            .input
+            .validate(&input)
+            .map_err(|e| format!("INPUT_INVALID · {e}"))?;
+        if !action.permits_concurrency(policy) {
+            return Err("CONCURRENCY_REJECTED · 此动作未授权该策略".into());
+        }
+        let accepting = |snapshot: &SessionSnapshot| {
+            !(self.stopping.app_draining.load(Ordering::Acquire)
+                || self.stopping.wait_for_exit.load(Ordering::Acquire)
+                || self.stopping.requested.load(Ordering::Acquire)
+                || matches!(
+                    snapshot.phase,
+                    SessionPhase::Failed(_) | SessionPhase::Exited { .. }
+                ))
+        };
+        let snapshot = self.state.lock().unwrap();
+        if !accepting(&snapshot) {
+            return Err("ACTION_UNAVAILABLE · 插件正在停止或已经退出".into());
+        }
+        let conflict =
+            |e: &Execution| e.state.active() && (!self.modern || e.action_id == action_id);
+        let count = snapshot.executions.iter().filter(|e| conflict(e)).count();
+        let limit = if policy == "parallel" {
+            action.max_parallel.unwrap_or(1) as usize
+        } else {
+            1
+        };
+        if count >= limit && matches!(policy, "rejectDuplicate" | "parallel") {
+            return Err("CONCURRENCY_REJECTED · 此动作已有冲突的在途调用".into());
+        }
+        if snapshot.executions.len() >= HISTORY_LIMIT
+            && !snapshot
+                .executions
+                .iter()
+                .any(|e| !e.state.active() && !awaiting_feedback.contains(&e.id))
+        {
+            return Err("QUEUE_FULL · 正在交接前一批任务结果，请稍后重试。".into());
+        }
+        if global_queued >= 256
+            || snapshot
+                .executions
+                .iter()
+                .filter(|e| e.state == ExecutionState::Queued)
+                .count()
+                >= 32
+            || snapshot
+                .executions
+                .iter()
+                .filter(|e| e.state.active())
+                .count()
+                >= 64
+        {
+            return Err("QUEUE_FULL · 等待队列已满".into());
+        }
+        // All submissions use the manager's exclusive Session reference. Only the
+        // IPC worker can advance existing executions while the database is busy.
+        drop(snapshot);
+        let receipt = persist(action, &input)?;
+        let mut snapshot = self.state.lock().unwrap();
+        if !accepting(&snapshot) {
+            return Err("ACTION_UNAVAILABLE · 插件已停止接单".into());
+        }
+        self.requests
+            .try_send(Invocation {
+                id: id.into(),
+                action_id: action_id.into(),
+                input,
+                limit,
+            })
+            .map_err(|_| "ACTION_UNAVAILABLE · 运行环境无法接受请求".to_owned())?;
+        if policy == "safeReplace" {
+            for e in snapshot
+                .executions
+                .iter_mut()
+                .filter(|e| e.action_id == action_id && e.state.active())
+            {
+                e.state = if e.state == ExecutionState::Queued {
+                    ExecutionState::Cancelled
+                } else {
+                    ExecutionState::CancelRequested
+                };
+            }
+        }
+        snapshot.add_execution(
+            Execution {
+                id: id.into(),
+                action_id: action_id.into(),
+                state: ExecutionState::Queued,
+            },
+            awaiting_feedback,
+        );
+        Ok(receipt)
+    }
+
+    pub(crate) fn record_dispatch_failure(
+        &self,
+        id: &str,
+        action: &str,
+        awaiting_feedback: &std::collections::BTreeSet<String>,
+    ) {
+        self.state.lock().unwrap().add_execution(
+            Execution {
+                id: id.into(),
+                action_id: action.into(),
+                state: ExecutionState::platform_error("DISPATCH_FAILED", "运行实例未接收此调用"),
+            },
+            awaiting_feedback,
+        );
+    }
+
+    pub(crate) fn cancel(&self, id: &str) -> Result<(), String> {
+        let mut snapshot = self.state.lock().unwrap();
+        let e = snapshot
+            .executions
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or("执行不存在")?;
+        if !e.state.active() {
+            return Err("此执行已结束，请查看最终结果。".into());
+        }
+        if e.state != ExecutionState::Queued {
+            self.stopping
+                .preserve_after_cancel
+                .store(true, Ordering::Release);
+        }
+        if e.state == ExecutionState::Queued {
+            e.state = ExecutionState::Cancelled;
+        } else if find_action(&self.actions, &e.action_id)
+            .is_some_and(|a| a.cancellation == "cooperative")
+        {
+            e.state = ExecutionState::CancelRequested;
+        } else {
+            return Err(
+                "CANCEL_UNSUPPORTED · 插件未声明协作取消，可查看强停本运行实例的影响。".into(),
+            );
+        }
+        snapshot.revision += 1;
+        Ok(())
+    }
+
+    pub(crate) fn set_background(&self, enabled: bool) {
+        self.stopping.desired_background.store(
+            enabled && !self.stopping.wait_for_exit.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+    }
+    pub(crate) fn take_public_calls(&self) -> Vec<PublicCall> {
+        self.stopping
+            .public_calls
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
+    pub(crate) fn take_queries(&self) -> Vec<(String, String)> {
+        self.stopping
+            .capability_queries
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
+    pub(crate) fn take_diagnostics(&self) -> Vec<(String, String, Option<String>)> {
+        let mut queue = self.stopping.diagnostics.lock().unwrap();
+        let count = queue.len().min(16);
+        queue.drain(..count).collect()
+    }
+    pub(crate) fn reply_public(&self, reply: Message) {
+        self.stopping
+            .public_replies
+            .lock()
+            .unwrap()
+            .push_back(reply);
+    }
+
+    pub(crate) fn shutdown(mut self) -> io::Result<()> {
+        self.finish()
+    }
+
+    pub(crate) fn shutdown_with_snapshot(&mut self) -> io::Result<SessionSnapshot> {
+        self.finish()?;
+        Ok(self.snapshot())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        // A normal shutdown keeps the user's graceful-stop decision through the join.
+        self.request_stop();
+        if let Some(worker) = self.worker.take() {
+            let result = worker
+                .join()
+                .map_err(|_| io::Error::other("插件会话线程异常退出"))?;
+            if self.stopping.unreaped.lock().unwrap().is_none() {
+                // A later observation can already have reaped the child that caused
+                // the worker error. Return its verified final snapshot to storage.
+                if result.is_err()
+                    && matches!(
+                        self.state.lock().unwrap().phase,
+                        SessionPhase::Exited { .. }
+                    )
+                {
+                    return Ok(());
+                }
+                return result;
+            }
+        }
+        if let Some(pid) = self.observe_unreaped_exit()? {
+            return Err(io::Error::other(format!(
+                "插件 PID {pid} 仍在运行，退出后可重试。"
+            )));
+        }
+        Ok(())
+    }
+
+    fn observe_unreaped_exit(&self) -> io::Result<Option<u32>> {
+        let mut unreaped = self.stopping.unreaped.lock().unwrap();
+        if let Some(child) = unreaped.as_mut() {
+            let Some(status) = child.try_wait()? else {
+                return Ok(Some(child.id()));
+            };
+            let pid = child.id();
+            let mut snapshot = self.state.lock().unwrap();
+            self.poll_force_stop(&mut snapshot);
+            if snapshot.force_stop == Some(ForceStopState::Stopped) {
+                end_active(&mut snapshot, ExecutionState::ForceStopped);
+            }
+            host_log(format_args!(
+                "event=session_exited runtime_id={} plugin_pid={pid} status={status}",
+                snapshot.runtime_id
+            ));
+            snapshot.set_phase(SessionPhase::Exited {
+                pid,
+                status: status.to_string(),
+            });
+            *unreaped = None;
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish() {
+            host_log(format_args!("event=session_shutdown_error error={error}"));
+        }
+    }
+}
+
+fn find_action<'a>(actions: &'a [ActionDefinition], id: &str) -> Option<&'a ActionDefinition> {
+    actions.iter().find(|action| action.action_id == id)
+}
+
+struct Instance {
+    probe_from: Option<u32>,
+    standby: bool,
+    plugin_id: String,
+    runtime_id: String,
+    generation: u64,
+}
+
+impl Instance {
+    fn frame(&self, message: Message) -> Frame {
+        Frame::new(&self.plugin_id, &self.runtime_id, self.generation, message)
+    }
+
+    fn receive(&self, pipe: &Server, deadline: Instant, stop: &AtomicBool) -> io::Result<Message> {
+        let frame = read_frame(&mut pipe.until(deadline, stop)).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData {
+                invalid("IPC 帧的长度、JSON 或消息结构无效")
+            } else {
+                error
+            }
+        })?;
+        frame.validate_session(&self.plugin_id, &self.runtime_id, self.generation)?;
+        Ok(frame.message)
+    }
+}
+
+fn run_worker(
+    package: &RuntimePackage,
+    identity: &Instance,
+    requests: &Receiver<Invocation>,
+    state: &Shared,
+    stopping: &StopSignal,
+) -> io::Result<()> {
+    let stop = &stopping.requested;
+    let pipe_name = format!("{PIPE_PREFIX}{}", identity.runtime_id);
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let prepared = Server::create(&pipe_name)
+        .and_then(|pipe| spawn_plugin(package, identity, &pipe_name).map(|child| (pipe, child)));
+    let (pipe, mut child) = match prepared {
+        Ok(pair) => pair,
+        Err(error) => {
+            host_log(format_args!(
+                "event=session_start_failed runtime_id={} error={error}",
+                identity.runtime_id
+            ));
+            state
+                .lock()
+                .unwrap()
+                .set_phase(SessionPhase::Failed(error.to_string()));
+            return Ok(());
+        }
+    };
+    let pid = child.id();
+    let identity_handle = ProcessIdentity::from_handle(pid, child.as_handle())
+        .and_then(|id| ForceProcess::from_child(&child).map(|target| (id, target)));
+    let mut snapshot = state.lock().unwrap();
+    match identity_handle {
+        Ok((id, target)) => {
+            *stopping.force_process.lock().unwrap() = Some(target);
+            snapshot.process = Some(id);
+        }
+        Err(error) => host_log(format_args!(
+            "event=force_stop_unavailable plugin_pid={pid} error={error}"
+        )),
+    }
+    snapshot.set_phase(SessionPhase::Handshaking { pid });
+    drop(snapshot);
+    host_log(format_args!(
+        "event=session_spawned plugin_id={} runtime_id={} generation={} plugin_pid={pid}",
+        identity.plugin_id, identity.runtime_id, identity.generation
+    ));
+
+    // All paths after spawn converge here. The validated RuntimePackage and the
+    // Child handle remain owned until the process has actually stopped.
+    let outcome = serve(
+        package, identity, &pipe, &mut child, requests, state, stopping,
+    );
+    let closing = stop.load(Ordering::Acquire);
+    let registered = matches!(state.lock().unwrap().phase, SessionPhase::Ready { .. });
+    if let Err(error) = &outcome
+        && !closing
+    {
+        // Revoke the complete snapshot before waiting for child cleanup.
+        let mut snapshot = state.lock().unwrap();
+        if !matches!(
+            snapshot.force_stop,
+            Some(ForceStopState::Requested | ForceStopState::Stopped)
+        ) {
+            snapshot.set_phase(SessionPhase::Failed(error.to_string()));
+        }
+    }
+    let stop_written = if closing && registered {
+        let grace = AtomicBool::new(false);
+        let sent = write_frame(
+            &mut pipe.until(Instant::now() + Duration::from_millis(250), &grace),
+            &identity.frame(Message::Stop),
+        )
+        .is_ok();
+        host_log(format_args!(
+            "event=session_stop_requested runtime_id={} plugin_pid={pid} sent={sent}",
+            identity.runtime_id
+        ));
+        sent
+    } else {
+        false
+    };
+    let observed_exit = child.try_wait().ok().flatten();
+    if let Some(status) = observed_exit
+        && registered
+    {
+        state.lock().unwrap().set_phase(SessionPhase::Exited {
+            pid,
+            status: status.to_string(),
+        });
+    }
+    // A successfully written Stop may still be queued. Keep its server alive
+    // through the graceful wait so the client can read the complete frame.
+    let mut connection = Some(pipe);
+    if !stop_written {
+        drop(connection.take());
+    }
+    let (status, forced) = match reap_child(&mut child, stopping, state) {
+        Ok(exit) => exit,
+        Err(error) => {
+            // 保留真实句柄。即使回收失败，重试卸载也须取得同一进程的退出证据。
+            *stopping.unreaped.lock().unwrap() = Some(child);
+            return Err(error);
+        }
+    };
+    drop(connection);
+    if identity.probe_from.is_some() && registered && stop_written && status.success() && !forced {
+        stopping.probe_succeeded.store(true, Ordering::Release);
+    }
+    host_log(format_args!(
+        "event=session_exited runtime_id={} plugin_pid={pid} status={status}",
+        identity.runtime_id
+    ));
+
+    let mut snapshot = state.lock().unwrap();
+    let disconnected = outcome.as_ref().is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::NotConnected
+        )
+    });
+    let crashed = observed_exit.is_some() || (disconnected && !forced && !status.success());
+    let explicitly_stopped = if snapshot.force_stop.is_some()
+        && let Some(target) = stopping.force_process.lock().unwrap().as_ref()
+        && let Some(code) = status.code()
+    {
+        let result = target.exit_state(code as u32);
+        let was_stopped = result == ForceStopState::Stopped;
+        snapshot.set_force_stop(result);
+        was_stopped
+    } else {
+        false
+    };
+    let unfinished = if explicitly_stopped {
+        ExecutionState::ForceStopped
+    } else if crashed {
+        ExecutionState::Interrupted
+    } else {
+        ExecutionState::OutcomeUnknown
+    };
+    end_active(&mut snapshot, unfinished);
+    let phase = match outcome {
+        _ if explicitly_stopped => SessionPhase::Exited {
+            pid,
+            status: status.to_string(),
+        },
+        outcome if !registered && !closing => {
+            let reason = outcome
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "进程提前退出".into());
+            SessionPhase::Failed(format!("握手或注册失败 · {reason} · PID {pid} · {status}"))
+        }
+        Err(error) if !closing && !crashed => SessionPhase::Failed(error.to_string()),
+        _ => SessionPhase::Exited {
+            pid,
+            status: status.to_string(),
+        },
+    };
+    if let SessionPhase::Failed(reason) = &phase {
+        host_log(format_args!(
+            "event=session_rejected runtime_id={} error={reason}",
+            identity.runtime_id
+        ));
+    }
+    snapshot.set_phase(phase);
+    Ok(())
+}
+
+fn spawn_plugin(
+    package: &RuntimePackage,
+    identity: &Instance,
+    pipe_name: &str,
+) -> io::Result<Child> {
+    let exe = &package.executable;
+    if !exe.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "包入口不是绝对路径",
+        ));
+    }
+    Child::spawn(
+        exe,
+        &[
+            (
+                "LESPORTAL_APPEARANCE_FILE",
+                std::env::current_exe()?
+                    .with_file_name("data")
+                    .join("platform")
+                    .join("appearance.json")
+                    .as_os_str(),
+            ),
+            ("LESPORTAL_PIPE_NAME", OsStr::new(pipe_name)),
+            ("LESPORTAL_HOST_PID", OsStr::new(&process::id().to_string())),
+            ("LESPORTAL_RUNTIME_ID", OsStr::new(&identity.runtime_id)),
+            (
+                "LESPORTAL_GENERATION",
+                OsStr::new(&identity.generation.to_string()),
+            ),
+            (
+                "LESPORTAL_PLUGIN_DATA_DIR",
+                package.standard_data.as_os_str(),
+            ),
+            ("LESPORTAL_PLUGIN_CACHE_DIR", package.cache.as_os_str()),
+            ("LESPORTAL_PLUGIN_TEMP_DIR", package.temporary.as_os_str()),
+            (
+                "LESPORTAL_PLUGIN_SETTINGS_JSON",
+                OsStr::new(&package.settings_json),
+            ),
+            (
+                "LESPORTAL_START_MODE",
+                OsStr::new(if identity.probe_from.is_some() {
+                    "upgrade-check"
+                } else if identity.standby {
+                    "upgrade-standby"
+                } else {
+                    "normal"
+                }),
+            ),
+        ],
+    )
+}
+
+fn end_active(snapshot: &mut SessionSnapshot, terminal: ExecutionState) {
+    for execution in &mut snapshot.executions {
+        let forced = terminal == ExecutionState::ForceStopped;
+        let confirmed = forced && snapshot.force_executions.contains(&execution.id);
+        if execution.state.active()
+            || (confirmed && execution.state == ExecutionState::OutcomeUnknown)
+        {
+            execution.state = if execution.state == ExecutionState::Queued {
+                ExecutionState::platform_error(
+                    "ACTION_UNAVAILABLE",
+                    "运行环境已结束，该排队任务未派发",
+                )
+            } else if forced && !confirmed {
+                ExecutionState::OutcomeUnknown
+            } else {
+                terminal.clone()
+            };
+            host_log(format_args!(
+                "event=execution_ended runtime_id={} execution_id={} state={:?}",
+                snapshot.runtime_id, execution.id, execution.state
+            ));
+            snapshot.revision += 1;
+        }
+    }
+}
+
+fn wait_for_exit(child: &mut Child) -> io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + EXIT_GRACE;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn reap_child(
+    child: &mut Child,
+    stopping: &StopSignal,
+    state: &Shared,
+) -> io::Result<(ExitStatus, bool)> {
+    let graceful_only = || {
+        stopping.app_draining.load(Ordering::Acquire)
+            || stopping.wait_for_exit.load(Ordering::Acquire)
+            || stopping.preserve_after_cancel.load(Ordering::Acquire)
+    };
+    loop {
+        match wait_for_exit(child) {
+            Ok(Some(status)) => return Ok((status, false)),
+            Err(error) if graceful_only() => return Err(error),
+            _ => {}
+        }
+        if !graceful_only() {
+            break;
+        }
+        // IPC 已结束。进程仍未退出时，缺少终态的调用只能标为结果待确认。
+        // 继续持有进程句柄，停用和卸载都要等到实际退出。
+        end_active(&mut state.lock().unwrap(), ExecutionState::OutcomeUnknown);
+        thread::sleep(POLL);
+    }
+    host_log(format_args!(
+        "event=session_force_stop_requested plugin_pid={}",
+        child.id()
+    ));
+    if let Err(error) = child.kill() {
+        return child.try_wait()?.map(|status| (status, false)).ok_or(error);
+    }
+    wait_for_exit(child)?
+        .map(|status| (status, true))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("FORCE_STOP_FAILED · 无法确认插件 PID {} 已退出", child.id()),
+            )
+        })
+}
+
+fn invalid(detail: &'static str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("PROTOCOL_INVALID · {detail}"),
+    )
+}
+
+fn serve(
+    package: &RuntimePackage,
+    identity: &Instance,
+    pipe: &Server,
+    child: &mut Child,
+    requests: &Receiver<Invocation>,
+    state: &Shared,
+    stopping: &StopSignal,
+) -> io::Result<()> {
+    let manifest = &package.manifest;
+    let stop = &stopping.requested;
+    let deadline = Instant::now() + HANDSHAKE;
+    while !pipe.connected_to(child.id())? {
+        if stop.load(Ordering::Acquire) || child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "REQUEST_TIMEOUT · 插件未连接",
+            ));
+        }
+        thread::sleep(POLL);
+    }
+    let hello = Message::Hello {
+        host_api: HOST_API.into(),
+        features: FEATURES.iter().map(|s| (*s).into()).collect(),
+    };
+    write_frame(&mut pipe.until(deadline, stop), &identity.frame(hello))?;
+    let Message::Register {
+        version,
+        actions,
+        features,
+    } = identity.receive(pipe, deadline, stop)?
+    else {
+        return Err(invalid("握手阶段未收到完整注册"));
+    };
+    if version != manifest.version
+        || actions != manifest.actions
+        || !manifest
+            .required_features
+            .iter()
+            .all(|f| features.contains(f))
+        || !features.iter().all(|f| FEATURES.contains(&f.as_str()))
+    {
+        return Err(invalid("包版本、动作快照或能力协商与已授权清单不符"));
+    }
+    if let Some(from_schema) = identity.probe_from {
+        let to_schema = manifest.data_schema_version();
+        if !manifest.can_upgrade_data_from(from_schema) {
+            return Err(invalid("候选包没有声明本次标准数据迁移"));
+        }
+        if features.iter().any(|f| f == "upgrade.prepare") {
+            let deadline = Instant::now() + RESULT;
+            write_frame(
+                &mut pipe.until(deadline, stop),
+                &identity.frame(Message::PrepareUpgrade {
+                    from_schema,
+                    to_schema,
+                }),
+            )?;
+            match identity.receive(pipe, deadline, stop)? {
+                Message::UpgradePrepared {
+                    data_schema_version,
+                } if data_schema_version == to_schema => {}
+                Message::UpgradeRejected { code }
+                    if (1..=64).contains(&code.len())
+                        && code
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+                {
+                    return Err(io::Error::other(format!("候选数据迁移失败 · {code}")));
+                }
+                _ => return Err(invalid("候选包未确认目标数据版本")),
+            }
+        } else if from_schema != to_schema {
+            return Err(invalid("候选进程未协商数据迁移能力"));
+        }
+    }
+    let pid = child.id();
+    state.lock().unwrap().set_phase(SessionPhase::Ready { pid });
+    host_log(format_args!(
+        "event={} runtime_id={} plugin_pid={pid} actions={}",
+        if identity.probe_from.is_some() || identity.standby {
+            "candidate_registered"
+        } else {
+            "registry_committed"
+        },
+        identity.runtime_id,
+        actions.len()
+    ));
+    if identity.standby {
+        while !stopping.published.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) || child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            thread::sleep(POLL);
+        }
+        if features.iter().any(|f| f == "upgrade.prepare") {
+            write_frame(
+                &mut pipe.until(Instant::now() + ACK, stop),
+                &identity.frame(Message::ActivateUpgrade),
+            )?;
+        }
+        host_log(format_args!(
+            "event=registry_committed runtime_id={} plugin_pid={pid} actions={}",
+            identity.runtime_id,
+            actions.len()
+        ));
+    }
+    dispatch::drive(
+        package, identity, pipe, child, requests, state, stopping, &features,
+    )
+}
+
+fn record_state(state: &Shared, id: &str, next: ExecutionState) -> io::Result<()> {
+    let mut snapshot = state.lock().unwrap();
+    let record = snapshot
+        .executions
+        .iter_mut()
+        .rev()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| invalid("缺少执行记录"))?;
+    if !record.state.active()
+        || (record.state == ExecutionState::CancelRequested && next == ExecutionState::Running)
+    {
+        return Ok(());
+    }
+    record.state = next;
+    snapshot.revision += 1;
+    Ok(())
+}

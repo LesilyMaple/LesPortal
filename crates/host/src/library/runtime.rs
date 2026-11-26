@@ -1,0 +1,665 @@
+use super::*;
+use lesportal_protocol::Message;
+use std::{collections::VecDeque, time::Instant};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TaskForceTarget {
+    pub plugin: String,
+    pub runtime: String,
+    pub pid: u32,
+    pub generation: u64,
+    pub affected: Vec<(String, String)>,
+    revision: u64,
+}
+pub(crate) enum RuntimeCommand {
+    Cancel {
+        plugin: String,
+        execution: String,
+    },
+    Force(TaskForceTarget),
+    SetConcurrency {
+        plugin: String,
+        hash: String,
+        action: String,
+        policy: String,
+    },
+    SetBackground {
+        plugin: String,
+        hash: String,
+        source: String,
+        enabled: bool,
+    },
+    Resync,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RuntimeState {
+    pub choices: BTreeMap<(String, String), String>,
+    pub blocked: BTreeSet<String>,
+    pub force_review: BTreeMap<String, (String, String)>,
+}
+
+impl LibraryState {
+    pub(crate) fn runtime_discoverable(&self, id: &str) -> bool {
+        self.packages
+            .iter()
+            .find(|p| p.manifest.plugin_id == id)
+            .is_some_and(|p| self.package_discoverable(p))
+    }
+
+    pub(super) fn package_discoverable(&self, package: &InstalledPackage) -> bool {
+        let id = &package.manifest.plugin_id;
+        package.enabled
+            && package.pending_uninstall.is_none()
+            && !self.upgrade_blocks(id)
+            && !self.pending_disables.contains(id)
+            && !self.runtime.blocked.contains(id)
+            && match self.sessions.get(id) {
+                Some(session) => matches!(session.phase, SessionPhase::Ready { .. }),
+                None => package.manifest.runtime.is_some(),
+            }
+    }
+
+    pub(crate) fn task_force_target(&self, id: &str) -> Option<TaskForceTarget> {
+        self.snapshot_force_target(id, self.sessions.get(id)?)
+    }
+    fn snapshot_force_target(&self, id: &str, s: &SessionSnapshot) -> Option<TaskForceTarget> {
+        let affected_call = |e: &Execution| e.state.affected_by_force();
+        let reviewed = self
+            .runtime
+            .force_review
+            .get(id)
+            .is_some_and(|(runtime, requested)| {
+                runtime == &s.runtime_id
+                    && s.executions
+                        .iter()
+                        .any(|e| &e.id == requested && e.state.active())
+            });
+        if (!reviewed && !s.unresolved_process_alive)
+            || self.upgrade_blocks(id)
+            || self.pending_disables.contains(id)
+            || self.pending_uninstalls.contains_key(id)
+            || matches!(
+                s.force_stop,
+                Some(ForceStopState::Stopped | ForceStopState::Requested | ForceStopState::Exited)
+            )
+        {
+            return None;
+        }
+        let affected: Vec<_> = s
+            .executions
+            .iter()
+            .filter(|e| affected_call(e))
+            .map(|e| (e.id.clone(), e.action_id.clone()))
+            .collect();
+        if affected.is_empty() {
+            return None;
+        }
+        Some(TaskForceTarget {
+            plugin: id.into(),
+            runtime: s.runtime_id.clone(),
+            pid: s.process?.pid,
+            generation: s.generation,
+            affected,
+            revision: s.revision,
+        })
+    }
+}
+
+struct Link {
+    request_id: String,
+    plugin: String,
+    runtime: String,
+    parent: String,
+    child_plugin: String,
+    child: String,
+}
+#[derive(Default)]
+pub(super) struct Coordinator {
+    attempts: BTreeMap<String, VecDeque<Instant>>,
+    links: Vec<Link>,
+    // Only active calls need ancestry for child admission. Durable history is held by Catalog.
+    ancestry: BTreeMap<String, (String, Vec<String>)>,
+}
+
+impl Library {
+    pub(super) fn start_on_enable(&self, id: &str) -> bool {
+        !self.state.runtime.blocked.contains(id)
+            && self
+                .state
+                .packages
+                .iter()
+                .find(|p| p.manifest.plugin_id == id)
+                .is_some_and(|p| {
+                    p.manifest.runtime.is_none()
+                        || self
+                            .state
+                            .runtime
+                            .choices
+                            .get(&(id.into(), "background".into()))
+                            .is_some_and(|v| v == "true")
+                })
+    }
+    pub(super) fn reset_runtime_failures(
+        &mut self,
+        catalog: &Catalog,
+        id: &str,
+    ) -> Result<(), String> {
+        if self.state.runtime.blocked.contains(id) {
+            catalog.set_runtime_choice(id, "recoveryPaused", "false")?;
+            self.state
+                .runtime
+                .choices
+                .remove(&(id.into(), "recoveryPaused".into()));
+        }
+        self.runtime.attempts.remove(id);
+        self.state.runtime.blocked.remove(id);
+        self.state.issues.remove(id);
+        self.state.runtime.force_review.remove(id);
+        Ok(())
+    }
+    pub(super) fn invoke_runtime(
+        &mut self,
+        catalog: &Catalog,
+        id: &str,
+        action: &str,
+        input: Value,
+        config: Option<&str>,
+    ) -> Result<String, String> {
+        self.invoke_traced(catalog, id, action, input, None, config)
+    }
+    pub(super) fn invoke_traced(
+        &mut self,
+        catalog: &Catalog,
+        id: &str,
+        action: &str,
+        input: Value,
+        parent: Option<(String, String)>,
+        config: Option<&str>,
+    ) -> Result<String, String> {
+        if self.state.upgrade_blocks(id)
+            || self.state.pending_disables.contains(id)
+            || self.state.pending_uninstalls.contains_key(id)
+            || self.state.runtime.blocked.contains(id)
+        {
+            return Err("ACTION_UNAVAILABLE · 插件正在停止或需要手动恢复".into());
+        }
+        if let Some(reason) = self.state.action_dependency_issue(id, action) {
+            return Err(reason);
+        }
+        let pkg = self
+            .state
+            .packages
+            .iter()
+            .find(|p| p.manifest.plugin_id == id && p.enabled && p.pending_uninstall.is_none())
+            .ok_or("ACTION_UNAVAILABLE · 插件尚未启用")?;
+        let def = pkg
+            .manifest
+            .actions
+            .iter()
+            .find(|a| a.action_id == action)
+            .ok_or("ACTION_UNAVAILABLE · 缺少动作定义")?;
+        let policy = self
+            .state
+            .runtime
+            .choices
+            .get(&(id.into(), format!("concurrency/{action}")))
+            .filter(|p| def.permits_concurrency(p))
+            .unwrap_or(&def.concurrency)
+            .clone();
+        let mut path = parent
+            .as_ref()
+            .and_then(|(p, _)| self.runtime.ancestry.get(p))
+            .map(|(_, p)| p.clone())
+            .unwrap_or_default();
+        if path.len() >= 16 || path.iter().any(|p| p == id) {
+            return Err("DEPENDENCY_UNAVAILABLE · 跨插件调用链成环或过深".into());
+        }
+        path.push(id.into());
+        if self.awaiting_feedback.len() + self.state.activity.feedback.len() >= 256 {
+            return Err("QUEUE_FULL · 前一批任务结果仍待交付，请稍后重试。".into());
+        }
+        let execution = Uuid::new_v4().to_string();
+        let root = parent
+            .as_ref()
+            .map(|(_, root)| root)
+            .unwrap_or(&execution)
+            .clone();
+        if !self.live.contains_key(id) {
+            self.start(catalog, id)?;
+        }
+        let queued = self.live.values().map(|s| s.queued_count()).sum();
+        let session = self.live.get_mut(id).ok_or("插件启动登记失败")?;
+        let mut persisted = false;
+        let result = session.submit(
+            &execution,
+            action,
+            input,
+            &policy,
+            queued,
+            &self.awaiting_feedback,
+            |definition, input| {
+                let receipt = catalog.record_submission(
+                    &mut self.submission_db,
+                    id,
+                    definition,
+                    &execution,
+                    &root,
+                    parent.as_ref().map(|p| p.0.as_str()),
+                    config,
+                    input,
+                )?;
+                persisted = true;
+                Ok(receipt)
+            },
+        );
+        let (rowid, latest) = match result {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                if persisted
+                    && let Err(write_error) =
+                        catalog.submission_failed(&mut self.submission_db, &execution)
+                {
+                    // Keep the known non-dispatch in the session snapshot: the normal
+                    // terminal-state writer retries it independently from the original command.
+                    session.record_dispatch_failure(&execution, action, &self.awaiting_feedback);
+                    self.awaiting_feedback.insert(execution.clone());
+                    return Err(format!("{error}；任务状态等待写回：{write_error}"));
+                }
+                return Err(error);
+            }
+        };
+        self.awaiting_feedback.insert(execution.clone());
+        self.state
+            .activity
+            .latest_results
+            .insert(id.to_owned(), latest);
+        let usage = Arc::make_mut(&mut self.state.usage);
+        let target = TargetId {
+            plugin: id.into(),
+            action: action.into(),
+            config: config.map(str::to_owned),
+        };
+        let count = usage.get(&target).map_or(1, |(count, _)| count + 1);
+        usage.insert(target, (count, rowid));
+        self.runtime
+            .ancestry
+            .insert(execution.clone(), (root, path));
+        Ok(execution)
+    }
+
+    pub(super) fn runtime_command(
+        &mut self,
+        catalog: &Catalog,
+        command: RuntimeCommand,
+    ) -> Result<String, String> {
+        match command {
+            RuntimeCommand::Resync => {
+                self.loaded_tasks = Default::default();
+                self.loaded_events = Default::default();
+                Ok("已重新读取权威执行与运行状态。".into())
+            }
+            RuntimeCommand::Cancel { plugin, execution } => {
+                let s = self.live.get(&plugin).ok_or("该运行实例已结束")?;
+                let snapshot = s.snapshot();
+                if !snapshot
+                    .executions
+                    .iter()
+                    .any(|e| e.id == execution && e.state.active())
+                {
+                    return Err("该执行已经结束，请查看最终结果。".into());
+                }
+                self.state
+                    .runtime
+                    .force_review
+                    .insert(plugin, (snapshot.runtime_id, execution.clone()));
+                s.cancel(&execution)?;
+                Ok("已请求取消，以实际执行终态为准。".into())
+            }
+            RuntimeCommand::Force(target) => {
+                let s = self.live.get_mut(&target.plugin).ok_or("运行代已结束")?;
+                if !s.original_process_alive()
+                    || self
+                        .state
+                        .snapshot_force_target(&target.plugin, &s.snapshot())
+                        .as_ref()
+                        != Some(&target)
+                {
+                    return Err("运行代或在途调用已变化，请重新确认。".into());
+                }
+                s.request_task_force_stop(
+                    target.revision,
+                    target.affected.iter().map(|(id, _)| id.clone()).collect(),
+                    || host_log(format_args!("event=task_force_confirmed plugin_id={} runtime_id={} pid={} affected={:?}",target.plugin,target.runtime,target.pid,target.affected)),
+                )?;
+                if let Some(ForceStopState::Failed(error)) = s.snapshot().force_stop {
+                    return Err(error);
+                }
+                Ok("已请求终止此运行实例，等待原进程退出证据。".into())
+            }
+            RuntimeCommand::SetConcurrency {
+                plugin,
+                hash,
+                action,
+                policy,
+            } => {
+                let pkg = self
+                    .state
+                    .packages
+                    .iter()
+                    .find(|p| p.manifest.plugin_id == plugin && p.content_hash == hash)
+                    .ok_or("插件安装已改变，请重新查看动作策略。")?;
+                let def = pkg
+                    .manifest
+                    .actions
+                    .iter()
+                    .find(|a| a.action_id == action)
+                    .ok_or("动作未注册")?;
+                if !def.permits_concurrency(&policy) {
+                    return Err(
+                        "CONCURRENCY_REJECTED · 此策略突破插件声明的安全范围，原策略保留。".into(),
+                    );
+                }
+                let key = format!("concurrency/{action}");
+                catalog.set_runtime_choice(&plugin, &key, &policy)?;
+                self.state.runtime.choices.insert((plugin, key), policy);
+                Ok("已保存后续调用的并发策略。".into())
+            }
+            RuntimeCommand::SetBackground {
+                plugin,
+                hash,
+                source,
+                enabled,
+            } => {
+                let pkg = self
+                    .state
+                    .packages
+                    .iter()
+                    .find(|p| {
+                        p.manifest.plugin_id == plugin
+                            && p.enabled
+                            && p.content_hash == hash
+                            && p.source == source
+                    })
+                    .ok_or("插件授权或来源已改变，请重新查看当前安装。")?;
+                if !pkg.manifest.roles.iter().any(|r| r == "backgroundServices")
+                    || pkg.manifest.runtime.is_none()
+                {
+                    return Err("插件未声明可授权后台服务".into());
+                }
+                if self.state.upgrade_blocks(&plugin)
+                    || self.state.pending_disables.contains(&plugin)
+                    || self.state.runtime.blocked.contains(&plugin)
+                {
+                    return Err("插件当前不可启动后台服务".into());
+                }
+                let value = enabled.to_string();
+                if enabled && let Some(reason) = self.state.dependency_issue(&plugin) {
+                    return Err(reason);
+                }
+                catalog.set_runtime_choice(&plugin, "background", &value)?;
+                self.state
+                    .runtime
+                    .choices
+                    .insert((plugin.clone(), "background".into()), value);
+                if enabled && !self.live.contains_key(&plugin) {
+                    self.start(catalog, &plugin)?;
+                }
+                if let Some(s) = self.live.get(&plugin) {
+                    s.set_background(enabled);
+                }
+                Ok("已保存独立后台授权，实际服务状态以插件应答为准。".into())
+            }
+        }
+    }
+
+    pub(super) fn advance_runtime(&mut self, catalog: &Catalog) -> bool {
+        let mut calls = Vec::new();
+        let mut failed = Vec::new();
+        let mut blocked_plugins = None;
+        let mut changed = false;
+        for (id, s) in &self.live {
+            for (level, code, execution) in s.take_diagnostics() {
+                changed = true;
+                if let Err(error) =
+                    catalog.plugin_diagnostic(id, &level, &code, execution.as_deref())
+                {
+                    self.state.notice = Some(Err(error.to_string()));
+                }
+            }
+            // An accepted action can still need its existing grants while draining.
+            // New child submissions are rejected separately by the admission check below.
+            let managed = (!self.state.activity.closing
+                || self.state.activity.choosing_exit
+                || s.has_active_execution())
+                && self
+                    .state
+                    .packages
+                    .iter()
+                    .any(|p| p.manifest.plugin_id == *id && p.enabled)
+                && !self.state.upgrade_blocks(id)
+                && !self.state.pending_disables.contains(id)
+                && !self.state.pending_uninstalls.contains_key(id);
+            let grant = managed
+                && self
+                    .state
+                    .runtime
+                    .choices
+                    .get(&(id.clone(), "background".into()))
+                    .is_some_and(|v| v == "true");
+            s.set_background(
+                grant
+                    && !blocked_plugins
+                        .get_or_insert_with(|| self.state.blocked_plugins())
+                        .contains(id),
+            );
+            for (request_id, capability) in s.take_queries() {
+                let allowed = self
+                    .state
+                    .packages
+                    .iter()
+                    .find(|p| &p.manifest.plugin_id == id && p.enabled)
+                    .is_some_and(|p| {
+                        managed
+                            && p.manifest
+                                .requested_permissions
+                                .iter()
+                                .any(|f| f == "capability.query")
+                            && p.manifest
+                                .dependencies
+                                .iter()
+                                .any(|d| d.kind == "capability" && d.target_id == capability)
+                    });
+                let providers = if allowed {
+                    self.state.compatible_providers(id, &capability)
+                } else {
+                    Vec::new()
+                };
+                s.reply_public(Message::CapabilityProviders {
+                    request_id,
+                    providers,
+                });
+            }
+            for call in s.take_public_calls() {
+                calls.push((id.clone(), s.snapshot().runtime_id, call));
+            }
+            if managed
+                && !self.state.activity.closing
+                && s.is_finished()
+                && !self.state.runtime.blocked.contains(id)
+                && !blocked_plugins
+                    .get_or_insert_with(|| self.state.blocked_plugins())
+                    .contains(id)
+            {
+                failed.push(id.clone());
+            }
+        }
+        changed |= !calls.is_empty() || !failed.is_empty();
+        for (caller, runtime, call) in calls {
+            let result = (|| {
+                if self.state.activity.closing {
+                    return Err("ACTION_UNAVAILABLE · Host 正在退出，拒绝创建新子任务".into());
+                }
+                let p = self
+                    .state
+                    .packages
+                    .iter()
+                    .find(|p| p.manifest.plugin_id == caller && p.enabled)
+                    .ok_or("PERMISSION_DENIED")?;
+                if !p
+                    .manifest
+                    .requested_permissions
+                    .iter()
+                    .any(|r| r == "publicAction.invoke")
+                    || self.state.upgrade_blocks(&caller)
+                    || self.state.pending_disables.contains(&caller)
+                    || self.state.pending_uninstalls.contains_key(&caller)
+                {
+                    return Err("PERMISSION_DENIED · 调用方未授权或正停止接单".into());
+                }
+                let parent = self.live[&caller].snapshot();
+                if !parent
+                    .executions
+                    .iter()
+                    .any(|e| e.id == call.parent && e.state == ExecutionState::Running)
+                {
+                    return Err("父执行已结束或正在取消".into());
+                }
+                let target = self
+                    .state
+                    .packages
+                    .iter()
+                    .find(|p| p.manifest.plugin_id == call.plugin && p.enabled)
+                    .and_then(|p| {
+                        p.manifest
+                            .actions
+                            .iter()
+                            .find(|a| a.action_id == call.action && a.visibility == "public")
+                    })
+                    .ok_or("ACTION_UNAVAILABLE · 目标公开动作不可用")?;
+                if target.risk != "readOnly" {
+                    return Err(
+                        "PERMISSION_REQUIRED · 跨插件调用不能代替高风险动作的人工确认".into(),
+                    );
+                }
+                if !self
+                    .state
+                    .permits_public_target(&caller, &call.plugin, &call.action)
+                {
+                    return Err("PERMISSION_DENIED · 目标或能力未在调用方清单中声明".into());
+                }
+                let root = self
+                    .runtime
+                    .ancestry
+                    .get(&call.parent)
+                    .ok_or("缺少授权父链")?
+                    .0
+                    .clone();
+                self.invoke_traced(
+                    catalog,
+                    &call.plugin,
+                    &call.action,
+                    call.input,
+                    Some((call.parent.clone(), root)),
+                    None,
+                )
+            })();
+            match result {
+                Ok(child) => self.runtime.links.push(Link {
+                    request_id: call.request_id,
+                    plugin: caller,
+                    runtime,
+                    parent: call.parent,
+                    child_plugin: call.plugin,
+                    child,
+                }),
+                Err(e) => {
+                    if let Some(s) = self.live.get(&caller) {
+                        s.reply_public(Message::PublicResult {
+                            request_id: call.request_id,
+                            parent: call.parent,
+                            child: None,
+                            output: None,
+                            error: Some(
+                                e.split_whitespace()
+                                    .next()
+                                    .filter(|code| {
+                                        code.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                                    })
+                                    .unwrap_or("PUBLIC_ACTION_UNAVAILABLE")
+                                    .into(),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        self.runtime.links.retain(|link| {
+            let Some(parent) = self.live.get(&link.plugin) else {
+                return false;
+            };
+            if parent.snapshot().runtime_id != link.runtime {
+                return false;
+            }
+            let result = self
+                .live
+                .get(&link.child_plugin)
+                .and_then(|s| s.execution_state(&link.child))
+                .or_else(|| {
+                    self.state
+                        .previous
+                        .get(&link.child_plugin)?
+                        .iter()
+                        .find(|e| e.id == link.child)
+                        .map(|e| e.state.clone())
+                });
+            let Some(terminal) = result.filter(|s| !s.active()) else {
+                return true;
+            };
+            let (output, error) = match terminal {
+                ExecutionState::Succeeded(v) => (Some(Arc::unwrap_or_clone(v)), None),
+                ExecutionState::Failed { code, .. } => (None, Some(code)),
+                s => (None, Some(s.label())),
+            };
+            parent.reply_public(Message::PublicResult {
+                request_id: link.request_id.clone(),
+                parent: link.parent.clone(),
+                child: Some(link.child.clone()),
+                output,
+                error,
+            });
+            changed = true;
+            false
+        });
+        self.runtime
+            .ancestry
+            .retain(|id, _| self.live.values().any(|s| s.has_execution(id)));
+        for id in failed {
+            let snap = self.live[&id].snapshot();
+            let attempts = self.runtime.attempts.entry(id.clone()).or_default();
+            attempts.retain(|t| t.elapsed() < Duration::from_secs(60));
+            if snap.force_stop.is_some() || attempts.len() >= 2 {
+                self.state.runtime.blocked.insert(id.clone());
+                if let Err(error) = catalog.set_runtime_choice(&id, "recoveryPaused", "true") {
+                    self.state.notice = Some(Err(error));
+                }
+                self.state.issues.insert(
+                    id,
+                    "运行实例已停止，自动恢复已暂停。可重新启用以人工恢复。".into(),
+                );
+                continue;
+            }
+            attempts.push_back(Instant::now());
+            host_log(format_args!(
+                "event=runtime_restart plugin_id={id} attempt={}",
+                attempts.len()
+            ));
+            if let Err(reason) = self.archive(&id).and_then(|()| self.start(catalog, &id)) {
+                self.state.runtime.blocked.insert(id.clone());
+                self.state.issues.insert(id, reason);
+            }
+        }
+        changed
+    }
+}

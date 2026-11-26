@@ -1,0 +1,424 @@
+use super::*;
+use crate::{
+    desktop::{Change, CloseMode, HomeOrder, Navigation},
+    library::{ActivityCommand, PanelCommand, TargetId},
+};
+use gpui_kit::component::Selectable;
+
+#[derive(Clone, Copy)]
+enum EditedKey {
+    Open,
+    Nav(Navigation),
+}
+
+pub(super) struct DesktopSettings {
+    editing: Option<EditedKey>,
+    key: Entity<InputState>,
+    threshold: Entity<InputState>,
+}
+impl DesktopSettings {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
+        Self {
+            editing: None,
+            threshold: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(lesportal_ui::zh!("wheel.thresholdField"))
+            }),
+            key: cx.new(|cx| InputState::new(window, cx).placeholder("Ctrl+Alt+J")),
+        }
+    }
+}
+
+impl LibraryWindow {
+    fn desktop_choice(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        change: Change,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .outline()
+            .selected(active)
+            .toggled(active)
+            .label(label)
+            .on_click(cx.listener(move |v, _, _, cx| {
+                v.send(
+                    Command::Activity(ActivityCommand::Desktop(change.clone())),
+                    cx,
+                );
+            }))
+    }
+
+    pub(super) fn wheel_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let threshold = self
+            .state
+            .activity
+            .desktop
+            .wheel_threshold
+            .map(|v| format!(lesportal_ui::zh!("wheel.thresholdValue"), v))
+            .unwrap_or_else(|| lesportal_ui::zh!("wheel.thresholdSystem").into());
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new(lesportal_ui::zh!("wheel.settingsTitle")).text_lg())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("open-wheel-editor")
+                            .primary()
+                            .label(lesportal_ui::zh!("wheel.openEditor"))
+                            .disabled(!self.state.writable || self.state.activity.closing)
+                            .on_click(cx.listener(|v, _, _, cx| v.open_wheel_editor(cx))),
+                    )
+                    .child(
+                        self.source_button(None, true, Some("wheel-settings-import"), cx)
+                            .outline(),
+                    ),
+            )
+            .child(
+                Label::new(format!(
+                    lesportal_ui::zh!("wheel.thresholdCurrent"),
+                    threshold
+                ))
+                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+            )
+            .child(
+                Input::new(&self.desktop_settings.threshold)
+                    .aria_label(lesportal_ui::zh!("wheel.thresholdField")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("wheel-custom-threshold")
+                            .outline()
+                            .label(lesportal_ui::zh!("wheel.thresholdApply"))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let raw = v.desktop_settings.threshold.read(cx).value();
+                                match raw.trim().parse::<u16>() {
+                                    Ok(value @ 1..=128) => v.send(
+                                        Command::Activity(ActivityCommand::Desktop(
+                                            Change::WheelThreshold(Some(value)),
+                                        )),
+                                        cx,
+                                    ),
+                                    _ => {
+                                        v.local_error = Some(
+                                            lesportal_ui::zh!("wheel.thresholdInvalid").into(),
+                                        );
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    )
+                    .child(self.desktop_choice(
+                        "wheel-system-threshold",
+                        lesportal_ui::zh!("wheel.thresholdSystem"),
+                        self.state.activity.desktop.wheel_threshold.is_none(),
+                        Change::WheelThreshold(None),
+                        cx,
+                    )),
+            )
+    }
+
+    fn edit_key_button(
+        &self,
+        id: usize,
+        chord: &str,
+        which: EditedKey,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let chord = chord.to_owned();
+        Button::new(("desktop-change-key", id))
+            .ghost()
+            .label(lesportal_ui::zh!("registry.change"))
+            .on_click(cx.listener(move |v, _, window, cx| {
+                v.desktop_settings.editing = Some(which);
+                v.desktop_settings
+                    .key
+                    .update(cx, |input, cx| input.set_value(chord.clone(), window, cx));
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn panel_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let prefs = &self.state.activity.desktop;
+        let home = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(Label::new(lesportal_ui::zh!("desktop.order")))
+            .child(self.desktop_choice(
+                "home-favorites",
+                lesportal_ui::zh!("desktop.favorites"),
+                prefs.home_order == HomeOrder::Favorites,
+                Change::HomeOrder(HomeOrder::Favorites),
+                cx,
+            ))
+            .child(self.desktop_choice(
+                "home-recent",
+                lesportal_ui::zh!("desktop.recent"),
+                prefs.home_order == HomeOrder::Recent,
+                Change::HomeOrder(HomeOrder::Recent),
+                cx,
+            ))
+            .child(self.desktop_choice(
+                "home-frequent",
+                lesportal_ui::zh!("desktop.frequent"),
+                prefs.home_order == HomeOrder::Frequent,
+                Change::HomeOrder(HomeOrder::Frequent),
+                cx,
+            ));
+
+        super::shell::section(cx)
+            .child(Label::new(lesportal_ui::zh!("host.shell.panelSettings")).text_lg())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        Button::new("open-command-palette")
+                            .outline()
+                            .label(lesportal_ui::zh!("desktop.open"))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.open_palette(
+                                    crate::desktop::TargetContext::capture(),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(Label::new(prefs.panel_key.clone()))
+                    .child(
+                        Button::new("home-edit-hotkey")
+                            .ghost()
+                            .label(lesportal_ui::zh!("registry.change"))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                let chord = v.state.activity.desktop.panel_key.clone();
+                                v.navigate(ShellPage::Keys, cx);
+                                v.desktop_settings.editing = Some(EditedKey::Open);
+                                v.desktop_settings
+                                    .key
+                                    .update(cx, |i, cx| i.set_value(chord, window, cx));
+                            })),
+                    ),
+            )
+            .child(home)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(Label::new(lesportal_ui::zh!("desktop.blur")))
+                    .child(self.desktop_choice(
+                        "blur-close",
+                        lesportal_ui::zh!("desktop.blurClose"),
+                        prefs.close_on_blur,
+                        Change::Blur(true),
+                        cx,
+                    ))
+                    .child(self.desktop_choice(
+                        "blur-keep",
+                        lesportal_ui::zh!("desktop.blurKeep"),
+                        !prefs.close_on_blur,
+                        Change::Blur(false),
+                        cx,
+                    )),
+            )
+    }
+
+    pub(super) fn close_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let prefs = &self.state.activity.desktop;
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(Label::new(lesportal_ui::zh!("desktop.close")))
+            .child(self.desktop_choice(
+                "close-tray",
+                lesportal_ui::zh!("desktop.tray"),
+                prefs.close_mode == CloseMode::Tray,
+                Change::CloseMode(CloseMode::Tray),
+                cx,
+            ))
+            .child(self.desktop_choice(
+                "close-minimize",
+                lesportal_ui::zh!("desktop.minimize"),
+                prefs.close_mode == CloseMode::Minimize,
+                Change::CloseMode(CloseMode::Minimize),
+                cx,
+            ))
+            .child(self.desktop_choice(
+                "close-exit",
+                lesportal_ui::zh!("desktop.exit"),
+                prefs.close_mode == CloseMode::Exit,
+                Change::CloseMode(CloseMode::Exit),
+                cx,
+            ))
+    }
+
+    pub(super) fn shortcut_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let prefs = &self.state.activity.desktop;
+        let mut section = super::shell::section(cx);
+        let registered = self
+            .desktop
+            .as_ref()
+            .map(|d| d.registered_keys())
+            .unwrap_or_default();
+        let status = |key: &str| {
+            if registered.contains(key) {
+                lesportal_ui::zh!("desktop.registered")
+            } else {
+                lesportal_ui::zh!("desktop.unregistered")
+            }
+        };
+        section = section.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Label::new(format!(
+                    lesportal_ui::zh!("registry.globalBinding"),
+                    prefs.panel_key,
+                    status(&prefs.panel_key)
+                )))
+                .child(self.edit_key_button(0, &prefs.panel_key, EditedKey::Open, cx)),
+        );
+        for (i, nav) in Navigation::ALL.into_iter().enumerate() {
+            let key = prefs.nav_key(nav);
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new(format!(
+                        lesportal_ui::zh!("registry.localBinding"),
+                        nav.label(),
+                        key = key
+                    )))
+                    .child(self.edit_key_button(i + 1, key, EditedKey::Nav(nav), cx)),
+            );
+        }
+        if let Some(which) = self.desktop_settings.editing {
+            let editing = match which {
+                EditedKey::Open => lesportal_ui::zh!("desktop.open"),
+                EditedKey::Nav(n) => n.label(),
+            };
+            section = section
+                .child(Label::new(format!(
+                    lesportal_ui::zh!("registry.editBinding"),
+                    editing = editing
+                )))
+                .child(
+                    Input::new(&self.desktop_settings.key)
+                        .aria_label(lesportal_ui::zh!("desktop.newKey")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("save-desktop-key")
+                                .primary()
+                                .label(lesportal_ui::zh!("desktop.saveKey"))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    let key = v.desktop_settings.key.read(cx).value().to_string();
+                                    let change = match which {
+                                        EditedKey::Open => Change::PanelKey(key),
+                                        EditedKey::Nav(n) => Change::Navigation(n, key),
+                                    };
+                                    v.send(Command::Activity(ActivityCommand::Desktop(change)), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("cancel-desktop-key")
+                                .ghost()
+                                .label(lesportal_ui::zh!("desktop.finish"))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.desktop_settings.editing = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+        }
+        for (index, binding) in self.state.activity.bindings.iter().enumerate() {
+            let target = TargetId {
+                plugin: binding.plugin.clone(),
+                action: binding.action.clone(),
+                config: binding.config.clone(),
+            };
+            let active = self.state.binding_input(binding).is_some();
+            let state = if active {
+                status(&binding.key)
+            } else {
+                lesportal_ui::zh!("desktop.unavailable")
+            };
+            let source = match &binding.config {
+                None => format!("{} / {}", binding.plugin, binding.action),
+                Some(config) => {
+                    let name = self
+                        .state
+                        .packages
+                        .iter()
+                        .chain(&self.state.retained)
+                        .find(|p| p.manifest.plugin_id == binding.plugin)
+                        .and_then(|p| p.named_configs.iter().find(|c| c.id == *config))
+                        .map(|c| c.name.as_str())
+                        .unwrap_or(config);
+                    format!(
+                        lesportal_ui::zh!("registry.configSource"),
+                        binding.plugin, binding.action, name
+                    )
+                }
+            };
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new(format!(
+                        lesportal_ui::zh!("registry.registration"),
+                        binding.key,
+                        source = source,
+                        state = state
+                    )))
+                    .child(
+                        Button::new(("desktop-remove-binding", index))
+                            .ghost()
+                            .label(lesportal_ui::zh!("desktop.unbind"))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.send(
+                                    Command::Panel(PanelCommand::Bind {
+                                        target: target.clone(),
+                                        key: None,
+                                        reply: None,
+                                    }),
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
+        }
+        for reason in &self.key_errors {
+            section = section.child(
+                Label::new(reason.clone())
+                    .text_color(cx.theme().danger)
+                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+            );
+        }
+        section
+    }
+}

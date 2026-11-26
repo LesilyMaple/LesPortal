@@ -1,0 +1,117 @@
+# LesPortal 离线 Rust 插件 SDK
+
+SDK 包包含 `lesportal-sdk.exe`、`Package-Plugin.ps1` 和本指南。生成器内嵌 Rust 模板与对应版本的协议源码。SDK 自身建项目、校验及从已编译的 EXE 制作插件包均可离线执行。自行编译生成的项目还需要固定的 Rust 1.98.1 x64 MSVC 工具链、Windows SDK，以及本机 Cargo 缓存或预先配置的本地依赖镜像。窗口模板额外使用 GPUI Kit 0.10.0。
+
+## 模板与独立示例
+
+| `new` 种类 | 公开动作 | 正式发行的独立示例 |
+| --- | --- | --- |
+| `action` | `echo` 回显合成文字。`settings-summary` 显示设置状态，`confirm-receipt` 演示高风险策略，`providers` 和 `require-timer` 查询能力 | `LesPortal-Action-M3-win-x64.zip` |
+| `background` | `status` 提供 `sdk.timer` 能力，返回后台授权状态与活动秒数。收到 Host 后台授权后开始计时，撤销授权后停止累积 | `LesPortal-Background-M3-win-x64.zip` |
+| `window` | 回显、打开独立 GPUI 窗口、读取已获准的原选区、生成合成文件链接 | `LesPortal-Example-M3-win-x64.zip` |
+
+以上示例分别解压并从 Host 的“导入本地插件”选择清单所在目录。用户启用后可从插件库执行相应动作。窗口关闭后可继续调用插件。后台示例通过平台的后台授权开关启停，并可再次执行 `status` 查看结果。
+
+### 在本机验收设置与敏感值
+
+1. 导入无窗口动作包，核对声明的 `settings.secret.read` 与 `capability.query`。在“插件设置”中修改“显示名称”，切换“显示提示”，把“显示条数”改为 `25`。另试 `101`，应提示超出范围并保留 `25`。
+2. 在“演示密钥”中输入一段专用于验收的唯一合成标记并保存。界面应显示“已加密保存”，再次点“输入新值”时输入框应为空且遮蔽输入。普通设置和敏感设置均在下次启动插件时生效。
+3. 启用插件，已在运行时先停用，再启用。执行“查看设置生效状态”。预期 `label`、`enabled` 和 `limit` 对应保存值，`secretConfigured` 为 `true`。全新档案未保存演示密钥时为 `false`。该动作只返回密钥存在与否。
+4. 从“任务与诊断”导出本地报告，退出 Host。用文本编辑器在报告和日志中查找本次唯一标记，预期零命中。若使用已有 SQLite 查看工具，以只读方式打开便携数据目录中的 `platform.sqlite`，运行以下查询。预期只返回 `1`、`1`，无需读出加密字段。
+
+```sql
+SELECT plain_json IS NULL AS has_no_plaintext, length(sealed) > 0 AS has_ciphertext
+FROM plugin_settings
+WHERE plugin_id = 'org.lesportal.sdk.action' AND setting_key = 'access-token';
+```
+
+普通设置由运行时按声明读取 `LESPORTAL_PLUGIN_SETTINGS_JSON`，敏感设置经单独的 IPC 请求读取。插件通过 `ActionContext::setting` 取得普通值或清单默认值，通过 `read_secret` 读取自身声明的敏感项。示例在返回布尔状态后即释放收到的值。
+
+### 在本机验收高风险授权与能力依赖
+
+- **高风险策略。** 选择“高风险确认演示（仅回执）”。在“每次确认”策略下，执行后取消应不启动调用，再执行并点“确认执行一次”应得到 `{"acknowledged":true}`。将策略改为“拒绝”，发起调用应被拦截。切换“允许”，再次执行应直接返回相同回执。该动作声明 `destructive`，实现只构造 JSON 回执。
+- **缺少提供者。** 仅启用无窗口动作包，运行“查询可用计时能力”应得到 `{"providers":[]}`。“查看必需计时能力的提供者”受 `timer-provider` 约束，此时不可执行。该必需依赖只作用于 `require-timer`，同一插件的 `echo` 仍能运行。
+- **找到与失去提供者。** 导入并启用后台包，等候运行就绪。两项查询应都列出 `org.lesportal.sdk.background`、版本 `1.0.0` 和动作 `status`。声明要求能力 `sdk.timer` 版本在 `[1.0.0, 2.0.0)` 且包含特性 `elapsed`。停用后台包后，普通查询恢复空列表，限定依赖的动作重新不可执行。后台计时授权单独控制是否累积秒数。
+- **指定另一个插件的公开动作。** 使用独立的 `LesPortal-Runtime-A/B/C-M3-win-x64.zip`（各自一包）。A 的 `relay` 依赖 `org.lesportal.runtime-b/relay`，B 的 `relay` 依赖 C 的同名动作。先启用 A，查看缺失的具体目标，再按 C、B 顺序启用。A 的 `relay` 应恢复，输入 `{"fail":true}` 可在任务中心追至 C 的 `LEAF_FAILED`，各级用根 ID 和父执行 ID 关联。
+- **核对 Host API 依赖。** 在自己按下节生成的动作项目中，为清单的 `dependencies` 数组追加下列一项。重编打包并启用，该 Host 缺少合成特性 `example.missing` 时，只有 `echo` 受这项依赖限制。将该特性改成当前 Host 的 `actions.invoke`，递增插件版本、重编并在 Host 升级至新包，`echo` 应恢复。
+
+```json
+{"dependencyId":"host-action-api","kind":"hostApi","targetId":"host","versionRange":{"minInclusive":"0.1.0","maxExclusive":"0.2.0"},"required":true,"affectedActionIds":["echo"],"requiredFeatures":["example.missing"]}
+```
+
+## 创建及编辑
+
+在已载入 VS x64 编译环境的 PowerShell 中，进入解压后的 SDK 目录。以下命令使用新的工作目录。
+
+```powershell
+$sdk = (Resolve-Path -LiteralPath '.\lesportal-sdk.exe').Path
+$pack = (Resolve-Path -LiteralPath '.\Package-Plugin.ps1').Path
+$project = Join-Path $env:TEMP ('LesPortal-SDK-' + [guid]::NewGuid().ToString('N'))
+& $sdk new action org.example.selection $project
+if ($LASTEXITCODE) { throw '项目生成失败' }
+Set-Location -LiteralPath $project
+& $sdk check plugin\package\manifest.json
+cargo build --offline --release --target x86_64-pc-windows-msvc
+if ($LASTEXITCODE) { throw 'Rust 编译失败' }
+```
+
+生成的工程自带 `Cargo.toml`、`Cargo.lock` 和 `rust-toolchain.toml`。第一次构建会按所选模板裁剪随附的锁文件，成功后可对同一工程使用 `--locked --offline`。工具链按随附配置提前安装。要把依赖转移至离线开发机，可先在准备机的同一生成工程进行依赖准备，使用 `cargo vendor --locked vendor`，依 Cargo 输出将 source replacement 写入工程的 `.cargo/config.toml`，一起复制源码、`vendor` 和锁文件。Windows 原生编译工具另装于开发机。
+
+把以下文件交给自己的编辑器或外部 AI 即可修改插件，编译和签发步骤由本地开发者执行。
+
+- `plugin/package/manifest.json` 定义稳定 `pluginId`、版本、入口程序、角色、能力、权限、公开动作契约与中文资源。发布后的同一插件保留 ID，行为或类型有破坏性变化时更新动作契约版本。
+- `plugin/src/main.rs` 是动作及后台模板的业务入口。按清单的动作 ID 分派，在输入和返回值之间实现业务逻辑。IPC 注册、身份核对、重复执行检查和后台授权处理位于生成工程的 `sdk/runtime`。窗口模板的 `plugin/src/session.rs` 与 `window.rs` 将 IPC 和 GPUI 窗口生命周期分开。
+- 窗口模板自带 `lesportal_ui::ScrollContainer`。在有高度约束的父容器中，可以用 `ScrollContainer::vertical(div().id("results").size_full().child(content))` 创建纵向视口。横向视口用 `horizontal`。等高虚拟列表用 `uniform_list(list, &handle)` 并将句柄保存在视图里，便于键盘定位。自定义控件将滚动句柄保存在 `Entity<ScrollHandle>`，把同一句柄绑定给内部视口并传入 `tracked`。每个独立视口使用稳定且唯一的元素 ID。
+- `fixtures/selection.json`、`fixtures/missing-ocr.json`、`fixtures/empty.json` 均为合成输入。向外部工具提供需要编辑的源码和合成样本即可。
+
+例如，可让外部编辑器为 `echo` 增加可选布尔参数 `uppercase`。同步调整清单的 `input.properties`、Rust 处理函数和一份合成输入，再运行 `check` 和离线构建。模板在编译时嵌入清单。更改清单后需重编 EXE，使运行时注册与正式包中的契约一致。
+
+## 生成正式包
+
+```powershell
+$manifest = Join-Path $project 'plugin\package\manifest.json'
+$exe = Join-Path $project 'target\x86_64-pc-windows-msvc\release\lesportal-sdk-action.exe'
+$bundle = Join-Path $project 'package-0.1.0'
+& $sdk package $manifest $exe $bundle
+if ($LASTEXITCODE) { throw '正式包门禁失败' }
+& $pack -Manifest $manifest -Executable $exe -OutputZip (Join-Path $project 'selection-0.1.0.zip') -Sdk $sdk
+```
+
+后台与窗口模板的默认编译产物分别为 `lesportal-sdk-background.exe`、`lesportal-example.exe`。清单中的 `entrypoint` 决定它在包内的名称和相对路径。
+
+`check` 使用 Host 的生产 Manifest 解析器，核对身份、兼容声明及各公开动作的输入、输出、必需策略和默认参数。`package` 在写入前再次执行相同校验，并用 Host 共用的入口规则验证相对路径和 Windows x64 PE 文件。目录中仅发布 `manifest.json` 和清单指向的程序。ZIP 包装脚本、平台的正式样例分包脚本也使用这一门禁。使用新输出名，失败时已有输出保持原样。打包结果会注明本次未执行模拟场景。实际插件能否成功注册及执行，在模拟或导入后确认。
+
+将 `$bundle` 直接作为 Host 的导入目录，或解压分发 ZIP 后选择包含 `manifest.json` 的目录。核对来源、发布者和权限后启用。使用外部 AI 生成的源代码仍按本地原生程序的信任流程处理。
+
+## 维护者重复分包
+
+平台分包脚本保留 `-Milestone M1`、`-Milestone M2`，新增 `-Milestone M3`，使用独立输出目录。首次发布仍在该目录直接生成 ZIP。再次发布到同一目录时，脚本将通过全部门禁的产物写入 `LesPortal-releases/<时间与唯一标识>`，再原子更新 `LesPortal-M3-latest.json`（M1、M2 使用各自的指针）。旧样例、用户保留的便携数据和之前成功的 ZIP 继续存在。要从脚本获取本次发布路径，可使用下列命令。
+
+```powershell
+$releaseRoot = Resolve-Path -LiteralPath 'target\m3-packages'
+$current = Get-Content -LiteralPath (Join-Path $releaseRoot 'LesPortal-M3-latest.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+Join-Path $releaseRoot $current.directory
+```
+
+模板界面资源使用 `zh-CN`，开发 CLI 的命令和稳定错误码保留英文。为公开动作添加本地化名称时，同步保留清单中的资源键及对应语言文本。
+
+## 用隔离目录模拟真实动作
+
+```powershell
+$runs = Join-Path $project 'dev-runs'
+& $sdk simulate $bundle echo (Join-Path $project 'fixtures\selection.json') $runs
+& $sdk simulate $bundle echo (Join-Path $project 'fixtures\missing-ocr.json') $runs
+& $sdk simulate $bundle echo (Join-Path $project 'fixtures\selection.json') $runs --interrupt-after-accept
+```
+
+第一条输出真实插件返回的 JSON。第二条由模板返回 `OCR_UNAVAILABLE`，表示合成输入缺少文本。第三条在 SDK 收到接受应答后结束本次开发子进程，报告 `PLUGIN_EXITED`。后二者预期为非零退出码。对于其他公开动作，传入其清单允许的输入，例如后台模板的 `status` 配合 `fixtures/empty.json`。模拟器默认授予一次前台动作调用，后台服务保持未授权。
+
+隔离模拟器使用空的本地能力注册表与密钥存储。`providers` 在此返回空列表，`settings-summary` 使用普通设置默认值并报告 `secretConfigured:false`，`require-timer` 返回 `PROVIDER_UNAVAILABLE`。插件之间的依赖门禁、高风险策略及 Windows 加密存储按上文在正式 Host 验收。
+
+每次运行使用新的 `lesportal-sdk-*` 子目录，包含程序副本、`standard`、`cache`、`cache/temp` 与 `events.log`。模拟器使用独立命名管道校验进程与注册，调用真实的公开动作，校验输出并关闭子进程。插件可通过 `LESPORTAL_PLUGIN_DATA_DIR`、`LESPORTAL_PLUGIN_CACHE_DIR` 和 `LESPORTAL_PLUGIN_TEMP_DIR` 使用对应目录。诊断文件记录执行 ID、阶段、退出情况和稳定错误码。参数正文与返回正文只用于本次调用。成功结果显示在终端。开发过程不会读写正式平台的 SQLite 或给插件提供正式数据目录。原生插件以本机用户权限运行，程序自行访问的外部文件仍由开发者控制。
+
+若 `INPUT_INVALID`，先按 JSON 路径修正合成输入；若 `REGISTRY_INVALID`，核对清单与 EXE 是否来自同一次编译；若 `OUTPUT_INVALID`，核对业务返回值与 `output`。更改后用新包目录重新打包再模拟。
+
+## 验收门禁
+
+使用同一项目的可丢弃副本进行两次负例。先删掉 `pluginId`，另一次将 `actions[0].output.type` 改为不受支持的类型，在每种情况下分别调用 `check` 和 `package`，并指定尚不存在的输出路径。预期返回非零、给出原因，目标目录或 ZIP 均不产生。恢复合法清单并重编后可生成正式包。单独记录已执行的模拟场景、结果、正式包 SHA-256 和成功导入的版本。

@@ -1,0 +1,534 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{FEATURES, HOST_API, MAX_MANIFEST_BYTES, Schema, invalid, json};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Publisher {
+    pub name: String,
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActionDefinition {
+    pub action_id: String,
+    pub contract_version: String,
+    pub title_key: String,
+    pub visibility: String,
+    pub input: Schema,
+    pub output: Schema,
+    #[serde(default = "empty_object")]
+    pub defaults: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_inputs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    pub risk: String,
+    pub concurrency: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_concurrency: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<u32>,
+    pub cancellation: String,
+    pub retry_safety: String,
+}
+
+fn empty_object() -> Value {
+    Value::Object(Default::default())
+}
+
+impl ActionDefinition {
+    pub fn permits_concurrency(&self, policy: &str) -> bool {
+        (self.concurrency == policy || self.allowed_concurrency.iter().any(|item| item == policy))
+            && match policy {
+                "parallel" => self.max_parallel.is_some_and(|n| (2..=32).contains(&n)),
+                "safeReplace" => self.cancellation == "cooperative",
+                "queue" | "rejectDuplicate" => true,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimePolicy {
+    #[serde(default = "on_demand")]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u64>,
+}
+
+fn on_demand() -> String {
+    "onDemand".into()
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowDefinition {
+    pub window_id: String,
+    pub title_key: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FormatVersion {
+    major: u16,
+    minor: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireRange {
+    major: u16,
+    min_minor: u16,
+    max_minor: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApiRange {
+    pub min_inclusive: String,
+    pub max_exclusive: String,
+}
+
+impl ApiRange {
+    fn contains(&self, version: &Version, field: &str) -> io::Result<bool> {
+        let min = semver_at(&self.min_inclusive, &format!("{field}/minInclusive"))?;
+        let max = semver_at(&self.max_exclusive, &format!("{field}/maxExclusive"))?;
+        if !min.cmp_precedence(&max).is_lt() {
+            return Err(at(field, "上下界顺序无效"));
+        }
+        Ok(version.pre.is_empty()
+            && !version.cmp_precedence(&min).is_lt()
+            && version.cmp_precedence(&max).is_lt())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    os: String,
+    arch: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Dependency {
+    pub dependency_id: String,
+    pub kind: String,
+    pub target_id: String,
+    pub version_range: ApiRange,
+    pub required: bool,
+    #[serde(default)]
+    pub affected_action_ids: Vec<String>,
+    #[serde(default)]
+    pub required_features: Vec<String>,
+}
+
+impl Dependency {
+    pub fn accepts(&self, version: &str) -> bool {
+        Version::parse(version).is_ok_and(|v| {
+            self.version_range
+                .contains(&v, "/dependencies/versionRange")
+                .unwrap_or(false)
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Capability {
+    pub capability_id: String,
+    pub version: String,
+    pub action_id: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginSetting {
+    pub key: String,
+    pub title: String,
+    pub schema: Schema,
+    pub default: Option<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Manifest {
+    manifest_version: FormatVersion,
+    pub plugin_id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: Publisher,
+    #[serde(default)]
+    pub description: String,
+    pub license: String,
+    pub entrypoint: String,
+    target: Target,
+    host_api: ApiRange,
+    wire_protocol: WireRange,
+    pub required_features: Vec<String>,
+    pub optional_features: Vec<String>,
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimePolicy>,
+    pub actions: Vec<ActionDefinition>,
+    #[serde(default)]
+    pub windows: Vec<WindowDefinition>,
+    pub dependencies: Vec<Dependency>,
+    #[serde(default)]
+    pub capabilities: Vec<Capability>,
+    #[serde(default)]
+    pub settings: Vec<PluginSetting>,
+    pub requested_permissions: Vec<String>,
+    data_schema_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    data_migrations_from: Vec<u32>,
+    #[serde(default)]
+    resources: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    extensions: BTreeMap<String, Value>,
+}
+
+fn at(field: &str, reason: &str) -> io::Error {
+    invalid(format!("MANIFEST_INVALID {field}：{reason}"))
+}
+
+fn semver_at(text: &str, field: &str) -> io::Result<Version> {
+    Version::parse(text).map_err(|_| at(field, "需要完整 SemVer 版本"))
+}
+
+fn valid_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 128
+        && text.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
+fn text_field(text: &str, field: &str) -> io::Result<()> {
+    if text.trim().is_empty() || text.len() > 4096 {
+        return Err(at(field, "文本为空或超过 4096 字节"));
+    }
+    Ok(())
+}
+
+fn distinct(list: &[String], field: &str) -> io::Result<()> {
+    let mut unique = BTreeSet::new();
+    for item in list {
+        text_field(item, field)?;
+        if !unique.insert(item) {
+            return Err(at(field, "包含重复值"));
+        }
+    }
+    Ok(())
+}
+
+impl Manifest {
+    pub fn platform_issue(&self) -> Option<String> {
+        if !self.accepts_host_api(HOST_API).unwrap_or(false) {
+            return Some(format!("当前 Host API {HOST_API} 不在包要求的范围内"));
+        }
+        if self.wire_protocol.major != 1 || self.wire_protocol.min_minor != 0 {
+            return Some("Host 与插件没有共同 IPC 版本".into());
+        }
+        self.required_features
+            .iter()
+            .find(|name| !FEATURES.contains(&name.as_str()))
+            .map(|name| format!("缺少必需平台特性 {name}"))
+    }
+    pub fn version_precedence(&self, old: &Self) -> io::Result<std::cmp::Ordering> {
+        Ok(semver_at(&self.version, "/version")?
+            .cmp_precedence(&semver_at(&old.version, "/version")?))
+    }
+
+    pub fn can_upgrade_data_from(&self, from: u32) -> bool {
+        from == self.data_schema_version || self.data_migrations_from.contains(&from)
+    }
+
+    pub fn data_schema_version(&self) -> u32 {
+        self.data_schema_version
+    }
+
+    pub fn accepts_host_api(&self, version: &str) -> io::Result<bool> {
+        self.host_api
+            .contains(&semver_at(version, "/hostApi")?, "/hostApi")
+    }
+
+    pub fn parse(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(at("/", "清单超过 256 KiB"));
+        }
+        let value = json::parse(bytes).map_err(|e| at("/", &e.to_string()))?;
+        // 先定位动作序号。反序列化顶层清单时不会把有错误的动作从批次移除。
+        if let Some(actions) = value.get("actions").and_then(Value::as_array) {
+            if actions.len() > 256 {
+                return Err(at("/actions", "动作超过 256 项"));
+            }
+            for (i, action) in actions.iter().enumerate() {
+                ActionDefinition::deserialize(action)
+                    .map_err(|e| at(&format!("/actions/{i}"), &e.to_string()))?;
+            }
+        }
+        let result: Self = serde_json::from_value(value).map_err(|e| at("/", &e.to_string()))?;
+        result.check()?;
+        Ok(result)
+    }
+
+    pub fn action_title<'a>(&'a self, action: &'a ActionDefinition) -> &'a str {
+        self.resources
+            .get("zh-CN")
+            .and_then(|r| r.get(&action.title_key))
+            .map(String::as_str)
+            .unwrap_or(&action.title_key)
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if (self.manifest_version.major, self.manifest_version.minor) != (1, 0) {
+            return Err(invalid("VERSION_INCOMPATIBLE /manifestVersion：需要 1.0"));
+        }
+        if !valid_id(&self.plugin_id) {
+            return Err(at("/pluginId", "无效稳定 ID"));
+        }
+        text_field(&self.name, "/name")?;
+        text_field(&self.publisher.name, "/publisher/name")?;
+        text_field(&self.license, "/license")?;
+        if self.description.len() > 4096 {
+            return Err(at("/description", "说明过长"));
+        }
+        if let Some(url) = &self.publisher.url {
+            text_field(url, "/publisher/url")?;
+        }
+        semver_at(&self.version, "/version")?;
+        if self.target.os != "windows" || self.target.arch != "x86_64" {
+            return Err(invalid("VERSION_INCOMPATIBLE /target：需要 windows/x86_64"));
+        }
+        if !self.entrypoint.to_ascii_lowercase().ends_with(".exe")
+            || self.entrypoint.contains(':')
+            || self
+                .entrypoint
+                .split(['/', '\\'])
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(at("/entrypoint", "需要包内相对 EXE 路径"));
+        }
+        let host_api = Version::parse(HOST_API).expect("Host API 常量必须是 SemVer");
+        self.host_api.contains(&host_api, "/hostApi")?;
+        if self.wire_protocol.min_minor > self.wire_protocol.max_minor {
+            return Err(at("/wireProtocol", "协议范围上下界无效"));
+        }
+        distinct(&self.required_features, "/requiredFeatures")?;
+        let mut schemas = BTreeSet::new();
+        if !self.data_migrations_from.is_empty()
+            && (!self
+                .required_features
+                .iter()
+                .any(|f| f == "upgrade.prepare")
+                || self
+                    .data_migrations_from
+                    .iter()
+                    .any(|&from| from >= self.data_schema_version || !schemas.insert(from)))
+        {
+            return Err(at(
+                "/dataMigrationsFrom",
+                "迁移来源须唯一且低于目标版本，并声明必需能力 upgrade.prepare",
+            ));
+        }
+        distinct(&self.optional_features, "/optionalFeatures")?;
+        distinct(&self.requested_permissions, "/requestedPermissions")?;
+        if let Some(runtime) = &self.runtime {
+            if !matches!(runtime.mode.as_str(), "onDemand" | "resident" | "scheduled")
+                || (runtime.mode == "scheduled") != runtime.interval_seconds.is_some()
+                || runtime
+                    .interval_seconds
+                    .is_some_and(|n| !(1..=86400 * 365).contains(&n))
+                || !self
+                    .required_features
+                    .iter()
+                    .any(|k| k == "runtime.control")
+                || (runtime.mode != "onDemand"
+                    && !self.roles.iter().any(|r| r == "backgroundServices"))
+            {
+                return Err(at("/runtime", "运行策略、后台角色、心跳能力或调度间隔无效"));
+            }
+        }
+        for f in &self.required_features {
+            if self.optional_features.contains(f) {
+                return Err(at("/optionalFeatures", "与必需特性重复"));
+            }
+        }
+        for labels in self.resources.values() {
+            for (key, label) in labels {
+                text_field(key, "/resources")?;
+                text_field(label, "/resources")?;
+            }
+        }
+        distinct(&self.roles, "/roles")?;
+        if self.roles.iter().any(|role| {
+            !matches!(
+                role.as_str(),
+                "actions" | "windows" | "capabilities" | "backgroundServices"
+            )
+        }) || self.roles.is_empty()
+            || self.roles.iter().any(|role| role == "actions") == self.actions.is_empty()
+            || self.roles.iter().any(|role| role == "capabilities") == self.capabilities.is_empty()
+            || self.roles.iter().any(|role| role == "windows") == self.windows.is_empty()
+        {
+            return Err(at("/roles", "角色须与动作、能力及窗口声明对应"));
+        }
+        let mut ids = BTreeSet::new();
+        for (i, action) in self.actions.iter().enumerate() {
+            let field = format!("/actions/{i}");
+            if !valid_id(&action.action_id) || !ids.insert(&action.action_id) {
+                return Err(at(&format!("{field}/actionId"), "动作 ID 无效或重复"));
+            }
+            semver_at(
+                &action.contract_version,
+                &format!("{field}/contractVersion"),
+            )?;
+            text_field(&action.title_key, &format!("{field}/titleKey"))?;
+            if !matches!(action.visibility.as_str(), "public" | "private")
+                || !matches!(
+                    action.risk.as_str(),
+                    "readOnly" | "write" | "destructive" | "privileged"
+                )
+                || !action.permits_concurrency(&action.concurrency)
+                || action
+                    .allowed_concurrency
+                    .iter()
+                    .any(|p| !action.permits_concurrency(p))
+                || !matches!(action.cancellation.as_str(), "cooperative" | "unsupported")
+                || (action.cancellation == "cooperative"
+                    && !self.required_features.iter().any(|f| f == "actions.cancel"))
+                || !matches!(action.retry_safety.as_str(), "notDeclared" | "idempotent")
+            {
+                return Err(at(&field, "动作策略未知或超出 M1 支持范围"));
+            }
+            let mut destinations = BTreeSet::new();
+            for (source, name) in &action.context_inputs {
+                if !matches!(source.as_str(), "app" | "selection")
+                    || !self
+                        .requested_permissions
+                        .contains(&format!("context.{source}"))
+                    || !destinations.insert(name)
+                    || !action
+                        .input
+                        .properties()
+                        .get(name)
+                        .is_some_and(|s| s.type_name() == "string" && !s.has_sensitive_fields())
+                {
+                    return Err(at(
+                        &format!("{field}/contextInputs"),
+                        "上下文需要声明权限并映射到唯一文本字段",
+                    ));
+                }
+            }
+            if action
+                .feedback
+                .as_deref()
+                .is_some_and(|mode| !matches!(mode, "task" | "window"))
+            {
+                return Err(at(&format!("{field}/feedback"), "未知的结果反馈方式"));
+            }
+            action.input.check_definition(&format!("{field}/input"))?;
+            action.output.check_definition(&format!("{field}/output"))?;
+            if !action.input.is_object() {
+                return Err(at(&format!("{field}/input"), "入参根必须是对象"));
+            }
+            action
+                .input
+                .validate_defaults(&action.defaults)
+                .map_err(|e| at(&format!("{field}/defaults"), &e.to_string()))?;
+        }
+        ids.clear();
+        for (i, window) in self.windows.iter().enumerate() {
+            if !valid_id(&window.window_id) || !ids.insert(&window.window_id) {
+                return Err(at(&format!("/windows/{i}/windowId"), "窗口 ID 无效或重复"));
+            }
+            text_field(&window.title_key, &format!("/windows/{i}/titleKey"))?;
+        }
+        ids.clear();
+        for cap in &self.capabilities {
+            if !valid_id(&cap.capability_id)
+                || !ids.insert(&cap.capability_id)
+                || !self
+                    .actions
+                    .iter()
+                    .any(|a| a.action_id == cap.action_id && a.visibility == "public")
+            {
+                return Err(at("/capabilities", "能力 ID 须唯一且绑定包内公开动作"));
+            }
+            semver_at(&cap.version, "/capabilities/version")?;
+            distinct(&cap.features, "/capabilities/features")?;
+        }
+        ids.clear();
+        for field in &self.settings {
+            if !valid_id(&field.key) || !ids.insert(&field.key) {
+                return Err(at("/settings/key", "设置键无效或重复"));
+            }
+            text_field(&field.title, "/settings/title")?;
+            if !field.schema.is_setting_type() {
+                return Err(at("/settings/schema", "设置支持文本、数值和布尔类型"));
+            }
+            field.schema.check_definition("/settings/schema")?;
+            if let Some(v) = &field.default {
+                if field.schema.has_sensitive_fields() {
+                    return Err(at("/settings/default", "敏感设置不能在清单中提供默认值"));
+                }
+                field.schema.validate(v)?;
+            }
+        }
+        ids.clear();
+        for (i, dep) in self.dependencies.iter().enumerate() {
+            let field = format!("/dependencies/{i}");
+            if !valid_id(&dep.dependency_id)
+                || !ids.insert(&dep.dependency_id)
+                || !matches!(dep.kind.as_str(), "hostApi" | "capability" | "publicAction")
+            {
+                return Err(at(&field, "依赖身份重复、无效或种类未知"));
+            }
+            text_field(&dep.target_id, &format!("{field}/targetId"))?;
+            dep.version_range
+                .contains(&host_api, &format!("{field}/versionRange"))?;
+            distinct(
+                &dep.affected_action_ids,
+                &format!("{field}/affectedActionIds"),
+            )?;
+            distinct(&dep.required_features, &format!("{field}/requiredFeatures"))?;
+            if dep
+                .affected_action_ids
+                .iter()
+                .any(|id| !self.actions.iter().any(|a| a.action_id == *id))
+            {
+                return Err(at(&field, "依赖关联了未声明的动作"));
+            }
+            let valid = if dep.kind == "publicAction" {
+                dep.target_id
+                    .split_once('/')
+                    .is_some_and(|(p, a)| valid_id(p) && valid_id(a))
+            } else {
+                valid_id(&dep.target_id)
+            };
+            if !valid {
+                return Err(at(
+                    &field,
+                    "依赖目标 ID 无效，公开动作须使用 pluginId/actionId",
+                ));
+            }
+        }
+        Ok(())
+    }
+}

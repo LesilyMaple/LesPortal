@@ -1,0 +1,938 @@
+use super::{Catalog, CatalogResult};
+use crate::session::{ExecutionState, SessionSnapshot};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock, Weak},
+};
+
+#[derive(Default)]
+pub(super) struct ActivityRevisions {
+    tasks: std::sync::atomic::AtomicU64,
+    events: std::sync::atomic::AtomicU64,
+    feedback_scopes: Mutex<BTreeMap<String, Arc<RwLock<bool>>>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FeedbackPermit(Weak<RwLock<bool>>);
+
+impl FeedbackPermit {
+    /// A concurrent policy commit can decline a retry without blocking the UI.
+    pub(crate) fn try_present(&self, present: impl FnOnce()) -> bool {
+        let Some(scope) = self.0.upgrade() else {
+            return false;
+        };
+        let Ok(valid) = scope.try_read() else {
+            return false;
+        };
+        if !*valid {
+            return false;
+        }
+        present();
+        true
+    }
+}
+impl ActivityRevisions {
+    pub(super) fn changed(&self, tasks: bool, events: bool) {
+        use std::sync::atomic::Ordering;
+        if tasks {
+            self.tasks.fetch_add(1, Ordering::Release);
+        }
+        if events {
+            self.events.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Preferences {
+    pub permit: FeedbackPermit,
+    pub feedback: String,
+    pub notify: bool,
+    pub detail_days: i64,
+    pub risk: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum FeedbackChannel {
+    Copy,
+    Window,
+    Notification,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub(crate) enum FeedbackStatus {
+    NoFailure = 0,
+    Retryable = 1,
+    // The v9 copy_failed INTEGER originally contained only 0 or 1.
+    UnsupportedText = 2,
+}
+
+#[derive(Clone)]
+pub(crate) struct ForceStopEvidence {
+    pub runtime: String,
+    pub generation: u64,
+    pub pid: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct TaskRow {
+    pub plugin: String,
+    pub action: String,
+    pub config: Option<String>,
+    pub id: String,
+    pub root: String,
+    pub parent: Option<String>,
+    pub status: String,
+    pub code: Option<String>,
+    pub delivery: String,
+    pub saved_feedback: Option<String>,
+    expires: Option<i64>,
+    detail_expired: bool,
+    pub copy_status: FeedbackStatus,
+    pub window_failed: bool,
+    pub notification_failed: bool,
+    pub force_stop: Option<ForceStopEvidence>,
+    pub timestamp: i64,
+    pub detail: Option<String>,
+}
+
+fn before_deadline(stamp: i64) -> bool {
+    u64::try_from(stamp).is_ok_and(|deadline| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|now| now.as_secs() < deadline)
+    })
+}
+
+/// Visibility of the latest session result on the plugin page, independent of history pagination.
+#[derive(Clone)]
+pub(crate) struct SessionResult {
+    pub id: String,
+    expires: Option<i64>,
+}
+
+impl SessionResult {
+    pub(crate) fn current(&self, id: &str) -> bool {
+        self.id == id && self.expires.is_none_or(before_deadline)
+    }
+
+    pub(crate) fn expires_at(&self) -> Option<std::time::SystemTime> {
+        let seconds = u64::try_from(self.expires?).ok()?;
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
+    }
+}
+
+impl TaskRow {
+    pub(crate) fn channel_failed(&self, channel: FeedbackChannel) -> bool {
+        match channel {
+            FeedbackChannel::Copy => self.copy_status == FeedbackStatus::Retryable,
+            FeedbackChannel::Window => self.window_failed,
+            FeedbackChannel::Notification => self.notification_failed,
+        }
+    }
+
+    pub(crate) fn session_feedback_current(&self) -> bool {
+        !self.detail_expired && (self.expires.is_none() || self.detail_current())
+    }
+
+    pub(crate) fn detail_current(&self) -> bool {
+        self.expires.is_some_and(before_deadline)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pub plugin: String,
+    pub action: String,
+    pub contract: String,
+    pub key: String,
+    pub config: Option<String>,
+    pub use_saved: bool,
+}
+#[derive(Clone)]
+pub(crate) struct Diagnostic {
+    pub plugin: String,
+    pub time: i64,
+    pub code: String,
+    pub origin: String,
+    pub level: String,
+    pub execution: Option<String>,
+}
+
+pub(super) fn migrate(db: &Connection) -> CatalogResult<()> {
+    db.execute_batch(
+        "CREATE TABLE activity_preferences(
+            plugin_id TEXT PRIMARY KEY NOT NULL REFERENCES installations(plugin_id) ON DELETE CASCADE,
+            detail_days INTEGER NOT NULL DEFAULT 0 CHECK(detail_days BETWEEN 0 AND 30),
+            risk TEXT NOT NULL DEFAULT 'confirm' CHECK(risk IN ('confirm','allow','deny')));
+         CREATE TABLE action_bindings(
+            plugin_id TEXT NOT NULL REFERENCES installations(plugin_id) ON DELETE CASCADE,
+            action_id TEXT NOT NULL, contract TEXT NOT NULL, chord TEXT NOT NULL UNIQUE,
+            PRIMARY KEY(plugin_id,action_id));
+         CREATE TABLE task_history(
+            id TEXT PRIMARY KEY NOT NULL, plugin_id TEXT NOT NULL REFERENCES installations(plugin_id) ON DELETE CASCADE,
+            action_id TEXT NOT NULL, root TEXT NOT NULL, parent TEXT, status TEXT NOT NULL, code TEXT,
+            submitted INTEGER NOT NULL DEFAULT(unixepoch()), finished INTEGER,
+            detail_input TEXT, detail_output TEXT, expires INTEGER,
+            delivery TEXT NOT NULL DEFAULT 'none', attempts INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE delivery_outbox(id TEXT PRIMARY KEY NOT NULL REFERENCES task_history(id) ON DELETE CASCADE,directory TEXT NOT NULL,payload BLOB NOT NULL);
+         CREATE INDEX task_plugin_time ON task_history(plugin_id,submitted);
+         CREATE INDEX task_expiry ON task_history(expires) WHERE expires IS NOT NULL;
+         CREATE TABLE diagnostic_events(
+            plugin_id TEXT NOT NULL REFERENCES installations(plugin_id) ON DELETE CASCADE,
+            stamp INTEGER NOT NULL DEFAULT(unixepoch()), category TEXT NOT NULL,
+            origin TEXT NOT NULL DEFAULT 'host', level TEXT NOT NULL DEFAULT 'info', execution TEXT);"
+    )?;
+    Ok(())
+}
+
+fn redact(value: &Value) -> Value {
+    match value {
+        Value::Object(obj) => Value::Object(
+            obj.iter()
+                .map(|(k, v)| {
+                    let name = k.to_lowercase();
+                    let protected = [
+                        "password",
+                        "secret",
+                        "token",
+                        "credential",
+                        "apikey",
+                        "api_key",
+                        "authorization",
+                        "密码",
+                        "密钥",
+                    ]
+                    .iter()
+                    .any(|s| name.contains(s));
+                    (
+                        k.clone(),
+                        if protected {
+                            Value::String("〈已隐藏〉".into())
+                        } else {
+                            redact(v)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
+        _ => value.clone(),
+    }
+}
+
+impl Catalog {
+    fn feedback_scope(&self, plugin: &str) -> Arc<RwLock<bool>> {
+        let mut scopes = self.activity_revisions.feedback_scopes.lock().unwrap();
+        scopes
+            .entry(plugin.to_owned())
+            .or_insert_with(|| Arc::new(RwLock::new(true)))
+            .clone()
+    }
+
+    fn feedback_permit(&self, plugin: &str) -> FeedbackPermit {
+        FeedbackPermit(Arc::downgrade(&self.feedback_scope(plugin)))
+    }
+
+    // Page and sort changes leave these leases valid. A clear, policy change or
+    // replacement of this plugin revokes pending UI reads at the storage commit.
+    pub(super) fn commit_feedback_change(
+        &self,
+        plugin: &str,
+        tx: rusqlite::Transaction<'_>,
+    ) -> rusqlite::Result<()> {
+        // This transaction already owns SQLite's writer reservation. Wait for this
+        // plugin's in-flight delivery before taking the registry lock shared by other plugins.
+        let scope = self.feedback_scope(plugin);
+        let mut valid = scope.write().unwrap();
+        let mut scopes = self.activity_revisions.feedback_scopes.lock().unwrap();
+        tx.commit()?;
+        *valid = false;
+        scopes.remove(plugin);
+        Ok(())
+    }
+
+    pub(crate) fn activity_revisions(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.activity_revisions.tasks.load(Ordering::Acquire),
+            self.activity_revisions.events.load(Ordering::Acquire),
+        )
+    }
+    pub(crate) fn activity_preferences(
+        &self,
+        packages: &[super::InstalledPackage],
+    ) -> CatalogResult<BTreeMap<String, Preferences>> {
+        // Capture the generation before reading policy. A concurrent replacement or
+        // revocation then invalidates this snapshot even if the UI still owns it.
+        let mut permits: BTreeMap<_, _> = packages
+            .iter()
+            .map(|package| {
+                (
+                    package.manifest.plugin_id.as_str(),
+                    (package, self.feedback_permit(&package.manifest.plugin_id)),
+                )
+            })
+            .collect();
+        let db = self.connection()?;
+        let mut stmt = db.prepare("SELECT i.plugin_id,coalesce(p.detail_days,0),coalesce(p.risk,'confirm'),
+            CASE WHEN p.feedback != 'copy' OR (p.feedback_hash = i.content_hash AND p.feedback_source = i.source) THEN p.feedback ELSE 'auto' END,
+            coalesce(p.notify,1),i.state,i.content_hash,i.source FROM installations i LEFT JOIN activity_preferences p USING(plugin_id)")?;
+        Ok(stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let (state, hash, source): (String, String, String) =
+                    (r.get(5)?, r.get(6)?, r.get(7)?);
+                let permit = permits
+                    .remove(id.as_str())
+                    .filter(|(package, _)| {
+                        state == "installed"
+                            && package.content_hash == hash
+                            && package.source == source
+                    })
+                    .map(|(_, permit)| permit)
+                    .unwrap_or_default();
+                Ok((
+                    id,
+                    Preferences {
+                        permit,
+                        feedback: r.get(3)?,
+                        notify: r.get(4)?,
+                        detail_days: r.get(1)?,
+                        risk: r.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn set_activity_preferences(
+        &self,
+        id: &str,
+        days: i64,
+        risk: &str,
+        latest: Option<&SessionResult>,
+    ) -> CatalogResult<Option<SessionResult>> {
+        if !(0..=30).contains(&days) || !["confirm", "allow", "deny"].contains(&risk) {
+            return Err("无效的历史期限或风险策略".into());
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO activity_preferences(plugin_id,detail_days,risk) VALUES (?1,?2,?3) ON CONFLICT(plugin_id) DO UPDATE SET detail_days=excluded.detail_days,risk=excluded.risk",params![id,days,risk])?;
+        tx.execute("UPDATE task_history SET expires=min(expires,submitted+?2*86400) WHERE plugin_id=?1 AND expires IS NOT NULL",params![id,days])?;
+        Self::expire_details(&tx)?;
+        let visible = if let Some(result) = latest {
+            tx.query_row(
+                "SELECT expires FROM task_history WHERE plugin_id=?1 AND id=?2 AND NOT detail_expired",
+                params![id, result.id], |row| Ok(SessionResult { id: result.id.clone(), expires: row.get(0)? }),
+            ).optional()?
+        } else {
+            None
+        };
+        self.commit_feedback_change(id, tx)?;
+        self.activity_revisions.changed(true, false);
+        Ok(visible)
+    }
+    fn expire_details(db: &Connection) -> rusqlite::Result<usize> {
+        db.execute("UPDATE task_history SET detail_input=NULL,detail_output=NULL,expires=NULL,detail_expired=1 WHERE expires<=unixepoch()",[])
+    }
+    pub(crate) fn reopen_tasks(&self) -> CatalogResult<()> {
+        let db = self.connection()?;
+        db.execute("UPDATE task_history SET status='结果待确认',code='HOST_RESTARTED',finished=unixepoch() WHERE finished IS NULL",[])?;
+        Self::expire_details(&db)?;
+        self.activity_revisions.changed(true, false);
+        Ok(())
+    }
+    pub(crate) fn record_submission(
+        &self,
+        cached: &mut Option<Connection>,
+        plugin: &str,
+        action: &lesportal_protocol::ActionDefinition,
+        execution: &str,
+        root: &str,
+        parent: Option<&str>,
+        config: Option<&str>,
+        input: &Value,
+    ) -> Result<(i64, SessionResult), String> {
+        let mut run = || -> CatalogResult<(i64, SessionResult)> {
+            let db = self.submission_connection(cached)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let days: i64 = tx.query_row(
+                "SELECT coalesce((SELECT detail_days FROM activity_preferences WHERE plugin_id=?1),0)",
+                [plugin], |r| r.get(0),
+            )?;
+            let detail = (days > 0 && !action.input.contains_sensitive_value(input))
+                .then(|| redact(input).to_string());
+            let receipt = tx.query_row("INSERT INTO task_history(id,plugin_id,action_id,root,parent,status,detail_input,expires,config_id,origin_hash,origin_source)
+                SELECT ?1,plugin_id,?3,?4,?5,'等待调度',?6,CASE WHEN ?7>0 THEN unixepoch()+?7*86400 END,?8,content_hash,source
+                FROM installations WHERE plugin_id=?2 RETURNING rowid, expires",
+                params![execution,plugin,action.action_id,root,parent,detail,days,config],
+                |row| Ok((row.get(0)?, SessionResult { id: execution.to_owned(), expires: row.get(1)? })),
+            ).optional()?.ok_or("对应插件已移除，无法登记动作。")?;
+            tx.commit()?;
+            self.activity_revisions.changed(true, false);
+            Ok(receipt)
+        };
+        run().map_err(|error| {
+            let busy = error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code())
+                .is_some_and(|code| {
+                    matches!(
+                        code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    )
+                });
+            if busy {
+                "STORAGE_BUSY · 任务数据库正忙，本次动作未派发。请稍后重试。".into()
+            } else {
+                format!("登记动作失败：{error}")
+            }
+        })
+    }
+
+    pub(crate) fn submission_failed(
+        &self,
+        cached: &mut Option<Connection>,
+        execution: &str,
+    ) -> CatalogResult<()> {
+        self.submission_connection(cached)?.execute(
+            "UPDATE task_history SET status='调度失败',code='DISPATCH_FAILED',finished=unixepoch() WHERE id=?1 AND finished IS NULL",
+            [execution],
+        )?;
+        self.activity_revisions.changed(true, false);
+        Ok(())
+    }
+
+    pub(crate) fn observe_executions(
+        &self,
+        plugin: &str,
+        snapshot: &SessionSnapshot,
+    ) -> CatalogResult<()> {
+        if snapshot.executions.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let mut changed = false;
+        let mut diagnostic = false;
+        for e in &snapshot.executions {
+            // Only durable states can advance the history. Uncertain outcomes may still be reconciled.
+            let (status, code, terminal, output) = match &e.state {
+                ExecutionState::Pending => ("等待调度", None, false, None),
+                ExecutionState::Running => ("执行中", None, false, None),
+                ExecutionState::Succeeded(value) => ("已完成", None, true, Some(value)),
+                ExecutionState::Failed {
+                    namespace, code, ..
+                } if namespace == "platform" && code == "DISPATCH_FAILED" => {
+                    ("调度失败", Some(code.as_str()), true, None)
+                }
+                ExecutionState::Failed { code, .. } => ("失败", Some(code.as_str()), true, None),
+                ExecutionState::Interrupted => ("异常中断", Some("PROCESS_EXITED"), true, None),
+                ExecutionState::ForceStopped => ("强制中断", Some("FORCE_STOPPED"), true, None),
+                ExecutionState::OutcomeUnknown => {
+                    ("结果待确认", Some("OUTCOME_UNKNOWN"), false, None)
+                }
+                ExecutionState::Queued => ("已排队", None, false, None),
+                ExecutionState::CancelRequested => ("已请求取消", None, false, None),
+                ExecutionState::Cancelled => ("已取消", None, true, None),
+            };
+            let code = code.map(|s| {
+                if s.len() <= 80
+                    && s.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    s
+                } else {
+                    "PLUGIN_ERROR"
+                }
+            });
+            let meta:Option<(String,Option<i64>)>=tx.query_row("SELECT status,expires FROM task_history WHERE id=?1 AND plugin_id=?2 AND finished IS NULL",params![e.id,plugin],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((old, expiry)) = meta
+                && old != status
+            {
+                changed = true;
+                let detail = if expiry.is_some()
+                    && let Some(output) = output
+                {
+                    let raw: Vec<u8> = tx.query_row(
+                        "SELECT manifest FROM installations WHERE plugin_id=?1",
+                        [plugin],
+                        |r| r.get(0),
+                    )?;
+                    let manifest = lesportal_protocol::Manifest::parse(&raw)?;
+                    manifest
+                        .actions
+                        .iter()
+                        .find(|a| {
+                            a.action_id == e.action_id && !a.output.contains_sensitive_value(output)
+                        })
+                        .map(|_| redact(output).to_string())
+                } else {
+                    None
+                };
+                if let Some(category) = code {
+                    diagnostic = true;
+                    tx.execute(
+                        "INSERT INTO diagnostic_events(plugin_id,category,origin,level,execution)
+                        VALUES(?1,?2,'host','error',?3)",
+                        params![plugin, category, e.id],
+                    )?;
+                }
+                let force = if e.state == ExecutionState::ForceStopped
+                    && snapshot.confirmed_force_for(&e.id)
+                {
+                    snapshot.process
+                } else {
+                    None
+                };
+                let force_generation = force
+                    .map(|_| i64::try_from(snapshot.generation))
+                    .transpose()?;
+                tx.execute(
+                    "UPDATE task_history SET status=?2,code=?3,finished=CASE WHEN ?4 THEN unixepoch() END,
+                     detail_output=CASE WHEN expires>unixepoch() THEN ?5 END,
+                     force_runtime=?6,force_generation=?7,force_pid=?8 WHERE id=?1",
+                    params![e.id, status, code, terminal, detail,
+                        force.map(|_| &snapshot.runtime_id), force_generation, force.map(|p| p.pid)],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.activity_revisions.changed(changed, diagnostic);
+        Ok(())
+    }
+    pub(crate) fn write_feedback_outcomes(
+        &self,
+        receipts: &BTreeMap<(String, FeedbackChannel), FeedbackStatus>,
+        final_attempt: bool,
+    ) -> CatalogResult<()> {
+        self.validate_database_paths(true)?;
+        let mut db = self.open_connection(if final_attempt {
+            std::time::Duration::from_secs(3)
+        } else {
+            std::time::Duration::ZERO
+        })?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for ((execution, channel), status) in receipts {
+            let update = match channel {
+                FeedbackChannel::Copy => "UPDATE task_history SET copy_failed=?2 WHERE id=?1",
+                FeedbackChannel::Window => "UPDATE task_history SET window_failed=?2 WHERE id=?1",
+                FeedbackChannel::Notification => {
+                    "UPDATE task_history SET notification_failed=?2 WHERE id=?1"
+                }
+            };
+            tx.prepare_cached(update)?
+                .execute(params![execution, *status as i64])?;
+        }
+        tx.commit()?;
+        self.activity_revisions.changed(true, false);
+        Ok(())
+    }
+
+    pub(crate) fn maintain_detail_expiry(&self, db: &Connection) -> CatalogResult<Option<i64>> {
+        let earliest = || {
+            db.query_row(
+                "SELECT min(expires),unixepoch() FROM task_history WHERE expires IS NOT NULL",
+                [],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
+            )
+        };
+        let (next, now) = earliest()?;
+        if next.is_none_or(|at| at > now) {
+            return Ok(next);
+        }
+        // Queries hide expired details immediately. Physical erasure can retry
+        // after another writer without delaying the library command queue.
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        match Self::expire_details(db) {
+            Ok(count) => {
+                self.activity_revisions.changed(count != 0, false);
+                Ok(earliest()?.0)
+            }
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                let future: Option<i64> = db.query_row(
+                    "SELECT min(expires) FROM task_history WHERE expires>?1",
+                    [now],
+                    |r| r.get(0),
+                )?;
+                let retry = now + 15;
+                Ok(Some(future.map_or(retry, |at| at.min(retry))))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn task_rows(&self, filter: Option<&str>) -> CatalogResult<Vec<TaskRow>> {
+        Self::task_page(&self.connection()?, filter, None).map(|(rows, _)| rows)
+    }
+
+    pub(crate) fn task_page(
+        db: &Connection,
+        filter: Option<&str>,
+        failed_page: Option<u32>,
+    ) -> CatalogResult<(Vec<TaskRow>, bool)> {
+        let mut rows = Self::query_tasks(db, filter, failed_page, None)?;
+        let more = rows.len() > 200;
+        rows.truncate(200);
+        Ok((rows, more))
+    }
+
+    pub(crate) fn feedback_task(
+        &self,
+        plugin: &str,
+        id: &str,
+        channel: FeedbackChannel,
+    ) -> CatalogResult<(TaskRow, FeedbackPermit)> {
+        let scope = self.feedback_permit(plugin);
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let mut task = Self::query_tasks(&tx, None, None, Some(id))?
+            .pop()
+            .filter(|row| row.plugin == plugin)
+            .ok_or("该执行已清理。")?;
+        if channel == FeedbackChannel::Copy && task.copy_status == FeedbackStatus::UnsupportedText {
+            return Err(lesportal_ui::zh!("feedback.copyUnsupported").into());
+        }
+        if !task.channel_failed(channel) {
+            return Err("此渠道已完成投递。".into());
+        }
+        match channel {
+            FeedbackChannel::Copy => {
+                let allowed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_history t JOIN installations i USING(plugin_id)
+                     JOIN activity_preferences p USING(plugin_id) WHERE t.id=?1 AND i.state='installed'
+                     AND t.origin_hash=i.content_hash AND t.origin_source=i.source AND p.feedback='copy'
+                     AND p.feedback_hash=i.content_hash AND p.feedback_source=i.source)",
+                    [id], |r| r.get(0),
+                )?;
+                if !allowed {
+                    return Err(lesportal_ui::zh!("feedback.copyDisabled").into());
+                }
+            }
+            FeedbackChannel::Notification => {
+                let allowed: bool = tx.query_row("SELECT coalesce((SELECT notify FROM activity_preferences WHERE plugin_id=?1),1)", [plugin], |r| r.get(0))?;
+                if !allowed {
+                    return Err(lesportal_ui::zh!("feedback.notificationDisabled").into());
+                }
+            }
+            FeedbackChannel::Window => {}
+        }
+        if channel != FeedbackChannel::Notification && task.detail_current() {
+            task.saved_feedback = tx.query_row(
+                "SELECT CASE WHEN expires>unixepoch() THEN detail_output END FROM task_history WHERE id=?1",
+                [id], |row| row.get(0),
+            )?;
+        }
+        tx.commit()?;
+        Ok((task, scope))
+    }
+
+    fn query_tasks(
+        db: &Connection,
+        filter: Option<&str>,
+        failed_page: Option<u32>,
+        id: Option<&str>,
+    ) -> CatalogResult<Vec<TaskRow>> {
+        // Use the primary key for individual retries and partial indexes for failed pages.
+        let mut condition = match (id, filter) {
+            (Some(_), _) => "id=?1",
+            (None, Some(_)) => "plugin_id=?1",
+            (None, None) => "?1 IS NULL",
+        }
+        .to_owned();
+        if failed_page.is_some() {
+            condition.push_str(" AND (window_failed OR notification_failed OR copy_failed)");
+        }
+        let mut q = db.prepare(&format!("SELECT plugin_id,action_id,id,root,parent,status,code,delivery,submitted,
+            CASE WHEN ?2=0 AND expires>unixepoch() THEN coalesce(detail_input,'')||' → '||coalesce(detail_output,'') END,config_id,window_failed,notification_failed,
+            force_runtime,force_generation,force_pid,expires,copy_failed,detail_expired FROM task_history WHERE {condition}
+            ORDER BY submitted DESC,rowid DESC LIMIT ?3 OFFSET ?4"))?;
+        let limit = if failed_page.is_some() { 201 } else { 200 };
+        let offset = i64::from(failed_page.unwrap_or(0)) * 200;
+        Ok(
+            q.query_map(params![id.or(filter), id.is_some(), limit, offset], |r| {
+                Ok(TaskRow {
+                    plugin: r.get(0)?,
+                    action: r.get(1)?,
+                    id: r.get(2)?,
+                    root: r.get(3)?,
+                    parent: r.get(4)?,
+                    status: r.get(5)?,
+                    code: r.get(6)?,
+                    delivery: r.get(7)?,
+                    timestamp: r.get(8)?,
+                    detail: r.get(9)?,
+                    config: r.get(10)?,
+                    saved_feedback: None,
+                    expires: r.get(16)?,
+                    copy_status: match r.get::<_, i64>(17)? {
+                        0 => FeedbackStatus::NoFailure,
+                        2 => FeedbackStatus::UnsupportedText,
+                        _ => FeedbackStatus::Retryable,
+                    },
+                    detail_expired: r.get(18)?,
+                    window_failed: r.get(11)?,
+                    notification_failed: r.get(12)?,
+                    force_stop: match r.get::<_, Option<String>>(13)? {
+                        Some(runtime) => Some(ForceStopEvidence {
+                            runtime,
+                            generation: {
+                                let stored: i64 = r.get(14)?;
+                                u64::try_from(stored).map_err(|_| {
+                                    rusqlite::Error::IntegralValueOutOfRange(14, stored)
+                                })?
+                            },
+                            pid: r.get(15)?,
+                        }),
+                        None => None,
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?,
+        )
+    }
+    pub(crate) fn clear_history(
+        &self,
+        id: &str,
+        cached: BTreeSet<String>,
+    ) -> CatalogResult<BTreeSet<String>> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let mut deleted = BTreeSet::new();
+        {
+            let mut finished = tx.prepare("SELECT EXISTS(SELECT 1 FROM task_history WHERE id=?1 AND plugin_id=?2 AND finished IS NOT NULL)")?;
+            for execution in cached {
+                if finished.query_row(params![execution, id], |row| row.get::<_, bool>(0))? {
+                    deleted.insert(execution);
+                }
+            }
+        }
+        tx.execute("UPDATE task_history SET detail_input=NULL,detail_output=NULL,expires=NULL,detail_expired=1 WHERE plugin_id=?1",[id])?;
+        tx.execute(
+            "DELETE FROM task_history WHERE plugin_id=?1 AND finished IS NOT NULL",
+            [id],
+        )?;
+        tx.execute("DELETE FROM diagnostic_events WHERE plugin_id=?1", [id])?;
+        self.commit_feedback_change(id, tx)?;
+        self.activity_revisions.changed(true, true);
+        Ok(deleted)
+    }
+    pub(crate) fn diagnostic(&self, id: &str, category: &str) -> CatalogResult<()> {
+        self.connection()?.execute(
+            "INSERT INTO diagnostic_events(plugin_id, category) VALUES(?1,?2)",
+            params![id, category],
+        )?;
+        self.activity_revisions.changed(false, true);
+        Ok(())
+    }
+    pub(crate) fn plugin_diagnostic(
+        &self,
+        id: &str,
+        level: &str,
+        code: &str,
+        exec: Option<&str>,
+    ) -> CatalogResult<()> {
+        if !matches!(level, "info" | "warn" | "error")
+            || code.is_empty()
+            || code.len() > 64
+            || !code
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err("无效的插件诊断事件".into());
+        }
+        let db = self.connection()?;
+        let inserted=db.execute("INSERT INTO diagnostic_events(plugin_id,category,origin,level,execution) SELECT ?1,?2,'plugin',?3,?4 WHERE ?4 IS NULL OR EXISTS(SELECT 1 FROM task_history WHERE plugin_id=?1 AND id=?4)",params![id,code,level,exec])?;
+        if inserted == 0 {
+            return Err("诊断执行标识无效".into());
+        }
+        self.activity_revisions.changed(false, true);
+        Ok(())
+    }
+    pub(crate) fn events(db: &Connection, filter: Option<&str>) -> CatalogResult<Vec<Diagnostic>> {
+        let mut q=db.prepare("SELECT plugin_id,stamp,category,origin,level,execution FROM diagnostic_events WHERE (?1 IS NULL OR plugin_id=?1) ORDER BY rowid DESC LIMIT 200")?;
+        Ok(q.query_map([filter], |r| {
+            Ok(Diagnostic {
+                plugin: r.get(0)?,
+                time: r.get(1)?,
+                code: r.get(2)?,
+                origin: r.get(3)?,
+                level: r.get(4)?,
+                execution: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn export_report(
+        &self,
+        id: Option<&str>,
+        directory: &std::path::Path,
+    ) -> CatalogResult<PathBuf> {
+        let directory = super::package_files::local_directory(directory)?;
+        self.maintain_detail_expiry(&self.connection()?)?;
+        let tasks = self
+            .task_rows(id)?
+            .into_iter()
+            .map(|r| {
+                let force = r.force_stop.map(|f| {
+                    json!({
+                        "runtime": f.runtime, "generation": f.generation, "pid": f.pid,
+                    })
+                });
+                json!({
+                    "plugin": r.plugin, "action": r.action, "config": r.config, "execution": r.id,
+                    "parent": r.parent, "root": r.root, "status": r.status, "code": r.code,
+                    "delivery": r.delivery, "time": r.timestamp, "force_stop": force,
+                })
+            })
+            .collect::<Vec<_>>();
+        let events=Self::events(&self.connection()?, id)?.into_iter().map(|e|json!({"plugin":e.plugin,"time":e.time,"code":e.code,"origin":e.origin,"level":e.level,"execution":e.execution})).collect::<Vec<_>>();
+        let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+        serde_json::to_writer_pretty(&mut temp, &json!({"tasks":tasks,"events":events}))?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        let path = directory.join(format!(
+            "LesPortal-diagnostics-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        temp.persist_noclobber(&path)?;
+        Ok(path)
+    }
+    pub(crate) fn bindings(&self) -> CatalogResult<Vec<Binding>> {
+        let db = self.connection()?;
+        let mut q = db.prepare(
+            "SELECT plugin_id,action_id,contract,chord,NULLIF(config_id,''),use_saved FROM action_bindings ORDER BY chord",
+        )?;
+        Ok(q.query_map([], |r| {
+            Ok(Binding {
+                plugin: r.get(0)?,
+                action: r.get(1)?,
+                contract: r.get(2)?,
+                key: r.get(3)?,
+                config: r.get(4)?,
+                use_saved: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn bind_action(
+        &self,
+        id: &str,
+        action: &str,
+        contract: &str,
+        config: Option<&str>,
+        use_saved: bool,
+        key: Option<&str>,
+    ) -> CatalogResult<()> {
+        let db = self.connection()?;
+        if let Some(key) = key {
+            db.execute("INSERT INTO action_bindings(plugin_id,action_id,contract,chord,config_id,use_saved) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(plugin_id,action_id,config_id) DO UPDATE SET contract=excluded.contract,chord=excluded.chord,use_saved=excluded.use_saved",params![id,action,contract,key,config.unwrap_or(""),use_saved]).map_err(|e|format!("快捷键未保存，键位可能已被占用：{e}"))?;
+        } else {
+            db.execute(
+                "DELETE FROM action_bindings WHERE plugin_id=?1 AND action_id=?2 AND config_id=?3",
+                params![id, action, config.unwrap_or("")],
+            )?;
+        }
+        Ok(())
+    }
+    pub(crate) fn deliver(
+        &self,
+        id: &str,
+        new: Option<(&std::path::Path, &Value)>,
+    ) -> CatalogResult<PathBuf> {
+        if uuid::Uuid::parse_str(id)?.to_string() != id {
+            return Err("执行标识无效".into());
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let prior: String = tx.query_row(
+            "SELECT delivery FROM task_history WHERE id=?1 AND status='已完成'",
+            [id],
+            |r| r.get(0),
+        )?;
+        if let Some((dir, value)) = new {
+            if prior != "none" {
+                return Err("已登记结果投递，使用原投递重试".into());
+            }
+            let dest = super::package_files::local_directory(dir)?;
+            let bytes = crate::private_data::seal(&serde_json::to_vec_pretty(value)?)?;
+            let inserted = tx.execute(
+                "INSERT INTO delivery_outbox SELECT id,?2,?3 FROM task_history WHERE id=?1
+                 AND NOT detail_expired AND (expires IS NULL OR expires>unixepoch())",
+                params![id, dest.to_str().ok_or("目录名不是 Unicode")?, bytes],
+            )?;
+            if inserted == 0 {
+                return Err(lesportal_ui::zh!("feedback.historyExpired").into());
+            }
+        } else if prior != "failed" && prior != "delivering" {
+            return Err("没有可重试的投递".into());
+        }
+        let (dir, blob): (String, Vec<u8>) = tx.query_row(
+            "SELECT directory,payload FROM delivery_outbox WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.execute(
+            "UPDATE task_history SET delivery='delivering',attempts=attempts+1 WHERE id=?1",
+            [id],
+        )?;
+        tx.commit()?;
+        self.activity_revisions.changed(true, false);
+        let write = || -> CatalogResult<PathBuf> {
+            let dest = super::package_files::local_directory(std::path::Path::new(&dir))?;
+            let _guard = super::package_files::directory_handle(&dest)?;
+            let out = dest.join(format!("LesPortal-result-{id}.json"));
+            let data = crate::private_data::open(&blob)?;
+            let mut temp = tempfile::NamedTempFile::new_in(&dest)?;
+            temp.write_all(&data)?;
+            temp.flush()?;
+            temp.as_file().sync_all()?;
+            if let Err(err) = temp.persist_noclobber(&out) {
+                if err.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err.error.into());
+                }
+                // A previous attempt may have written this exact result before its DB commit.
+                use std::os::windows::fs::MetadataExt;
+                let meta = fs::symlink_metadata(&out)?;
+                if !meta.is_file()
+                    || meta.file_attributes() & 0x400 != 0
+                    || meta.len() != data.len() as u64
+                    || fs::read(&out)? != data
+                {
+                    return Err(err.error.into());
+                }
+            }
+            Ok(out)
+        };
+        let result = write();
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE task_history SET delivery=?2 WHERE id=?1",
+            params![
+                id,
+                if result.is_ok() {
+                    "delivered"
+                } else {
+                    "failed"
+                }
+            ],
+        )?;
+        if result.is_ok() {
+            tx.execute("DELETE FROM delivery_outbox WHERE id=?1", [id])?;
+        }
+        tx.commit()?;
+        self.activity_revisions.changed(true, false);
+        result
+    }
+}

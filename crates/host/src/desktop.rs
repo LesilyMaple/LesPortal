@@ -1,0 +1,617 @@
+mod clipboard;
+mod context;
+mod hotkey;
+mod preferences;
+mod selection;
+mod wheel;
+use crate::catalog::activity::Binding;
+use crate::library::{ActivityCommand, Command, ContextFields, LibraryState};
+pub(crate) use clipboard::{CopyError, copy_result};
+pub(crate) use context::{PanelRequest, TargetContext};
+pub(crate) use preferences::{
+    Change, CloseMode, HomeOrder, Navigation, Preferences, load_preferences, migrate,
+    probe_system_chord, save_change,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    sync::mpsc::Sender,
+};
+pub(crate) use wheel::geometry::{Geometry as WheelGeometry, Point as WheelPoint};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::SystemInformation::GetTickCount64,
+    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+
+const CALLBACK: u32 = WM_APP + 51;
+const TRAY_ICON_ID: u32 = 1;
+const OPEN_TRAY_MENU: u32 = WM_APP + 52;
+const TRAY_LIBRARY: usize = 1;
+const TRAY_QUIT: usize = 2;
+const TRAY_PANEL: usize = 3;
+const SUBCLASS: usize = 0x4c50;
+#[derive(Clone, PartialEq, Eq)]
+enum Destination {
+    Panel,
+    Action(Binding, String, ContextFields),
+}
+
+struct RegisteredKey {
+    chord: String,
+    destination: Destination,
+    since: u64,
+}
+
+impl RegisteredKey {
+    fn accepts(&self, message_time: u32) -> bool {
+        // WM_HOTKEY carries a 32-bit uptime timestamp. A message from the same
+        // tick as a rebinding is ambiguous and must not invoke the new route.
+        let now = unsafe { GetTickCount64() };
+        let age = u64::from((now as u32).wrapping_sub(message_time));
+        now.checked_sub(age).is_some_and(|time| time > self.since)
+    }
+}
+
+pub(crate) enum TrayCommand {
+    Manage,
+    Quit,
+}
+
+struct Registration {
+    tray_context: Option<PanelRequest>,
+    open_panel: async_channel::Sender<PanelRequest>,
+    prefs: Preferences,
+    missing_keys: BTreeMap<String, Destination>,
+    key_errors: Vec<String>,
+    commands: Sender<Command>,
+    tray_commands: async_channel::Sender<TrayCommand>,
+    keys: BTreeMap<i32, RegisteredKey>,
+    icon: bool,
+    explorer_restart: u32,
+}
+thread_local! { static WINDOWS:RefCell<BTreeMap<usize,Registration>>=const {RefCell::new(BTreeMap::new())}; }
+
+pub(crate) fn parse_chord(value: &str) -> Result<(String, u32, u32), String> {
+    let (name, mods, key) = parse_key(value)?;
+    if mods & (MOD_CONTROL | MOD_ALT) == 0 {
+        return Err(lesportal_ui::zh!("keys.modifierRequired").into());
+    }
+    Ok((name, mods, key))
+}
+
+fn parse_key(value: &str) -> Result<(String, u32, u32), String> {
+    let mut modifiers = 0;
+    let mut key = None;
+    let mut name = String::new();
+    for word in value.trim().to_ascii_uppercase().split('+').map(str::trim) {
+        let modifier = match word {
+            "CTRL" => MOD_CONTROL,
+            "ALT" => MOD_ALT,
+            "SHIFT" => MOD_SHIFT,
+            _ => 0,
+        };
+        if modifier != 0 {
+            if modifiers & modifier != 0 {
+                return Err(lesportal_ui::zh!("keys.duplicateModifier").into());
+            }
+            modifiers |= modifier;
+            continue;
+        }
+        let vk = if word.len() == 1 && word.as_bytes()[0].is_ascii_alphanumeric() {
+            u32::from(word.as_bytes()[0])
+        } else if let Some(n) = word
+            .strip_prefix('F')
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| (1..=11).contains(n))
+        {
+            0x70 + n - 1
+        } else {
+            match word {
+                "SPACE" => VK_SPACE.into(),
+                "ENTER" => VK_RETURN.into(),
+                "ESC" | "ESCAPE" => VK_ESCAPE.into(),
+                "UP" => VK_UP.into(),
+                "DOWN" => VK_DOWN.into(),
+                "LEFT" => VK_LEFT.into(),
+                "RIGHT" => VK_RIGHT.into(),
+                _ => return Err(lesportal_ui::zh!("keys.supportedKeys").into()),
+            }
+        };
+        if key.replace(vk).is_some() {
+            return Err(lesportal_ui::zh!("keys.singleKey").into());
+        }
+        if (u32::from(VK_F1)..=u32::from(VK_F11)).contains(&vk) {
+            name = format!("F{}", vk - u32::from(VK_F1) + 1);
+            continue;
+        }
+        name = match word {
+            "SPACE" => "Space",
+            "ENTER" => "Enter",
+            "ESC" | "ESCAPE" => "Escape",
+            "UP" => "Up",
+            "DOWN" => "Down",
+            "LEFT" => "Left",
+            "RIGHT" => "Right",
+            other => other,
+        }
+        .into();
+    }
+    let key = key.ok_or(lesportal_ui::zh!("keys.missingKey"))?;
+    if (modifiers == MOD_ALT && (key == u32::from(VK_F4) || key == u32::from(VK_SPACE)))
+        || (modifiers == MOD_CONTROL && key == u32::from(VK_ESCAPE))
+    {
+        return Err(lesportal_ui::zh!("keys.reservedKey").into());
+    }
+    let mut parts = Vec::new();
+    for (flag, s) in [
+        (MOD_CONTROL, "Ctrl"),
+        (MOD_ALT, "Alt"),
+        (MOD_SHIFT, "Shift"),
+    ] {
+        if modifiers & flag != 0 {
+            parts.push(s)
+        }
+    }
+    parts.push(&name);
+    Ok((parts.join("+"), modifiers, key))
+}
+
+pub(crate) struct Desktop {
+    window: usize,
+    wheel: Option<wheel::Driver>,
+    _hotkey_fallback: Option<hotkey::FallbackHook>,
+    selection_events: RefCell<Option<selection::Observer>>,
+}
+impl Desktop {
+    pub(crate) fn install(
+        window: &gpui_kit::Window,
+        commands: Sender<Command>,
+        tray_commands: async_channel::Sender<TrayCommand>,
+        open_panel: async_channel::Sender<PanelRequest>,
+        wheel_notices: async_channel::Sender<String>,
+    ) -> Option<Self> {
+        let RawWindowHandle::Win32(native) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+        else {
+            return None;
+        };
+        let hwnd = native.hwnd.get() as HWND;
+        if unsafe { SetWindowSubclass(hwnd, Some(window_proc), SUBCLASS, 0) } == 0 {
+            return None;
+        }
+        let msg: Vec<_> = "TaskbarCreated\0".encode_utf16().collect();
+        let wheel =
+            match wheel::Driver::start(hwnd as usize, commands.clone(), wheel_notices.clone()) {
+                Ok(driver) => Some(driver),
+                Err(reason) => {
+                    let _ = wheel_notices.try_send(format!(
+                        lesportal_ui::zh!("wheel.runtime.unavailable"),
+                        reason
+                    ));
+                    None
+                }
+            };
+        let reg = Registration {
+            tray_context: None,
+            commands,
+            tray_commands,
+            open_panel,
+            prefs: Preferences::default(),
+            missing_keys: BTreeMap::new(),
+            key_errors: Vec::new(),
+            keys: BTreeMap::new(),
+            icon: add_icon(hwnd),
+            explorer_restart: unsafe { RegisterWindowMessageW(msg.as_ptr()) },
+        };
+        WINDOWS.with_borrow_mut(|m| m.insert(hwnd as usize, reg));
+        Some(Self {
+            window: hwnd as usize,
+            _hotkey_fallback: if wheel.is_none() {
+                hotkey::FallbackHook::install()
+            } else {
+                None
+            },
+            wheel,
+            selection_events: RefCell::new(None),
+        })
+    }
+    pub(crate) fn update_theme(&self, state: &LibraryState, theme: &gpui_kit::component::Theme) {
+        if let Some(wheel) = &self.wheel {
+            wheel.update(state, false, theme);
+        }
+    }
+
+    pub(crate) fn sync(
+        &self,
+        state: &LibraryState,
+        previous: &LibraryState,
+        theme: &gpui_kit::component::Theme,
+    ) -> Option<Vec<String>> {
+        let catalog_changed = previous.revision == 0 || state.panel_index_changed(previous);
+        if catalog_changed {
+            let fields = state.panel_context_fields();
+            context::set_panel_fields(fields);
+        }
+        let mut events = self.selection_events.borrow_mut();
+        if context::needs_selection() {
+            if events.is_none() {
+                *events = selection::Observer::start();
+            }
+        } else {
+            events.take();
+        }
+        drop(events);
+        if let Some(wheel) = &self.wheel
+            && (catalog_changed
+                || !std::sync::Arc::ptr_eq(&previous.wheel, &state.wheel)
+                || previous.writable != state.writable
+                || previous.activity.desktop.wheel_threshold
+                    != state.activity.desktop.wheel_threshold)
+        {
+            wheel.update(state, catalog_changed, theme);
+        }
+        let prefs = &state.activity.desktop;
+        if previous.revision == 0 || prefs != &previous.activity.desktop {
+            WINDOWS.with_borrow_mut(|map| {
+                if let Some(r) = map.get_mut(&self.window) {
+                    r.prefs = prefs.clone();
+                }
+            });
+        }
+        (catalog_changed
+            || prefs.panel_key != previous.activity.desktop.panel_key
+            || !std::sync::Arc::ptr_eq(&state.activity.bindings, &previous.activity.bindings))
+        .then(|| self.sync_keys(state))
+    }
+
+    pub(crate) fn apply_close_policy(&self) -> bool {
+        match WINDOWS.with_borrow(|r| r.get(&self.window).map(|v| v.prefs.close_mode)) {
+            Some(CloseMode::Tray) => self.hide(),
+            Some(CloseMode::Minimize) => {
+                unsafe {
+                    ShowWindow(self.window as HWND, SW_MINIMIZE);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    pub(crate) fn registered_keys(&self) -> std::collections::BTreeSet<String> {
+        WINDOWS.with_borrow(|m| {
+            m.get(&self.window).map_or_else(Default::default, |r| {
+                r.keys.values().map(|key| key.chord.clone()).collect()
+            })
+        })
+    }
+    pub(crate) fn show_notification(&self, title: &str, body: &str) -> bool {
+        let mut data = icon_data(self.window as HWND);
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        fn copy_wide(dst: &mut [u16], src: &str) {
+            let mut n = 0;
+            for ch in src.chars().take_while(|c| *c != '\0') {
+                if n + ch.len_utf16() >= dst.len() {
+                    break;
+                }
+                n += ch.encode_utf16(&mut dst[n..]).len();
+            }
+        }
+        copy_wide(&mut data.szInfoTitle, title);
+        copy_wide(&mut data.szInfo, body);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
+    }
+    pub(crate) fn hide(&self) -> bool {
+        let available = WINDOWS.with_borrow(|r| r.get(&self.window).is_some_and(|e| e.icon));
+        if available {
+            unsafe {
+                ShowWindow(self.window as HWND, SW_HIDE);
+            }
+        }
+        available
+    }
+    pub(crate) fn reveal(&self) {
+        show(self.window as HWND);
+    }
+    fn sync_keys(&self, state: &LibraryState) -> Vec<String> {
+        WINDOWS.with_borrow_mut(|m| {
+            let Some(r) = m.get_mut(&self.window) else {
+                return Vec::new();
+            };
+            let hwnd = self.window as HWND;
+            let mut wanted: BTreeMap<_, _> = state
+                .activity
+                .bindings
+                .iter()
+                .filter_map(|b| {
+                    state.binding_context(b).map(|(contract, fields)| {
+                        (
+                            b.key.clone(),
+                            Destination::Action(b.clone(), contract, fields),
+                        )
+                    })
+                })
+                .collect();
+            r.key_errors.clear();
+            if wanted.remove(&r.prefs.panel_key).is_some() {
+                r.key_errors.push(format!(
+                    lesportal_ui::zh!("keys.duplicateOwner"),
+                    r.prefs.panel_key
+                ));
+            } else {
+                wanted.insert(r.prefs.panel_key.clone(), Destination::Panel);
+            }
+            let mut removed = BTreeSet::new();
+            r.keys.retain(|id, registration| {
+                if let Some(next) = wanted.remove(&registration.chord) {
+                    if registration.destination != next {
+                        registration.destination = next;
+                        registration.since = unsafe { GetTickCount64() };
+                    }
+                    true
+                } else {
+                    unsafe { UnregisterHotKey(hwnd, *id) };
+                    removed.insert(*id);
+                    false
+                }
+            });
+            hotkey::unregister(&removed);
+            r.missing_keys = wanted;
+            r.register_missing(hwnd)
+        })
+    }
+
+    pub(crate) fn has_missing_keys(&self) -> bool {
+        WINDOWS.with_borrow(|m| {
+            m.get(&self.window)
+                .is_some_and(|r| !r.missing_keys.is_empty())
+        })
+    }
+
+    pub(crate) fn retry_missing_keys(&self) -> Vec<String> {
+        WINDOWS.with_borrow_mut(|m| {
+            m.get_mut(&self.window)
+                .map_or_else(Vec::new, |r| r.register_missing(self.window as HWND))
+        })
+    }
+}
+
+impl Registration {
+    fn register_missing(&mut self, hwnd: HWND) -> Vec<String> {
+        let mut transient_errors = Vec::new();
+        for (key, binding) in std::mem::take(&mut self.missing_keys) {
+            let (_, mods, vk) = match parse_chord(&key) {
+                Ok(k) => k,
+                Err(e) => {
+                    self.key_errors.push(format!("{key} · {e}"));
+                    continue;
+                }
+            };
+            // The supported modifiers occupy three bits (Alt, Ctrl, Shift).
+            // Each supported VK therefore has its own stable ID below 0xc000.
+            let id = ((vk << 3) | mods) as i32;
+            if unsafe { RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) } == 0 {
+                transient_errors.push(format!(
+                    lesportal_ui::zh!("keys.osRejected"),
+                    std::io::Error::last_os_error(),
+                    key = key
+                ));
+                self.missing_keys.insert(key, binding);
+            } else {
+                hotkey::register(id, mods, vk);
+                self.keys.insert(
+                    id,
+                    RegisteredKey {
+                        chord: key,
+                        destination: binding,
+                        since: unsafe { GetTickCount64() },
+                    },
+                );
+            }
+        }
+        let mut errors = self.key_errors.clone();
+        errors.extend(transient_errors);
+        errors
+    }
+}
+fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    }
+}
+fn add_icon(hwnd: HWND) -> bool {
+    let mut data = icon_data(hwnd);
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = CALLBACK;
+    data.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+    let tip: Vec<_> = lesportal_ui::zh!("keys.trayTitle").encode_utf16().collect();
+    data.szTip[..tip.len()].copy_from_slice(&tip);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 }
+}
+pub(crate) fn show(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+fn track_tray_menu(hwnd: HWND, x: i32, y: i32) -> usize {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return 0;
+        }
+        for (id, label) in [
+            (TRAY_PANEL, lesportal_ui::zh!("keys.trayPalette")),
+            (TRAY_LIBRARY, lesportal_ui::zh!("host.shell.trayManage")),
+            (TRAY_QUIT, lesportal_ui::zh!("keys.trayExit")),
+        ] {
+            let label: Vec<_> = label.encode_utf16().collect();
+            AppendMenuW(menu, MF_STRING, id, label.as_ptr());
+        }
+        SetForegroundWindow(hwnd);
+        let selected = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            x,
+            y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        // Complete the tray menu's foreground transition before the next invocation.
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        selected as usize
+    }
+}
+
+static SYSTEM_ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn system_ending() -> bool {
+    SYSTEM_ENDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    let key = hwnd as usize;
+    if msg == WM_QUERYENDSESSION {
+        return 1;
+    }
+    if msg == WM_ENDSESSION && w != 0 {
+        SYSTEM_ENDING.store(true, std::sync::atomic::Ordering::Release);
+        WINDOWS.with_borrow(|r| {
+            if let Some(v) = r.get(&key) {
+                let _ = v.commands.send(Command::SystemEnding);
+            }
+        });
+    }
+    if msg == CALLBACK {
+        match l as u32 {
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(hwnd),
+            WM_RBUTTONDOWN => {
+                // Keep the original target across the menu; only Open can request text.
+                let context = PanelRequest::tray();
+                WINDOWS.with_borrow_mut(|map| {
+                    if let Some(r) = map.get_mut(&key) {
+                        r.tray_context = Some(context);
+                    }
+                });
+            }
+            WM_RBUTTONUP => {
+                let mut pt = POINT::default();
+                unsafe {
+                    GetCursorPos(&mut pt);
+                    // Return to Explorer before entering TrackPopupMenu's modal loop.
+                    PostMessageW(hwnd, OPEN_TRAY_MENU, pt.x as WPARAM, pt.y as LPARAM);
+                }
+            }
+            _ => {}
+        }
+        return 0;
+    }
+    if msg == OPEN_TRAY_MENU {
+        let route = WINDOWS.with_borrow_mut(|map| {
+            let r = map.get_mut(&key)?;
+            Some((
+                r.tray_context.take(),
+                r.open_panel.clone(),
+                r.tray_commands.clone(),
+            ))
+        });
+        if let Some((context, open_panel, commands)) = route {
+            let context = context.unwrap_or_else(|| PanelRequest::pinned(None));
+            match track_tray_menu(hwnd, w as i32, l as i32) {
+                TRAY_LIBRARY => {
+                    let _ = commands.try_send(TrayCommand::Manage);
+                    show(hwnd);
+                }
+                TRAY_QUIT => {
+                    let _ = commands.try_send(TrayCommand::Quit);
+                }
+                TRAY_PANEL => {
+                    let _ = open_panel.try_send(context);
+                }
+                _ => {}
+            }
+        }
+        return 0;
+    }
+    if msg == WM_HOTKEY {
+        // Release the callback registry borrow before asking an external window for context.
+        let time = unsafe { GetMessageTime() } as u32;
+        let route = WINDOWS.with_borrow(|m| {
+            let r = m.get(&key)?;
+            let route = r.keys.get(&(w as i32))?;
+            route.accepts(time).then(|| {
+                (
+                    route.destination.clone(),
+                    r.open_panel.clone(),
+                    r.commands.clone(),
+                )
+            })
+        });
+        if let Some((route, open, commands)) = route {
+            let target = hotkey::take(w as i32, time);
+            match route {
+                Destination::Panel => {
+                    let _ = open.try_send(PanelRequest::pinned(target));
+                }
+                Destination::Action(binding, contract, fields) => {
+                    TargetContext::at_trigger(fields, target, move |target| {
+                        let _ = commands.send(Command::Activity(
+                            ActivityCommand::HotkeyWithContext(binding, contract, target.into()),
+                        ));
+                    });
+                }
+            }
+        }
+        return 0;
+    }
+    if msg == WM_NCDESTROY {
+        WINDOWS.with_borrow_mut(|m| {
+            if let Some(r) = m.remove(&key) {
+                hotkey::unregister(&r.keys.keys().copied().collect());
+                for id in r.keys.keys() {
+                    unsafe {
+                        UnregisterHotKey(hwnd, *id);
+                    }
+                }
+                if r.icon {
+                    unsafe {
+                        Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd));
+                    }
+                }
+            }
+        });
+        unsafe {
+            RemoveWindowSubclass(hwnd, Some(window_proc), SUBCLASS);
+        }
+    } else if msg >= 0xc000
+        && WINDOWS.with_borrow(|m| m.get(&key).is_some_and(|r| r.explorer_restart == msg))
+    {
+        let available = add_icon(hwnd);
+        WINDOWS.with_borrow_mut(|m| {
+            if let Some(r) = m.get_mut(&key) {
+                r.icon = available;
+            }
+        });
+        if !available {
+            show(hwnd);
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}

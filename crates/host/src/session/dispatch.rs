@@ -1,0 +1,581 @@
+use super::*;
+
+pub(crate) struct PublicCall {
+    pub request_id: String,
+    pub parent: String,
+    pub plugin: String,
+    pub action: String,
+    pub input: Value,
+}
+
+struct InFlight {
+    action: String,
+    limit: usize,
+    sent: Instant,
+    accepted: bool,
+    cancelling: bool,
+    child_requests: BTreeMap<String, Option<Message>>,
+}
+
+use super::receipts::{Check, CompletedCalls};
+
+fn set_health(state: &Shared, detail: Option<String>) {
+    let mut s = state.lock().unwrap();
+    if s.health != detail {
+        s.health = detail;
+        s.revision += 1;
+    }
+}
+
+fn state_of(state: &Shared, id: &str) -> Option<ExecutionState> {
+    state
+        .lock()
+        .unwrap()
+        .executions
+        .iter()
+        .find(|e| e.id == id)
+        .map(|e| e.state.clone())
+}
+
+// A duplex pipe can still contain results after its write side fails.
+fn write_failed(result: io::Result<()>, drain: &mut Option<(Instant, io::Error)>) -> bool {
+    if let Err(error) = result {
+        *drain = Some((Instant::now() + ACK, error));
+        true
+    } else {
+        false
+    }
+}
+
+fn receive(
+    message: Message,
+    pending: &mut BTreeMap<String, InFlight>,
+    completed: &mut CompletedCalls,
+    identity: &Instance,
+    manifest: &Manifest,
+    state: &Shared,
+    stopping: &StopSignal,
+) -> io::Result<()> {
+    let id = match &message {
+        Message::Accepted { execution_id }
+        | Message::Result { execution_id, .. }
+        | Message::Error { execution_id, .. }
+        | Message::Cancelled { execution_id } => execution_id.clone(),
+        Message::PublicInvoke { parent, .. } => parent.clone(),
+        _ => return Err(invalid("调用阶段收到不支持的消息")),
+    };
+    let Some(call) = pending.get_mut(&id) else {
+        if state_of(state, &id).is_some_and(|s| !s.active())
+            || completed.check(&id, Check::Reply, &identity.runtime_id) != Some(false)
+        {
+            return Ok(());
+        }
+        return Err(invalid("响应未绑定到本运行代的执行"));
+    };
+    let next = match message {
+        Message::Accepted { .. } => {
+            if call.accepted {
+                return Ok(());
+            }
+            call.accepted = true;
+            ExecutionState::Running
+        }
+        Message::Result { output, .. } if call.accepted => {
+            let action = find_action(&manifest.actions, &call.action)
+                .ok_or_else(|| invalid("动作契约缺失"))?;
+            if action.output.validate(&output).is_ok() {
+                ExecutionState::Succeeded(Arc::new(output))
+            } else {
+                ExecutionState::platform_error(
+                    "OUTPUT_INVALID",
+                    "插件返回的数据不符合已发布的输出契约",
+                )
+            }
+        }
+        Message::Cancelled { .. } if call.cancelling => ExecutionState::Cancelled,
+        Message::Error {
+            namespace,
+            code,
+            message,
+            ..
+        } if namespace == format!("plugin:{}", identity.plugin_id)
+            && (1..=64).contains(&code.len())
+            && code
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_') =>
+        {
+            if message
+                .as_ref()
+                .is_some_and(|m| m.len() > 4096 || m.chars().any(char::is_control))
+            {
+                return Err(invalid("错误说明无效"));
+            }
+            ExecutionState::Failed {
+                namespace,
+                code,
+                message: message.unwrap_or_else(|| "插件报告动作失败".into()),
+            }
+        }
+        Message::PublicInvoke {
+            request_id,
+            parent,
+            plugin,
+            action,
+            input,
+        } if call.accepted
+            && (1..=128).contains(&request_id.len())
+            && request_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && manifest
+                .required_features
+                .iter()
+                .any(|f| f == "publicAction.invoke") =>
+        {
+            if let Some(prior) = call.child_requests.get(&request_id) {
+                if let Some(reply) = prior {
+                    stopping
+                        .public_replies
+                        .lock()
+                        .unwrap()
+                        .push_back(reply.clone());
+                }
+                return Ok(());
+            }
+            let mut queue = stopping.public_calls.lock().unwrap();
+            if queue.len() >= 32 || call.child_requests.len() >= 1024 {
+                stopping
+                    .public_replies
+                    .lock()
+                    .unwrap()
+                    .push_back(Message::PublicResult {
+                        request_id,
+                        parent,
+                        child: None,
+                        output: None,
+                        error: Some("QUEUE_FULL".into()),
+                    });
+                return Ok(());
+            }
+            call.child_requests.insert(request_id.clone(), None);
+            queue.push_back(PublicCall {
+                request_id,
+                parent,
+                plugin,
+                action,
+                input,
+            });
+            return Ok(());
+        }
+        _ => return Err(invalid("应答顺序、错误命名空间或取消确认无效")),
+    };
+    let terminal = !next.active();
+    let code = match &next {
+        ExecutionState::Succeeded(_) => "succeeded",
+        ExecutionState::Failed { code, .. } => code.as_str(),
+        ExecutionState::Cancelled => "cancelled",
+        _ => "running",
+    };
+    host_log(format_args!(
+        "event=execution_state runtime_id={} execution_id={id} state={code}",
+        identity.runtime_id
+    ));
+    record_state(state, &id, next)?;
+    if terminal {
+        pending.remove(&id);
+        completed.insert(id, &identity.runtime_id);
+    }
+    Ok(())
+}
+
+pub(super) fn drive(
+    package: &RuntimePackage,
+    identity: &Instance,
+    pipe: &Server,
+    child: &mut Child,
+    requests: &Receiver<Invocation>,
+    state: &Shared,
+    stopping: &StopSignal,
+    features: &[String],
+) -> io::Result<()> {
+    let manifest = &package.manifest;
+    let stop = &stopping.requested;
+    let controlled =
+        identity.probe_from.is_none() && features.iter().any(|f| f == "runtime.control");
+    let sent = |message| {
+        write_frame(
+            &mut pipe.until(Instant::now() + ACK, stop),
+            &identity.frame(message),
+        )
+    };
+    let mut queue = VecDeque::<Invocation>::new();
+    let mut pending = BTreeMap::<String, InFlight>::new();
+    let mut completed = CompletedCalls::default();
+    let mut sequence = 0_u64;
+    let mut last_pong = 0;
+    let mut ping_at = Instant::now();
+    let mut previous = Instant::now();
+    let mut background = false;
+    let mut final_lookup_deadline = None;
+    let mut write_drain = None;
+    'drive: while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now.duration_since(previous) > Duration::from_secs(15) {
+            last_pong = sequence;
+            ping_at = now;
+        }
+        previous = now;
+        if write_drain.is_none() {
+            completed.advance(&identity.runtime_id, |diagnostic| {
+                let mut queue = stopping.diagnostics.lock().unwrap();
+                if queue.len() < 64 {
+                    queue.push_back(diagnostic);
+                }
+            })?;
+        }
+        let mut frames = 0;
+        while frames < 16 && now.elapsed() < POLL && !stop.load(Ordering::Acquire) {
+            let deadline = write_drain
+                .as_ref()
+                .map_or_else(|| Instant::now() + ACK, |(at, _)| *at);
+            if Instant::now() >= deadline {
+                break;
+            }
+            match pipe.has_data() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::BrokenPipe && child.try_wait()?.is_some() =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+            frames += 1;
+            let frame = identity.receive(pipe, deadline, stop)?;
+            if write_drain.is_some() {
+                // Only finish invocations whose complete frames were written. Never
+                // enqueue new peer requests once their answers can no longer be sent.
+                let id = match &frame {
+                    Message::Accepted { execution_id }
+                    | Message::Result { execution_id, .. }
+                    | Message::Error { execution_id, .. }
+                    | Message::Cancelled { execution_id } => execution_id,
+                    _ => continue,
+                };
+                if !pending.contains_key(id) {
+                    continue;
+                }
+            }
+            match frame {
+                Message::Diagnostic {
+                    level,
+                    code,
+                    execution_id,
+                } if identity.probe_from.is_none()
+                    && features.iter().any(|f| f == "diagnostics.events")
+                    && matches!(level.as_str(), "info" | "warn" | "error")
+                    && (1..=32).contains(&code.len())
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+                {
+                    let known = if let Some(id) = &execution_id {
+                        let recorded = state.lock().unwrap().executions.iter().any(|e| &e.id == id);
+                        recorded
+                            || match completed.check(
+                                id,
+                                Check::Diagnostic(level.clone(), code.clone()),
+                                &identity.runtime_id,
+                            ) {
+                                Some(true) => true,
+                                Some(false) => return Err(invalid("诊断未绑定到本运行代的执行")),
+                                None => false,
+                            }
+                    } else {
+                        true
+                    };
+                    if known {
+                        let mut queue = stopping.diagnostics.lock().unwrap();
+                        if queue.len() < 64 {
+                            queue.push_back((level, code, execution_id));
+                        }
+                    }
+                }
+                Message::QueryCapability {
+                    request_id,
+                    capability_id,
+                } if identity.probe_from.is_none()
+                    && features.iter().any(|s| s == "capability.query")
+                    && request_id.len() <= 128
+                    && capability_id.len() <= 128 =>
+                {
+                    let mut requests = stopping.capability_queries.lock().unwrap();
+                    if requests.len() >= 32 {
+                        return Err(invalid("能力查询超过队列容量"));
+                    }
+                    requests.push_back((request_id, capability_id));
+                }
+                Message::ReadSecret { request_id, key }
+                    if request_id.len() <= 128 && key.len() <= 128 =>
+                {
+                    // The peer may already have sent other buffered terminal frames.
+                    if child.try_wait()?.is_some() {
+                        continue;
+                    }
+                    let allowed = identity.probe_from.is_none()
+                        && (!stopping.app_draining.load(Ordering::Acquire) || !pending.is_empty())
+                        && !stopping.wait_for_exit.load(Ordering::Acquire)
+                        && !stopping.requested.load(Ordering::Acquire)
+                        && (!identity.standby || stopping.published.load(Ordering::Acquire))
+                        && features.iter().any(|f| f == "settings.secret.read")
+                        && manifest
+                            .requested_permissions
+                            .iter()
+                            .any(|p| p == "settings.secret.read");
+                    let reply = sent(Message::SecretRead {
+                        request_id,
+                        value: if allowed {
+                            package.read_secret(&key)
+                        } else {
+                            None
+                        },
+                    });
+                    if write_failed(reply, &mut write_drain) {
+                        continue 'drive;
+                    }
+                }
+                Message::Pong { sequence: n } if controlled && n <= sequence => {
+                    last_pong = last_pong.max(n)
+                }
+                Message::BackgroundState { enabled } if controlled => {
+                    let mut s = state.lock().unwrap();
+                    if s.background != enabled {
+                        s.background = enabled;
+                        s.revision += 1;
+                    }
+                }
+                other => receive(
+                    other,
+                    &mut pending,
+                    &mut completed,
+                    identity,
+                    manifest,
+                    state,
+                    stopping,
+                )?,
+            }
+        }
+        if let Some((deadline, error)) = write_drain.take() {
+            if pending.is_empty() || Instant::now() >= deadline {
+                return Err(error);
+            }
+            // Check exit before peeking: a child can write its final result just before exiting.
+            let exited = child.try_wait()?.is_some();
+            match pipe.has_data() {
+                Ok(true) => {}
+                Ok(false) if !exited => {
+                    thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+                }
+                _ => return Err(error),
+            }
+            write_drain = Some((deadline, error));
+            continue;
+        }
+        if child.try_wait()?.is_some() {
+            let buffered = pipe.has_data().unwrap_or(false);
+            if buffered {
+                continue;
+            }
+            if completed.has_checks() {
+                let deadline = final_lookup_deadline.get_or_insert_with(|| Instant::now() + ACK);
+                if Instant::now() >= *deadline {
+                    // All IPC frames are drained; an unavailable history worker
+                    // cannot invalidate terminal results accepted from the peer.
+                    host_log(format_args!(
+                        "event=receipt_lookup_abandoned_after_exit runtime_id={}",
+                        identity.runtime_id
+                    ));
+                    return Ok(());
+                }
+                thread::sleep(POLL);
+                continue;
+            }
+            return Ok(());
+        }
+        let desired = stopping.desired_background.load(Ordering::Acquire);
+        if controlled && desired != background {
+            if write_failed(
+                sent(Message::SetBackground { enabled: desired }),
+                &mut write_drain,
+            ) {
+                continue;
+            }
+            background = desired;
+        }
+        if controlled && ping_at.elapsed() >= Duration::from_secs(5) {
+            sequence += 1;
+            if write_failed(sent(Message::Ping { sequence }), &mut write_drain) {
+                continue;
+            }
+            ping_at = now;
+        }
+        let warning = if controlled && sequence - last_pong >= 3 {
+            Some("RUNTIME_UNRESPONSIVE · 连续三次心跳未确认，进程和业务结果仍待核实".into())
+        } else if pending
+            .values()
+            .any(|p| !p.accepted && p.sent.elapsed() >= ACK)
+        {
+            Some("REQUEST_TIMEOUT · 插件尚未确认接受，等待当前执行的证据".into())
+        } else if pending
+            .values()
+            .any(|p| p.action == "open-window" && p.sent.elapsed() >= Duration::from_secs(10))
+        {
+            Some("WINDOW_OPEN_TIMEOUT · 等待窗口创建结果".into())
+        } else if completed.degraded() {
+            Some("RECEIPT_HISTORY_DEGRADED · 完成记录暂不完整，无法核实的旧回执将被忽略".into())
+        } else {
+            None
+        };
+        set_health(state, warning);
+        for (id, call) in &mut pending {
+            if !call.cancelling && state_of(state, id) == Some(ExecutionState::CancelRequested) {
+                if write_failed(
+                    sent(Message::Cancel {
+                        execution_id: id.clone(),
+                    }),
+                    &mut write_drain,
+                ) {
+                    continue 'drive;
+                }
+                call.cancelling = true;
+            }
+        }
+        let replies: Vec<_> = stopping.public_replies.lock().unwrap().drain(..).collect();
+        for mut reply in replies {
+            if let Message::PublicResult {
+                request_id,
+                parent,
+                output,
+                error,
+                child,
+            } = &mut reply
+            {
+                if output.as_ref().is_some_and(|v| {
+                    serde_json::to_vec(v).map_or(true, |b| {
+                        b.len() > lesportal_protocol::MAX_FRAME_BYTES - 1024
+                    })
+                }) {
+                    *output = None;
+                    *error = Some("RESULT_UNAVAILABLE".into());
+                }
+                if let Some(slot) = pending
+                    .get_mut(parent)
+                    .and_then(|p| p.child_requests.get_mut(request_id))
+                    && slot.is_none()
+                {
+                    *slot = Some(Message::PublicResult {
+                        request_id: request_id.clone(),
+                        parent: parent.clone(),
+                        child: child.clone(),
+                        output: None,
+                        error: error
+                            .clone()
+                            .or_else(|| Some("RESULT_ALREADY_DELIVERED".into())),
+                    });
+                }
+            }
+            if write_failed(sent(reply), &mut write_drain) {
+                continue 'drive;
+            }
+        }
+        queue.extend(requests.try_iter());
+        if !queue.is_empty() {
+            let snapshot = state.lock().unwrap();
+            queue.retain(|request| {
+                snapshot
+                    .executions
+                    .iter()
+                    .any(|e| e.id == request.id && e.state == ExecutionState::Queued)
+            });
+        }
+        let dispatchable = if completed.saturated() {
+            0
+        } else {
+            queue.len()
+        };
+        for _ in 0..dispatchable {
+            let request = queue.pop_front().unwrap();
+            let mut count = 0usize;
+            let mut limit = request.limit;
+            for running in pending
+                .values()
+                .filter(|p| manifest.runtime.is_none() || p.action == request.action_id)
+            {
+                count += 1;
+                limit = limit.min(running.limit);
+            }
+            if count >= limit {
+                queue.push_back(request);
+                continue;
+            }
+            {
+                let mut snapshot = state.lock().unwrap();
+                let Some(e) = snapshot.executions.iter_mut().find(|e| e.id == request.id) else {
+                    continue;
+                };
+                if e.state != ExecutionState::Queued {
+                    continue;
+                }
+                e.state = ExecutionState::Pending;
+                snapshot.revision += 1;
+            }
+            let id = request.id;
+            let action = request.action_id;
+            let msg = Message::Invoke {
+                execution_id: id.clone(),
+                action_id: action.clone(),
+                parameters: request.input,
+            };
+            let mut bytes = Vec::new();
+            if write_frame(&mut bytes, &identity.frame(msg)).is_err() {
+                record_state(
+                    state,
+                    &id,
+                    ExecutionState::platform_error("INPUT_INVALID", "参数超过 IPC 帧容量"),
+                )?;
+                continue;
+            }
+            host_log(format_args!(
+                "event=action_invoke runtime_id={} execution_id={id} action_id={action}",
+                identity.runtime_id
+            ));
+            if write_failed(
+                pipe.until(now + ACK, stop).write_all(&bytes),
+                &mut write_drain,
+            ) {
+                record_state(
+                    state,
+                    &id,
+                    ExecutionState::platform_error("ACTION_UNAVAILABLE", "动作帧未完整写入管道"),
+                )?;
+                continue 'drive;
+            }
+            pending.insert(
+                id,
+                InFlight {
+                    action,
+                    limit: request.limit,
+                    sent: now,
+                    accepted: false,
+                    cancelling: false,
+                    child_requests: BTreeMap::new(),
+                },
+            );
+        }
+        if frames == 0 && !stop.load(Ordering::Acquire) {
+            thread::sleep(POLL);
+        }
+    }
+    Ok(())
+}

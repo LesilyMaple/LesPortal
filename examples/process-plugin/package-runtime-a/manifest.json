@@ -1,0 +1,346 @@
+{
+  "manifestVersion": {
+    "major": 1,
+    "minor": 0
+  },
+  "pluginId": "org.lesportal.runtime-a",
+  "name": "运行时样例 A",
+  "version": "0.1.0",
+  "publisher": {
+    "name": "LesPortal 开发示例"
+  },
+  "description": "按需启动、并发、协作取消、窗口、后台与跨插件调用的独立示例。",
+  "license": "LicenseRef-Development-Sample",
+  "entrypoint": "lesportal-runtime-a.exe",
+  "target": {
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "hostApi": {
+    "minInclusive": "0.1.0",
+    "maxExclusive": "0.2.0"
+  },
+  "wireProtocol": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "requiredFeatures": [
+    "actions.invoke",
+    "runtime.control",
+    "windows.open",
+    "actions.cancel",
+    "publicAction.invoke"
+  ],
+  "optionalFeatures": ["diagnostics.events"],
+  "roles": [
+    "actions",
+    "windows",
+    "backgroundServices"
+  ],
+  "actions": [
+    {
+      "actionId": "relay",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.relay",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "fail": {
+            "type": "boolean"
+          },
+          "privateNote": {
+            "type": "string",
+            "sensitive": true,
+            "maxLength": 100
+          }
+        }
+      },
+      "defaults": {
+        "fail": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    },
+    {
+      "actionId": "background-status",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.background-status",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {}
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    },
+    {
+      "actionId": "echo",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.echo",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          },
+          "delayMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60000
+          }
+        }
+      },
+      "defaults": {
+        "text": "你好，LesPortal",
+        "delayMs": 0
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "cooperative",
+      "retrySafety": "idempotent",
+      "allowedConcurrency": [
+        "parallel",
+        "queue",
+        "safeReplace"
+      ],
+      "maxParallel": 4
+    },
+    {
+      "actionId": "open-window",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.openWindow",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "opened": {
+            "type": "boolean",
+            "required": true
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "notDeclared"
+    },
+    {
+      "actionId": "checkpoint",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.checkpoint",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "delayMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60000
+          }
+        }
+      },
+      "defaults": {
+        "delayMs": 15000
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "cooperative",
+      "retrySafety": "idempotent",
+      "allowedConcurrency": [
+        "queue",
+        "safeReplace"
+      ]
+    },
+    {
+      "actionId": "write-sample",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.write-sample",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "delayMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60000
+          }
+        }
+      },
+      "defaults": {
+        "delayMs": 15000
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "write",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "cooperative",
+      "retrySafety": "idempotent",
+      "allowedConcurrency": []
+    },
+    {
+      "actionId": "stall",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.stall",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "delayMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60000
+          }
+        }
+      },
+      "defaults": {
+        "delayMs": 15000
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "cooperative",
+      "retrySafety": "idempotent",
+      "allowedConcurrency": [
+        "queue",
+        "safeReplace"
+      ]
+    },
+    {
+      "actionId": "crash",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.crash",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {}
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "write",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    }
+  ],
+  "windows": [
+    {
+      "windowId": "example",
+      "titleKey": "window.example"
+    }
+  ],
+  "resources": {
+    "zh-CN": {
+      "action.relay": "调用链示例",
+      "action.background-status": "读取本运行代后台计数",
+      "action.echo": "可并发回显",
+      "action.openWindow": "打开独立窗口",
+      "action.checkpoint": "安全检查点",
+      "action.write-sample": "写入合成检查点",
+      "action.stall": "模拟无响应取消",
+      "action.crash": "模拟本插件运行环境故障",
+      "window.example": "独立示例窗口"
+    }
+  },
+  "dependencies": [
+    {
+      "dependencyId": "chain-target",
+      "kind": "publicAction",
+      "targetId": "org.lesportal.runtime-b/relay",
+      "versionRange": {
+        "minInclusive": "1.0.0",
+        "maxExclusive": "2.0.0"
+      },
+      "required": true,
+      "affectedActionIds": [
+        "relay"
+      ]
+    }
+  ],
+  "requestedPermissions": [
+    "publicAction.invoke"
+  ],
+  "dataSchemaVersion": 0,
+  "runtime": {
+    "mode": "onDemand"
+  }
+}

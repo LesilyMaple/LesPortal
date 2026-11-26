@@ -1,0 +1,205 @@
+{
+  "manifestVersion": {
+    "major": 1,
+    "minor": 0
+  },
+  "pluginId": "org.lesportal.example",
+  "name": "独立进程示例",
+  "version": "0.2.0",
+  "publisher": {
+    "name": "LesPortal 开发示例"
+  },
+  "description": "回显合成文本，或由示例进程打开独立窗口。",
+  "license": "LicenseRef-Development-Sample",
+  "entrypoint": "lesportal-example.exe",
+  "target": {
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "hostApi": {
+    "minInclusive": "0.1.0",
+    "maxExclusive": "0.2.0"
+  },
+  "wireProtocol": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "requiredFeatures": [
+    "actions.invoke",
+    "windows.open",
+    "upgrade.prepare"
+  ],
+  "optionalFeatures": [
+    "diagnostics.events"
+  ],
+  "roles": [
+    "actions",
+    "windows"
+  ],
+  "actions": [
+    {
+      "actionId": "echo",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.echo",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          },
+          "delayMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60000
+          }
+        }
+      },
+      "defaults": {
+        "text": "你好，LesPortal",
+        "delayMs": 0
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    },
+    {
+      "actionId": "open-window",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.openWindow",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "normal",
+              "init-failure",
+              "crash-before-show"
+            ]
+          }
+        }
+      },
+      "defaults": {
+        "mode": "normal"
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "opened": {
+            "type": "boolean",
+            "required": true
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "notDeclared"
+    },
+    {
+      "actionId": "print-selection",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.print-selection",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "selectedText": {
+            "type": "string",
+            "required": true,
+            "minLength": 1,
+            "maxLength": 65536
+          },
+          "sourceApp": {
+            "type": "string"
+          }
+        }
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true
+          },
+          "sourceApp": {
+            "type": "string"
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "notDeclared",
+      "contextInputs": {
+        "selection": "selectedText",
+        "app": "sourceApp"
+      },
+      "feedback": "window"
+    },
+    {
+      "actionId": "example-file",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.example-file",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "risk": "write",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "notDeclared"
+    }
+  ],
+  "windows": [
+    {
+      "windowId": "example",
+      "titleKey": "window.example"
+    }
+  ],
+  "resources": {
+    "zh-CN": {
+      "action.echo": "回显文本",
+      "action.openWindow": "打开示例窗口",
+      "window.example": "独立示例窗口",
+      "action.print-selection": "查看打开前的选区",
+      "action.example-file": "生成示例文件链接"
+    }
+  },
+  "dependencies": [],
+  "requestedPermissions": [
+    "context.selection",
+    "context.app"
+  ],
+  "dataSchemaVersion": 1,
+  "dataMigrationsFrom": [
+    0
+  ]
+}

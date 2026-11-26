@@ -1,0 +1,1042 @@
+mod editor;
+
+use super::*;
+use crate::{
+    desktop::{Navigation, TargetContext},
+    library::{ActivityCommand, PanelCommand, PanelContext, PanelEntry, PanelReceipt, TargetId},
+};
+use editor::{EditMode, Editor};
+use gpui_kit::component::{input::InputEvent, list::ListItem};
+use gpui_kit::{
+    AnyWindowHandle, App, EntityInputHandler, Focusable, InputPreference, Keystroke, MouseButton,
+    ScrollStrategy, Subscription, UniformListScrollHandle, WeakEntity, WindowBounds, WindowOptions,
+    px, size, uniform_list,
+};
+use lesportal_ui::ScrollContainer;
+
+impl LibraryWindow {
+    pub(super) fn activate_palette(&self, cx: &mut Context<Self>) -> bool {
+        self.palette.as_ref().is_some_and(|(handle, _)| {
+            handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        })
+    }
+
+    pub(super) fn open_palette(
+        &mut self,
+        context: TargetContext,
+        edit: Option<TargetId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = edit.map_or(PaletteStart::Normal, PaletteStart::Edit);
+        self.open_palette_with(context, start, window, cx);
+    }
+
+    pub(super) fn open_palette_with(
+        &mut self,
+        context: TargetContext,
+        start: PaletteStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.activity.closing {
+            return;
+        }
+        if matches!(start, PaletteStart::Normal) && self.activate_palette(cx) {
+            return;
+        }
+        if let Some((handle, _)) = self.palette.take() {
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        }
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(584.), px(400.)), cx)),
+            window_min_size: Some(size(px(360.), px(270.))),
+            ..Default::default()
+        };
+        let candidates = self.home.index(&self.state, cx);
+        let owner = cx.weak_entity();
+        let owner_window = window.window_handle();
+        let opened =
+            lesportal_ui::open_window(lesportal_ui::zh!("palette.title"), options, cx, |w, app| {
+                app.new(|cx| {
+                    Palette::new(
+                        self.state.clone(),
+                        candidates,
+                        self.commands.clone(),
+                        (owner, owner_window),
+                        context,
+                        start,
+                        w,
+                        cx,
+                    )
+                })
+            });
+        match opened {
+            Ok((handle, p)) => {
+                self.palette = Some((handle, p.downgrade()));
+            }
+            Err(e) => {
+                self.local_error = Some(format!(lesportal_ui::zh!("palette.openFailed"), e = e));
+                cx.notify();
+            }
+        }
+    }
+    pub(super) fn sync_palette(&mut self, cx: &mut Context<Self>) {
+        if self.state.activity.closing {
+            if let Some((handle, _)) = self.palette.take() {
+                let _ = handle.update(cx, |_, w, _| w.remove_window());
+            }
+            return;
+        }
+        let Some((_, palette)) = &self.palette else {
+            return;
+        };
+        let candidates = self.home.index(&self.state, cx);
+        if palette
+            .update(cx, |p, cx| {
+                let changed = !Arc::ptr_eq(&p.candidates, &candidates);
+                let reorder = self.state.panel_ranking_changed(&p.state)
+                    && p.last_query.trim().is_empty()
+                    && !p.browse_all;
+                p.state = self.state.clone();
+                if changed {
+                    p.candidates = candidates;
+                    p.filter(false, None, cx);
+                } else if reorder {
+                    p.filter(false, None, cx);
+                }
+                cx.notify();
+            })
+            .is_err()
+        {
+            self.palette = None;
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct Choice {
+    id: TargetId,
+    contract: String,
+}
+
+pub(super) enum PaletteStart {
+    Normal,
+    Edit(TargetId),
+    Preview {
+        query: String,
+        selected: Choice,
+        browse_all: bool,
+    },
+}
+
+pub(super) struct Candidate {
+    pub(super) entry: PanelEntry,
+    search: String,
+}
+impl Candidate {
+    pub(super) fn choice(&self) -> Choice {
+        Choice {
+            id: self.entry.target.clone(),
+            contract: self.entry.contract.clone(),
+        }
+    }
+}
+
+pub(super) fn build_index(state: &LibraryState) -> Vec<Candidate> {
+    let mut entries = state.panel_entries();
+    entries.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.target.cmp(&b.target)));
+    entries
+        .into_iter()
+        .map(|entry| {
+            let search = format!(
+                "{}\n{}\n{}\n{}\n{}",
+                entry.title,
+                entry.action_title,
+                entry.plugin_name,
+                entry.target.plugin,
+                entry.target.action
+            )
+            .to_lowercase();
+            Candidate { entry, search }
+        })
+        .collect()
+}
+
+pub(super) fn search_index(
+    candidates: &[Candidate],
+    query: &str,
+    browse_all: bool,
+    context: &PanelContext,
+    state: &LibraryState,
+    previous_query: Option<&str>,
+    visible: &mut Vec<usize>,
+) {
+    let needle = query.trim().to_lowercase();
+    if let Some(previous) = previous_query {
+        let previous = previous.trim().to_lowercase();
+        if !previous.is_empty() && needle.starts_with(&previous) {
+            visible.retain(|&i| candidates[i].search.contains(&needle));
+            return;
+        }
+    }
+    visible.clear();
+    visible.extend(candidates.iter().enumerate().filter_map(|(i, c)| {
+        let entry = &c.entry;
+        let matched = if !needle.is_empty() || browse_all {
+            c.search.contains(&needle)
+        } else {
+            entry.context_match(context).is_some_and(|applies| {
+                let rank = state.panel_ranking(&entry.target);
+                applies || rank.favorite || rank.uses > 0 || rank.last_used > 0
+            })
+        };
+        matched.then_some(i)
+    }));
+    if needle.is_empty() && !browse_all {
+        // Stable sorting preserves the catalog's title and target order when ranks tie.
+        visible.sort_by_cached_key(|&i| {
+            let target = &candidates[i].entry.target;
+            let rank = state.panel_ranking(target);
+            std::cmp::Reverse(state.activity.desktop.home_order.rank(
+                rank.favorite,
+                rank.uses,
+                rank.last_used,
+            ))
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Favorite,
+    Parameters,
+    Rename,
+    Bind,
+    Unbind,
+}
+
+pub(super) struct Palette {
+    state: Arc<LibraryState>,
+    commands: Sender<Command>,
+    owner: (WeakEntity<LibraryWindow>, AnyWindowHandle),
+    context: PanelContext,
+    query: Entity<InputState>,
+    last_query: String,
+    candidates: Arc<Vec<Candidate>>,
+    visible: Vec<usize>,
+    selected: Option<Choice>,
+    pressed: Option<Choice>,
+    browse_all: bool,
+    menu: Option<usize>,
+    editor: Option<Editor>,
+    confirm: Option<String>,
+    cancel_focus: gpui_kit::FocusHandle,
+    pending: bool,
+    error: Option<String>,
+    info: Option<String>,
+    scroll: UniformListScrollHandle,
+    _keys: Subscription,
+}
+
+impl Drop for Palette {
+    fn drop(&mut self) {
+        if let Some(token) = self.confirm.take() {
+            let _ = self
+                .commands
+                .send(Command::Activity(ActivityCommand::Dismiss(token)));
+        }
+    }
+}
+
+impl Palette {
+    fn new(
+        state: Arc<LibraryState>,
+        candidates: Arc<Vec<Candidate>>,
+        commands: Sender<Command>,
+        owner: (WeakEntity<LibraryWindow>, AnyWindowHandle),
+        context: TargetContext,
+        start: PaletteStart,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_query = match &start {
+            PaletteStart::Preview { query, .. } => query.clone(),
+            _ => String::new(),
+        };
+        let query = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder(lesportal_ui::zh!("palette.query"))
+                .default_value(initial_query.clone())
+        });
+        cx.subscribe_in(&query, w, |p, _, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = p.query.read(cx).value().to_string();
+                if p.last_query == query {
+                    return;
+                }
+                let previous = std::mem::replace(&mut p.last_query, query);
+                p.browse_all = false;
+                p.menu = None;
+                p.pressed = None;
+                p.error = None;
+                p.info = None;
+                ScrollContainer::cancel(w, cx);
+                p.filter(true, Some(&previous), cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_activation(w, |p, w, _| {
+            if !w.is_window_active() && p.state.activity.desktop.close_on_blur {
+                w.remove_window();
+            }
+        })
+        .detach();
+        // Intercept this window's navigation before the focused input's key bindings.
+        let own = w.window_handle();
+        let view = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |event, w, app| {
+            if w.window_handle() != own || event.input_preference == InputPreference::CharacterInput
+            {
+                return;
+            }
+            let _ = view.update(app, |p, cx| {
+                if p.on_key(&event.keystroke, w, cx) {
+                    ScrollContainer::cancel(w, cx);
+                    cx.stop_propagation();
+                    w.prevent_default();
+                }
+            });
+        });
+        let info = context.unavailable.clone();
+        let mut p = Self {
+            state,
+            commands,
+            owner,
+            context: context.into(),
+            query,
+            last_query: initial_query,
+            candidates,
+            visible: vec![],
+            selected: None,
+            pressed: None,
+            browse_all: matches!(
+                start,
+                PaletteStart::Preview {
+                    browse_all: true,
+                    ..
+                }
+            ),
+            menu: None,
+            editor: None,
+            confirm: None,
+            cancel_focus: cx.focus_handle(),
+            pending: false,
+            error: None,
+            info,
+            scroll: UniformListScrollHandle::new(),
+            _keys: keys,
+        };
+        p.filter(true, None, cx);
+        p.query.read(cx).focus_handle(cx).focus(w, cx);
+        if let PaletteStart::Edit(id) = start {
+            if let Some(c) = p.candidates.iter().find(|c| c.entry.target == id) {
+                p.selected = Some(c.choice());
+                p.open_editor(EditMode::Parameters, w, cx);
+            } else {
+                p.error = Some(lesportal_ui::zh!("palette.unavailable").into());
+            }
+        } else if let PaletteStart::Preview { selected, .. } = start {
+            p.selected = Some(selected);
+            if let Some(row) = p
+                .visible
+                .iter()
+                .position(|&i| Some(p.candidates[i].choice()) == p.selected)
+            {
+                p.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            } else {
+                p.stale(cx);
+            }
+        }
+        p
+    }
+    fn filter(&mut self, reset: bool, previous: Option<&str>, cx: &mut Context<Self>) {
+        search_index(
+            &self.candidates,
+            &self.query.read(cx).value(),
+            self.browse_all,
+            &self.context,
+            &self.state,
+            previous,
+            &mut self.visible,
+        );
+        // Asynchronous refresh preserves even an unavailable selection until explicit navigation.
+        if reset || self.selected.is_none() {
+            self.selected = self.visible.first().map(|&i| self.candidates[i].choice());
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+    }
+    fn candidate(&self, c: &Choice) -> Option<&Candidate> {
+        self.candidates
+            .iter()
+            .find(|e| e.entry.target == c.id && e.entry.contract == c.contract)
+    }
+    fn current(&self) -> Option<&Candidate> {
+        self.selected.as_ref().and_then(|c| self.candidate(c))
+    }
+    fn stale(&mut self, cx: &mut Context<Self>) {
+        self.error = Some(
+            self.selected
+                .as_ref()
+                .and_then(|c| self.state.panel_input(&c.id).err())
+                .unwrap_or_else(|| lesportal_ui::zh!("palette.stale").into()),
+        );
+        cx.notify();
+    }
+    fn move_selection(&mut self, next: bool) {
+        let Some(last) = self.visible.len().checked_sub(1) else {
+            return;
+        };
+        let index = self.selected.as_ref().and_then(|c| {
+            self.visible
+                .iter()
+                .position(|i| self.candidates[*i].entry.target == c.id)
+        });
+        let index = match (index, next) {
+            (Some(i), true) => (i + 1).min(last),
+            (Some(i), false) => i.saturating_sub(1),
+            (None, true) => 0,
+            (None, false) => last,
+        };
+        self.selected = Some(self.candidates[self.visible[index]].choice());
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        self.error = None;
+    }
+    fn restore_focus(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let input = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.inputs().last())
+            .unwrap_or_else(|| self.query.clone());
+        input.read(cx).focus_handle(cx).focus(w, cx);
+    }
+    fn on_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(nav) = self.state.activity.desktop.navigation(key) else {
+            return false;
+        };
+        // Leave the composition editor in control of Enter, Esc and the arrows.
+        let mut inputs = vec![self.query.clone()];
+        if let Some(editor) = &self.editor {
+            inputs.extend(editor.inputs());
+        }
+        if inputs.into_iter().any(|input| {
+            input.read(cx).focus_handle(cx).is_focused(w)
+                && input.update(cx, |i, cx| i.marked_text_range(w, cx).is_some())
+        }) {
+            return false;
+        }
+        if matches!(nav, Navigation::Close) {
+            if self.pending {
+                return true;
+            }
+            if let Some(token) = self.confirm.take() {
+                let _ = self
+                    .commands
+                    .send(Command::Activity(ActivityCommand::Dismiss(token)));
+                self.restore_focus(w, cx);
+            } else if self.editor.take().is_some() {
+                self.query.read(cx).focus_handle(cx).focus(w, cx);
+            } else if self.menu.take().is_none() {
+                w.remove_window();
+            }
+            cx.notify();
+            return true;
+        }
+        if self.pending || self.confirm.is_some() || self.editor.is_some() {
+            return false;
+        }
+        let query_focused = self.query.read(cx).focus_handle(cx).is_focused(w);
+        match nav {
+            Navigation::Focus => self.query.read(cx).focus_handle(cx).focus(w, cx),
+            Navigation::Previous | Navigation::Next => {
+                let next = matches!(nav, Navigation::Next);
+                if let Some(i) = self.menu {
+                    self.menu = Some(if next {
+                        (i + 1).min(self.menu_actions().len().saturating_sub(1))
+                    } else {
+                        i.saturating_sub(1)
+                    });
+                } else {
+                    self.move_selection(next);
+                }
+            }
+            Navigation::Menu => {
+                if self.menu.take().is_none() {
+                    self.open_menu(w, cx);
+                }
+            }
+            Navigation::Submit if query_focused => {
+                if let Some(i) = self.menu {
+                    if let Some((a, _)) = self.menu_actions().get(i) {
+                        self.apply_menu(*a, w, cx);
+                    }
+                } else if let Some(c) = self.selected.clone() {
+                    self.submit(c, None, w, cx);
+                } else if self.candidates.is_empty() {
+                    self.show_library(w, cx);
+                } else if self.query.read(cx).value().trim().is_empty() {
+                    self.browse_all = true;
+                    self.filter(true, None, cx);
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+    fn show_library(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let (owner, handle) = self.owner.clone();
+        w.remove_window();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, w, app| {
+                let _ = owner.update(app, |v, cx| {
+                    v.navigate(ShellPage::Manage, cx);
+                    if let Some(d) = &v.desktop {
+                        d.reveal();
+                    }
+                    w.activate_window();
+                    cx.notify();
+                });
+            });
+        });
+    }
+    fn await_submit(
+        &mut self,
+        build: impl FnOnce(async_channel::Sender<Result<PanelReceipt, String>>) -> PanelCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending {
+            return;
+        }
+        let (send, recv) = async_channel::bounded(1);
+        if self.commands.send(Command::Panel(build(send))).is_err() {
+            self.error = Some(lesportal_ui::zh!("palette.disconnected").into());
+            cx.notify();
+            return;
+        }
+        self.error = None;
+        self.pending = true;
+        cx.notify();
+        let commands = self.commands.clone();
+        cx.spawn_in(w, async move |view, cx| {
+            let receipt = recv
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(lesportal_ui::zh!("palette.noReceipt").into()));
+            let orphan = match &receipt {
+                Ok(PanelReceipt::Confirmation(t)) => Some(t.clone()),
+                _ => None,
+            };
+            let shown = cx.update(|w, app| {
+                view.update(app, |p, cx| {
+                    p.pending = false;
+                    match receipt {
+                        Ok(PanelReceipt::Submitted(_execution)) => w.remove_window(),
+                        Ok(PanelReceipt::Confirmation(token)) => {
+                            p.confirm = Some(token);
+                            p.cancel_focus.focus(w, cx);
+                            p.menu = None;
+                        }
+                        Err(e) => {
+                            p.error = Some(e);
+                            p.restore_focus(w, cx);
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+            if !matches!(shown, Ok(Ok(())))
+                && let Some(t) = orphan
+            {
+                let _ = commands.send(Command::Activity(ActivityCommand::Dismiss(t)));
+            }
+        })
+        .detach();
+    }
+    fn submit(&mut self, c: Choice, input: Option<Value>, w: &mut Window, cx: &mut Context<Self>) {
+        if self.candidate(&c).is_none() {
+            self.stale(cx);
+            return;
+        }
+        if self.editor.is_none()
+            && !self
+                .visible
+                .iter()
+                .any(|&i| self.candidates[i].entry.target == c.id)
+        {
+            self.error = Some(lesportal_ui::zh!("palette.filtered").into());
+            cx.notify();
+            return;
+        }
+        let context = self.context.clone();
+        self.await_submit(
+            |reply| PanelCommand::Submit {
+                target: c.id,
+                contract: c.contract,
+                input,
+                context,
+                reply,
+            },
+            w,
+            cx,
+        );
+    }
+    fn open_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.current().is_none() {
+            self.stale(cx);
+            return;
+        }
+        self.error = None;
+        self.menu = Some(0);
+        self.query.read(cx).focus_handle(cx).focus(w, cx);
+        cx.notify();
+    }
+    fn menu_actions(&self) -> Vec<(MenuAction, &'static str)> {
+        let Some(c) = self.current() else {
+            return vec![];
+        };
+        let e = &c.entry;
+        let mut ops = vec![
+            (
+                MenuAction::Favorite,
+                if self.state.favorites.contains(&e.target) {
+                    lesportal_ui::zh!("palette.unfavorite")
+                } else {
+                    lesportal_ui::zh!("palette.favorite")
+                },
+            ),
+            (
+                MenuAction::Parameters,
+                lesportal_ui::zh!("palette.parameters"),
+            ),
+        ];
+        if e.target.config.is_some() {
+            ops.push((MenuAction::Rename, lesportal_ui::zh!("palette.rename")));
+        }
+        ops.push((MenuAction::Bind, lesportal_ui::zh!("palette.bind")));
+        if self.state.activity.bindings.iter().any(|b| {
+            b.plugin == e.target.plugin
+                && b.action == e.target.action
+                && b.config == e.target.config
+        }) {
+            ops.push((MenuAction::Unbind, lesportal_ui::zh!("palette.unbind")));
+        }
+        ops
+    }
+    fn apply_menu(&mut self, action: MenuAction, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.current() else {
+            self.stale(cx);
+            return;
+        };
+        let target = c.entry.target.clone();
+        let enabled = !self.state.favorites.contains(&target);
+        self.menu = None;
+        match action {
+            MenuAction::Favorite => self.mutate(
+                |r| PanelCommand::Favorite {
+                    target,
+                    enabled,
+                    reply: Some(r),
+                },
+                lesportal_ui::zh!("palette.favoriteSaved"),
+                w,
+                cx,
+            ),
+            MenuAction::Unbind => self.mutate(
+                |r| PanelCommand::Bind {
+                    target,
+                    key: None,
+                    reply: Some(r),
+                },
+                lesportal_ui::zh!("palette.unbound"),
+                w,
+                cx,
+            ),
+            MenuAction::Parameters => self.open_editor(EditMode::Parameters, w, cx),
+            MenuAction::Rename => self.open_editor(EditMode::Rename, w, cx),
+            MenuAction::Bind => self.open_editor(EditMode::Bind, w, cx),
+        }
+    }
+    fn mutate(
+        &mut self,
+        build: impl FnOnce(async_channel::Sender<Result<(), String>>) -> PanelCommand,
+        ok: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        if self.commands.send(Command::Panel(build(tx))).is_err() {
+            self.error = Some(lesportal_ui::zh!("palette.disconnected").into());
+            cx.notify();
+            return;
+        }
+        self.pending = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(w, async move |view, cx| {
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(lesportal_ui::zh!("palette.noReply").into()));
+            let _ = cx.update(|w, app| {
+                view.update(app, |p, cx| {
+                    p.pending = false;
+                    match result {
+                        Ok(()) => {
+                            p.info = Some(ok.into());
+                            p.editor = None;
+                            p.query.read(cx).focus_handle(cx).focus(w, cx);
+                        }
+                        Err(e) => {
+                            p.error = Some(e);
+                            p.restore_focus(w, cx);
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn result_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let render = cx.processor(|p, range: std::ops::Range<usize>, _, cx| {
+            range
+                .map(|i| {
+                    let c = &p.candidates[p.visible[i]];
+                    let e = &c.entry;
+                    let choice = c.choice();
+                    let selected = p.selected.as_ref() == Some(&choice);
+                    let down = choice.clone();
+                    let mut detail = vec![e.plugin_name.as_str()];
+                    if e.target.config.is_some() {
+                        detail.push(&e.action_title);
+                    }
+                    let rank = p.state.panel_ranking(&e.target);
+                    if rank.favorite {
+                        detail.push(lesportal_ui::zh!("palette.favorite"));
+                    }
+                    if rank.uses > 0 {
+                        detail.push(lesportal_ui::zh!("palette.recent"));
+                    }
+                    if rank.uses > 1 {
+                        detail.push(lesportal_ui::zh!("palette.frequent"));
+                    }
+                    if e.context_match(&p.context) == Some(true) {
+                        detail.push(lesportal_ui::zh!("palette.contextual"));
+                    }
+                    let description = detail.join(" · ");
+                    ListItem::new(format!("target-{:?}", e.target))
+                        .accessibility_label(format!("{} · {}", e.title, description))
+                        .selected(selected)
+                        .h(lesportal_ui::RESULT_ROW_HEIGHT)
+                        .w_full()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(Label::new(e.title.clone()).truncate())
+                                .child(
+                                    Label::new(description)
+                                        .truncate()
+                                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                        )
+                        .when(selected, |row| {
+                            row.child(
+                                Label::new(
+                                    p.state
+                                        .activity
+                                        .desktop
+                                        .nav_key(Navigation::Submit)
+                                        .to_owned(),
+                                )
+                                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                                .text_color(cx.theme().muted_foreground),
+                            )
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |p, _, w, cx| {
+                                if p.pending {
+                                    return;
+                                }
+                                p.selected = Some(down.clone());
+                                p.pressed = Some(down.clone());
+                                p.query.read(cx).focus_handle(cx).focus(w, cx);
+                                p.error = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |p, _, w, cx| {
+                                if p.pending {
+                                    return;
+                                }
+                                p.selected = Some(choice.clone());
+                                p.open_menu(w, cx);
+                            }),
+                        )
+                })
+                .collect::<Vec<_>>()
+        });
+        let list = uniform_list("palette-results", self.visible.len(), render)
+            .bg(cx.theme().colors.list)
+            .flex_grow(1.)
+            .min_h(px(0.));
+        ScrollContainer::uniform_list(list, &self.scroll)
+    }
+
+    fn result_area(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_grow(1.)
+            .min_h(px(0.))
+            .overflow_hidden();
+        if !self.visible.is_empty() {
+            body = body.child(self.result_rows(cx));
+        } else {
+            let (title, description) = if !self.state.writable && self.state.notice.is_some() {
+                (
+                    lesportal_ui::zh!("palette.errorTitle"),
+                    lesportal_ui::zh!("palette.errorHint"),
+                )
+            } else if !self.state.writable {
+                (
+                    lesportal_ui::zh!("palette.loadingTitle"),
+                    lesportal_ui::zh!("palette.loadingHint"),
+                )
+            } else if self.candidates.is_empty() {
+                (
+                    lesportal_ui::zh!("palette.empty"),
+                    lesportal_ui::zh!("palette.emptyHint"),
+                )
+            } else if self.query.read(cx).value().trim().is_empty() {
+                (
+                    lesportal_ui::zh!("palette.homeEmpty"),
+                    lesportal_ui::zh!("palette.homeHint"),
+                )
+            } else {
+                (
+                    lesportal_ui::zh!("palette.noMatch"),
+                    lesportal_ui::zh!("palette.matchHint"),
+                )
+            };
+            let mut empty = Empty::new().header(
+                EmptyHeader::new()
+                    .title(EmptyTitle::new().child(Label::new(title)))
+                    .description(EmptyDescription::new().child(Label::new(description))),
+            );
+            if self.candidates.is_empty() {
+                empty = empty.content(
+                    EmptyContent::new().child(
+                        Button::new("palette-import")
+                            .outline()
+                            .label(lesportal_ui::zh!("palette.import"))
+                            .on_click(cx.listener(|p, _, w, cx| p.show_library(w, cx))),
+                    ),
+                );
+            }
+            body = body.child(empty);
+        }
+        body.on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|p, _, w, cx| {
+                if let Some(choice) = p.pressed.take() {
+                    p.submit(choice, None, w, cx);
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|p, _, _, _| {
+                p.pressed = None;
+            }),
+        )
+    }
+}
+
+impl Render for Palette {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut page = div()
+            .id("command-palette")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .font_family("Microsoft YaHei UI")
+            .text_color(cx.theme().foreground)
+            .p_3();
+        if self.confirm.is_some() {
+            let title = self
+                .current()
+                .map(|c| c.entry.title.as_str())
+                .unwrap_or(lesportal_ui::zh!("palette.target"));
+            page = page
+                .child(
+                    Label::new(format!(
+                        lesportal_ui::zh!("palette.confirmTitle"),
+                        title = title
+                    ))
+                    .text_lg(),
+                )
+                .child(Label::new(lesportal_ui::zh!("palette.risk")))
+                .child(
+                    Button::new("confirm-panel-risk")
+                        .primary()
+                        .label(lesportal_ui::zh!("palette.confirm"))
+                        .disabled(self.pending)
+                        .on_click(cx.listener(|p, _, w, cx| {
+                            if let Some(token) = p.confirm.take() {
+                                p.await_submit(
+                                    |reply| PanelCommand::Confirm { token, reply },
+                                    w,
+                                    cx,
+                                );
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("decline-panel-risk")
+                        .track_focus(&self.cancel_focus)
+                        .outline()
+                        .label(lesportal_ui::zh!("palette.cancel"))
+                        .on_click(cx.listener(|p, _, w, cx| {
+                            if let Some(token) = p.confirm.take() {
+                                let _ = p
+                                    .commands
+                                    .send(Command::Activity(ActivityCommand::Dismiss(token)));
+                            }
+                            p.restore_focus(w, cx);
+                            cx.notify();
+                        })),
+                );
+        } else if let Some(editor) = &self.editor {
+            page = page.child(editor.view(self.pending, cx));
+        } else {
+            page = page
+                .child(
+                    Input::new(&self.query)
+                        .bg(cx.theme().colors.list)
+                        .aria_label(lesportal_ui::zh!("palette.queryLabel"))
+                        .cleanable(true)
+                        .disabled(self.pending),
+                )
+                .child(self.result_area(cx));
+            if let Some(menu) = self.menu {
+                let mut actions = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .p_2()
+                    .border_1()
+                    .border_color(cx.theme().border);
+                for (i, (action, label)) in self.menu_actions().into_iter().enumerate() {
+                    actions = actions.child(
+                        Button::new(("palette-operation", i))
+                            .outline()
+                            .selected(i == menu)
+                            .toggled(i == menu)
+                            .label(label)
+                            .on_click(cx.listener(move |p, _, w, cx| p.apply_menu(action, w, cx))),
+                    );
+                }
+                page = page.child(actions);
+            }
+            let mut controls = div().flex().flex_wrap().items_center().gap_2();
+            if !self.candidates.is_empty() {
+                controls = controls.child(
+                    Button::new("browse-actions")
+                        .ghost()
+                        .label(if self.browse_all {
+                            lesportal_ui::zh!("palette.home")
+                        } else {
+                            lesportal_ui::zh!("palette.browse")
+                        })
+                        .disabled(self.pending)
+                        .on_click(cx.listener(|p, _, w, cx| {
+                            let browse = !p.browse_all;
+                            p.last_query.clear();
+                            if !p.query.read(cx).value().is_empty() {
+                                p.query.update(cx, |q, cx| q.set_value("", w, cx));
+                            }
+                            p.menu = None;
+                            p.error = None;
+                            p.browse_all = browse;
+                            p.filter(true, None, cx);
+                            p.query.read(cx).focus_handle(cx).focus(w, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            controls = controls.child(
+                Button::new("palette-more")
+                    .outline()
+                    .label(lesportal_ui::zh!("palette.more"))
+                    .disabled(self.current().is_none() || self.pending)
+                    .on_click(cx.listener(|p, _, w, cx| {
+                        if p.menu.take().is_some() {
+                            cx.notify();
+                        } else {
+                            p.open_menu(w, cx);
+                        }
+                    })),
+            );
+            let keys = &self.state.activity.desktop;
+            controls = controls.child(
+                Label::new(format!(
+                    lesportal_ui::zh!("palette.keys"),
+                    keys.nav_key(Navigation::Submit),
+                    keys.nav_key(Navigation::Menu),
+                    keys.nav_key(Navigation::Close)
+                ))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+            );
+            page = page.child(controls);
+        }
+        if self.selected.is_some() && self.current().is_none() && self.error.is_none() {
+            page = page.child(
+                Label::new(lesportal_ui::zh!("palette.selectAgain"))
+                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_color(cx.theme().danger),
+            );
+        }
+        if let Some(reason) = &self.error {
+            page = page.child(
+                Label::new(reason.clone())
+                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_color(cx.theme().danger),
+            );
+        } else if let Some(info) = &self.info {
+            page = page.child(
+                Label::new(info.clone())
+                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_color(cx.theme().muted_foreground),
+            );
+        }
+        page
+    }
+}

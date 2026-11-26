@@ -1,0 +1,168 @@
+//! Correlate a registered WM_HOTKEY with the foreground observed before that key was routed.
+use super::selection::{self, Stamp};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+    time::Instant,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Target {
+    pub window: usize,
+    pub pid: u32,
+    pub stamp: Option<Stamp>,
+    pub captured: Instant,
+}
+
+impl Target {
+    pub fn foreground() -> Option<Self> {
+        let revision = selection::revision();
+        let window = unsafe { GetForegroundWindow() };
+        let mut pid = 0;
+        if window.is_null()
+            || unsafe { GetWindowThreadProcessId(window, &mut pid) } == 0
+            || pid == std::process::id()
+        {
+            return None;
+        }
+        Some(Self {
+            window: window as usize,
+            pid,
+            stamp: Stamp::pin(window as usize, pid, revision),
+            captured: Instant::now(),
+        })
+    }
+}
+
+struct Press {
+    registration: i32,
+    time: u32,
+    target: Option<Target>,
+}
+
+struct Registered {
+    chords: BTreeMap<(u32, u32), i32>,
+    last: Option<Press>,
+}
+
+static REGISTERED: Mutex<Registered> = Mutex::new(Registered {
+    chords: BTreeMap::new(),
+    last: None,
+});
+
+pub(super) fn register(id: i32, modifiers: u32, vk: u32) {
+    REGISTERED
+        .lock()
+        .unwrap()
+        .chords
+        .insert((vk, modifiers), id);
+}
+
+pub(super) fn unregister(ids: &BTreeSet<i32>) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut keys = REGISTERED.lock().unwrap();
+    keys.chords.retain(|_, current| !ids.contains(current));
+    if keys
+        .last
+        .as_ref()
+        .is_some_and(|p| ids.contains(&p.registration))
+    {
+        keys.last = None;
+    }
+}
+
+pub(super) fn key_down(info: &KBDLLHOOKSTRUCT) {
+    selection::note_input();
+    let Ok(mut keys) = REGISTERED.try_lock() else {
+        return;
+    };
+    let vk = info.vkCode;
+    if keys.chords.range((vk, 0)..=(vk, u32::MAX)).next().is_none() {
+        return;
+    }
+    let mut modifiers = 0;
+    for (key, flag) in [
+        (VK_CONTROL, MOD_CONTROL),
+        (VK_MENU, MOD_ALT),
+        (VK_SHIFT, MOD_SHIFT),
+    ] {
+        if unsafe { GetAsyncKeyState(key.into()) } < 0 {
+            modifiers |= flag;
+        }
+    }
+    let Some(&registration) = keys.chords.get(&(vk, modifiers)) else {
+        return;
+    };
+    // A new press can supersede a queued one. Ambiguous timestamps never lend
+    // one target to another activation. No text is read in the keyboard hook.
+    let ambiguous = keys
+        .last
+        .as_ref()
+        .is_some_and(|p| p.registration == registration && p.time == info.time);
+    let target = if ambiguous {
+        None
+    } else {
+        Target::foreground().map(|mut target| {
+            if let Some(stamp) = &mut target.stamp {
+                stamp.note_trigger_input(info.time);
+            }
+            target
+        })
+    };
+    keys.last = Some(Press {
+        registration,
+        time: info.time,
+        target,
+    });
+}
+
+pub(super) fn take(id: i32, time: u32) -> Option<Target> {
+    let mut keys = REGISTERED.lock().unwrap();
+    if keys
+        .last
+        .as_ref()
+        .is_some_and(|p| p.registration == id && p.time == time)
+    {
+        keys.last.take()?.target
+    } else {
+        None
+    }
+}
+
+// Keep contextual hotkeys available if wheel initialization fails. In that mode
+// Stamp also checks GetLastInputInfo because there is no wheel mouse hook.
+pub(super) struct FallbackHook(HHOOK);
+
+impl FallbackHook {
+    pub fn install() -> Option<Self> {
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(observe_key),
+                GetModuleHandleW(std::ptr::null()),
+                0,
+            )
+        };
+        (!hook.is_null()).then(|| Self(hook))
+    }
+}
+
+impl Drop for FallbackHook {
+    fn drop(&mut self) {
+        unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+unsafe extern "system" fn observe_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && l != 0 && matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        key_down(unsafe { &*(l as *const KBDLLHOOKSTRUCT) });
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
+}

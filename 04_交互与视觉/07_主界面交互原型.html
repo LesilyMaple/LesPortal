@@ -1,0 +1,830 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>LesPortal · 主界面交互原型</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin:0; padding:clamp(8px,3vw,40px); background:light-dark(#e8eaee,#191b21); }
+    #lp-design { max-width:1080px; margin:auto; }
+  </style>
+</head>
+<body>
+<template id="lp-icon-license">
+Icons supplied by gpui-kit-assets 0.10.0.
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</template>
+<svg id="lp-icon-library" xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true" focusable="false">
+  <symbol id="lp-icon-settings-2" viewBox="0 0 24 24"><path d="M14 17H5" /><path d="M19 7h-9" /><circle cx="17" cy="17" r="3" /><circle cx="7" cy="7" r="3" /></symbol>
+  <symbol id="lp-icon-panels-top-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M3 9h18" /><path d="M9 21V9" /></symbol>
+  <symbol id="lp-icon-square-terminal" viewBox="0 0 24 24"><path d="m7 11 2-2-2-2" /><path d="M11 13h4" /><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /></symbol>
+  <symbol id="lp-icon-aperture" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><path d="m14.31 8 5.74 9.94" /><path d="M9.69 8h11.48" /><path d="m7.38 12 5.74-9.94" /><path d="M9.69 16 3.95 6.06" /><path d="M14.31 16H2.83" /><path d="m16.62 12-5.74 9.94" /></symbol>
+  <symbol id="lp-icon-blocks" viewBox="0 0 24 24"><path d="M10 22V7a1 1 0 0 0-1-1H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5a1 1 0 0 0-1-1H2" /><rect x="14" y="2" width="8" height="8" rx="1" /></symbol>
+  <symbol id="lp-icon-panel-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M9 3v18" /></symbol>
+  <symbol id="lp-icon-app-window" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2" /><path d="M10 4v4" /><path d="M2 8h20" /><path d="M6 4v4" /></symbol>
+  <symbol id="lp-icon-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34" /><circle cx="11" cy="11" r="8" /></symbol>
+  <symbol id="lp-icon-keyboard" viewBox="0 0 24 24"><path d="M10 8h.01" /><path d="M12 12h.01" /><path d="M14 8h.01" /><path d="M16 12h.01" /><path d="M18 8h.01" /><path d="M6 8h.01" /><path d="M7 16h10" /><path d="M8 12h.01" /><rect width="20" height="16" x="2" y="4" rx="2" /></symbol>
+  <symbol id="lp-icon-list-filter" viewBox="0 0 24 24"><path d="M2 5h20" /><path d="M6 12h12" /><path d="M9 19h6" /></symbol>
+  <symbol id="lp-icon-package" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z" /><path d="M12 22V12" /><polyline points="3.29 7 12 12 20.71 7" /><path d="m7.5 4.27 9 5.15" /></symbol>
+  <symbol id="lp-icon-notebook-pen" viewBox="0 0 24 24"><path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4" /><path d="M2 6h4" /><path d="M2 10h4" /><path d="M2 14h4" /><path d="M2 18h4" /><path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z" /></symbol>
+</svg>
+<div id="lp-design" lang="zh-CN">
+  <div class="lp-context">
+    <strong>主窗口原型</strong>
+    <div class="lp-scenarios" role="group" aria-label="预览场景">
+      <button type="button" data-scene="empty" aria-pressed="true">首次打开</button>
+      <button type="button" data-scene="sample" aria-pressed="false">已导入示例</button>
+    </div>
+    <div class="lp-preview-options" role="group" aria-label="预览外观">
+      <label>窗口主题
+        <select data-setting="theme">
+          <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
+        </select>
+      </label>
+      <label>窗口材质
+        <select data-setting="material">
+          <option value="glass">磨砂</option><option value="solid">实色</option>
+        </select>
+      </label>
+      <label>模拟桌面
+        <select data-setting="backdrop">
+          <option value="light">明亮</option><option value="dark">昏暗</option>
+        </select>
+      </label>
+      <span data-material-notice role="status" hidden></span>
+    </div>
+  </div>
+  <div class="lp-stage">
+  <div id="lp-shell">
+    <aside aria-label="主菜单">
+      <div class="brand"><span class="mark" aria-hidden="true"><i data-lucide="panels-top-left"></i></span><b>LesPortal</b></div>
+      <nav>
+        <section><h2>触发源</h2>
+          <button data-go="panel" aria-current="page"><i data-lucide="square-terminal"></i>命令面板</button>
+          <button data-go="wheel"><i data-lucide="aperture"></i>轮盘手势</button>
+        </section>
+        <section><h2>设置</h2>
+          <button data-go="settings"><i data-lucide="settings-2"></i>设置</button>
+          <button data-go="manage"><i data-lucide="blocks"></i>插件管理</button>
+        </section>
+        <section><h2>插件 <span class="navcount" data-count>0</span></h2>
+          <div data-plugnav><p class="nav-empty">暂无插件</p></div>
+        </section>
+      </nav>
+    </aside>
+    <main>
+      <div class="crumb"><i data-lucide="panel-left"></i><span data-parent>触发源</span><span aria-hidden="true">/</span><b data-current>命令面板</b></div>
+      <div class="lp-content">
+        <section data-page="panel">
+          <h1>命令面板</h1><p class="lead">从任意窗口唤起面板，搜索并运行插件动作。</p>
+          <div class="panel-demo">
+            <div class="preview-label"><i data-lucide="app-window"></i> 面板预览</div>
+            <div class="palette">
+              <label class="search"><i data-lucide="search"></i><input type="search" data-search aria-label="预览中搜索动作" placeholder="搜索动作或配置…" autocomplete="off"></label>
+              <div data-results></div>
+              <div class="keyhint"><span><kbd>↑</kbd> <kbd>↓</kbd> 选择</span><span><kbd>Enter</kbd> 执行</span></div>
+            </div>
+          </div>
+          <p class="response" data-feedback role="status" hidden></p>
+          <h2 class="subhead">面板配置</h2>
+          <div class="block">
+            <div class="row"><div class="info"><span class="rowicon"><i data-lucide="keyboard"></i></span><span class="label">全局唤起快捷键</span></div><div class="keys"><kbd>Ctrl</kbd><b>+</b><kbd>Alt</kbd><b>+</b><kbd>Space</kbd></div></div>
+            <div class="row"><div class="info"><span class="rowicon"><i data-lucide="list-filter"></i></span><span class="label">打开时优先显示</span></div><select data-setting="order" aria-label="打开时优先显示"><option value="favorites">收藏优先</option><option value="recent">最近使用优先</option></select></div>
+          </div>
+        </section>
+        <section data-page="manage" hidden>
+          <h1>插件管理</h1><p class="lead">从本地导入插件，管理它们在 LesPortal 中的启用状态。</p>
+          <div data-management></div>
+        </section>
+        <section data-page="detail" hidden>
+          <h1>独立进程示例</h1><p class="lead">LesPortal 开发示例 · 0.1.0</p>
+          <div class="block"><div class="row"><div class="info"><span class="rowicon"><i data-lucide="package"></i></span><span>插件状态</span></div><span data-detail-state></span></div></div>
+          <h2 class="subhead">注册动作</h2><div class="block" data-detail-actions></div>
+        </section>
+        <div data-secondary></div>
+      </div>
+    </main>
+  </div>
+  </div>
+</div>
+<style>
+#lp-design {
+  --panel-radius: var(--window-radius,20px);
+  --fast: 120ms;
+  --select-duration: 220ms;
+  --window-duration: 360ms;
+  --smooth: cubic-bezier(.2,0,0,1);
+  color-scheme: inherit;
+  font: var(--base-size,14px)/1.6 var(--ui-font,"Microsoft YaHei UI",sans-serif);
+  color: var(--ink);
+  text-align: left;
+}
+#lp-design * { box-sizing:border-box }
+#lp-design [hidden] { display:none!important }
+#lp-design ::selection { background-color:var(--text-selection); color:var(--ink) }
+#lp-design :is(button,select,textarea,input) { font:inherit; color:inherit }
+#lp-design button { background:none; border:0; border-radius:var(--control-radius) }
+#lp-design :is(button,select) { cursor:pointer }
+#lp-design :is(button,select,input,textarea):focus-visible {
+  outline:2px solid var(--key);
+  outline-offset:2px;
+}
+#lp-design svg { width:17px; height:17px; flex:none; stroke-width:1.75 }
+#lp-design .lp-context { display:flex; align-items:center; flex-wrap:wrap; gap:12px; margin:0 0 12px; padding:10px 14px; border-radius:var(--item-radius); border:1px solid var(--line); background:var(--paper); color:var(--soft) }
+#lp-design .lp-context strong { font-size:14px; font-weight:600 }
+#lp-design .lp-scenarios { display:flex; align-items:center; padding:3px; border:1px solid var(--line); border-radius:var(--control-radius); background:var(--rail) }
+#lp-design .lp-scenarios button { min-height:28px; padding:2px 12px; border-radius:7px; font-size:13px; color:var(--soft) }
+#lp-design .lp-scenarios [aria-pressed=true] { background:var(--tint); color:var(--ink); box-shadow:inset 0 0 0 1px var(--select-stroke) }
+
+/* A local desktop that stays visible at the edge of the simulated window. */
+#lp-design .lp-stage {
+  --desk-base:#c3cad5;
+  --desk-top:#e2e2dd;
+  --desk-cloud:#a9b7c6;
+  --desk-fold:#a4acc4;
+  padding:clamp(8px,2.5vw,28px);
+  border-radius:calc(var(--panel-radius) + 8px);
+  background:
+    radial-gradient(ellipse at 16% 12%,var(--desk-top),transparent 48%),
+    radial-gradient(ellipse at 92% 80%,var(--desk-fold),transparent 58%),
+    linear-gradient(145deg,var(--desk-base) 20%,var(--desk-cloud) 48%,var(--desk-base) 72%);
+}
+#lp-design[data-backdrop=dark] .lp-stage {
+  --desk-base:#333c4b;
+  --desk-top:#4f566a;
+  --desk-cloud:#26323d;
+  --desk-fold:#414252;
+}
+#lp-shell {
+  --glass-tint: #F6F6F8;
+  --glass-luminosity: #FFFFFF;
+  --outer-edge: rgb(0 0 0 / .07);
+  --edge-top: rgb(255 255 255 / .525);
+  --edge-side: rgb(255 255 255 / .158);
+  --edge-bottom: rgb(255 255 255 / .236);
+  position:relative;
+  display:grid;
+  grid-template-columns:216px minmax(0,1fr);
+  min-height:576px;
+  overflow:hidden;
+  border:1px solid var(--line);
+  border-radius:var(--panel-radius);
+  background:var(--paper);
+  color:var(--ink);
+  box-shadow:0 2px 8px rgb(0 0 0 / .09),0 16px 40px rgb(0 0 0 / .14);
+}
+#lp-design[data-appearance=dark] #lp-shell {
+  --glass-tint: #1C1C20;
+  --glass-luminosity: #0A0A0C;
+  --outer-edge: transparent;
+  --edge-top: rgb(255 255 255 / .154);
+  --edge-side: rgb(255 255 255 / .092);
+  --edge-bottom: rgb(255 255 255 / .100);
+}
+#lp-shell aside { min-width:0; padding:20px 12px; border-right:1px solid var(--line); background:var(--rail) }
+#lp-shell main { min-width:0; background:var(--paper) }
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) and (color:color-mix(in srgb,black,transparent)) {
+  #lp-design[data-material=glass] #lp-shell {
+    --luminosity:color-mix(in srgb,var(--glass-luminosity) 38%,transparent);
+    --tint-layer:color-mix(in srgb,var(--glass-tint) 42%,transparent);
+    --sidebar-fill:48%;
+    --content-fill:40%;
+    background:linear-gradient(var(--tint-layer),var(--tint-layer)),linear-gradient(var(--luminosity),var(--luminosity));
+    -webkit-backdrop-filter:blur(22px) saturate(1.6);
+    backdrop-filter:blur(22px) saturate(1.6);
+    border-color:var(--outer-edge);
+    box-shadow:0 2px 8px rgb(0 0 0 / .084),0 16.8px 44.8px rgb(0 0 0 / .224);
+  }
+  #lp-design[data-material=glass] #lp-shell::after {
+    content:""; position:absolute; inset:0; pointer-events:none; border:1px solid;
+    border-color:var(--edge-top) var(--edge-side) var(--edge-bottom);
+    border-radius:inherit;
+  }
+  #lp-design[data-material=glass][data-appearance=light][data-backdrop=dark] #lp-shell,
+  #lp-design[data-material=glass][data-appearance=dark][data-backdrop=light] #lp-shell {
+    --sidebar-fill:64%;
+    --content-fill:60%;
+  }
+  #lp-design[data-material=glass] #lp-shell aside { background:color-mix(in srgb,var(--rail) var(--sidebar-fill),transparent) }
+  #lp-design[data-material=glass] #lp-shell main { background:color-mix(in srgb,var(--paper) var(--content-fill),transparent) }
+}
+#lp-shell .brand { display:flex; align-items:center; gap:10px; min-height:40px; margin:0 8px 24px }
+#lp-shell .brand b { font-family:"Segoe UI Variable Display","Segoe UI",sans-serif; font-size:20px; line-height:1.3; font-weight:600; letter-spacing:-.03em }
+#lp-shell .mark { width:28px; height:28px; display:grid; place-items:center; background:var(--btn-bg); color:var(--btn-fg); border-radius:8px }
+#lp-shell .mark svg { width:18px; height:18px }
+#lp-shell nav { display:grid; gap:20px }
+#lp-shell nav h2 { display:flex; align-items:center; gap:8px; margin:0 8px 4px; font-size:13px; color:var(--soft); font-weight:600 }
+#lp-shell .navcount { color:var(--soft); font-size:12px; font-variant-numeric:tabular-nums }
+#lp-shell nav button { position:relative; display:flex; width:100%; min-height:36px; align-items:center; gap:12px; padding:6px 10px; margin:2px 0; text-align:left; overflow-wrap:anywhere }
+#lp-shell nav button:hover,#lp-shell .actionline:hover { background:var(--hover) }
+#lp-shell nav button[aria-current=page] {
+  background:var(--tint);
+  color:var(--ink);
+  box-shadow:inset 0 0 0 1px var(--select-stroke);
+  font-weight:600;
+}
+#lp-shell nav button[aria-current=page]::before { content:""; position:absolute; top:calc(50% - 7px); left:0; width:3px; height:14px; border-radius:2px; background:var(--key) }
+#lp-shell .nav-empty { margin:6px 8px; color:var(--soft); font-size:13px }
+#lp-shell .crumb { display:flex; align-items:center; gap:8px; min-height:44px; padding:8px 24px; border-bottom:1px solid var(--line); color:var(--soft); font-size:13px }
+#lp-shell .crumb svg { width:15px }
+#lp-shell .crumb b { color:var(--ink); font-weight:500 }
+#lp-shell .lp-content { max-width:960px; margin:auto; padding:20px 24px 24px }
+#lp-shell h1 { margin:0; font-size:20px; line-height:1.4; font-weight:600; color:var(--ink) }
+#lp-shell .lead { margin:4px 0 20px; font-size:13px; color:var(--soft) }
+#lp-shell .panel-demo { position:relative; display:grid; align-content:center; min-height:208px; padding:40px clamp(12px,4vw,48px) 24px; background:var(--tray); border:1px solid var(--line); border-radius:var(--item-radius) }
+#lp-shell .preview-label { position:absolute; top:8px; left:14px; display:flex; align-items:center; gap:6px; font-size:13px; color:var(--soft) }
+#lp-shell .preview-label svg { width:14px }
+#lp-shell .palette { min-width:0; background:var(--mask); color:var(--ink); border:1px solid var(--line); border-radius:var(--panel-radius); box-shadow:0 2px 6px rgb(0 0 0 / .06),0 8px 20px rgb(0 0 0 / .09); overflow:hidden }
+#lp-shell .search { display:flex; align-items:center; gap:12px; min-height:56px; padding:8px 16px; border-bottom:1px solid var(--line); color:var(--soft) }
+#lp-shell .search input { min-width:0; width:100%; background:transparent; border:0; border-radius:4px; padding:2px 0; font-size:20px; line-height:1.45; color:var(--ink) }
+#lp-shell .search input::placeholder { color:var(--soft); opacity:1 }
+#lp-shell .empty-result { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 12px; min-height:48px; padding:8px 16px; color:var(--soft); font-size:13px }
+#lp-shell .link { padding:3px 2px; font-size:13px; font-weight:600; color:var(--link); text-decoration:underline; text-underline-offset:3px; text-decoration-color:var(--input-border) }
+#lp-shell .link:hover { text-decoration-color:currentColor }
+#lp-shell .keyhint { display:flex; align-items:center; flex-wrap:wrap; gap:12px; padding:5px 14px; min-height:32px; border-top:1px solid var(--line); color:var(--soft); font-size:13px }
+#lp-shell kbd { display:inline-block; padding:1px 5px; background:var(--field); border:1px solid var(--line); border-radius:5px; color:var(--ink); font:var(--mono-size,12px)/1.5 var(--mono-font,Consolas,monospace) }
+#lp-shell .keyhint kbd { padding:0 4px }
+#lp-shell .actionline { display:grid; grid-template-columns:20px minmax(0,1fr) auto; width:calc(100% - 12px); min-height:48px; gap:12px; align-items:center; padding:5px 12px; margin:2px 6px; border-radius:var(--item-radius); text-align:left; font-size:14px }
+#lp-shell .result-copy { display:grid; min-width:0; overflow-wrap:anywhere }
+#lp-shell .result-title { font-size:14px; line-height:20px }
+#lp-shell .result-copy small { color:var(--soft); font-size:13px; line-height:18px; font-weight:400 }
+#lp-shell .actionline.active { background:var(--list-active); color:var(--ink); box-shadow:inset 0 0 0 1px var(--select-stroke) }
+#lp-shell .actionline.active .result-title { font-weight:600 }
+#lp-shell .actionline:not(.active) .result-key { visibility:hidden }
+#lp-shell .response { margin:8px 0; color:var(--ink); font-size:13px }
+#lp-shell .subhead { margin:20px 0 8px; color:var(--ink); font-size:16px; font-weight:600 }
+#lp-shell .block { border:1px solid var(--line); border-radius:var(--item-radius); background:var(--mask); color:var(--ink); overflow:hidden }
+#lp-shell .row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 16px; padding:10px 14px; min-height:56px }
+#lp-shell .row + .row { border-top:1px solid var(--line) }
+#lp-shell .info,#lp-shell .keys { display:flex; gap:12px; align-items:center; min-width:0 }
+#lp-shell .keys { gap:4px; flex-wrap:wrap }
+#lp-shell .keys b { color:var(--soft); font-weight:400; font-size:12px }
+#lp-shell .rowicon { display:flex; color:var(--soft) }
+#lp-shell .label { font-weight:500 }
+#lp-shell .muted { color:var(--soft); font-size:13px }
+#lp-shell select { max-width:100%; min-height:32px; padding:3px 8px; border:1px solid var(--input-border); border-radius:var(--control-radius); background:var(--field) }
+#lp-shell input[type=checkbox] { accent-color:var(--key); width:20px; height:20px }
+#lp-shell .primary,#lp-shell .secondary { min-height:32px; border:1px solid var(--input-border); padding:4px 12px; border-radius:var(--control-radius); font-size:14px; color:var(--ink); background:var(--field) }
+#lp-shell .primary { color:var(--btn-fg); background:var(--btn-bg); border-color:var(--btn-bg) }
+#lp-shell .secondary:hover { background:var(--secondary-hover) }
+#lp-shell .secondary:active { background:var(--secondary-active) }
+#lp-shell .primary:hover { background:var(--btn-hover) }
+#lp-shell .primary:active { background:var(--btn-active) }
+#lp-shell .emptymgr { padding:32px 20px; text-align:center; border:1px solid var(--line); border-radius:var(--item-radius); background:var(--mask) }
+#lp-shell .emptymgr > svg { width:28px; height:28px; color:var(--soft) }
+#lp-shell .emptymgr h2 { font-size:16px; margin:8px 0 4px }
+#lp-shell .emptymgr p { color:var(--soft); margin:0 0 16px }
+#lp-shell .plugrow div:first-child { display:grid; gap:2px }
+#lp-shell .plugrow small { color:var(--soft); font-size:13px }
+#lp-shell .plugbuttons,#lp-shell .stock { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+#lp-shell .manage-tail { margin:12px 0 }
+#lp-shell .quiet { font-size:13px; color:var(--soft) }
+#lp-shell .stock { margin-top:8px }
+@media (prefers-reduced-motion:no-preference) {
+  #lp-shell nav button,#lp-shell .actionline,#lp-shell .secondary { transition:background-color var(--fast) var(--smooth),box-shadow var(--fast) var(--smooth) }
+  #lp-shell nav button[aria-current=page],#lp-shell .actionline.active { transition-duration:var(--select-duration) }
+  #lp-shell { animation:lp-window-appear var(--window-duration) var(--smooth) both }
+}
+@keyframes lp-window-appear { from {transform:translateY(6px) scale(.99)} to {transform:none} }
+@media(max-width:800px) {
+  #lp-shell { grid-template-columns:clamp(144px,22vw,190px) minmax(0,1fr) }
+}
+@media(max-width:620px) {
+  #lp-design .lp-stage { padding:8px }
+  #lp-shell { grid-template-columns:128px minmax(0,1fr) }
+  #lp-shell aside { padding:16px 6px }
+  #lp-shell .brand { gap:6px; margin:0 4px 20px }
+  #lp-shell .brand b { font-size:16px }
+  #lp-shell .mark {height:24px; width:24px}
+  #lp-shell nav button { gap:6px; padding:8px 6px; font-size:13px }
+  #lp-shell .lp-content { padding:16px 12px }
+  #lp-shell .crumb { padding:8px 12px }
+  #lp-shell .actionline { grid-template-columns:16px minmax(0,1fr) auto; gap:6px; padding:5px 6px }
+}
+@media(max-width:440px) {
+  #lp-design .lp-stage { padding:4px }
+  #lp-shell { grid-template-columns:94px minmax(0,1fr) }
+  #lp-shell .brand .mark,#lp-shell nav button svg,#lp-shell nav button .glyph { display:none }
+  #lp-shell .lp-content { padding:14px 8px }
+  #lp-shell .crumb { padding:8px; gap:4px }
+  #lp-shell .panel-demo { padding:38px 5px 12px }
+  #lp-shell .search { padding:8px; gap:6px }
+  #lp-shell .search input { font-size:16px }
+  #lp-shell .info { gap:4px }
+  #lp-shell .rowicon { display:none }
+  #lp-shell .keyhint { padding:6px; gap:8px }
+  #lp-shell .empty-result,#lp-shell .row { padding:8px }
+  #lp-shell .empty-result { overflow-wrap:anywhere }
+  #lp-shell .lp-note-block,#lp-shell .lp-wheel-layout { padding:8px }
+}
+@media(pointer:coarse) {
+  #lp-design button,#lp-shell nav button,#lp-shell select { min-height:44px }
+}
+</style>
+
+<template id="lp-secondary">
+  <section data-page="wheel">
+    <h1>轮盘手势</h1>
+    <p class="lead">在当前应用按住右键拖动，松开即可执行所指的动作。</p>
+    <div class="block lp-wheel-layout">
+      <figure class="lp-wheel-figure">
+        <div class="lp-wheel-stage" role="img" aria-label="全局轮盘示意。内圈和外圈各有八个槽位，箭头标出八个外拖方向。">
+          <div class="lp-wheel-disc lp-wheel-outer"></div>
+          <div class="lp-wheel-disc lp-wheel-inner"></div>
+          <span aria-hidden="true" class="lp-wheel-arrow" style="left:50.00%;top:4.00%">↑</span>
+          <span aria-hidden="true" class="lp-wheel-arrow" style="left:82.53%;top:17.47%">↗</span>
+          <span aria-hidden="true" class="lp-wheel-arrow" style="left:96.00%;top:50.00%">→</span>
+          <span aria-hidden="true" class="lp-wheel-arrow" style="left:82.53%;top:82.53%">↘</span>
+          <span aria-hidden="true" class="lp-wheel-arrow" style="left:50.00%;top:96.00%">↓</span>
+          <span aria-hidden="true" class="lp-wheel-arrow" style="left:17.47%;top:82.53%">↙</span>
+          <span aria-hidden="true" class="lp-wheel-arrow" style="left:4.00%;top:50.00%">←</span>
+          <span aria-hidden="true" class="lp-wheel-arrow" style="left:17.47%;top:17.47%">↖</span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:50.00%;top:18.00%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:72.63%;top:27.37%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot lp-example-slot" style="left:82.00%;top:50.00%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:72.63%;top:72.63%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:50.00%;top:82.00%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:27.37%;top:72.63%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:18.00%;top:50.00%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:27.37%;top:27.37%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:50.00%;top:29.00%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:64.85%;top:35.15%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot lp-example-slot" style="left:71.00%;top:50.00%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:64.85%;top:64.85%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:50.00%;top:71.00%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:35.15%;top:64.85%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:29.00%;top:50.00%"></span>
+          <span aria-hidden="true" class="lp-wheel-dot" style="left:35.15%;top:35.15%"></span>
+          <div class="lp-wheel-center">全局</div>
+        </div>
+        <figcaption class="muted">内外圈各 8 位，外拖还有 8 个方向。</figcaption>
+      </figure>
+      <div class="lp-wheel-guide">
+        <div><strong>呼出轮盘</strong><p class="muted">按住右键并拖动。短按右键仍打开应用自己的菜单。</p></div>
+        <div><strong>选择动作</strong><p class="muted">指向已绑定的位置，再松开右键。拖出外圈可选择扩展位。</p></div>
+        <div><strong>取消手势</strong><p class="muted">回到中心松开右键、单击左键或按 Esc。</p></div>
+      </div>
+    </div>
+  </section>
+  <section data-page="settings">
+    <h1>平台设置</h1>
+    <p class="lead">管理 LesPortal 的窗口外观和开机启动方式。</p>
+    <div class="block lp-settings-block">
+      <div class="row lp-setting-row">
+        <div class="info"><label class="label" for="lp-theme">窗口主题</label><p class="muted" id="lp-theme-help">选择跟随 Windows，或固定使用一种外观。</p></div>
+        <select id="lp-theme" data-setting="theme" aria-describedby="lp-theme-help"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
+      </div>
+    </div>
+  </section>
+  <section data-page="notes">
+    <h1>随手记</h1>
+    <p class="lead">在这张便笺里记下想法或待办事项。</p>
+    <div class="block lp-note-block">
+      <label class="label" for="lp-note-body">我的便笺</label>
+      <textarea id="lp-note-body" data-setting="note" rows="8" maxlength="1600" placeholder="写下第一行…" spellcheck="false"></textarea>
+    </div>
+  </section>
+</template>
+<style>
+#lp-shell .lp-wheel-layout { display:grid; grid-template-columns:minmax(140px,1fr) minmax(140px,1fr); align-items:center; gap:20px; padding:16px }
+#lp-shell .lp-wheel-figure { margin:0; min-width:0; text-align:center }
+#lp-shell .lp-wheel-figure figcaption { margin:8px 0 0; font-size:13px }
+#lp-shell .lp-wheel-stage { position:relative; margin:auto; width:100%; max-width:280px; aspect-ratio:1; --wheel-line:var(--select-stroke) }
+#lp-shell .lp-wheel-disc,#lp-shell .lp-wheel-center { position:absolute; inset:11%; border-radius:50%; border:1px solid var(--wheel-line); background-color:var(--field) }
+#lp-shell .lp-wheel-disc {
+  background-image:repeating-conic-gradient(from -22.5deg,var(--wheel-line) 0deg 1deg,transparent 1deg 45deg),
+    conic-gradient(from 67.5deg,var(--tint) 0deg 45deg,transparent 45deg);
+}
+#lp-shell .lp-wheel-inner { inset:23.5%; background-color:var(--paper) }
+#lp-shell .lp-wheel-center { display:grid; place-items:center; inset:36.5%; font-size:13px; font-weight:600; color:var(--ink) }
+#lp-shell .lp-wheel-arrow,#lp-shell .lp-wheel-dot { position:absolute; transform:translate(-50%,-50%) }
+#lp-shell .lp-wheel-arrow { font:18px/1 "Segoe UI Symbol",sans-serif; color:var(--soft) }
+#lp-shell .lp-wheel-dot { width:5px; height:5px; border-radius:50%; background:var(--soft) }
+#lp-shell .lp-example-slot { width:7px; height:7px; background:var(--key) }
+#lp-shell .lp-wheel-guide { display:grid; gap:16px }
+#lp-shell .lp-wheel-guide strong { font-size:14px; font-weight:600 }
+#lp-shell .lp-wheel-guide p,#lp-shell .lp-setting-row p { margin:2px 0 0; font-size:13px; line-height:1.6 }
+#lp-shell .lp-setting-row .info { display:block }
+#lp-shell .lp-note-block { padding:16px }
+#lp-shell .lp-note-block textarea { display:block; width:100%; min-height:176px; margin-top:12px; padding:12px; border:1px solid var(--input-border); border-radius:var(--control-radius); background:var(--field); color:var(--ink); font:inherit; resize:vertical }
+@media(max-width:680px) {
+  #lp-shell .lp-wheel-layout { grid-template-columns:minmax(0,1fr); padding:12px }
+  #lp-shell .lp-wheel-stage { max-width:220px }
+}
+@media(max-width:440px) {
+  #lp-shell .lp-wheel-layout,#lp-shell .lp-note-block { padding:8px }
+  #lp-shell .lp-wheel-stage { min-width:0 }
+}
+</style>
+
+<style>
+#lp-shell .glyph { display:inline-grid; place-items:center; width:17px; flex:none; font:16px "Segoe UI Symbol",sans-serif }
+#lp-shell .help-foot { margin-top:12px; font-size:13px; color:var(--soft) }
+#lp-shell .help-foot button { font-size:13px }
+</style>
+<style>
+#lp-design .lp-preview-options {
+  display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px;
+  color:var(--ink); font:13px/1.5 var(--ui-font);
+}
+#lp-design .lp-preview-options label { display:inline-flex; align-items:center; gap:8px; }
+#lp-design .lp-preview-options select {
+  color:var(--ink); background-color:var(--field); border:1px solid var(--input-border);
+  border-radius:var(--control-radius); padding:3px 8px; min-height:32px;
+}
+#lp-design [data-material-notice] { color:var(--soft); }
+@media(pointer:coarse){ #lp-design .lp-preview-options select {min-height:44px} }
+</style>
+<template id="lp-theme-set">
+{
+  "name": "LesPortal Pane",
+  "themes": [
+    {
+      "name": "LesPortal Light",
+      "mode": "light",
+      "font.family": "Microsoft YaHei UI",
+      "font.size": 14,
+      "mono_font.family": "Consolas",
+      "mono_font.size": 12,
+      "radius": 10,
+      "radius.lg": 12,
+      "window.radius": 20,
+      "shadow": true,
+      "colors": {
+        "background": "#F9F9FA",
+        "foreground": "#29292E",
+        "title_bar.background": "#F9F9FA99",
+        "title_bar.border": "#00000014",
+        "border": "#00000014",
+        "input.border": "#9797A3",
+        "ring": "#5874C9",
+        "muted.background": "#EFEFF2",
+        "muted.foreground": "#62626C",
+        "popover.background": "#FFFFFF",
+        "popover.foreground": "#29292E",
+        "accent.background": "#EBEBEF",
+        "accent.foreground": "#29292E",
+        "primary.background": "#506BBD",
+        "primary.foreground": "#FFFFFF",
+        "primary.hover.background": "#465FAE",
+        "primary.active.background": "#3D539B",
+        "secondary.background": "#EBEBEF",
+        "secondary.foreground": "#29292E",
+        "secondary.hover.background": "#E4E4E9",
+        "secondary.active.background": "#DCDCE2",
+        "selection.background": "#CCD8F4",
+        "link": "#465FAE",
+        "list.background": "#FAFAFB",
+        "list.hover.background": "#0000000B",
+        "list.active.background": "#FFFFFF9E",
+        "list.active.border": "#00000014",
+        "list.highlight.foreground": "#465FAE",
+        "sidebar.background": "#F1F1F4",
+        "sidebar.foreground": "#29292E",
+        "sidebar.border": "#00000014",
+        "sidebar.accent.background": "#FFFFFF9E",
+        "sidebar.accent.foreground": "#29292E",
+        "sidebar.primary.background": "#506BBD",
+        "sidebar.primary.foreground": "#FFFFFF"
+      }
+    },
+    {
+      "name": "LesPortal Dark",
+      "mode": "dark",
+      "font.family": "Microsoft YaHei UI",
+      "font.size": 14,
+      "mono_font.family": "Consolas",
+      "mono_font.size": 12,
+      "radius": 10,
+      "radius.lg": 12,
+      "window.radius": 20,
+      "shadow": true,
+      "colors": {
+        "background": "#161619",
+        "foreground": "#DDDEE3",
+        "title_bar.background": "#16161999",
+        "title_bar.border": "#FFFFFF14",
+        "border": "#FFFFFF14",
+        "input.border": "#777985",
+        "ring": "#A7B9F3",
+        "muted.background": "#26262B",
+        "muted.foreground": "#AEB0B9",
+        "popover.background": "#28282D",
+        "popover.foreground": "#DDDEE3",
+        "accent.background": "#303036",
+        "accent.foreground": "#DDDEE3",
+        "primary.background": "#A7B9F3",
+        "primary.foreground": "#252732",
+        "primary.hover.background": "#B3C2F4",
+        "primary.active.background": "#96A9E7",
+        "secondary.background": "#303036",
+        "secondary.foreground": "#DDDEE3",
+        "secondary.hover.background": "#37373E",
+        "secondary.active.background": "#3F3F46",
+        "selection.background": "#424F73",
+        "link": "#A7B9F3",
+        "list.background": "#202024",
+        "list.hover.background": "#FFFFFF0F",
+        "list.active.background": "#FFFFFF1F",
+        "list.active.border": "#FFFFFF14",
+        "list.highlight.foreground": "#A7B9F3",
+        "sidebar.background": "#202024",
+        "sidebar.foreground": "#DDDEE3",
+        "sidebar.border": "#FFFFFF14",
+        "sidebar.accent.background": "#FFFFFF1F",
+        "sidebar.accent.foreground": "#DDDEE3",
+        "sidebar.primary.background": "#A7B9F3",
+        "sidebar.primary.foreground": "#252732"
+      }
+    }
+  ]
+}
+</template>
+<script>
+(() => {
+  const root = document.getElementById('lp-design');
+  const find = (selector) => root.querySelector(selector);
+  const getAll = (selector) => [...root.querySelectorAll(selector)];
+  const themeSet = JSON.parse(document.getElementById('lp-theme-set').content.textContent);
+  const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+  const reducedTransparency = window.matchMedia('(prefers-reduced-transparency: reduce)');
+  const forcedColors = window.matchMedia('(forced-colors: active)');
+  const supportsGlass = CSS.supports('color', 'color-mix(in srgb, black, transparent)') &&
+    (CSS.supports('backdrop-filter', 'blur(1px)') || CSS.supports('-webkit-backdrop-filter', 'blur(1px)'));
+  const colorRoles = {
+    '--paper':'background', '--ink':'foreground', '--soft':'muted.foreground',
+    '--rail':'sidebar.background', '--tint':'sidebar.accent.background',
+    '--line':'border', '--input-border':'input.border', '--key':'ring', '--link':'link',
+    '--btn-bg':'primary.background', '--btn-fg':'primary.foreground',
+    '--btn-hover':'primary.hover.background', '--btn-active':'primary.active.background',
+    '--secondary-hover':'secondary.hover.background', '--secondary-active':'secondary.active.background',
+    '--field':'popover.background', '--mask':'popover.background', '--tray':'list.background',
+    '--hover':'list.hover.background', '--select-stroke':'list.active.border'
+  };
+
+  // Mirror the solid-color alpha limits applied by GPUI Kit 0.10.0.
+  function cappedHighlight(hex, limit) {
+    const opacity = hex.length === 9 ? parseInt(hex.slice(7), 16) : 255;
+    const alpha = Math.min(opacity, Math.round(limit * 255));
+    return hex.slice(0, 7) + alpha.toString(16).padStart(2, '0');
+  }
+
+  function applyAppearance() {
+    const mode = state.theme === 'system' ? (systemDark.matches ? 'dark' : 'light') : state.theme;
+    const theme = themeSet.themes.find(entry => entry.mode === mode);
+    const colors = theme.colors;
+    root.style.colorScheme = mode;
+    root.dataset.appearance = mode;
+    root.dataset.backdrop = state.backdrop;
+    const allowGlass = supportsGlass && !forcedColors.matches && !reducedTransparency.matches;
+    root.dataset.material = state.material === 'glass' && allowGlass ? 'glass' : 'solid';
+    Object.entries(colorRoles).forEach(([variable, field]) => root.style.setProperty(variable, colors[field]));
+    const set = (token, value) => root.style.setProperty(token, value);
+    set('--list-active', cappedHighlight(colors['list.active.background'], 0.2));
+    set('--text-selection', cappedHighlight(colors['selection.background'], 0.3));
+    set('--window-radius', theme['window.radius'] + 'px');
+    set('--item-radius', theme['radius.lg'] + 'px');
+    set('--control-radius', theme.radius + 'px');
+    set('--base-size', theme['font.size'] + 'px');
+    set('--mono-size', theme['mono_font.size'] + 'px');
+    set('--ui-font', '"' + theme['font.family'] + '", "Segoe UI", sans-serif');
+    set('--mono-font', '"' + theme['mono_font.family'] + '", monospace');
+    const notice = find('[data-material-notice]');
+    notice.hidden = root.dataset.material === state.material;
+    notice.textContent = notice.hidden ? '' : '当前环境使用实色回退';
+  }
+  find('[data-secondary]').append(document.getElementById('lp-secondary').content.cloneNode(true));
+  const plugs = {
+    detail: {name:'独立进程示例', icon:'package', type:'统一详情', actions:['回显文本','打开示例窗口','查看打开前的选区','生成示例文件链接']},
+    notes: {name:'随手记', icon:'notebook-pen', type:'自定义页面', actions:[]}
+  };
+  const pages = { panel:['触发源','命令面板'], wheel:['触发源','轮盘手势'], settings:['设置','设置'], manage:['设置','插件管理'], detail:['插件',plugs.detail.name], notes:['插件',plugs.notes.name] };
+  const defaults = () => ({
+    page:'panel', scene:'empty', plugins:{}, theme:'system', material:'glass',
+    backdrop:'light', order:'favorites', note:'', last:''
+  });
+  let state = defaults();
+  let activeResult = 0;
+  let showingPicker = false;
+  const icon = (name) => '<i aria-hidden="true" data-lucide="'+name+'"></i>';
+  const glyphs = {'panels-top-left':'◩','square-terminal':'›_','aperture':'◎','settings-2':'☷','blocks':'▦','panel-left':'◧','app-window':'▣','search':'⌕','keyboard':'⌨','list-filter':'≡','package':'◇','notebook-pen':'▤','chevron-right':'›','corner-down-left':'↵'};
+  function icons() {
+    if (window.lucide) { window.lucide.createIcons({attrs:{width:17,height:17,'aria-hidden':'true'}}); return; }
+    getAll('i[data-lucide]').forEach(el => {
+      const symbol = document.getElementById('lp-icon-' + el.dataset.lucide);
+      if (symbol) {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        const use = document.createElementNS(svg.namespaceURI, 'use');
+        use.setAttribute('href', '#' + symbol.id);
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('aria-hidden', 'true');
+        svg.setAttribute('focusable', 'false');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        svg.append(use);
+        el.replaceWith(svg);
+        return;
+      }
+      el.className='glyph'; el.textContent=glyphs[el.dataset.lucide] || '◇'; el.setAttribute('aria-hidden','true');
+    });
+  }
+  function save() {
+    if(window.openai?.setWidgetState) window.openai.setWidgetState({
+      modelContent:{page:pages[state.page][1],scene:state.scene,theme:state.theme,material:root.dataset.material,backdrop:state.backdrop},
+      privateContent:state
+    }).catch(()=>{});
+  }
+  function restore(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    const candidate = snapshot.privateContent;
+    if (!candidate || !Object.hasOwn(pages,candidate.page)) return;
+    state = Object.assign(defaults(),candidate);
+    if (!['light','dark','system'].includes(state.theme)) state.theme='system';
+    if (!['glass','solid'].includes(state.material)) state.material='glass';
+    if (!['light','dark'].includes(state.backdrop)) state.backdrop='light';
+    const installed = {};
+    Object.keys(plugs).forEach(id=>{
+      if (typeof candidate.plugins?.[id] === 'boolean') installed[id]=candidate.plugins[id];
+    });
+    state.plugins=installed;
+    if (Object.hasOwn(plugs,state.page) && !Object.hasOwn(installed,state.page)) state.page='manage';
+  }
+  function go(page) {
+    if (!Object.hasOwn(pages,page)) return;
+    state.page=page; showingPicker=false; activeResult=0;
+    find('[data-feedback]').hidden=true;
+    find('[data-search]').value='';
+    render(); save();
+  }
+  function chooseScene(scene) {
+    state.scene=scene;
+    state.plugins=scene==='sample' ? {detail:true,notes:true} : {};
+    state.last=''; go('panel');
+  }
+  function visibleActions() {
+    const query = find('[data-search]').value.trim().toLowerCase();
+    const result = state.plugins.detail ? [...plugs.detail.actions] : [];
+    if(state.order==='recent' && result.includes(state.last)) {
+      result.splice(result.indexOf(state.last),1);result.unshift(state.last);
+    }
+    return result.filter(label=>label.includes(query) || plugs.detail.name.includes(query));
+  }
+  function selectResult(index) {
+    const buttons = getAll('[data-results] [data-run]');
+    activeResult = Math.max(0, Math.min(index, buttons.length - 1));
+    buttons.forEach((button, i) => {
+      const selected = i === activeResult;
+      button.classList.toggle('active', selected);
+      if (selected) button.setAttribute('aria-current', 'true');
+      else button.removeAttribute('aria-current');
+    });
+  }
+  function showResults() {
+    const list=find('[data-results]'), actions=visibleActions();
+    const focusedTitle = list.contains(document.activeElement)
+      ? document.activeElement.querySelector('.result-title')?.textContent : null;
+    if (!actions.length) {
+      list.innerHTML= state.plugins.detail ? '<div class="empty-result">没有匹配的动作</div>' :
+        '<div class="empty-result"><span>暂无可用动作</span><button class="link" data-go="manage">前往插件管理 →</button></div>'; return;
+    }
+    list.innerHTML = actions.map((name, i) => {
+      return '<button class="actionline" data-run="' + i + '">' +
+        icon('square-terminal') + '<span class="result-copy"><span class="result-title">' +
+        name + '</span><small>独立进程示例</small></span><kbd class="result-key" aria-hidden="true">Enter</kbd></button>';
+    }).join('');
+    selectResult(activeResult);
+    icons();
+    if (focusedTitle && actions.includes(focusedTitle)) {
+      list.querySelector('[data-run="' + actions.indexOf(focusedTitle) + '"]').focus({preventScroll:true});
+    }
+  }
+  function run(i) {
+    const name=visibleActions()[i]; if(!name) return;
+    activeResult=i; state.last=name;
+    const output=find('[data-feedback]');
+    output.textContent=name==='回显文本'?'预览结果 · 你好，LesPortal':'动作预览 · 已选择「'+name+'」';
+    output.hidden=false; showResults(); save();
+  }
+  function renderManager() {
+    const ids = Object.keys(state.plugins);
+    const available = Object.keys(plugs).filter(id=>!ids.includes(id));
+    let html='';
+    if (!ids.length) {
+      html='<div class="emptymgr">'+icon('blocks')+'<h2>还没有本地插件</h2><p>导入后，左侧会出现对应的插件入口。</p><button class="primary" data-pick>导入本地插件</button></div>';
+    } else {
+      html='<div class="block">'+ids.map(id=>'<div class="row plugrow"><div><b>'+plugs[id].name+'</b><small>'+plugs[id].type+' · '+(state.plugins[id]?'已启用':'未启用')+'</small></div><div class="plugbuttons"><button class="secondary" data-switch="'+id+'">'+(state.plugins[id]?'停用':'信任并启用')+'</button><button class="link" data-remove="'+id+'">移除</button></div></div>').join('')+'</div>';
+      if(available.length)html+='<div class="manage-tail"><button class="secondary" data-pick>导入本地插件</button></div>';
+    }
+    if(showingPicker && available.length){
+      html+='<h2 class="subhead">选择原型示例</h2><div class="stock">'+available.map(id=>'<button class="secondary" data-import="'+id+'">'+plugs[id].name+'</button>').join('')+'</div>';
+    }
+    find('[data-management]').innerHTML=html;
+  }
+  function render() {
+    const ids=Object.keys(state.plugins);
+    find('[data-count]').textContent=String(ids.length);
+    find('[data-plugnav]').innerHTML=ids.length?ids.map(id=>'<button data-go="'+id+'">'+icon(plugs[id].icon)+plugs[id].name+'</button>').join(''):'<p class="nav-empty">暂无插件</p>';
+    getAll('[data-page]').forEach(el=>{el.hidden=el.dataset.page!==state.page});
+    root.querySelectorAll('nav [aria-current]').forEach(el=>el.removeAttribute('aria-current'));
+    const currentNav=find('nav [data-go="'+state.page+'"]');
+    if(currentNav) currentNav.setAttribute('aria-current','page');
+    find('[data-parent]').textContent=pages[state.page][0];
+    find('[data-current]').textContent=pages[state.page][1];
+    getAll('[data-scene]').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.scene===state.scene)));
+    applyAppearance();
+    getAll('[data-setting]').forEach(el=>{const value=state[el.dataset.setting];if(el.type==='checkbox')el.checked=value;else if(el.value!==value)el.value=value??'';});
+    renderManager();
+    find('[data-detail-state]').textContent=state.plugins.detail?'已启用':'未启用';
+    find('[data-detail-actions]').innerHTML=plugs.detail.actions.map(name=>'<div class="row"><div class="info">'+icon('square-terminal')+'<span>'+name+'</span></div><small class="muted">'+(state.plugins.detail?'可用':'未启用')+'</small></div>').join('');
+    const notePage=find('[data-page="notes"]');
+    notePage.querySelector('.lp-note-block').hidden=!state.plugins.notes;
+    if(!notePage.querySelector('.offmsg')) notePage.insertAdjacentHTML('beforeend','<div class="offmsg block"><div class="row">插件尚未启用。<button class="link" data-go="manage">前往插件管理 →</button></div></div>');
+    notePage.querySelector('.offmsg').hidden=!!state.plugins.notes;
+    showResults(); icons();
+  }
+  root.addEventListener('click',event=>{
+    const btn=event.target.closest('button');if(!btn)return;
+    const d=btn.dataset;
+    if(d.scene) {chooseScene(d.scene);return;}
+    if(d.go){go(d.go);return;}
+    if(d.run!==undefined){run(Number(d.run));return;}
+    if(d.pick!==undefined) showingPicker=!showingPicker;
+    else if(d.import){state.plugins[d.import]=false;state.scene='custom';showingPicker=false}
+    else if(d.switch){state.plugins[d.switch]=!state.plugins[d.switch];state.scene='custom'}
+    else if(d.remove){delete state.plugins[d.remove];state.scene='custom'}
+    else return;
+    render(); save();
+  });
+  root.addEventListener('input',event=>{
+    if(event.target.matches('[data-search]')){activeResult=0;showResults();return;}
+    if(event.target.matches('[data-setting="note"]'))state.note=event.target.value;
+  });
+  root.addEventListener('change',event=>{
+    const el=event.target,key=el.dataset.setting;if(!key)return;
+    state[key]=el.type==='checkbox'?el.checked:el.value;
+    if(key!=='note')render();
+    save();
+  });
+  find('[data-search]').addEventListener('keydown',event=>{
+    if(event.key==='Enter'){event.preventDefault();run(activeResult);return;}
+    const delta={ArrowUp:-1,ArrowDown:1}[event.key];
+    if(delta){event.preventDefault();selectResult(activeResult+delta);}
+  });
+  restore(window.openai?.widgetState);
+  render();
+  [systemDark, reducedTransparency, forcedColors].forEach(query => query.addEventListener('change', applyAppearance));
+  window.addEventListener('openai:set_globals',event=>{
+    const snapshot=event.detail?.globals?.widgetState;
+    if(snapshot){restore(snapshot);render();}
+  });
+})();
+</script>
+
+</body>
+</html>

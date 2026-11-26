@@ -1,0 +1,356 @@
+//! The adapter supplies physical screen coordinates and the work area of the press monitor.
+use std::f64::consts::{FRAC_PI_4, TAU};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Point(pub i32, pub i32);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Geometry {
+    pub center: Point,
+    pub radius: i32,
+    pub dpi: u32,
+    pub relocated: bool,
+}
+
+impl Geometry {
+    pub fn place(start: Point, work: [i32; 4], dpi: u32) -> Option<Self> {
+        let [left, top, right, bottom] = work;
+        // Even a cardinal outward drag needs reachable pixels beyond the drawn circle.
+        let extension = dip(16, dpi);
+        let radius = dip(174, dpi)
+            .min((right.checked_sub(left)? - 2) / 2 - extension)
+            .min((bottom.checked_sub(top)? - 2) / 2 - extension);
+        if radius < dip(48, dpi) {
+            return None;
+        }
+        let reach = radius + extension;
+        // rcWork excludes its right and bottom coordinates. Move only the axes
+        // that need room for the visible circle and the outward drag.
+        let center = Point(
+            start.0.clamp(left + reach, right - 1 - reach),
+            start.1.clamp(top + reach, bottom - 1 - reach),
+        );
+        Some(Self {
+            center,
+            radius,
+            dpi,
+            relocated: center != start,
+        })
+    }
+
+    pub fn middle(&self) -> i32 {
+        self.radius * 29 / 100
+    }
+    pub fn inner(&self) -> i32 {
+        self.radius * 63 / 100
+    }
+
+    /// Center offset of a direction marker on the inner, outer or extension ring.
+    pub(crate) fn slot_offset(&self, slot: u8, extension: i32) -> Point {
+        let radial = match slot / 8 {
+            0 => (self.middle() + self.inner()) / 2,
+            1 => (self.inner() + self.radius) / 2,
+            _ => self.radius + extension,
+        };
+        let angle = f64::from(slot % 8) * FRAC_PI_4;
+        Point(
+            (f64::from(radial) * angle.sin()).round() as i32,
+            -(f64::from(radial) * angle.cos()).round() as i32,
+        )
+    }
+
+    /// Clockwise from twelve o'clock; both hit testing and painting use these angles/radii.
+    pub fn hit(&self, at: Point) -> Option<u8> {
+        let x = f64::from(at.0) - f64::from(self.center.0);
+        let y = f64::from(at.1) - f64::from(self.center.1);
+        let r = x.hypot(y);
+        let base = if r <= f64::from(self.middle()) {
+            return None;
+        } else if r <= f64::from(self.inner()) {
+            0
+        } else if r <= f64::from(self.radius) {
+            8
+        } else {
+            16
+        };
+        let dir = ((x.atan2(-y) + FRAC_PI_4 / 2.).rem_euclid(TAU) / FRAC_PI_4).floor();
+        Some(base + dir as u8 % 8)
+    }
+}
+
+pub(super) fn dip(value: i32, dpi: u32) -> i32 {
+    ((i64::from(value) * i64::from(dpi) + 48) / 96).max(1) as i32
+}
+
+#[derive(Default, PartialEq, Eq, Debug)]
+pub(super) enum Phase {
+    #[default]
+    Idle,
+    Pending,
+    Opening,
+    Switching,
+    Visible {
+        since: u32,
+        motion_needed: bool,
+    },
+    Cancelled,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Release {
+    Pass,
+    Click,
+    Cancel,
+    Slot(u8),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CancelKey {
+    Left,
+    Escape,
+}
+#[derive(Default)]
+pub(super) struct CancelInput {
+    left: bool,
+    escape: bool,
+}
+impl CancelInput {
+    /// Suppress the matching up even if the right trigger was released first.
+    pub fn route(&mut self, phase: Option<&mut Phase>, key: CancelKey, down: bool) -> (bool, bool) {
+        let drain = match key {
+            CancelKey::Left => &mut self.left,
+            CancelKey::Escape => &mut self.escape,
+        };
+        if !down {
+            return (std::mem::take(drain), false);
+        }
+        if *drain {
+            return (true, false);
+        }
+        if let Some(p) = phase
+            && *p != Phase::Idle
+        {
+            let hide = *p != Phase::Cancelled;
+            *p = Phase::Cancelled;
+            *drain = true;
+            return (true, hide);
+        }
+        (false, false)
+    }
+}
+
+pub(super) fn scroll_source(
+    delta: &mut i32,
+    movement: i32,
+    center: bool,
+    local: bool,
+    available: [bool; 2],
+) -> bool {
+    if !center {
+        return local;
+    }
+    *delta += movement;
+    let steps = *delta / 120;
+    *delta %= 120;
+    if steps % 2 != 0 && available[usize::from(!local)] {
+        !local
+    } else {
+        local
+    }
+}
+
+impl Phase {
+    pub fn motion(&mut self, at: Point, start: Point, threshold: Point) -> bool {
+        if *self == Self::Pending
+            && (at.0.abs_diff(start.0) > threshold.0 as u32
+                || at.1.abs_diff(start.1) > threshold.1 as u32)
+        {
+            *self = Self::Opening;
+            return true;
+        }
+        false
+    }
+    pub fn shown(&mut self, time: u32, relocated: bool) {
+        if matches!(self, Self::Opening | Self::Switching) {
+            *self = Self::Visible {
+                since: time,
+                motion_needed: relocated,
+            };
+        }
+    }
+    pub fn post_move(&mut self, time: u32, at: Point, center: Point) {
+        if let Self::Visible {
+            since,
+            motion_needed,
+        } = self
+            && after(time, *since)
+            && at != center
+        {
+            *motion_needed = false;
+        }
+    }
+    pub fn release(&mut self, time: u32, at: Point, geometry: Geometry) -> Release {
+        match std::mem::take(self) {
+            Self::Idle => Release::Pass,
+            Self::Pending => Release::Click,
+            Self::Visible {
+                since,
+                motion_needed: false,
+            } if after(time, since) => geometry.hit(at).map_or(Release::Cancel, Release::Slot),
+            _ => Release::Cancel,
+        }
+    }
+}
+
+// Low-level hook timestamps and GetTickCount use the same wrapping millisecond clock.
+pub(super) fn after(time: u32, marker: u32) -> bool {
+    (time.wrapping_sub(marker) as i32) > 0
+}
+
+#[cfg(test)]
+mod m4_tests {
+    use super::*;
+    #[test]
+    fn all_slots_and_monitor_geometry() {
+        // Hard-coded physical bounds also check the DIP conversion and the last
+        // reachable pixel on the right and bottom of each monitor's work area.
+        for (work, dpi, radius, min, max) in [
+            (
+                [0, 0, 1920, 1040],
+                96,
+                174,
+                Point(190, 190),
+                Point(1729, 849),
+            ),
+            (
+                [-2560, -360, 0, 1040],
+                144,
+                261,
+                Point(-2275, -75),
+                Point(-286, 754),
+            ),
+        ] {
+            let [left, top, right, bottom] = work;
+            let axes = |lo, hi, first, last| {
+                let interior = lo + (hi - lo) / 3;
+                [
+                    (first, lo),
+                    (lo - 1, lo),
+                    (lo, lo),
+                    (interior, interior),
+                    (hi, hi),
+                    (hi + 1, hi),
+                    (last, hi),
+                ]
+            };
+            let mut placements = 0;
+            for (x, expected_x) in axes(min.0, max.0, left, right - 1) {
+                for (y, expected_y) in axes(min.1, max.1, top, bottom - 1) {
+                    let start = Point(x, y);
+                    let expected = Point(expected_x, expected_y);
+                    let g = Geometry::place(start, work, dpi).unwrap();
+                    assert_eq!(g.center, expected, "start={start:?}");
+                    assert_eq!(g.relocated, expected != start);
+                    assert_eq!(g.radius, radius);
+                    assert_eq!(g.hit(g.center), None);
+                    if g.relocated {
+                        let mut phase = Phase::Opening;
+                        phase.shown(30, g.relocated);
+                        phase.post_move(31, g.center, g.center);
+                        assert_eq!(phase.release(32, start, g), Release::Cancel);
+                    }
+                    for slot in 0..24u8 {
+                        let angle = f64::from(slot % 8) * FRAC_PI_4;
+                        let r = f64::from(match slot / 8 {
+                            0 => (g.middle() + g.inner()) / 2,
+                            1 => (g.inner() + g.radius) / 2,
+                            _ => g.radius + dip(16, dpi),
+                        });
+                        let at = Point(
+                            expected_x + (r * angle.sin()).round() as i32,
+                            expected_y - (r * angle.cos()).round() as i32,
+                        );
+                        assert!((left..right).contains(&at.0) && (top..bottom).contains(&at.1));
+                        assert_eq!(g.hit(at), Some(slot));
+                    }
+                    placements += 1;
+                }
+            }
+            println!(
+                "work={work:?} dpi={dpi} nearest_center_bounds={min:?}..={max:?} physical_radius={radius} placements={placements} slots_each=24"
+            );
+        }
+    }
+    #[test]
+    fn threshold_visibility_release_and_cancel_counts() {
+        let g = Geometry::place(Point(800, 500), [0, 0, 1920, 1040], 144).unwrap();
+        let at = Point(800, 500 - g.inner() + 1);
+        let threshold = Point(dip(5, 144), dip(5, 144));
+        let mut p = Phase::Pending;
+        assert!(!p.motion(Point(808, 500), g.center, threshold));
+        assert_eq!(p.release(10, Point(808, 500), g), Release::Click);
+        p = Phase::Pending;
+        assert!(p.motion(Point(809, 500), g.center, threshold));
+        assert_eq!(p.release(20, at, g), Release::Cancel);
+        for (key, point) in [("center", g.center), ("esc", at), ("left", at)] {
+            p = Phase::Opening;
+            p.shown(20, false);
+            let mut input = CancelInput::default();
+            let cancel = match key {
+                "esc" => Some(CancelKey::Escape),
+                "left" => Some(CancelKey::Left),
+                _ => None,
+            };
+            if let Some(k) = cancel {
+                assert_eq!(input.route(Some(&mut p), k, true), (true, true));
+            }
+            let before = 2;
+            let after_count =
+                before + usize::from(matches!(p.release(21, point, g), Release::Slot(_)));
+            assert_eq!(before, after_count);
+            assert_eq!(p.release(22, point, g), Release::Pass);
+            if let Some(k) = cancel {
+                assert_eq!(input.route(None, k, false), (true, false));
+                assert_eq!(input.route(None, k, false), (false, false));
+            }
+            println!("cancel={key} before={before} after={after_count} submit_count=0");
+        }
+        p = Phase::Opening;
+        p.shown(25, true);
+        p.post_move(26, g.center, g.center);
+        assert_eq!(p.release(27, at, g), Release::Cancel);
+        p = Phase::Opening;
+        p.shown(30, false);
+        assert_eq!(p.release(29, at, g), Release::Cancel);
+        p = Phase::Opening;
+        p.shown(30, false);
+        assert_eq!(p.release(31, at, g), Release::Slot(0));
+        assert_eq!(p.release(32, at, g), Release::Pass);
+        println!(
+            "threshold_dip=5 dpi=144 threshold_px=8 at_limit=replay above_limit=open early_release=0 double_release=1 relocation_without_motion=0"
+        );
+    }
+    #[test]
+    fn center_scroll_skips_empty_sources_and_ignores_sector() {
+        let mut delta = 0;
+        assert!(scroll_source(&mut delta, 120, false, true, [true, true]));
+        assert!(scroll_source(&mut delta, 120, true, true, [false, true]));
+        assert!(scroll_source(&mut delta, 60, true, true, [true, true]));
+        assert!(!scroll_source(&mut delta, 60, true, true, [true, true]));
+        assert!(scroll_source(&mut delta, -120, true, false, [true, true]));
+        assert!(!scroll_source(&mut delta, -120, true, false, [true, false]));
+        let geometry = Geometry::place(Point(800, 500), [0, 0, 1920, 1080], 96).unwrap();
+        let top = Point(800, 500 - geometry.inner());
+        let mut switching = Phase::Switching;
+        assert_eq!(switching.release(42, top, geometry), Release::Cancel);
+        switching = Phase::Switching;
+        switching.shown(49, false);
+        assert_eq!(switching.release(48, top, geometry), Release::Cancel);
+        switching = Phase::Switching;
+        switching.shown(49, false);
+        assert_eq!(switching.release(50, top, geometry), Release::Slot(0));
+        println!(
+            "sector=unchanged empty_source=skipped center_partial_delta=60+60 global/app=both_directions"
+        );
+    }
+}

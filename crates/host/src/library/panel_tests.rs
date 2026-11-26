@@ -1,0 +1,230 @@
+use super::*;
+use rusqlite::params;
+use serde_json::{Value, json};
+
+const PLUGIN: &str = "org.lesportal.example";
+fn catalog_fixture(risk: &str) -> (tempfile::TempDir, Catalog, Library) {
+    let root = tempfile::tempdir().unwrap();
+    let c = Catalog::open(root.path()).unwrap();
+    let mut raw: Value = serde_json::from_slice(include_bytes!(
+        "../../../../examples/process-plugin/package/manifest.json"
+    ))
+    .unwrap();
+    raw["runtime"] = json!({"mode":"onDemand"});
+    raw["requiredFeatures"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("runtime.control"));
+    raw["actions"][0]["risk"] = json!(risk);
+    let manifest = serde_json::to_vec(&raw).unwrap();
+    c.connection().unwrap().execute("INSERT INTO installations(plugin_id,manifest,content_hash,source,enabled) VALUES(?1,?2,'synthetic','local',1)",params![PLUGIN,manifest]).unwrap();
+    let mut library = Library::default();
+    library.refresh(&c).unwrap();
+    (root, c, library)
+}
+
+#[test]
+fn failed_event_read_waits_across_publications_but_resync_reads_immediately() {
+    let (_root, catalog, mut library) = catalog_fixture("readOnly");
+    let db = catalog.connection().unwrap();
+    catalog.diagnostic(PLUGIN, "PLUGIN_READY").unwrap();
+    db.execute_batch("ALTER TABLE diagnostic_events RENAME TO held_events")
+        .unwrap();
+    assert!(library.read_tasks(&catalog).is_some());
+    assert!(library.state.activity.events.is_empty());
+
+    db.execute_batch("ALTER TABLE held_events RENAME TO diagnostic_events")
+        .unwrap();
+    catalog.diagnostic(PLUGIN, "PLUGIN_EXITED").unwrap();
+    library.state.activity.failed_feedback_page = Some(0);
+    assert!(library.read_tasks(&catalog).is_some());
+    assert!(library.state.activity.events.is_empty());
+
+    library
+        .runtime_command(&catalog, RuntimeCommand::Resync)
+        .unwrap();
+    assert!(library.read_tasks(&catalog).is_none());
+    assert!(
+        library
+            .state
+            .activity
+            .events
+            .iter()
+            .any(|event| event.code == "PLUGIN_EXITED")
+    );
+}
+
+#[test]
+fn m3_panel_three_instances_and_definition_keep_identity_after_rename_and_restart() {
+    let (root, c, mut library) = catalog_fixture("readOnly");
+    for text in ["甲", "乙", "丙"] {
+        c.store_config(
+            PLUGIN,
+            "echo",
+            &json!({"text":text}),
+            Some(&format!("回显{text}")),
+        )
+        .unwrap();
+    }
+    library.refresh(&c).unwrap();
+    let entries: Vec<_> = library
+        .state
+        .panel_entries()
+        .into_iter()
+        .filter(|e| e.target.action == "echo")
+        .collect();
+    assert_eq!(entries.len(), 4);
+    let a = entries
+        .iter()
+        .find(|e| e.title == "回显甲")
+        .unwrap()
+        .target
+        .clone();
+    let b = entries
+        .iter()
+        .find(|e| e.title == "回显乙")
+        .unwrap()
+        .target
+        .clone();
+    assert_ne!(a, b);
+    c.favorite(&a, true).unwrap();
+    c.rename_config(&a, "新的显示名").unwrap();
+    let package = library
+        .state
+        .packages
+        .iter()
+        .find(|p| p.manifest.plugin_id == PLUGIN)
+        .unwrap();
+    let definition = package
+        .manifest
+        .actions
+        .iter()
+        .find(|a| a.action_id == "echo")
+        .unwrap();
+    c.record_submission(
+        &mut library.submission_db,
+        PLUGIN,
+        definition,
+        "synthetic-run",
+        "synthetic-run",
+        None,
+        a.config.as_deref(),
+        &json!({"text":"甲"}),
+    )
+    .unwrap();
+    drop(library);
+    drop(c);
+    let reopened = Catalog::open(root.path()).unwrap();
+    let mut library = Library::default();
+    library.refresh(&reopened).unwrap();
+    let a_entry = library
+        .state
+        .panel_entries()
+        .into_iter()
+        .find(|e| e.target == a)
+        .unwrap();
+    assert_eq!(a_entry.title, "新的显示名");
+    assert!(a_entry.favorite);
+    assert_eq!(a_entry.uses, 1);
+    assert_eq!(library.state.panel_input(&a).unwrap()["text"], "甲");
+    assert_eq!(library.state.panel_input(&b).unwrap()["text"], "乙");
+    assert!(
+        library
+            .state
+            .panel_input(&TargetId::action(PLUGIN, "echo"))
+            .unwrap()["text"]
+            != "甲"
+    );
+    assert_eq!(reopened.task_rows(None).unwrap()[0].config, a.config);
+    library.state.packages[0].enabled = false;
+    assert!(library.state.panel_entries().is_empty());
+    assert!(library.state.panel_input(&a).is_err());
+}
+
+#[test]
+fn queued_hotkey_rejects_replacement_with_compatible_action_version() {
+    let (_root, c, mut lib) = catalog_fixture("readOnly");
+    c.bind_action(PLUGIN, "echo", "1.0.0", None, false, Some("Ctrl+Alt+Q"))
+        .unwrap();
+    lib.read_activity(&c).unwrap();
+    let key = lib.state.activity.bindings[0].clone();
+    let (contract, _) = lib.state.binding_context(&key).unwrap();
+    lib.state.packages[0].content_hash = "replacement".into();
+    let result = lib.apply(
+        Command::Activity(ActivityCommand::HotkeyWithContext(
+            key,
+            contract,
+            PanelContext::default(),
+        )),
+        &c,
+    );
+    assert_eq!(result.unwrap_err(), lesportal_ui::zh!("invoke.replaced"));
+    assert!(c.task_rows(None).unwrap().is_empty());
+}
+
+#[test]
+fn m3_panel_changed_target_and_revoked_grant_cannot_be_submitted() {
+    let (_root, c, mut lib) = catalog_fixture("destructive");
+    let entry = lib
+        .state
+        .panel_entries()
+        .into_iter()
+        .find(|e| e.target.action == "echo")
+        .unwrap();
+    let stale = lib.prepare_target(
+        &c,
+        entry.target.clone(),
+        Some("changed"),
+        None,
+        PanelContext::default(),
+        true,
+    );
+    assert!(stale.is_err());
+    assert!(lib.state.activity.prompt.is_none());
+    let receipt = lib
+        .prepare_target(
+            &c,
+            entry.target,
+            Some(&entry.contract),
+            None,
+            PanelContext::default(),
+            true,
+        )
+        .unwrap();
+    let PanelReceipt::Confirmation(token) = receipt else {
+        panic!("风险动作未经确认即提交")
+    };
+    lib.state.packages[0].enabled = false;
+    assert!(lib.confirm_request(&c, &token).is_err());
+    assert!(c.task_rows(None).unwrap().is_empty());
+}
+
+#[test]
+fn m3_panel_index_keeps_five_thousand_configuration_inputs_lazy() {
+    let (_root, c, mut lib) = catalog_fixture("readOnly");
+    let db = c.connection().unwrap();
+    db.execute("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<5000)
+        INSERT INTO named_configs(id,plugin_id,action_id,name,contract_version,parameters)
+        SELECT printf('local-%06d',i),?1,'echo',printf('合成-%06d',i),'1.0.0',json_object('text',printf('值%d',i)) FROM seq",[PLUGIN]).unwrap();
+    lib.refresh(&c).unwrap();
+    let entries = lib.state.panel_entries();
+    let selected = entries
+        .iter()
+        .find(|e| e.title == "合成-004997")
+        .unwrap()
+        .target
+        .clone();
+    assert_eq!(
+        entries.iter().filter(|e| e.target.config.is_some()).count(),
+        5000
+    );
+    let mut updated = lib.state.clone();
+    updated.revision += 1;
+    assert!(!updated.panel_index_changed(&lib.state));
+    assert!(!updated.panel_ranking_changed(&lib.state));
+    Arc::make_mut(&mut updated.favorites).insert(selected.clone());
+    Arc::make_mut(&mut updated.usage).insert(selected.clone(), (1, 42));
+    assert!(updated.panel_ranking_changed(&lib.state));
+    assert!(!updated.panel_index_changed(&lib.state));
+    assert_eq!(updated.panel_input(&selected).unwrap()["text"], "值4997");
+}

@@ -1,0 +1,689 @@
+use super::{
+    hotkey,
+    selection::{Stamp, TrayWatch},
+};
+use crate::library::{ContextFields, PanelContext};
+use std::{
+    cell::Cell,
+    sync::{Arc, Mutex, TryLockError, mpsc},
+    time::{Duration, Instant},
+};
+use windows::Win32::{System::Com::*, UI::Accessibility::*};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, HWND, MAX_PATH},
+    System::Threading::*,
+    UI::WindowsAndMessaging::*,
+};
+
+thread_local! { static PANEL_FIELDS:Cell<ContextFields> = const {Cell::new(ContextFields {app:false, selection:false})}; }
+
+pub(super) fn needs_selection() -> bool {
+    PANEL_FIELDS.get().selection
+}
+
+pub(super) fn set_panel_fields(fields: ContextFields) {
+    PANEL_FIELDS.set(fields);
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TargetContext {
+    pub application: Option<String>,
+    pub selected_text: Option<String>,
+    pub unavailable: Option<String>,
+}
+impl From<TargetContext> for PanelContext {
+    fn from(c: TargetContext) -> Self {
+        Self {
+            app: c.application,
+            selection: c.selected_text,
+            unavailable: c.unavailable,
+        }
+    }
+}
+pub(super) const CAPTURE_BUDGET: Duration = Duration::from_millis(250);
+
+pub(crate) struct PanelRequest {
+    fields: ContextFields,
+    target: Option<hotkey::Target>,
+    tray: bool,
+    application: Option<String>,
+    tray_selection: Option<TraySource>,
+}
+
+impl PanelRequest {
+    pub(super) fn pinned(target: Option<hotkey::Target>) -> Self {
+        Self {
+            fields: PANEL_FIELDS.get(),
+            target,
+            tray: false,
+            application: None,
+            tray_selection: None,
+        }
+    }
+
+    pub(super) fn tray() -> Self {
+        let target = hotkey::Target::foreground();
+        let fields = PANEL_FIELDS.get();
+        let tray_selection = target
+            .filter(|_| fields.selection)
+            .and_then(|t| TraySource::pin(t.stamp?, t.captured));
+        let application = if fields.app {
+            target.and_then(|t| process_name(t.pid))
+        } else {
+            None
+        };
+        Self {
+            fields,
+            target,
+            tray: true,
+            application,
+            tray_selection,
+        }
+    }
+
+    pub(crate) async fn resolve(self) -> Option<TargetContext> {
+        let current = PANEL_FIELDS.get();
+        let fields = ContextFields {
+            app: self.fields.app && current.app,
+            selection: self.fields.selection && current.selection,
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        if self.tray {
+            let mut snapshot = TargetContext::default();
+            if fields.app {
+                snapshot.application = self.application;
+            }
+            if !fields.selection {
+                return Some(snapshot);
+            }
+            let Some(source) = self.tray_selection else {
+                snapshot.unavailable = Some(lesportal_ui::zh!("context.useGlobal").into());
+                return Some(snapshot);
+            };
+            TargetContext::read_selection(
+                snapshot,
+                Source::Tray(source),
+                Instant::now(),
+                None,
+                move |result| {
+                    let _ = tx.try_send(result);
+                },
+            );
+        } else {
+            TargetContext::at_trigger(fields, self.target, move |result| {
+                let _ = tx.try_send(result);
+            });
+        }
+        rx.recv().await.ok()
+    }
+}
+
+impl TargetContext {
+    pub(crate) fn capture() -> Self {
+        Self::capture_fields(PANEL_FIELDS.get())
+    }
+    pub(super) fn at_trigger(
+        fields: ContextFields,
+        target: Option<hotkey::Target>,
+        done: impl FnOnce(Self) + Send + 'static,
+    ) {
+        let mut snapshot = Self::default();
+        if !fields.app && !fields.selection {
+            done(snapshot);
+            return;
+        }
+        let Some(target) = target.filter(|t| {
+            let mut pid = 0;
+            t.captured.elapsed() < CAPTURE_BUDGET
+                && unsafe { GetWindowThreadProcessId(t.window as HWND, &mut pid) } != 0
+                && pid == t.pid
+        }) else {
+            snapshot.unavailable = Some(lesportal_ui::zh!("context.changedBefore").into());
+            done(snapshot);
+            return;
+        };
+        if fields.app {
+            snapshot.application = process_name(target.pid);
+        }
+        if !fields.selection {
+            done(snapshot);
+            return;
+        }
+        let Some(stamp) = target.stamp.filter(|stamp| stamp.current()) else {
+            snapshot.unavailable = Some(lesportal_ui::zh!("context.selectionUnverified").into());
+            done(snapshot);
+            return;
+        };
+        Self::read_pinned(snapshot, stamp, target.captured, done);
+    }
+
+    pub(super) fn read_pinned(
+        snapshot: Self,
+        stamp: Stamp,
+        started: Instant,
+        done: impl FnOnce(Self) + Send + 'static,
+    ) {
+        Self::read_selection(snapshot, Source::Focused(stamp), started, None, done);
+    }
+
+    pub(super) fn read_pinned_if(
+        snapshot: Self,
+        stamp: Stamp,
+        started: Instant,
+        authorize: impl Fn(Instant) -> Result<bool, String> + Send + 'static,
+        done: impl FnOnce(Self) + Send + 'static,
+    ) {
+        Self::read_selection(
+            snapshot,
+            Source::Focused(stamp),
+            started,
+            Some(Box::new(authorize)),
+            done,
+        );
+    }
+
+    fn read_selection(
+        snapshot: Self,
+        source: Source,
+        started: Instant,
+        authorize: Option<Authorize>,
+        done: impl FnOnce(Self) + Send + 'static,
+    ) {
+        let job = CaptureWork {
+            source,
+            authorize,
+            snapshot,
+            started,
+            done: Box::new(done),
+        };
+        static CAPTURES: Worker<CaptureWork> = Worker::new("lesportal-context", 2, capture_jobs);
+        if let Err((job, reason)) = CAPTURES.enqueue(job) {
+            job.finish(Err(reason.into()));
+        }
+    }
+
+    fn capture_fields(fields: ContextFields) -> Self {
+        let (mut snapshot, selection) = Self::foreground(fields);
+        // This entry is used by a button in the Host, which already has focus.
+        if selection.is_some() {
+            snapshot.unavailable = Some(lesportal_ui::zh!("context.useGlobal").into());
+        }
+        snapshot
+    }
+    fn foreground(fields: ContextFields) -> (Self, Option<(usize, u32)>) {
+        let mut snapshot = Self::default();
+        if !fields.app && !fields.selection {
+            return (snapshot, None);
+        }
+        let hwnd = unsafe { GetForegroundWindow() };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if hwnd.is_null() || pid == 0 || pid == std::process::id() {
+            snapshot.unavailable = Some(lesportal_ui::zh!("context.noTarget").into());
+            return (snapshot, None);
+        }
+        if fields.app {
+            snapshot.application = process_name(pid);
+        }
+        (snapshot, fields.selection.then_some((hwnd as usize, pid)))
+    }
+}
+struct CaptureWork {
+    source: Source,
+    authorize: Option<Authorize>,
+    snapshot: TargetContext,
+    started: Instant,
+    done: Box<dyn FnOnce(TargetContext) + Send>,
+}
+impl CaptureWork {
+    fn finish(mut self, text: ReadResult) {
+        match text {
+            Ok(s) => self.snapshot.selected_text = s,
+            Err(reason) => self.snapshot.unavailable = Some(reason),
+        }
+        (self.done)(self.snapshot);
+    }
+}
+type Authorize = Box<dyn Fn(Instant) -> Result<bool, String> + Send>;
+type ReadResult = Result<Option<String>, String>;
+
+enum Source {
+    Focused(Stamp),
+    Tray(TraySource),
+}
+fn process_name(pid: u32) -> Option<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let name = process_name_from_handle(handle);
+    unsafe {
+        CloseHandle(handle);
+    }
+    name
+}
+
+pub(super) fn process_name_from_handle(handle: HANDLE) -> Option<String> {
+    let query = |buf: &mut [u16]| {
+        let mut len = buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(len as usize)
+        }
+    };
+    let mut short = [0; MAX_PATH as usize];
+    let mut long;
+    let path = match query(&mut short) {
+        Ok(len) => &short[..len],
+        Err(ERROR_INSUFFICIENT_BUFFER) => {
+            long = vec![0; 32768];
+            let len = query(&mut long).ok()?;
+            &long[..len]
+        }
+        Err(_) => return None,
+    };
+    let path = String::from_utf16_lossy(path);
+    std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+}
+
+/// Keep a single bounded worker per service. If a receiver has gone away, the next
+/// request creates a replacement. A busy input hook never waits for the queue lock.
+struct Worker<T> {
+    sender: Mutex<Option<mpsc::SyncSender<T>>>,
+    name: &'static str,
+    capacity: usize,
+    run: fn(mpsc::Receiver<T>),
+}
+
+impl<T: Send + 'static> Worker<T> {
+    const fn new(name: &'static str, capacity: usize, run: fn(mpsc::Receiver<T>)) -> Self {
+        Self {
+            sender: Mutex::new(None),
+            name,
+            capacity,
+            run,
+        }
+    }
+
+    fn enqueue(&self, mut job: T) -> Result<(), (T, &'static str)> {
+        let mut sender = match self.sender.try_lock() {
+            Ok(sender) => sender,
+            Err(TryLockError::WouldBlock) => return Err((job, lesportal_ui::zh!("context.busy"))),
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        if let Some(worker) = sender.as_ref() {
+            match worker.try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Full(job)) => {
+                    return Err((job, lesportal_ui::zh!("context.busy")));
+                }
+                Err(mpsc::TrySendError::Disconnected(returned)) => job = returned,
+            }
+        }
+        sender.take();
+        let (tx, rx) = mpsc::sync_channel(self.capacity);
+        let run = self.run;
+        if std::thread::Builder::new()
+            .name(self.name.into())
+            .spawn(move || run(rx))
+            .is_err()
+        {
+            return Err((job, lesportal_ui::zh!("context.serviceFailed")));
+        }
+        match tx.try_send(job) {
+            Ok(()) => {
+                *sender = Some(tx);
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Full(job)) => Err((job, lesportal_ui::zh!("context.busy"))),
+            Err(mpsc::TrySendError::Disconnected(job)) => {
+                Err((job, lesportal_ui::zh!("context.serviceFailed")))
+            }
+        }
+    }
+}
+
+fn capture_jobs(jobs: mpsc::Receiver<CaptureWork>) {
+    for mut job in jobs {
+        let deadline = job.started + CAPTURE_BUDGET;
+        let text = if Instant::now() >= deadline {
+            Err(lesportal_ui::zh!("context.expired").into())
+        } else {
+            selected_text(&job.source, deadline, job.authorize.take())
+        };
+        job.finish(text);
+    }
+}
+
+struct Request {
+    deadline: Instant,
+    authorize: Option<Authorize>,
+    reply: mpsc::SyncSender<ReadResult>,
+}
+
+fn selected_text(source: &Source, deadline: Instant, authorize: Option<Authorize>) -> ReadResult {
+    static WORK: Worker<(Stamp, Request)> = Worker::new("lesportal-selection", 1, selection_jobs);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let request = Request {
+        deadline,
+        authorize,
+        reply: tx,
+    };
+    match source {
+        Source::Focused(stamp) => WORK
+            .enqueue((*stamp, request))
+            .map_err(|(_, reason)| reason)?,
+        Source::Tray(source) => source
+            .read
+            .try_send(request)
+            .map_err(|_| lesportal_ui::zh!("context.useGlobal"))?,
+    }
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => lesportal_ui::zh!("context.timedOut"),
+            mpsc::RecvTimeoutError::Disconnected => lesportal_ui::zh!("context.serviceFailed"),
+        })?
+}
+
+// Keep UIA objects in their original MTA. Opening the menu captures only the
+// element and range. Dropping the sender on dismissal immediately releases them.
+struct TraySource {
+    read: mpsc::SyncSender<Request>,
+}
+
+struct TrayPin {
+    watch: Arc<TrayWatch>,
+    deadline: Instant,
+    read: mpsc::Receiver<Request>,
+}
+
+impl TraySource {
+    fn pin(stamp: Stamp, started: Instant) -> Option<Self> {
+        static PINS: Worker<TrayPin> = Worker::new("lesportal-tray-selection", 1, tray_jobs);
+        let (read, requests) = mpsc::sync_channel(1);
+        PINS.enqueue(TrayPin {
+            watch: TrayWatch::start(stamp),
+            deadline: started + CAPTURE_BUDGET,
+            read: requests,
+        })
+        .ok()?;
+        Some(Self { read })
+    }
+}
+
+struct Mta;
+impl Drop for Mta {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct SelectionApi {
+    api: IUIAutomation2,
+    // Release the interface before uninitializing its apartment.
+    _mta: Mta,
+}
+
+impl SelectionApi {
+    fn open() -> Result<Self, String> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .map_err(|_| lesportal_ui::zh!("context.unavailable"))?;
+        let mta = Mta;
+        let api: IUIAutomation2 =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|_| lesportal_ui::zh!("context.unavailable"))?;
+        Ok(Self { api, _mta: mta })
+    }
+
+    fn get(slot: &mut Option<Self>, deadline: Instant) -> Result<SelectionRead<'_>, String> {
+        if Instant::now() >= deadline {
+            return Err(lesportal_ui::zh!("context.expired").into());
+        }
+        let session = match slot {
+            Some(session) => session,
+            slot @ None => slot.insert(Self::open()?),
+        };
+        Ok(SelectionRead {
+            api: &session.api,
+            deadline,
+        })
+    }
+}
+
+fn selection_jobs(requests: mpsc::Receiver<(Stamp, Request)>) {
+    let mut session = None;
+    for (stamp, request) in requests {
+        let result = (|| {
+            let reader = SelectionApi::get(&mut session, request.deadline)?;
+            let anchor = reader.anchor(stamp)?;
+            reader.text(&anchor, || stamp.current(), true, request.authorize)
+        })();
+        let _ = request.reply.try_send(result);
+    }
+}
+
+fn tray_jobs(requests: mpsc::Receiver<TrayPin>) {
+    let mut session = None;
+    for pin in requests {
+        // A native edit supplies bounded, stable offsets at mouse-down. Use
+        // those even if the menu took focus before the UIA worker was scheduled.
+        let anchor = if pin.watch.has_native_range() {
+            Ok(None)
+        } else {
+            SelectionApi::get(&mut session, pin.deadline).and_then(|reader| {
+                let mut anchor = reader.anchor(pin.watch.stamp)?;
+                // Retain independent endpoints even if a provider reuses its
+                // selection object for the next GetSelection call.
+                anchor.range = reader
+                    .call(lesportal_ui::zh!("context.rangeFailed"), || unsafe {
+                        anchor.range.Clone()
+                    })?;
+                Ok(Some(anchor))
+            })
+        };
+        let Ok(request) = pin.read.recv() else {
+            continue;
+        };
+        let result = (|| {
+            let reader = SelectionApi::get(&mut session, request.deadline)?;
+            let anchor = match anchor? {
+                Some(anchor) => anchor,
+                None => reader.native_anchor(&pin.watch)?,
+            };
+            reader.text(&anchor, || pin.watch.current(), false, None)
+        })()
+        .map_err(|reason| format!("{reason}。{}", lesportal_ui::zh!("context.useGlobal")));
+        let _ = request.reply.try_send(result);
+    }
+}
+
+struct Anchor {
+    element: IUIAutomationElement,
+    pattern: IUIAutomationTextPattern,
+    range: IUIAutomationTextRange,
+}
+
+struct SelectionRead<'a> {
+    api: &'a IUIAutomation2,
+    deadline: Instant,
+}
+
+impl SelectionRead<'_> {
+    fn call<T>(
+        &self,
+        failure: &'static str,
+        action: impl FnOnce() -> windows::core::Result<T>,
+    ) -> Result<T, String> {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(150) as u32;
+        if remaining == 0 {
+            return Err(lesportal_ui::zh!("context.timedOut").into());
+        }
+        unsafe {
+            self.api
+                .SetConnectionTimeout(remaining)
+                .and_then(|_| self.api.SetTransactionTimeout(remaining))
+        }
+        .map_err(|_| lesportal_ui::zh!("context.unavailable"))?;
+        if Instant::now() >= self.deadline {
+            return Err(lesportal_ui::zh!("context.timedOut").into());
+        }
+        let result = action();
+        if Instant::now() >= self.deadline {
+            return Err(lesportal_ui::zh!("context.timedOut").into());
+        }
+        result.map_err(|_| failure.into())
+    }
+
+    fn anchor(&self, stamp: Stamp) -> Result<Anchor, String> {
+        if !stamp.current() {
+            return Err(lesportal_ui::zh!("context.changedBefore").into());
+        }
+        let api = self.api;
+        let element = self.call(lesportal_ui::zh!("context.noFocus"), || unsafe {
+            api.GetFocusedElement()
+        })?;
+        let anchor = self.anchor_element(element, stamp.pid)?;
+        if !stamp.current() {
+            return Err(lesportal_ui::zh!("context.changedBefore").into());
+        }
+        Ok(anchor)
+    }
+
+    fn native_anchor(&self, watch: &TrayWatch) -> Result<Anchor, String> {
+        let changed = lesportal_ui::zh!("context.changedBefore");
+        if !watch.current() {
+            return Err(changed.into());
+        }
+        let hwnd = windows::Win32::Foundation::HWND(watch.focus() as *mut _);
+        let element = self.call(changed, || unsafe { self.api.ElementFromHandle(hwnd) })?;
+        if self.call(changed, || unsafe { element.CurrentNativeWindowHandle() })? != hwnd {
+            return Err(changed.into());
+        }
+        self.anchor_element(element, watch.stamp.pid)
+    }
+
+    fn anchor_element(&self, element: IUIAutomationElement, pid: u32) -> Result<Anchor, String> {
+        if self.call(lesportal_ui::zh!("context.leftApp"), || unsafe {
+            element.CurrentProcessId()
+        })? != pid as i32
+        {
+            return Err(lesportal_ui::zh!("context.leftApp").into());
+        }
+        if self
+            .call(lesportal_ui::zh!("context.protected"), || unsafe {
+                element.CurrentIsPassword()
+            })?
+            .as_bool()
+        {
+            return Err(lesportal_ui::zh!("context.protected").into());
+        }
+        let pattern: IUIAutomationTextPattern = self
+            .call(lesportal_ui::zh!("context.inaccessible"), || unsafe {
+                element.GetCurrentPatternAs(UIA_TextPatternId)
+            })?;
+        let range = self.single_range(&pattern)?;
+        Ok(Anchor {
+            element,
+            pattern,
+            range,
+        })
+    }
+
+    fn text(
+        &self,
+        anchor: &Anchor,
+        current: impl Fn() -> bool,
+        require_foreground_focus: bool,
+        authorize: Option<Authorize>,
+    ) -> ReadResult {
+        let changed = lesportal_ui::zh!("context.changedDuring");
+        let check = || -> Result<(), String> {
+            if !current() {
+                return Err(changed.into());
+            }
+            if require_foreground_focus {
+                let focused = self.call(changed, || unsafe { self.api.GetFocusedElement() })?;
+                if !self
+                    .call(changed, || unsafe {
+                        self.api.CompareElements(&anchor.element, &focused)
+                    })?
+                    .as_bool()
+                {
+                    return Err(changed.into());
+                }
+            }
+            if self
+                .call(changed, || unsafe { anchor.element.CurrentIsPassword() })?
+                .as_bool()
+            {
+                return Err(lesportal_ui::zh!("context.protected").into());
+            }
+            let selected = self.single_range(&anchor.pattern)?;
+            if !self
+                .call(changed, || unsafe { anchor.range.Compare(&selected) })?
+                .as_bool()
+                || !current()
+            {
+                return Err(changed.into());
+            }
+            Ok(())
+        };
+        check()?;
+        if let Some(authorize) = &authorize {
+            if !authorize(self.deadline)? {
+                return Ok(None);
+            }
+            // The authority may have queued our request. Revalidate the actual
+            // UIA element, protection flag and range before touching its body.
+            check()?;
+        }
+        // One extra UTF-16 code unit distinguishes a complete result from truncation.
+        let value = self.call(lesportal_ui::zh!("context.readFailed"), || unsafe {
+            anchor.range.GetText(4097)
+        })?;
+        if value.len() > 4096 {
+            return Err(lesportal_ui::zh!("context.tooLong").into());
+        }
+        if value.is_empty() {
+            return Err(lesportal_ui::zh!("context.empty").into());
+        }
+        check()?;
+        if let Some(authorize) = authorize
+            && !authorize(self.deadline)?
+        {
+            return Ok(None);
+        }
+        if !current() || Instant::now() >= self.deadline {
+            return Err(changed.into());
+        }
+        Ok(Some(value.to_string()))
+    }
+
+    fn single_range(
+        &self,
+        pattern: &IUIAutomationTextPattern,
+    ) -> Result<IUIAutomationTextRange, String> {
+        let ranges = self.call(lesportal_ui::zh!("context.noSelection"), || unsafe {
+            pattern.GetSelection()
+        })?;
+        if self.call(lesportal_ui::zh!("context.oneRange"), || unsafe {
+            ranges.Length()
+        })? != 1
+        {
+            return Err(lesportal_ui::zh!("context.oneRange").into());
+        }
+        self.call(lesportal_ui::zh!("context.rangeFailed"), || unsafe {
+            ranges.GetElement(0)
+        })
+    }
+}

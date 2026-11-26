@@ -1,0 +1,10 @@
+[package]
+name = "lesportal-sdk-action"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+lesportal-sdk-runtime = { path = "../../runtime" }
+serde_json = "=1.0.154"

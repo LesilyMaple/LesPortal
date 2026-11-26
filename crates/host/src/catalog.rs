@@ -1,0 +1,703 @@
+//! SQLite 管理安装、授权和卸载保留的配置，磁盘上的目录不会自动成为插件。
+pub(crate) mod activity;
+mod archive;
+mod panel;
+#[cfg(test)]
+mod panel_tests;
+pub(crate) mod presentation;
+pub(crate) mod wheel;
+#[cfg(test)]
+mod wheel_tests;
+pub(crate) use panel::{NamedConfig, TargetId};
+mod governance;
+mod package_files;
+pub(crate) use governance::InstallPreview;
+mod process_identity;
+mod snapshot;
+mod upgrade;
+
+pub(crate) use process_identity::ProcessIdentity;
+pub(crate) use upgrade::UpgradePreview;
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fs::{self, File};
+use std::io;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use lesportal_protocol::Manifest;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::Value;
+
+use crate::plugin_process::host_log;
+
+type CatalogResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Clone)]
+pub(crate) struct Catalog {
+    database: PathBuf,
+    packages: PathBuf,
+    plugin_data: PathBuf,
+    activity_revisions: Arc<activity::ActivityRevisions>,
+    _guards: Arc<Vec<File>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct InstalledPackage {
+    pub manifest: Manifest,
+    pub source: String,
+    pub content_hash: String,
+    pub enabled: bool,
+    pub configs: BTreeMap<String, Value>,
+    pub named_configs: Arc<Vec<NamedConfig>>,
+    pub unavailable_configs: BTreeMap<String, UnavailableConfig>,
+    pub settings: BTreeMap<String, Value>,
+    pub unavailable_settings: Vec<String>,
+    pub saved_secrets: Vec<String>,
+    /// 若上次卸载未收尾，保留用户当时对重要数据的选择，供同范围重试。
+    pub pending_uninstall: Option<bool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct UnavailableConfig {
+    pub parameters: String,
+    pub reason: String,
+}
+
+pub(crate) struct RuntimePackage {
+    pub settings_json: String,
+    sealed_settings: BTreeMap<String, Vec<u8>>,
+    pub executable: PathBuf,
+    pub manifest: Manifest,
+    pub standard_data: PathBuf,
+    pub cache: PathBuf,
+    pub temporary: PathBuf,
+    _guards: Vec<File>,
+}
+
+impl Catalog {
+    pub(crate) fn open(root: &Path) -> Result<Self, String> {
+        Self::open_inner(root).map_err(|e| format!("打开便携插件数据失败：{e}"))
+    }
+
+    fn open_inner(root: &Path) -> CatalogResult<Self> {
+        let root = package_files::local_directory(root)?;
+        let mut guards = vec![package_files::directory_handle(&root)?];
+        let data = root.join("data");
+        let platform = data.join("platform");
+        let plugin_data = data.join("plugins");
+        let packages = root.join("plugins");
+        for path in [&data, &platform, &packages, &plugin_data] {
+            guards.push(package_files::ensure_directory(path)?);
+        }
+        guards.push(package_files::lock_library(&platform.join("host.lock"))?);
+        let this = Self {
+            database: platform.join("platform.sqlite"),
+            packages,
+            plugin_data,
+            activity_revisions: Arc::default(),
+            _guards: Arc::new(guards),
+        };
+        let mut db = this.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let schema: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match schema {
+            0 => tx.execute_batch(
+                "CREATE TABLE installations (
+                    plugin_id TEXT PRIMARY KEY NOT NULL,
+                    manifest BLOB NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1))
+                );
+                CREATE TABLE action_configs (
+                    plugin_id TEXT NOT NULL REFERENCES installations(plugin_id),
+                    action_id TEXT NOT NULL,
+                    parameters TEXT NOT NULL,
+                    PRIMARY KEY(plugin_id, action_id)
+                );
+                PRAGMA user_version = 1;",
+            )?,
+            1..=9 => {}
+            other => return Err(format!("不支持的平台数据库版本 {other}").into()),
+        }
+        if schema < 2 {
+            migrate_uninstall_schema(&tx)?;
+        }
+        if schema < 3 {
+            tx.execute_batch(
+                "CREATE TABLE uninstall_processes (
+                    plugin_id TEXT PRIMARY KEY NOT NULL REFERENCES installations(plugin_id),
+                    pid INTEGER NOT NULL CHECK(pid BETWEEN 1 AND 4294967295),
+                    creation_time INTEGER NOT NULL CHECK(creation_time > 0)
+                 );
+                 PRAGMA user_version = 3;",
+            )?;
+        }
+        if schema < 4 {
+            upgrade::migrate(&tx)?;
+        }
+        if schema < 5 {
+            activity::migrate(&tx)?;
+            governance::migrate(&tx)?;
+            tx.execute_batch("PRAGMA user_version=5;")?;
+        }
+        if schema < 6 {
+            panel::migrate(&tx)?;
+            presentation::migrate(&tx)?;
+            crate::desktop::migrate(&tx)?;
+            tx.execute_batch("PRAGMA user_version=6;")?;
+        }
+        if schema < 7 {
+            wheel::migrate(&tx)?;
+        }
+        if schema < 8 {
+            tx.execute_batch(
+                "ALTER TABLE task_history ADD COLUMN window_failed INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE task_history ADD COLUMN notification_failed INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE task_history ADD COLUMN force_runtime TEXT;
+                 ALTER TABLE task_history ADD COLUMN force_generation INTEGER;
+                 ALTER TABLE task_history ADD COLUMN force_pid INTEGER;
+                 PRAGMA user_version=8;",
+            )?;
+        }
+        if schema < 9 {
+            tx.execute_batch(
+                "ALTER TABLE task_history ADD COLUMN copy_failed INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE task_history ADD COLUMN origin_hash TEXT;
+                 ALTER TABLE task_history ADD COLUMN origin_source TEXT;
+                 ALTER TABLE task_history ADD COLUMN detail_expired INTEGER NOT NULL DEFAULT 0;
+                 CREATE INDEX failed_feedback_time ON task_history(submitted)
+                    WHERE window_failed OR notification_failed OR copy_failed;
+                 CREATE INDEX failed_feedback_plugin_time ON task_history(plugin_id, submitted)
+                    WHERE window_failed OR notification_failed OR copy_failed;
+                 PRAGMA user_version=9;",
+            )?;
+        }
+        tx.commit()?;
+        Ok(this)
+    }
+
+    pub(crate) fn connection(&self) -> CatalogResult<Connection> {
+        self.connection_with_timeout(Duration::from_secs(3))
+    }
+
+    pub(crate) fn connection_with_timeout(&self, timeout: Duration) -> CatalogResult<Connection> {
+        self.validate_database_paths(false)?;
+        self.open_connection(timeout)
+    }
+
+    fn submission_connection<'a>(
+        &self,
+        cached: &'a mut Option<Connection>,
+    ) -> CatalogResult<&'a mut Connection> {
+        self.validate_database_paths(cached.is_some())?;
+        if cached.is_none() {
+            *cached = Some(self.open_connection(Duration::ZERO)?);
+        }
+        Ok(cached.as_mut().expect("submission connection opened"))
+    }
+
+    fn validate_database_paths(&self, require_existing: bool) -> CatalogResult<()> {
+        // SQLite may reopen a sidecar during a later transaction on a cached connection.
+        for ext in ["", "-journal", "-wal", "-shm"] {
+            let mut name = self.database.as_os_str().to_owned();
+            name.push(ext);
+            match fs::symlink_metadata(Path::new(&name)) {
+                Ok(meta) if !meta.is_file() || meta.file_attributes() & 0x400 != 0 => {
+                    return Err("平台数据库或日志路径不是普通文件".into());
+                }
+                Err(e)
+                    if e.kind() != io::ErrorKind::NotFound
+                        || (require_existing && ext.is_empty()) =>
+                {
+                    return Err(e.into());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn open_connection(&self, busy_timeout: Duration) -> CatalogResult<Connection> {
+        let db = Connection::open(&self.database)?;
+        db.busy_timeout(busy_timeout)?;
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA secure_delete=ON;",
+        )?;
+        Ok(db)
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<InstalledPackage>, String> {
+        self.list_inner(false)
+            .map_err(|e| format!("读取已导入插件失败：{e}"))
+    }
+
+    pub(crate) fn list_retained(&self) -> Result<Vec<InstalledPackage>, String> {
+        self.list_inner(true)
+            .map_err(|e| format!("读取已卸载插件档案失败：{e}"))
+    }
+
+    fn list_inner(&self, retained: bool) -> CatalogResult<Vec<InstalledPackage>> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let mut query = tx.prepare(
+            "SELECT plugin_id FROM installations WHERE (state = 'retained') = ?1 ORDER BY plugin_id",
+        )?;
+        let mut rows = query.query([retained])?;
+        let mut packages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let plugin_id: String = match row.get(0) {
+                Ok(id) => id,
+                Err(error) => {
+                    host_log(format_args!("event=catalog_record_invalid error={error}"));
+                    continue;
+                }
+            };
+            match installed(&tx, &plugin_id) {
+                Ok(pkg) => packages.push(pkg),
+                Err(e) => host_log(format_args!(
+                    "event=catalog_record_invalid plugin_id={plugin_id:?} error={e}"
+                )),
+            }
+        }
+        Ok(packages)
+    }
+
+    fn install_staged(
+        &self,
+        staged: package_files::StagedPackage,
+    ) -> CatalogResult<InstalledPackage> {
+        let id = &staged.manifest.plugin_id;
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upgrade::require_idle(&tx, id)?;
+        let generation = data_generation(&tx, id)?.unwrap_or_default();
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT state, content_hash, source FROM installations WHERE plugin_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((state, hash, origin)) = existing {
+            if state == "installed" {
+                if staged.hash != hash || staged.source != origin {
+                    return Err(
+                        format!("pluginId {id} 已登记了其他内容或来源，请保留现有安装").into(),
+                    );
+                }
+                // A repeated import cannot repair or silently bless a changed managed executable.
+                package_files::verified(
+                    &self.packages,
+                    &self.plugin_data,
+                    &staged.bytes,
+                    &hash,
+                    &generation,
+                    generation.is_empty(),
+                )?;
+                return installed(&tx, id);
+            }
+            if state != "retained" {
+                return Err("请先完成上次卸载，再重新导入".into());
+            }
+            let previous = installed(&tx, id)?;
+            if previous.manifest.data_schema_version() != staged.manifest.data_schema_version() {
+                return Err("标准数据版本不同，已保留原数据。请导入数据版本兼容的插件包。".into());
+            }
+        }
+        let destination = self.packages.join(&staged.hash);
+        if !destination.try_exists()? {
+            fs::rename(staged.dir.path(), &destination)?;
+        }
+        // An orphan left by interruption is reusable only after the same full verification.
+        let _snapshot = package_files::verified(
+            &self.packages,
+            &self.plugin_data,
+            &staged.bytes,
+            &staged.hash,
+            &generation,
+            generation.is_empty(),
+        )?;
+        tx.execute(
+            "INSERT INTO installations(plugin_id, manifest, content_hash, source)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(plugin_id) DO UPDATE SET manifest = excluded.manifest,
+                 content_hash = excluded.content_hash, source = excluded.source,
+                 state = 'installed', enabled = 0 WHERE state = 'retained'",
+            params![id, staged.bytes, staged.hash, staged.source],
+        )?;
+        governance::protect_history(&tx, &staged.manifest)?;
+        panel::protect_named_inputs(&tx, &staged.manifest)?;
+        let pkg = installed(&tx, id)?;
+        self.commit_feedback_change(id, tx)?;
+        Ok(pkg)
+    }
+
+    /// 在等待会话退出前撤销授权并持久记录用户选择。中断后只能按原选择继续。
+    pub(crate) fn begin_uninstall(&self, id: &str, delete_data: bool) -> Result<(), String> {
+        let prepare = || -> CatalogResult<()> {
+            let state = removal_state(delete_data);
+            let mut db = self.connection()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            upgrade::require_idle(&tx, id)?;
+            if tx.execute(
+                "UPDATE installations SET state = ?2, enabled = 0
+                 WHERE plugin_id = ?1 AND state IN ('installed', ?2)",
+                params![id, state],
+            )? != 1
+            {
+                return Err("插件未安装或上次确认的清理范围不同".into());
+            }
+            self.commit_feedback_change(id, tx)?;
+            Ok(())
+        };
+        prepare().map_err(|e| format!("准备卸载失败：{e}"))
+    }
+
+    pub(crate) fn uninstall(&self, id: &str, delete_data: bool) -> Result<(), String> {
+        self.uninstall_inner(id, delete_data)
+            .map_err(|e| format!("卸载未完成：{e}。排除问题后可按原选择重试。"))
+    }
+
+    /// 在发起强停前持久登记退出检查。重复确认同一实例不会改变清理范围或身份。
+    pub(crate) fn guard_force_uninstall(
+        &self,
+        id: &str,
+        delete_data: bool,
+        identity: &ProcessIdentity,
+    ) -> Result<(), String> {
+        let record = || -> CatalogResult<()> {
+            let db = self.connection()?;
+            let changed = db.execute(
+                "INSERT INTO uninstall_processes(plugin_id, pid, creation_time)
+                 SELECT plugin_id, ?3, ?4 FROM installations
+                 WHERE plugin_id = ?1 AND state = ?2 AND enabled = 0
+                 ON CONFLICT(plugin_id) DO UPDATE SET pid = excluded.pid
+                 WHERE uninstall_processes.pid = excluded.pid
+                   AND uninstall_processes.creation_time = excluded.creation_time",
+                params![
+                    id,
+                    removal_state(delete_data),
+                    identity.pid,
+                    identity.creation_time
+                ],
+            )?;
+            if changed != 1 {
+                return Err("卸载范围或待退出进程已改变".into());
+            }
+            Ok(())
+        };
+        record().map_err(|e| format!("记录强制停止的插件进程失败：{e}"))
+    }
+
+    fn uninstall_inner(&self, id: &str, delete_data: bool) -> CatalogResult<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active = tx
+            .query_row(
+                "SELECT content_hash, manifest, source, data_generation FROM installations
+             WHERE plugin_id = ?1 AND state = ?2 AND enabled = 0",
+                params![id, removal_state(delete_data)],
+                |r| upgrade::OwnedVersion::read(r, 0),
+            )
+            .optional()?
+            .ok_or("缺少已确认的卸载记录")?;
+        upgrade::require_idle(&tx, id)?;
+        let guarded = tx
+            .query_row(
+                "SELECT pid, creation_time FROM uninstall_processes WHERE plugin_id = ?1",
+                [id],
+                |row| {
+                    Ok(ProcessIdentity {
+                        pid: row.get(0)?,
+                        creation_time: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(process) = guarded {
+            match process.has_exited() {
+                Ok(true) => {}
+                Ok(false) => return Err(format!("原插件进程 PID {} 仍在运行", process.pid).into()),
+                Err(error) => {
+                    return Err(
+                        format!("无法确认原插件进程 PID {} 已退出：{error}", process.pid).into(),
+                    );
+                }
+            }
+        }
+        let versions = upgrade::uninstall_versions(&tx, id, active)?;
+        package_files::uninstall(
+            &self.packages,
+            &self.plugin_data,
+            id,
+            &versions,
+            delete_data,
+        )?;
+        tx.execute("DELETE FROM uninstall_processes WHERE plugin_id = ?1", [id])?;
+        tx.execute("DELETE FROM runtime_choices WHERE plugin_id=?1", [id])?;
+        if delete_data {
+            tx.execute("DELETE FROM action_configs WHERE plugin_id = ?1", [id])?;
+            tx.execute("DELETE FROM installations WHERE plugin_id = ?1", [id])?;
+        } else {
+            tx.execute(
+                "UPDATE installations SET state = 'retained' WHERE plugin_id = ?1",
+                [id],
+            )?;
+        }
+        self.commit_feedback_change(id, tx)?;
+        if delete_data {
+            self.activity_revisions.changed(true, true);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        self.set_enabled_inner(id, enabled)
+            .map_err(|e| format!("保存启用选择失败：{e}"))
+    }
+
+    fn set_enabled_inner(&self, id: &str, enabled: bool) -> CatalogResult<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upgrade::require_idle(&tx, id)?;
+        if enabled {
+            self.verified_record(&tx, id, false)?;
+        }
+        if tx.execute(
+            "UPDATE installations SET enabled = ?1 WHERE plugin_id = ?2 AND state = 'installed'",
+            params![enabled, id],
+        )? != 1
+        {
+            return Err("插件未安装或正在卸载".into());
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn runtime(&self, id: &str) -> Result<RuntimePackage, String> {
+        let acquire = || -> CatalogResult<RuntimePackage> {
+            self.verified_record(&self.connection()?, id, true)
+        };
+        acquire().map_err(|e| format!("准备插件运行环境失败：{e}"))
+    }
+
+    fn verified_record(
+        &self,
+        db: &Connection,
+        id: &str,
+        require_enabled: bool,
+    ) -> CatalogResult<RuntimePackage> {
+        upgrade::require_idle(db, id)?;
+        let (bytes, hash, enabled): (Vec<u8>, String, bool) = db
+            .query_row(
+                "SELECT manifest, content_hash, enabled FROM installations WHERE plugin_id = ?1 AND state = 'installed'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or("找不到指定插件")?;
+        if require_enabled && !enabled {
+            return Err("插件尚未确认启用".into());
+        }
+        let generation = data_generation(db, id)?.ok_or("找不到插件数据代")?;
+        let mut package = package_files::verified(
+            &self.packages,
+            &self.plugin_data,
+            &bytes,
+            &hash,
+            &generation,
+            generation.is_empty(),
+        )?;
+        if package.manifest.plugin_id != id {
+            return Err("插件登记身份与受管包不一致".into());
+        }
+        if let Some(reason) = package.manifest.platform_issue() {
+            return Err(reason.into());
+        }
+        let source: String = db.query_row(
+            "SELECT source FROM installations WHERE plugin_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        governance::attach_settings(db, &mut package, &hash, &source, require_enabled)?;
+        Ok(package)
+    }
+
+    pub(crate) fn save_config(
+        &self,
+        id: &str,
+        action_id: &str,
+        value: &Value,
+    ) -> Result<(), String> {
+        self.save_config_inner(id, action_id, value)
+            .map_err(|e| format!("保存动作配置失败：{e}"))
+    }
+
+    fn save_config_inner(&self, id: &str, action_id: &str, value: &Value) -> CatalogResult<()> {
+        self.store_config(id, action_id, value, None)
+    }
+
+    pub(crate) fn store_config(
+        &self,
+        id: &str,
+        action_id: &str,
+        value: &Value,
+        name: Option<&str>,
+    ) -> CatalogResult<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upgrade::require_idle(&tx, id)?;
+        let bytes: Vec<u8> = tx
+            .query_row(
+                "SELECT manifest FROM installations WHERE plugin_id = ?1 AND state = 'installed'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or("插件未安装或正在卸载")?;
+        let manifest = Manifest::parse(&bytes)?;
+        if manifest.plugin_id != id {
+            return Err("插件登记身份与 Manifest 不一致".into());
+        }
+        let action = manifest
+            .actions
+            .iter()
+            .find(|a| a.action_id == action_id)
+            .ok_or("插件未声明指定动作")?;
+        action.input.validate(value)?;
+        if action.input.contains_sensitive_value(value) {
+            return Err("包含敏感字段的动作参数仅用于本次调用，不能保存到普通配置".into());
+        }
+        let parameters = serde_json::to_string(value)?;
+        if parameters.len() > 256 * 1024 {
+            return Err("动作配置超过 256 KiB".into());
+        }
+        if let Some(name) = name {
+            let name = panel::config_name(name)?;
+            let id_new = uuid::Uuid::new_v4().to_string();
+            tx.execute("INSERT INTO named_configs(id, plugin_id, action_id, name, parameters, contract_version) VALUES (?1,?2,?3,?4,?5,?6)", params![id_new,id,action_id,name,parameters,action.contract_version])?;
+        } else {
+            tx.execute(
+                "INSERT INTO action_configs(plugin_id, action_id, parameters, contract_version)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(plugin_id, action_id) DO UPDATE SET
+             parameters = excluded.parameters, contract_version = excluded.contract_version",
+                params![id, action_id, parameters, action.contract_version],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn data_generation(db: &Connection, id: &str) -> CatalogResult<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT data_generation FROM installations WHERE plugin_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn removal_state(delete_data: bool) -> &'static str {
+    if delete_data {
+        "removing_all"
+    } else {
+        "removing_program"
+    }
+}
+
+fn migrate_uninstall_schema(db: &Connection) -> CatalogResult<()> {
+    db.execute_batch(
+        "ALTER TABLE installations ADD COLUMN state TEXT NOT NULL DEFAULT 'installed'
+         CHECK(state IN ('installed','removing_program','removing_all','retained'));
+         ALTER TABLE action_configs ADD COLUMN contract_version TEXT;",
+    )?;
+    // 迁移时从 M1 安装清单固定保存参数的原始契约，之后的重装不能重写它。
+    let mut query = db.prepare("SELECT plugin_id, manifest FROM installations")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let bytes: Vec<u8> = row.get(1)?;
+        let Ok(manifest) = Manifest::parse(&bytes) else {
+            continue;
+        };
+        if manifest.plugin_id == id {
+            for action in manifest.actions {
+                db.execute(
+                    "UPDATE action_configs SET contract_version = ?3 WHERE plugin_id = ?1 AND action_id = ?2",
+                    params![id, action.action_id, action.contract_version],
+                )?;
+            }
+        }
+    }
+    db.execute_batch("PRAGMA user_version = 2;")?;
+    Ok(())
+}
+
+fn installed(db: &Connection, id: &str) -> CatalogResult<InstalledPackage> {
+    let (bytes, content_hash, source, enabled, state): (Vec<u8>, String, String, bool, String) = db.query_row(
+        "SELECT manifest, content_hash, source, enabled, state FROM installations WHERE plugin_id = ?1",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).optional()?.ok_or("找不到指定插件")?;
+    let manifest = Manifest::parse(&bytes)?;
+    if manifest.plugin_id != id {
+        return Err("插件登记身份与 Manifest 不一致".into());
+    }
+    let mut named_configs = panel::named_configs(db, &manifest)?;
+    let mut configs = BTreeMap::new();
+    let mut unavailable_configs = BTreeMap::new();
+    let mut query = db.prepare(
+        "SELECT action_id, parameters, contract_version, display_name FROM action_configs WHERE plugin_id = ?1",
+    )?;
+    let mut rows = query.query([id])?;
+    while let Some(row) = rows.next()? {
+        let action_id: String = row.get(0)?;
+        let parameters: String = row.get(1)?;
+        let version: Option<String> = row.get(2)?;
+        let action = manifest.actions.iter().find(|a| a.action_id == action_id);
+        let compatible = panel::compatible_input(action, version.as_deref(), &parameters);
+        named_configs.push(NamedConfig {
+            id: panel::LEGACY_CONFIG.into(),
+            action: action_id.clone(),
+            name: row.get::<_, Option<String>>(3)?.unwrap_or_else(|| {
+                format!(
+                    "{} · 已保存参数",
+                    action.map_or(action_id.as_str(), |a| manifest.action_title(a))
+                )
+            }),
+            parameters: compatible.clone(),
+        });
+        match compatible {
+            Ok(value) => {
+                configs.insert(action_id, value);
+            }
+            Err(reason) => {
+                unavailable_configs.insert(action_id, UnavailableConfig { parameters, reason });
+            }
+        }
+    }
+    let (settings, unavailable_settings, saved_secrets) = governance::settings(db, &manifest)?;
+    Ok(InstalledPackage {
+        manifest,
+        source,
+        content_hash,
+        enabled,
+        configs,
+        unavailable_configs,
+        named_configs: Arc::new(named_configs),
+        settings,
+        unavailable_settings,
+        saved_secrets,
+        pending_uninstall: match state.as_str() {
+            "removing_program" => Some(false),
+            "removing_all" => Some(true),
+            _ => None,
+        },
+    })
+}
