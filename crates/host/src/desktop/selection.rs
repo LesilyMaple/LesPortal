@@ -116,17 +116,18 @@ unsafe extern "system" fn changed(
 pub(super) struct TrayWatch {
     pub stamp: Stamp,
     valid: AtomicBool,
-    native_range: Option<u32>,
+    native_range: NativeSelection,
     started: u32,
 }
 
 impl TrayWatch {
     pub fn start(stamp: Stamp) -> Arc<Self> {
         let started = unsafe { GetTickCount() };
-        let native_range = native_edit_range(stamp.focus as HWND).filter(|_| stamp.current());
+        let native_range = native_edit_range(stamp.focus as HWND);
+        let current = stamp.current();
         let watch = Arc::new(Self {
             stamp,
-            valid: AtomicBool::new(true),
+            valid: AtomicBool::new(current),
             native_range,
             started,
         });
@@ -161,8 +162,8 @@ impl TrayWatch {
                 && pid == std::process::id())
     }
 
-    pub fn has_native_range(&self) -> bool {
-        self.native_range.is_some()
+    pub fn native_range(&self) -> NativeSelection {
+        self.native_range
     }
 
     pub fn focus(&self) -> usize {
@@ -182,20 +183,26 @@ impl TrayWatch {
             && unsafe { GetWindowThreadProcessId(focus, &mut focus_pid) } != 0
             && focus_pid == pid
             && (focus == root || unsafe { IsChild(root, focus) } != 0)
-            && self
-                .native_range
-                .is_none_or(|old| native_edit_range(focus) == Some(old))
+            && match self.native_range {
+                NativeSelection::Range(_) => native_edit_range(focus) == self.native_range,
+                NativeSelection::Unavailable => true,
+                NativeSelection::Protected => false,
+            }
     }
 }
 
-fn native_edit_range(hwnd: HWND) -> Option<u32> {
-    if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & ES_PASSWORD as isize != 0 {
-        return None;
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeSelection {
+    Protected,
+    Range(u32),
+    Unavailable,
+}
+
+fn is_native_edit(hwnd: HWND) -> bool {
     let mut name = [0_u16; 32];
     let len = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
     let name = String::from_utf16_lossy(&name[..len.max(0) as usize]);
-    if ![
+    [
         "Edit",
         "RichEdit",
         "RichEdit20A",
@@ -204,8 +211,14 @@ fn native_edit_range(hwnd: HWND) -> Option<u32> {
     ]
     .iter()
     .any(|class| name.eq_ignore_ascii_case(class))
-    {
-        return None;
+}
+
+fn native_edit_range(hwnd: HWND) -> NativeSelection {
+    if !is_native_edit(hwnd) {
+        return NativeSelection::Unavailable;
+    }
+    if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & ES_PASSWORD as isize != 0 {
+        return NativeSelection::Protected;
     }
     // Passing no pointers asks for packed selection offsets, never the body.
     // Larger offsets have no lossless packed form and use the UIA range path.
@@ -222,7 +235,11 @@ fn native_edit_range(hwnd: HWND) -> Option<u32> {
         )
     };
     let pair = offsets as u32;
-    (ok != 0 && pair != u32::MAX && (pair >> 16) > (pair & 0xffff)).then_some(pair)
+    if ok != 0 && pair != u32::MAX && (pair >> 16) > (pair & 0xffff) {
+        NativeSelection::Range(pair)
+    } else {
+        NativeSelection::Unavailable
+    }
 }
 
 pub(super) fn hooks_running(running: bool) {
@@ -270,6 +287,16 @@ pub(super) fn revision() -> u64 {
 }
 
 impl Stamp {
+    pub(super) fn ensure_readable(self) -> Result<(), String> {
+        let focus = self.focus as HWND;
+        if unsafe { GetWindowLongPtrW(focus, GWL_STYLE) } & ES_PASSWORD as isize != 0
+            && is_native_edit(focus)
+        {
+            return Err(lesportal_ui::zh!("context.protected").into());
+        }
+        Ok(())
+    }
+
     pub(super) fn pin(window: usize, pid: u32, revision: u64) -> Option<Self> {
         if !WATCHING.load(Ordering::SeqCst) {
             return None;

@@ -1,6 +1,6 @@
 use super::{
     hotkey,
-    selection::{Stamp, TrayWatch},
+    selection::{NativeSelection, Stamp, TrayWatch},
 };
 use crate::library::{ContextFields, PanelContext};
 use std::{
@@ -473,19 +473,21 @@ fn tray_jobs(requests: mpsc::Receiver<TrayPin>) {
     for pin in requests {
         // A native edit supplies bounded, stable offsets at mouse-down. Use
         // those even if the menu took focus before the UIA worker was scheduled.
-        let anchor = if pin.watch.has_native_range() {
-            Ok(None)
-        } else {
-            SelectionApi::get(&mut session, pin.deadline).and_then(|reader| {
-                let mut anchor = reader.anchor(pin.watch.stamp)?;
-                // Retain independent endpoints even if a provider reuses its
-                // selection object for the next GetSelection call.
-                anchor.range = reader
-                    .call(lesportal_ui::zh!("context.rangeFailed"), || unsafe {
-                        anchor.range.Clone()
-                    })?;
-                Ok(Some(anchor))
-            })
+        let anchor = match pin.watch.native_range() {
+            NativeSelection::Protected => Err(lesportal_ui::zh!("context.protected").into()),
+            NativeSelection::Range(_) => Ok(None),
+            NativeSelection::Unavailable => {
+                SelectionApi::get(&mut session, pin.deadline).and_then(|reader| {
+                    let mut anchor = reader.anchor(pin.watch.stamp)?;
+                    // Retain independent endpoints even if a provider reuses its
+                    // selection object for the next GetSelection call.
+                    anchor.range = reader
+                        .call(lesportal_ui::zh!("context.rangeFailed"), || unsafe {
+                            anchor.range.Clone()
+                        })?;
+                    Ok(Some(anchor))
+                })
+            }
         };
         let Ok(request) = pin.read.recv() else {
             continue;
@@ -504,6 +506,7 @@ fn tray_jobs(requests: mpsc::Receiver<TrayPin>) {
 }
 
 struct Anchor {
+    stamp: Stamp,
     element: IUIAutomationElement,
     pattern: IUIAutomationTextPattern,
     range: IUIAutomationTextRange,
@@ -552,7 +555,7 @@ impl SelectionRead<'_> {
         let element = self.call(lesportal_ui::zh!("context.noFocus"), || unsafe {
             api.GetFocusedElement()
         })?;
-        let anchor = self.anchor_element(element, stamp.pid)?;
+        let anchor = self.anchor_element(element, stamp)?;
         if !stamp.current() {
             return Err(lesportal_ui::zh!("context.changedBefore").into());
         }
@@ -569,13 +572,18 @@ impl SelectionRead<'_> {
         if self.call(changed, || unsafe { element.CurrentNativeWindowHandle() })? != hwnd {
             return Err(changed.into());
         }
-        self.anchor_element(element, watch.stamp.pid)
+        self.anchor_element(element, watch.stamp)
     }
 
-    fn anchor_element(&self, element: IUIAutomationElement, pid: u32) -> Result<Anchor, String> {
+    fn anchor_element(
+        &self,
+        element: IUIAutomationElement,
+        stamp: Stamp,
+    ) -> Result<Anchor, String> {
+        stamp.ensure_readable()?;
         if self.call(lesportal_ui::zh!("context.leftApp"), || unsafe {
             element.CurrentProcessId()
-        })? != pid as i32
+        })? != stamp.pid as i32
         {
             return Err(lesportal_ui::zh!("context.leftApp").into());
         }
@@ -593,6 +601,7 @@ impl SelectionRead<'_> {
             })?;
         let range = self.single_range(&pattern)?;
         Ok(Anchor {
+            stamp,
             element,
             pattern,
             range,
@@ -647,6 +656,7 @@ impl SelectionRead<'_> {
             // UIA element, protection flag and range before touching its body.
             check()?;
         }
+        anchor.stamp.ensure_readable()?;
         // One extra UTF-16 code unit distinguishes a complete result from truncation.
         let value = self.call(lesportal_ui::zh!("context.readFailed"), || unsafe {
             anchor.range.GetText(4097)
