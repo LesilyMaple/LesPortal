@@ -21,7 +21,7 @@
 | M3 命名配置、搜索与反馈 | [存储迁移](crates/host/src/catalog/panel.rs)、[调用和本地索引](crates/host/src/library/panel.rs)、[面板及表单](crates/host/src/library_ui/palette.rs)、[桌面入口](crates/host/src/desktop.rs)、[反馈策略](crates/host/src/library_ui/feedback.rs)、[共享主题与简中资源](crates/ui) |
 | 领取 M2 完整发行包、统一验收 45 条需求 | [后台验证及待现场项目](07_质量测试与验收/18_M2_完整版本_Win10后台验证记录.md)、[完整交付与操作步骤](07_质量测试与验收/17_M2_完整开发交付与统一验收.md)、[构建命令与包清单](RUNBOOK.md)、[当前发行指针](target/m2-complete-packages/LesPortal-M2-latest.json) |
 | M2 导入、依赖、设置和敏感授权 | [ZIP 读取](crates/host/src/catalog/archive.rs)、[目录与加密设置](crates/host/src/catalog/governance.rs)、[依赖评估与导入](crates/host/src/library/governance.rs) |
-| M2 任务、诊断、后台运行和桌面入口 | [调度与跨插件调用](crates/host/src/library/runtime.rs)、[历史与结果投递](crates/host/src/catalog/activity.rs)、[权限与退出](crates/host/src/library/activity.rs)、[托盘与快捷键](crates/host/src/desktop.rs) |
+| M2 任务、诊断、后台运行和桌面入口 | [调度与跨插件调用](crates/host/src/library/runtime.rs)、[历史与结果投递](crates/host/src/catalog/activity.rs)、[权限与退出](crates/host/src/library/activity.rs)、[动作选区读取许可](crates/host/src/library/selection.rs)、[托盘与快捷键](crates/host/src/desktop.rs) |
 | 开发、离线打包或模拟插件 | [SDK 手册](sdk/README.md)、[CLI](crates/sdk/src/main.rs)、[三种模板和示例](sdk)、[正式分包](scripts/Package-Portable.ps1) |
 | M2 卸载、数据保留与重装 | [Win10 验证清单](07_质量测试与验收/09_M2_卸载与重装_Win10.md)、[构建与分包](RUNBOOK.md)、[打包脚本](scripts/Package-Portable.ps1)、[安装与配置记录](crates/host/src/catalog.rs)、[程序与标准数据目录](crates/host/src/catalog/package_files.rs) |
 | M2 在途调用期间停用 | [Win10 验收清单](07_质量测试与验收/11_M2_在途停用_Win10.md)、[插件管理](crates/host/src/library.rs)、[会话收尾](crates/host/src/session.rs)、[构建与分包](RUNBOOK.md) |
