@@ -233,6 +233,7 @@
   "host.upgrade.stopRequested": "正在强制停止旧版，等待确认原进程退出。",
   "host.upgrade.stopped": "已确认旧版进程被强制停止。",
   "host.upgrade.trustNotice": "发布者身份未经签名验证。确认后，Host 会等待在途调用完成，准备恢复点，再以当前 Windows 用户权限启动候选程序。{after}",
+  "feedback.staleSetting": "插件安装已改变，请在当前版本的设置页重新选择反馈方式。",
   "feedback.sourceChanged": "插件安装已改变，原执行的自动反馈已停止。可在任务中心查看。",
   "feedback.failedFilter": "投递失败",
   "feedback.copyFailed": "写入剪贴板失败，可在任务中心重试复制。",

@@ -70,9 +70,14 @@ pub(crate) enum ActivityCommand {
         >,
     },
     Desktop(crate::desktop::Change),
-    Feedback {
+    FeedbackMode {
         plugin: String,
+        hash: String,
+        source: String,
         mode: String,
+    },
+    FeedbackNotify {
+        plugin: String,
         notify: bool,
     },
     SetPolicy {
@@ -599,12 +604,17 @@ impl Library {
                 crate::desktop::save_change(&mut db, change, &self.state.activity.bindings)
                     .map_err(|e| e.to_string())?;
             }
-            ActivityCommand::Feedback {
+            ActivityCommand::FeedbackMode {
                 plugin,
+                hash,
+                source,
                 mode,
-                notify,
             } => {
-                c.set_feedback(&plugin, &mode, notify)
+                c.set_feedback_mode(&plugin, &hash, &source, &mode)
+                    .map_err(|e| e.to_string())?;
+            }
+            ActivityCommand::FeedbackNotify { plugin, notify } => {
+                c.set_feedback_notify(&plugin, notify)
                     .map_err(|e| e.to_string())?;
             }
             ActivityCommand::SetPolicy { plugin, risk, days } => {

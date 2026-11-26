@@ -1364,7 +1364,7 @@ impl LibraryWindow {
             .child(controls.child(uninstall))
             .child(self.runtime_controls(package, cx))
             .child(self.activity_controls(package, cx))
-            .child(self.feedback_settings(&manifest.plugin_id, cx));
+            .child(self.feedback_settings(package, cx));
         panel = panel.child(self.governance_fields(package, cx));
         if ready && !manifest.actions.is_empty() {
             let mut actions = div().flex().flex_wrap().gap_2();

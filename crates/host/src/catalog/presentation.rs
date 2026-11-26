@@ -12,18 +12,40 @@ pub(crate) fn migrate(db: &Connection) -> CatalogResult<()> {
 }
 
 impl Catalog {
-    pub(crate) fn set_feedback(&self, plugin: &str, mode: &str, notify: bool) -> CatalogResult<()> {
+    pub(crate) fn set_feedback_mode(
+        &self,
+        plugin: &str,
+        hash: &str,
+        source: &str,
+        mode: &str,
+    ) -> CatalogResult<()> {
         if !matches!(mode, "auto" | "task" | "window" | "copy") {
             return Err(lesportal_ui::zh!("feedback.unknownMode").into());
         }
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let changed = tx.execute(
-            "INSERT INTO activity_preferences(plugin_id,feedback,notify,feedback_hash,feedback_source)
-             SELECT plugin_id,?2,?3,content_hash,source FROM installations WHERE plugin_id=?1
-             ON CONFLICT(plugin_id) DO UPDATE SET feedback=excluded.feedback,notify=excluded.notify,
+            "INSERT INTO activity_preferences(plugin_id,feedback,feedback_hash,feedback_source)
+             SELECT plugin_id,?4,content_hash,source FROM installations WHERE plugin_id=?1 AND content_hash=?2 AND source=?3 AND state='installed'
+             ON CONFLICT(plugin_id) DO UPDATE SET feedback=excluded.feedback,
              feedback_hash=excluded.feedback_hash,feedback_source=excluded.feedback_source",
-            params![plugin, mode, notify],
+            params![plugin, hash, source, mode],
+        )?;
+        if changed == 0 {
+            return Err(lesportal_ui::zh!("feedback.staleSetting").into());
+        }
+        self.commit_feedback_change(plugin, tx)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_feedback_notify(&self, plugin: &str, notify: bool) -> CatalogResult<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let changed = tx.execute(
+            "INSERT INTO activity_preferences(plugin_id,notify)
+             SELECT plugin_id,?2 FROM installations WHERE plugin_id=?1 AND state='installed'
+             ON CONFLICT(plugin_id) DO UPDATE SET notify=excluded.notify",
+            params![plugin, notify],
         )?;
         if changed == 0 {
             return Err(lesportal_ui::zh!("feedback.removed").into());

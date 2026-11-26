@@ -459,7 +459,12 @@ impl LibraryWindow {
         cx.notify();
     }
 
-    pub(super) fn feedback_settings(&self, plugin: &str, cx: &mut Context<Self>) -> gpui_kit::Div {
+    pub(super) fn feedback_settings(
+        &self,
+        package: &InstalledPackage,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let plugin = &package.manifest.plugin_id;
         let pref = self.state.activity.prefs.get(plugin);
         let mode = pref.map_or("auto", |p| p.feedback.as_str());
         let notify = pref.is_none_or(|p| p.notify);
@@ -473,7 +478,9 @@ impl LibraryWindow {
         .into_iter()
         .enumerate()
         {
-            let plugin = plugin.to_string();
+            let plugin = plugin.clone();
+            let hash = package.content_hash.clone();
+            let source = package.source.clone();
             row = row.child(
                 Button::new(("feedback-mode", i))
                     .outline()
@@ -482,18 +489,18 @@ impl LibraryWindow {
                     .label(title)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.send(
-                            Command::Activity(ActivityCommand::Feedback {
+                            Command::Activity(ActivityCommand::FeedbackMode {
                                 plugin: plugin.clone(),
+                                hash: hash.clone(),
+                                source: source.clone(),
                                 mode: value.into(),
-                                notify,
                             }),
                             cx,
                         )
                     })),
             );
         }
-        let plugin = plugin.to_string();
-        let mode = mode.to_string();
+        let plugin = plugin.clone();
         div()
             .flex()
             .flex_col()
@@ -511,9 +518,8 @@ impl LibraryWindow {
                     .label(zh!("feedback.notify"))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.send(
-                            Command::Activity(ActivityCommand::Feedback {
+                            Command::Activity(ActivityCommand::FeedbackNotify {
                                 plugin: plugin.clone(),
-                                mode: mode.clone(),
                                 notify: !notify,
                             }),
                             cx,

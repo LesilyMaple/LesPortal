@@ -22,12 +22,35 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
             .unwrap()
             .permit)
     };
-    catalog.set_feedback(PLUGIN, "copy", true)?;
+    catalog.set_feedback_mode(PLUGIN, "example-hash", "local", "copy")?;
+    assert!(
+        catalog
+            .set_feedback_mode(PLUGIN, "older-hash", "local", "copy")
+            .is_err()
+    );
+    assert!(
+        catalog
+            .set_feedback_mode(PLUGIN, "example-hash", "old-source", "copy")
+            .is_err()
+    );
+    db.execute(
+        "UPDATE installations SET content_hash='replacement' WHERE plugin_id=?1",
+        [PLUGIN],
+    )?;
+    catalog.set_feedback_notify(PLUGIN, false)?;
+    let replaced = catalog.activity_preferences(&catalog.list()?)?;
+    assert_eq!(replaced[PLUGIN].feedback, "auto");
+    assert!(!replaced[PLUGIN].notify);
+    db.execute(
+        "UPDATE installations SET content_hash='example-hash' WHERE plugin_id=?1",
+        [PLUGIN],
+    )?;
+    catalog.set_feedback_notify(PLUGIN, true)?;
     let first = permit()?;
     assert!(first.try_present(|| {}));
-    catalog.set_feedback(PLUGIN, "task", true)?;
+    catalog.set_feedback_mode(PLUGIN, "example-hash", "local", "task")?;
     assert!(!first.try_present(|| panic!("revoked first delivery")));
-    catalog.set_feedback(PLUGIN, "copy", true)?;
+    catalog.set_feedback_mode(PLUGIN, "example-hash", "local", "copy")?;
     let second = permit()?;
     catalog.clear_history(PLUGIN, Default::default())?;
     assert!(!second.try_present(|| panic!("cleared first delivery")));
