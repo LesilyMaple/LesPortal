@@ -37,16 +37,6 @@ fn state_of(state: &Shared, id: &str) -> Option<ExecutionState> {
         .map(|e| e.state.clone())
 }
 
-// A duplex pipe can still contain results after its write side fails.
-fn write_failed(result: io::Result<()>, drain: &mut Option<(Instant, io::Error)>) -> bool {
-    if let Err(error) = result {
-        *drain = Some((Instant::now() + ACK, error));
-        true
-    } else {
-        false
-    }
-}
-
 fn receive(
     message: Message,
     pending: &mut BTreeMap<String, InFlight>,
@@ -218,6 +208,18 @@ pub(super) fn drive(
     let mut background = false;
     let mut final_lookup_deadline = None;
     let mut write_drain = None;
+    // Submission checks this snapshot under the same lock both before and after persistence.
+    // Leave the read side running for terminal replies to previously dispatched calls.
+    let write_failed = |result: io::Result<()>, drain: &mut Option<(Instant, io::Error)>| {
+        let Err(error) = result else { return false };
+        let mut snapshot = state.lock().unwrap();
+        snapshot.write_closed = true;
+        snapshot.health =
+            Some("IPC_WRITE_CLOSED · 写入通道已关闭，正在接收已派发任务的回执".into());
+        snapshot.revision += 1;
+        *drain = Some((Instant::now() + ACK, error));
+        true
+    };
     'drive: while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
         if now.duration_since(previous) > Duration::from_secs(15) {

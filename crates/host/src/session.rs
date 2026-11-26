@@ -130,6 +130,7 @@ pub(crate) struct SessionSnapshot {
     pub unresolved_process_alive: bool,
     pub background: bool,
     pub health: Option<String>,
+    write_closed: bool,
     upgrade_force: bool,
     task_force: bool,
     // Bind a verified process exit to the executions listed in this confirmation.
@@ -270,6 +271,7 @@ impl Session {
             force_executions: Vec::new(),
             background: false,
             health: None,
+            write_closed: false,
             executions: Vec::new(),
         }));
         let (requests, receiver) = mpsc::sync_channel(64);
@@ -560,7 +562,8 @@ impl Session {
             return Err("CONCURRENCY_REJECTED · 此动作未授权该策略".into());
         }
         let accepting = |snapshot: &SessionSnapshot| {
-            !(self.stopping.app_draining.load(Ordering::Acquire)
+            !(snapshot.write_closed
+                || self.stopping.app_draining.load(Ordering::Acquire)
                 || self.stopping.wait_for_exit.load(Ordering::Acquire)
                 || self.stopping.requested.load(Ordering::Acquire)
                 || matches!(
