@@ -24,6 +24,66 @@ fn catalog_fixture(risk: &str) -> (tempfile::TempDir, Catalog, Library) {
 }
 
 #[test]
+fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
+    let (_root, catalog, mut library) = catalog_fixture("readOnly");
+    let executions = [Execution {
+        id: "first".into(),
+        action_id: "echo".into(),
+        result: None,
+        state: ExecutionState::Succeeded(Arc::new(json!("synthetic result"))),
+    }];
+    let id = &executions[0].id;
+    library.awaiting_feedback.insert(id.clone());
+    catalog
+        .set_feedback_mode(PLUGIN, "synthetic", "local", "copy")
+        .unwrap();
+    library.read_activity(&catalog).unwrap();
+    let freeze = |library: &mut Library| {
+        Library::freeze_feedback(
+            &library.awaiting_feedback,
+            &mut library.frozen_feedback,
+            &library.state.activity,
+            &library.state.packages,
+            PLUGIN,
+            &executions,
+        );
+    };
+    freeze(&mut library);
+    // The terminal remains pinned and no delivery is exposed before the history handoff.
+    assert!(library.awaiting_feedback.contains(id));
+    assert!(library.state.activity.feedback.is_empty());
+    catalog
+        .set_feedback_mode(PLUGIN, "synthetic", "local", "task")
+        .unwrap();
+    catalog
+        .set_feedback_mode(PLUGIN, "synthetic", "local", "copy")
+        .unwrap();
+    library.read_activity(&catalog).unwrap();
+    freeze(&mut library);
+    for _ in 0..2 {
+        Library::publish_feedback(
+            &mut library.awaiting_feedback,
+            &mut library.frozen_feedback,
+            &mut library.feedback_sequence,
+            &mut library.state.activity,
+            PLUGIN,
+            &executions,
+        );
+    }
+    assert!(!library.awaiting_feedback.contains(id));
+    let [item] = library.state.activity.feedback.as_slice() else {
+        panic!("one handoff expected")
+    };
+    assert_eq!(item.sequence, 1);
+    assert!(
+        item.plan
+            .permit
+            .present(|access| !access.copy && access.notification)
+            == Ok(true)
+    );
+}
+
+#[test]
 fn failed_event_read_waits_across_publications_but_resync_reads_immediately() {
     let (_root, catalog, mut library) = catalog_fixture("readOnly");
     let db = catalog.connection().unwrap();

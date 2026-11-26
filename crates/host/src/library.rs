@@ -296,6 +296,7 @@ struct Library {
     activity_store: Option<Catalog>,
     submission_db: Option<rusqlite::Connection>,
     awaiting_feedback: BTreeSet<String>,
+    frozen_feedback: BTreeMap<String, Option<activity::FeedbackPlan>>,
     feedback_sequence: u64,
     feedback_receipt_revision: u64,
     exit_feedback_ack: Option<u64>,
@@ -395,6 +396,14 @@ impl Library {
                     if let Some(record) = self.state.force_uninstalls.get_mut(id) {
                         record.observe(&snapshot);
                     }
+                    Self::freeze_feedback(
+                        &self.awaiting_feedback,
+                        &mut self.frozen_feedback,
+                        &self.state.activity,
+                        &self.state.packages,
+                        id,
+                        &snapshot.executions,
+                    );
                     self.state.sessions.insert(id.clone(), snapshot);
                     changed = true;
                 } else if !self.history_retries.contains_key(id) {
@@ -429,13 +438,13 @@ impl Library {
                     changed |= self.history_retries.remove(id).is_some();
                     errors.remove(id);
                 }
-                Self::collect_feedback(
+                Self::publish_feedback(
                     &mut self.awaiting_feedback,
+                    &mut self.frozen_feedback,
                     &mut self.feedback_sequence,
                     &mut self.state.activity,
-                    &self.state.packages,
                     id,
-                    snapshot,
+                    &snapshot.executions,
                 );
             }
             if self.exit_started.is_none() {
@@ -634,6 +643,14 @@ impl Library {
             let snapshot = session
                 .shutdown_with_snapshot()
                 .map_err(|e| e.to_string())?;
+            Self::freeze_feedback(
+                &self.awaiting_feedback,
+                &mut self.frozen_feedback,
+                &self.state.activity,
+                &self.state.packages,
+                id,
+                &snapshot.executions,
+            );
             if let Some(c) = &self.activity_store {
                 c.observe_executions(id, &snapshot)
                     .map_err(|e| e.to_string())?;
@@ -641,13 +658,13 @@ impl Library {
             if let Some(record) = self.state.force_uninstalls.get_mut(id) {
                 record.observe(&snapshot);
             }
-            Self::collect_feedback(
+            Self::publish_feedback(
                 &mut self.awaiting_feedback,
+                &mut self.frozen_feedback,
                 &mut self.feedback_sequence,
                 &mut self.state.activity,
-                &self.state.packages,
                 id,
-                &snapshot,
+                &snapshot.executions,
             );
             // An unresolved result from a reaped process can no longer arrive.
             for execution in &snapshot.executions {

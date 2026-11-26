@@ -154,13 +154,18 @@ pub(crate) struct RiskPrompt {
     from_panel: bool,
 }
 #[derive(Clone)]
-pub(crate) struct FeedbackItem {
+pub(crate) struct FeedbackPlan {
     pub permit: crate::catalog::activity::FeedbackPermit,
-    pub sequence: u64,
-    pub plugin: String,
     pub package_scope: Option<(String, String)>,
     pub mode: &'static str,
     pub notify: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct FeedbackItem {
+    pub sequence: u64,
+    pub plugin: String,
+    pub plan: FeedbackPlan,
     pub execution: Execution,
 }
 
@@ -295,43 +300,62 @@ impl LibraryState {
     }
 }
 impl Library {
-    pub(super) fn collect_feedback(
-        awaiting: &mut BTreeSet<String>,
-        next: &mut u64,
-        activity: &mut ActivityState,
+    pub(super) fn freeze_feedback(
+        awaiting: &BTreeSet<String>,
+        frozen: &mut BTreeMap<String, Option<FeedbackPlan>>,
+        activity: &ActivityState,
         packages: &[InstalledPackage],
         plugin: &str,
-        snapshot: &SessionSnapshot,
+        executions: &[Execution],
     ) {
-        for execution in &snapshot.executions {
-            if !execution.state.active()
-                && execution.state != ExecutionState::OutcomeUnknown
-                && awaiting.remove(&execution.id)
+        for execution in executions {
+            if execution.state.active()
+                || execution.state == ExecutionState::OutcomeUnknown
+                || !awaiting.contains(&execution.id)
+                || frozen.contains_key(&execution.id)
             {
-                let package = packages.iter().find(|p| p.manifest.plugin_id == plugin);
-                let action = package.and_then(|p| {
-                    p.manifest
-                        .actions
-                        .iter()
-                        .find(|a| a.action_id == execution.action_id)
-                });
-                let mode = activity.feedback_mode(plugin, action);
-                let notify = activity.prefs.get(plugin).is_none_or(|p| p.notify);
-                if mode == "task" && !notify {
-                    continue;
-                }
+                continue;
+            }
+            let package = packages.iter().find(|p| p.manifest.plugin_id == plugin);
+            let action = package.and_then(|p| {
+                p.manifest
+                    .actions
+                    .iter()
+                    .find(|a| a.action_id == execution.action_id)
+            });
+            let mode = activity.feedback_mode(plugin, action);
+            let pref = activity.prefs.get(plugin);
+            let notify = pref.is_none_or(|p| p.notify);
+            let plan = (mode != "task" || notify).then(|| FeedbackPlan {
+                permit: pref.map(|p| p.permit.clone()).unwrap_or_default(),
+                package_scope: package.map(|p| (p.content_hash.clone(), p.source.clone())),
+                mode,
+                notify,
+            });
+            // Remember a task-only decision too: later settings cannot grant a new channel.
+            frozen.insert(execution.id.clone(), plan);
+        }
+    }
+
+    pub(super) fn publish_feedback(
+        awaiting: &mut BTreeSet<String>,
+        frozen: &mut BTreeMap<String, Option<FeedbackPlan>>,
+        next: &mut u64,
+        activity: &mut ActivityState,
+        plugin: &str,
+        executions: &[Execution],
+    ) {
+        for execution in executions {
+            let Some(plan) = frozen.remove(&execution.id) else {
+                continue;
+            };
+            awaiting.remove(&execution.id);
+            if let Some(plan) = plan {
                 *next += 1;
                 Arc::make_mut(&mut activity.feedback).push(FeedbackItem {
-                    permit: activity
-                        .prefs
-                        .get(plugin)
-                        .map(|p| p.permit.clone())
-                        .unwrap_or_default(),
                     sequence: *next,
                     plugin: plugin.to_owned(),
-                    package_scope: package.map(|p| (p.content_hash.clone(), p.source.clone())),
-                    mode,
-                    notify,
+                    plan,
                     execution: execution.clone(),
                 });
             }
@@ -708,6 +732,7 @@ impl Library {
                 let deleted = c.clear_history(&id, cached).map_err(|e| e.to_string())?;
                 self.awaiting_feedback
                     .retain(|execution| !deleted.contains(execution));
+                self.frozen_feedback.retain(|id, _| !deleted.contains(id));
                 Arc::make_mut(&mut self.state.activity.feedback)
                     .retain(|f| !deleted.contains(&f.execution.id));
                 self.cleared_history.extend(deleted);

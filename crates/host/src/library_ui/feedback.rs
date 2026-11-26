@@ -720,6 +720,7 @@ impl LibraryWindow {
             // A delayed output cannot inherit copy/window grants of a new installation.
             let same_package = pkg.map(|p| (&p.content_hash, &p.source))
                 == item
+                    .plan
                     .package_scope
                     .as_ref()
                     .map(|(hash, source)| (hash, source));
@@ -745,12 +746,12 @@ impl LibraryWindow {
                 self.feedback_through = item.sequence;
                 continue;
             }
-            let presented = item.permit.present(|access| {
+            let presented = item.plan.permit.present(|access| {
                 if let ExecutionState::Succeeded(value) = &e.state
                     && e.result_current()
                     && access.copy
                     && mode == "copy"
-                    && item.mode == "copy"
+                    && item.plan.mode == "copy"
                     && let Some(text) = result_text(value)
                     && let Err((status, reason)) = copy_feedback(window, text)
                 {
@@ -768,7 +769,7 @@ impl LibraryWindow {
                         access.window
                     };
                 if mode == "window"
-                    && item.mode == "window"
+                    && item.plan.mode == "window"
                     && window_permitted
                     && e.result_current()
                 {
@@ -783,7 +784,7 @@ impl LibraryWindow {
                         });
                     }
                 }
-                if item.notify && access.notification && pref.is_none_or(|p| p.notify) {
+                if item.plan.notify && access.notification && pref.is_none_or(|p| p.notify) {
                     let status = match &e.state {
                         ExecutionState::Failed { code, .. } => {
                             format!(lesportal_ui::zh!("feedback.errorCode"), code = code)
