@@ -53,6 +53,8 @@ fn integrity(process: HANDLE) -> Option<u32> {
 pub(super) fn host_integrity() -> Option<u32> {
     integrity(unsafe { GetCurrentProcess() })
 }
+pub(super) struct ButtonMessage(u32, WPARAM, LPARAM);
+
 pub(super) struct Target {
     window: usize,
     pub pid: u32,
@@ -179,15 +181,30 @@ impl Target {
         }
     }
 
-    /// A few sub-threshold pixels may cross into a different child/window. Keep
-    /// both button messages attached to the original live recipient in that case.
-    pub fn direct_click(
+    pub(super) fn recipient_valid(&self) -> bool {
+        let hwnd = self.recipient as HWND;
+        let mut pid = 0;
+        self.valid()
+            && unsafe {
+                GetAncestor(hwnd, GA_ROOT) == self.hwnd()
+                    && GetWindowThreadProcessId(hwnd, &mut pid) != 0
+                    && pid == self.pid
+            }
+    }
+
+    pub(super) fn post_button(&self, msg: &ButtonMessage) -> bool {
+        unsafe { PostMessageW(self.recipient as HWND, msg.0, msg.1, msg.2) != 0 }
+    }
+
+    /// A sub-threshold click can cross a child-window boundary. Pin both
+    /// messages to the original recipient, including a delayed release.
+    pub(super) fn directed_messages(
         &self,
         down: Endpoint,
         up: Endpoint,
         can_activate: impl Fn() -> bool,
         mut can_deliver: impl FnMut() -> bool,
-    ) -> bool {
+    ) -> Option<(Option<ButtonMessage>, ButtonMessage)> {
         fn packed(p: POINT) -> isize {
             ((p.x as u16 as u32) | ((p.y as u16 as u32) << 16)) as i32 as isize
         }
@@ -198,7 +215,7 @@ impl Target {
                 || GetWindowThreadProcessId(hwnd, &mut pid) == 0
                 || pid != self.pid
             {
-                return false;
+                return None;
             }
             let mut start = POINT {
                 x: down.point.0,
@@ -211,7 +228,7 @@ impl Target {
             if PhysicalToLogicalPointForPerMonitorDPI(hwnd, &mut start) == 0
                 || PhysicalToLogicalPointForPerMonitorDPI(hwnd, &mut end) == 0
             {
-                return false;
+                return None;
             }
             let mut hit = 0usize;
             if SendMessageTimeoutW(
@@ -225,46 +242,42 @@ impl Target {
             ) == 0
                 || hit as isize <= 0
             {
-                return false;
+                return None;
             }
             if !can_deliver() {
-                return false;
+                return None;
             }
-            let Some(down_allowed) = self.activate_for_click(hwnd, hit, can_activate) else {
-                return false;
-            };
-            if !self.valid()
-                || !can_deliver()
-                || GetAncestor(hwnd, GA_ROOT) != self.hwnd()
-                || GetWindowThreadProcessId(hwnd, &mut pid) == 0
-                || pid != self.pid
-            {
-                return false;
+            let down_allowed = self.activate_for_click(hwnd, hit, can_activate)?;
+            if !self.recipient_valid() || !can_deliver() {
+                return None;
             }
             if hit != HTCLIENT as usize {
-                return (!down_allowed
-                    || PostMessageW(hwnd, WM_NCRBUTTONDOWN, hit, packed(start)) != 0)
-                    && PostMessageW(hwnd, WM_NCRBUTTONUP, hit, packed(end)) != 0;
+                return Some((
+                    down_allowed.then(|| ButtonMessage(WM_NCRBUTTONDOWN, hit, packed(start))),
+                    ButtonMessage(WM_NCRBUTTONUP, hit, packed(end)),
+                ));
             }
             let own = GetWindowDpiAwarenessContext(hwnd);
             let prev = SetThreadDpiAwarenessContext(own);
             if prev.is_null() {
-                return false;
+                return None;
             }
             let converted =
                 ScreenToClient(hwnd, &mut start) != 0 && ScreenToClient(hwnd, &mut end) != 0;
             SetThreadDpiAwarenessContext(prev);
             if !converted {
-                return false;
+                return None;
             }
-            (!down_allowed
-                || PostMessageW(
-                    hwnd,
-                    WM_RBUTTONDOWN,
-                    down.keys | MK_RBUTTON as usize,
-                    packed(start),
-                ) != 0)
-                && PostMessageW(hwnd, WM_RBUTTONUP, up.keys, packed(end)) != 0
+            Some((
+                down_allowed.then(|| {
+                    ButtonMessage(
+                        WM_RBUTTONDOWN,
+                        down.keys | MK_RBUTTON as usize,
+                        packed(start),
+                    )
+                }),
+                ButtonMessage(WM_RBUTTONUP, up.keys, packed(end)),
+            ))
         }
     }
 }

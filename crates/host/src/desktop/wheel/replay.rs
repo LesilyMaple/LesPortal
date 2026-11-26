@@ -1,11 +1,12 @@
 use super::{Notices, geometry::Point, replay_tag, target::Target, timing};
 use lesportal_ui::zh;
 use std::{
-    cell::Cell,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -22,48 +23,85 @@ static PHYSICAL_PRESSES: AtomicUsize = AtomicUsize::new(0);
 const REPAIR_RELEASE_TAG: u32 = 0x4c505255;
 static NEXT_REPLAY: AtomicUsize = AtomicUsize::new(1);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 enum RightOwner {
+    #[default]
     Released,
     Native,
     Replay(u32),
+    Directed(u32),
+}
+
+#[derive(Default)]
+struct ButtonStream {
+    owner: Mutex<RightOwner>,
+    repaired: Mutex<Option<(u32, bool)>>,
+    observed: Condvar,
 }
 
 thread_local! {
-    // Updated on the mouse hook in the same order in which events are forwarded.
-    static RIGHT: Cell<RightOwner> = const { Cell::new(RightOwner::Released) };
+    // One owner per hook installation, also shared with its directed-message worker.
+    static RIGHT: Arc<ButtonStream> = Arc::default();
 }
 
 // The x64 input stream orders the repair relative to real button presses.
 // A new press can arrive after the replay thread's last check but before insertion.
 pub(super) fn repair_current(extra: usize, message: u32) -> Option<bool> {
     (extra as u32 == REPAIR_RELEASE_TAG).then(|| {
-        let owns_down = RIGHT.get() == RightOwner::Replay(((extra as u64) >> 32) as u32);
-        if owns_down && message == WM_RBUTTONUP {
-            RIGHT.set(RightOwner::Released);
-        }
-        owns_down
+        RIGHT.with(|right| {
+            let id = ((extra as u64) >> 32) as u32;
+            let mut owner = right.owner.lock().unwrap();
+            let current = message == WM_RBUTTONUP && *owner == RightOwner::Replay(id);
+            if current {
+                *owner = RightOwner::Released;
+            }
+            drop(owner);
+            *right.repaired.lock().unwrap() = Some((id, current));
+            right.observed.notify_one();
+            current
+        })
     })
 }
 
 pub(super) fn route_replay(id: u32, down: bool) -> bool {
-    if RIGHT.get() == RightOwner::Native || (!down && RIGHT.get() != RightOwner::Replay(id)) {
-        return false;
-    }
-    RIGHT.set(if down {
-        RightOwner::Replay(id)
-    } else {
-        RightOwner::Released
-    });
-    true
+    RIGHT.with(|right| {
+        let mut owner = right.owner.lock().unwrap();
+        if *owner == RightOwner::Native || (!down && *owner != RightOwner::Replay(id)) {
+            return false;
+        }
+        *owner = if down {
+            RightOwner::Replay(id)
+        } else {
+            RightOwner::Released
+        };
+        true
+    })
 }
 
 pub(super) fn note_forwarded_right(down: bool) {
-    RIGHT.set(if down {
-        RightOwner::Native
-    } else {
-        RightOwner::Released
+    RIGHT.with(|right| {
+        *right.owner.lock().unwrap() = if down {
+            RightOwner::Native
+        } else {
+            RightOwner::Released
+        }
     });
+}
+
+// A zero result means the release was never queued. Retry only that release,
+// and stop immediately when the original recipient or ownership is gone.
+fn finish_release(mut attempt: impl FnMut() -> Option<bool>) -> bool {
+    for delay in [0, 4, 12, 32] {
+        if delay != 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
+        match attempt() {
+            Some(true) => return true,
+            None => return false,
+            Some(false) => {}
+        }
+    }
+    false
 }
 
 pub(super) fn note_physical_press() {
@@ -145,7 +183,7 @@ impl Click {
         )
     }
 
-    fn deliver(&self) -> bool {
+    fn deliver(&self, right: &ButtonStream, stopping: &AtomicBool) -> bool {
         let valid = self.target.valid();
         timing::mark(self.id, "target_checked");
         if !valid {
@@ -157,10 +195,11 @@ impl Click {
         let fresh = || self.queued.elapsed() <= MAX_REDIRECT_AGE;
         // Only an already-active receiver may get a stable click past its redirect deadline.
         let can_deliver = || {
-            fresh()
-                || (stationary
-                    && self.target.hwnd() == unsafe { GetForegroundWindow() }
-                    && self.at_release_target() == Some(true))
+            !stopping.load(Ordering::Acquire)
+                && (fresh()
+                    || (stationary
+                        && self.target.hwnd() == unsafe { GetForegroundWindow() }
+                        && self.at_release_target() == Some(true)))
         };
         if stationary
             && self.down.keys == self.up.keys
@@ -186,7 +225,27 @@ impl Click {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 { mi: mouse },
                 };
-                return unsafe { SendInput(1, &release, size_of::<INPUT>() as i32) } == 1;
+                let id = self.replay_id as u32;
+                right.repaired.lock().unwrap().take();
+                if !finish_release(|| {
+                    if *right.owner.lock().unwrap() == RightOwner::Native {
+                        return None;
+                    }
+                    Some(unsafe { SendInput(1, &release, size_of::<INPUT>() as i32) } == 1)
+                }) {
+                    return false;
+                }
+                // Insertion alone does not acknowledge the ownership decision.
+                // Never insert the UP twice if another hook suppresses the receipt.
+                let (seen, _) = right
+                    .observed
+                    .wait_timeout_while(
+                        right.repaired.lock().unwrap(),
+                        MAX_REDIRECT_AGE,
+                        |receipt| receipt.is_none_or(|(seen_id, _)| seen_id != id),
+                    )
+                    .unwrap();
+                return *seen == Some((id, true));
             }
             return delivered == 2;
         }
@@ -196,14 +255,65 @@ impl Click {
             return false;
         }
         timing::mark(self.id, "direct_click_begin");
-        let delivered = self.target.direct_click(
-            self.down,
-            self.up,
-            || fresh() && self.input_unchanged(),
+        let delivered = self.deliver_direct(
+            &right.owner,
+            stopping,
+            || !stopping.load(Ordering::Acquire) && fresh() && self.input_unchanged(),
             can_deliver,
         );
         timing::mark(self.id, "direct_click_end");
         delivered
+    }
+
+    fn deliver_direct(
+        &self,
+        right: &Mutex<RightOwner>,
+        stopping: &AtomicBool,
+        can_activate: impl Fn() -> bool,
+        can_deliver: impl Fn() -> bool,
+    ) -> bool {
+        let Some((down, up)) =
+            self.target
+                .directed_messages(self.down, self.up, can_activate, can_deliver)
+        else {
+            return false;
+        };
+        let id = RightOwner::Directed(self.replay_id as u32);
+        {
+            // Serialize only the nonblocking Posts with forwarded right-button
+            // ownership. Never hold this lock over SendInput or a target query.
+            let mut owner = right.lock().unwrap();
+            if *owner == RightOwner::Native || stopping.load(Ordering::Acquire) {
+                return false;
+            }
+            if let Some(down) = down {
+                if !self.target.post_button(&down) {
+                    return false;
+                }
+                *owner = id;
+            } else {
+                // The activation decision ate the DOWN, so there is no debt.
+                return self.target.post_button(&up);
+            }
+            if self.target.post_button(&up) {
+                *owner = RightOwner::Released;
+                return true;
+            }
+        }
+        finish_release(|| {
+            if !self.target.recipient_valid() {
+                return None;
+            }
+            let mut owner = right.lock().unwrap();
+            if *owner != id {
+                return None;
+            }
+            let posted = self.target.post_button(&up);
+            if posted {
+                *owner = RightOwner::Released;
+            }
+            Some(posted)
+        })
     }
 
     fn native_events(&self) -> Option<[INPUT; 2]> {
@@ -251,10 +361,14 @@ impl Click {
     }
 }
 
-pub(super) fn start(notices: Notices) -> Result<mpsc::Sender<Click>, String> {
+pub(super) fn start(
+    notices: Notices,
+    stopping: Arc<AtomicBool>,
+) -> Result<(mpsc::Sender<Click>, JoinHandle<()>), String> {
     let (send, clicks) = mpsc::channel::<Click>();
     let (ready, startup) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
+    let right = RIGHT.with(Arc::clone);
+    let worker = thread::Builder::new()
         .name("lesportal-wheel-replay".into())
         .spawn(move || {
             let previous =
@@ -267,8 +381,11 @@ pub(super) fn start(notices: Notices) -> Result<mpsc::Sender<Click>, String> {
                 return;
             }
             for click in clicks {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
                 timing::mark(click.id, "replay_start");
-                if !click.deliver() {
+                if !click.deliver(&right, &stopping) {
                     timing::mark(click.id, "replay_failed");
                     let _ = notices.try_send(zh!("wheel.runtime.replay").into());
                 }
@@ -276,5 +393,5 @@ pub(super) fn start(notices: Notices) -> Result<mpsc::Sender<Click>, String> {
         })
         .map_err(|e| e.to_string())?;
     startup.recv().map_err(|e| e.to_string())??;
-    Ok(send)
+    Ok((send, worker))
 }

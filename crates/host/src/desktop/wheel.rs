@@ -22,7 +22,11 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     ptr::{null, null_mut},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -60,6 +64,8 @@ type Notices = async_channel::Sender<String>;
 pub(super) struct Driver {
     latest: Latest,
     thread_id: u32,
+    stopping: Arc<AtomicBool>,
+    hooks_closed: mpsc::Receiver<()>,
 }
 impl Driver {
     pub fn start(
@@ -70,16 +76,32 @@ impl Driver {
         let latest = Latest::default();
         let (ready, rx) = mpsc::sync_channel(1);
         let input = latest.clone();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_worker = stopping.clone();
+        let (closed, hooks_closed) = mpsc::channel();
         std::thread::Builder::new()
             .name("lesportal-wheel".into())
             .spawn(move || {
-                if let Err(e) = run(tray_owner, input, commands, notices, &ready) {
+                if let Err(e) = run(
+                    tray_owner,
+                    input,
+                    commands,
+                    notices,
+                    &ready,
+                    stop_worker,
+                    closed,
+                ) {
                     let _ = ready.try_send(Err(e));
                 }
             })
             .map_err(|e| e.to_string())?;
         let thread_id = rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { latest, thread_id })
+        Ok(Self {
+            latest,
+            thread_id,
+            stopping,
+            hooks_closed,
+        })
     }
     pub fn update(
         &self,
@@ -132,8 +154,27 @@ impl Driver {
 }
 impl Drop for Driver {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         unsafe {
             PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+        }
+        pump_sent_until(|| !matches!(self.hooks_closed.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+}
+
+// Both the hook and an original target window can receive synchronous calls
+// during shutdown. Service sent messages without dispatching new UI commands.
+fn pump_sent_until(finished: impl Fn() -> bool) {
+    while !finished() {
+        unsafe {
+            MsgWaitForMultipleObjectsEx(0, null(), 8, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+            PeekMessageW(
+                &mut MSG::default(),
+                null_mut(),
+                0,
+                0,
+                PM_NOREMOVE | PM_QS_SENDMESSAGE,
+            );
         }
     }
 }
@@ -148,7 +189,7 @@ struct Dispatch {
 
 impl Dispatch {
     fn resolve(
-        mut self,
+        self,
         commands: &mpsc::Sender<Command>,
     ) -> Result<(WheelTrigger, TargetContext), String> {
         if !self.shell_check.allowed() {
@@ -217,6 +258,7 @@ fn dispatch_worker(
 
 struct DriverState {
     shell: ShellMonitor,
+    stopping: Arc<AtomicBool>,
     replay: mpsc::Sender<replay::Click>,
     probe: HWND,
     latest: Latest,
@@ -238,9 +280,11 @@ fn run(
     commands: mpsc::Sender<Command>,
     notices: Notices,
     ready: &mpsc::SyncSender<Result<u32, String>>,
+    stopping: Arc<AtomicBool>,
+    closed: mpsc::Sender<()>,
 ) -> Result<(), String> {
     let dispatch = dispatch_worker(commands, notices.clone())?;
-    let replay = replay::start(notices.clone())?;
+    let (replay, worker) = replay::start(notices.clone(), stopping.clone())?;
     let integrity = target::host_integrity().ok_or(zh!("wheel.runtime.integrity"))?;
     let shell = ShellMonitor::start(tray_owner)?;
     unsafe {
@@ -284,6 +328,7 @@ fn run(
         }
         DRIVER.set(Some(DriverState {
             shell,
+            stopping: stopping.clone(),
             replay,
             probe,
             latest: latest.clone(),
@@ -299,7 +344,7 @@ fn run(
         super::selection::hooks_running(true);
         let _ = ready.send(Ok(GetCurrentThreadId()));
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        while !stopping.load(Ordering::Acquire) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.hwnd.is_null() {
                 match msg.message {
                     OPEN => open(msg.wParam, hwnd),
@@ -314,10 +359,14 @@ fn run(
                 DispatchMessageW(&msg);
             }
         }
+        stopping.store(true, Ordering::Release);
+        DRIVER.take(); // Disconnect the replay queue; hooks still route in-flight releases.
+        pump_sent_until(|| worker.is_finished());
+        let _ = worker.join();
         super::selection::hooks_running(false);
         UnhookWindowsHookEx(mouse);
         UnhookWindowsHookEx(keyboard);
-        DRIVER.take();
+        drop(closed);
         DestroyWindow(probe);
         DestroyWindow(hwnd);
         lesportal_ui::WheelBackdrop::shutdown_thread();
@@ -343,7 +392,11 @@ fn prewarm(hwnd: HWND, probe: HWND, latest: &Latest) {
     }
 }
 fn state<T>(f: impl FnOnce(&mut DriverState) -> T) -> Option<T> {
-    DRIVER.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+    DRIVER.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let driver = slot.as_mut()?;
+        (!driver.stopping.load(Ordering::Acquire)).then(|| f(driver))
+    })
 }
 struct Blocked {
     start: Point,
