@@ -150,3 +150,72 @@ fn disable_and_uninstall_keep_the_pending_operation_under_writer_contention() {
     assert!(catalog.list().unwrap().is_empty());
     assert!(catalog.task_rows(Some(&id)).unwrap().is_empty());
 }
+
+#[test]
+fn upgrade_waits_for_the_old_generations_history_without_entering_rollback() {
+    let (root, catalog, mut library, id) = installed_fixture();
+    let source = root.path().join("source");
+    let manifest_path = source.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["version"] = "0.2.0".into();
+    fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    library.live.insert(id.clone(), old_session(&id));
+    let db = catalog.connection().unwrap();
+    db.execute("INSERT INTO task_history(id,plugin_id,action_id,root,status) VALUES('old-task',?1,'echo','old-task','执行中')", [&id]).unwrap();
+
+    let wait_phase = |lib: &mut Library, phase: UpgradePhase| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while lib.state.upgrades[&id].phase != phase {
+            assert!(
+                Instant::now() < deadline,
+                "{}",
+                lib.state.upgrades[&id].detail
+            );
+            lib.advance_upgrades(&catalog);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    library
+        .apply(
+            Command::PrepareUpgrade {
+                plugin: id.clone(),
+                source,
+            },
+            &catalog,
+        )
+        .unwrap();
+    wait_phase(&mut library, UpgradePhase::Preview);
+    let token = library.state.upgrades[&id].token.clone();
+    library
+        .apply(
+            Command::ApproveUpgrade {
+                plugin: id.clone(),
+                token,
+            },
+            &catalog,
+        )
+        .unwrap();
+    wait_phase(&mut library, UpgradePhase::Draining);
+
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let now = Instant::now();
+    assert!(!library.advance_upgrades(&catalog));
+    assert!(now.elapsed() < Duration::from_secs(2));
+    assert_eq!(library.state.upgrades[&id].phase, UpgradePhase::Draining);
+    assert!(library.live.contains_key(&id));
+    db.execute_batch("ROLLBACK").unwrap();
+    library.lifecycle_retries.remove(&id);
+    assert!(library.advance_upgrades(&catalog));
+    assert!(!library.live.contains_key(&id));
+    assert_eq!(library.state.previous[&id].len(), 1);
+    let status: String = db
+        .query_row(
+            "SELECT status FROM task_history WHERE id='old-task'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "异常中断");
+    library.close_upgrade_workers();
+}
