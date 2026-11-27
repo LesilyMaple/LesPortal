@@ -87,7 +87,12 @@ fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
 fn failed_event_read_waits_across_publications_but_resync_reads_immediately() {
     let (_root, catalog, mut library) = catalog_fixture("readOnly");
     let db = catalog.connection().unwrap();
-    catalog.diagnostic(PLUGIN, "PLUGIN_READY").unwrap();
+    catalog
+        .write_diagnostics(&[(
+            PLUGIN.into(),
+            crate::catalog::activity::DiagnosticEvent::Host("PLUGIN_READY"),
+        )])
+        .unwrap();
     db.execute_batch("ALTER TABLE diagnostic_events RENAME TO held_events")
         .unwrap();
     assert!(library.read_tasks(&catalog).is_some());
@@ -95,7 +100,12 @@ fn failed_event_read_waits_across_publications_but_resync_reads_immediately() {
 
     db.execute_batch("ALTER TABLE held_events RENAME TO diagnostic_events")
         .unwrap();
-    catalog.diagnostic(PLUGIN, "PLUGIN_EXITED").unwrap();
+    catalog
+        .write_diagnostics(&[(
+            PLUGIN.into(),
+            crate::catalog::activity::DiagnosticEvent::Host("PLUGIN_EXITED"),
+        )])
+        .unwrap();
     library.state.activity.failed_feedback_page = Some(0);
     assert!(library.read_tasks(&catalog).is_some());
     assert!(library.state.activity.events.is_empty());
@@ -312,7 +322,19 @@ fn panel_selection_stops_when_its_last_eligible_consumer_is_denied() {
         .unwrap();
     action.risk = "destructive".into();
     permits.suspend();
-    catalog.set_activity_preferences(PLUGIN, 0, "deny").unwrap();
+    let package = &library.state.packages[0];
+    let (hash, source) = (package.content_hash.clone(), package.source.clone());
+    let set_risk = |risk: &str| {
+        catalog
+            .set_activity_policy(
+                PLUGIN,
+                &hash,
+                &source,
+                &crate::catalog::activity::PolicyChange::Risk(risk.into()),
+            )
+            .unwrap();
+    };
+    set_risk("deny");
     library.read_activity(&catalog).unwrap();
     permits.revalidate(&library.state);
     assert!(!permit.ready_now());
@@ -323,9 +345,7 @@ fn panel_selection_stops_when_its_last_eligible_consumer_is_denied() {
             .unwrap()
             .is_none()
     );
-    catalog
-        .set_activity_preferences(PLUGIN, 0, "allow")
-        .unwrap();
+    set_risk("allow");
     library.read_activity(&catalog).unwrap();
     assert!(
         permits
