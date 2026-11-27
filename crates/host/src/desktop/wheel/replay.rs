@@ -35,8 +35,136 @@ enum RightOwner {
 #[derive(Default)]
 struct ButtonStream {
     owner: Mutex<RightOwner>,
-    repaired: Mutex<Option<(u32, bool)>>,
+    native: Mutex<Option<NativePair>>,
     observed: Condvar,
+}
+
+// Only the replay worker inserts pairs. Low-level hook callbacks may arrive
+// after SendInput returns, including when User32 accepted both events.
+struct NativePair {
+    id: u32,
+    down: Option<bool>,
+    up: Option<bool>,
+}
+
+impl ButtonStream {
+    fn post_pair(
+        &self,
+        id: u32,
+        stopping: &AtomicBool,
+        down: Option<impl FnOnce() -> bool>,
+        mut up: impl FnMut() -> bool,
+        recipient_valid: impl Fn() -> bool,
+    ) -> bool {
+        let id = RightOwner::Directed(id);
+        {
+            // Serialize the nonblocking Posts with forwarded right-button ownership.
+            // Do not hold this lock over SendInput or a target query.
+            let mut owner = self.owner.lock().unwrap();
+            if *owner == RightOwner::Native || stopping.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(down) = down else { return up() };
+            if !down() {
+                return false;
+            }
+            *owner = id;
+            if up() {
+                *owner = RightOwner::Released;
+                return true;
+            }
+        }
+        finish_release(|| {
+            if !recipient_valid() {
+                return None;
+            }
+            let mut owner = self.owner.lock().unwrap();
+            if *owner != id {
+                return None;
+            }
+            let posted = up();
+            if posted {
+                *owner = RightOwner::Released;
+            }
+            Some(posted)
+        })
+    }
+
+    fn route_native(&self, id: u32, down: bool) -> bool {
+        let mut native = self.native.lock().unwrap();
+        let Some(pair) = native.as_mut().filter(|pair| pair.id == id) else {
+            // A slow hook can outlive the sender's bounded wait. Only an UP for
+            // the very same previously forwarded DOWN may still pass.
+            let mut owner = self.owner.lock().unwrap();
+            if !down && *owner == RightOwner::Replay(id) {
+                *owner = RightOwner::Released;
+                return true;
+            }
+            return false;
+        };
+        let mut owner = self.owner.lock().unwrap();
+        if down {
+            if pair.down.is_some() {
+                return false;
+            }
+            let allowed = *owner != RightOwner::Native;
+            if allowed {
+                *owner = RightOwner::Replay(id);
+            }
+            pair.down = Some(allowed);
+            allowed
+        } else {
+            if pair.up.is_some() {
+                return false;
+            }
+            let allowed = pair.down == Some(true) && *owner == RightOwner::Replay(id);
+            if allowed {
+                *owner = RightOwner::Released;
+            }
+            pair.up = Some(allowed);
+            self.observed.notify_one();
+            allowed
+        }
+    }
+
+    fn insert_pair(
+        &self,
+        id: u32,
+        stopping: &AtomicBool,
+        insert: impl FnOnce() -> u32,
+        mut release: impl FnMut() -> bool,
+    ) -> bool {
+        if stopping.load(Ordering::Acquire) {
+            return false;
+        }
+        *self.native.lock().unwrap() = Some(NativePair {
+            id,
+            down: None,
+            up: None,
+        });
+        let enqueued = match insert() {
+            2 => true,
+            1 => finish_release(|| {
+                if *self.owner.lock().unwrap() == RightOwner::Native {
+                    return None;
+                }
+                Some(release())
+            }),
+            _ => false,
+        };
+        let mut pair = self.native.lock().unwrap();
+        if enqueued {
+            // Wait for the hook's ownership decision for the ordinary UP too.
+            // A missing callback never justifies inserting another successful UP.
+            (pair, _) = self
+                .observed
+                .wait_timeout_while(pair, MAX_REDIRECT_AGE, |pair| {
+                    pair.as_ref().is_some_and(|p| p.up.is_none())
+                })
+                .unwrap();
+        }
+        pair.take().is_some_and(|p| p.up == Some(true))
+    }
 }
 
 thread_local! {
@@ -47,35 +175,12 @@ thread_local! {
 // The x64 input stream orders the repair relative to real button presses.
 // A new press can arrive after the replay thread's last check but before insertion.
 pub(super) fn repair_current(extra: usize, message: u32) -> Option<bool> {
-    (extra as u32 == REPAIR_RELEASE_TAG).then(|| {
-        RIGHT.with(|right| {
-            let id = ((extra as u64) >> 32) as u32;
-            let mut owner = right.owner.lock().unwrap();
-            let current = message == WM_RBUTTONUP && *owner == RightOwner::Replay(id);
-            if current {
-                *owner = RightOwner::Released;
-            }
-            drop(owner);
-            *right.repaired.lock().unwrap() = Some((id, current));
-            right.observed.notify_one();
-            current
-        })
-    })
+    (extra as u32 == REPAIR_RELEASE_TAG)
+        .then(|| message == WM_RBUTTONUP && route_replay(((extra as u64) >> 32) as u32, false))
 }
 
 pub(super) fn route_replay(id: u32, down: bool) -> bool {
-    RIGHT.with(|right| {
-        let mut owner = right.owner.lock().unwrap();
-        if *owner == RightOwner::Native || (!down && *owner != RightOwner::Replay(id)) {
-            return false;
-        }
-        *owner = if down {
-            RightOwner::Replay(id)
-        } else {
-            RightOwner::Released
-        };
-        true
-    })
+    RIGHT.with(|right| right.route_native(id, down))
 }
 
 pub(super) fn note_forwarded_right(down: bool) {
@@ -209,45 +314,33 @@ impl Click {
             && self.at_release_target() == Some(true)
             && can_deliver()
         {
-            timing::mark(self.id, "send_input_begin");
-            let delivered = unsafe { SendInput(2, events.as_ptr(), size_of::<INPUT>() as i32) };
-            timing::mark(self.id, "send_input_end");
-            if delivered == 1 {
-                // The hook accepts this repair only while the inserted DOWN
-                // still owns the button; a consumed wheel gesture never takes it.
-                let mouse = MOUSEINPUT {
-                    dwFlags: MOUSEEVENTF_RIGHTUP,
-                    dwExtraInfo: (((self.replay_id as u64) << 32) | u64::from(REPAIR_RELEASE_TAG))
-                        as usize,
-                    ..Default::default()
-                };
-                let release = INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 { mi: mouse },
-                };
-                let id = self.replay_id as u32;
-                right.repaired.lock().unwrap().take();
-                if !finish_release(|| {
-                    if *right.owner.lock().unwrap() == RightOwner::Native {
-                        return None;
-                    }
-                    Some(unsafe { SendInput(1, &release, size_of::<INPUT>() as i32) } == 1)
-                }) {
-                    return false;
-                }
-                // Insertion alone does not acknowledge the ownership decision.
-                // Never insert the UP twice if another hook suppresses the receipt.
-                let (seen, _) = right
-                    .observed
-                    .wait_timeout_while(
-                        right.repaired.lock().unwrap(),
-                        MAX_REDIRECT_AGE,
-                        |receipt| receipt.is_none_or(|(seen_id, _)| seen_id != id),
-                    )
-                    .unwrap();
-                return *seen == Some((id, true));
-            }
-            return delivered == 2;
+            return right.insert_pair(
+                self.replay_id as u32,
+                stopping,
+                || {
+                    timing::mark(self.id, "send_input_begin");
+                    let inserted =
+                        unsafe { SendInput(2, events.as_ptr(), size_of::<INPUT>() as i32) };
+                    timing::mark(self.id, "send_input_end");
+                    inserted
+                },
+                || {
+                    // The hook accepts this repair only while the inserted DOWN
+                    // still owns the button; a consumed wheel gesture never takes it.
+                    let mouse = MOUSEINPUT {
+                        dwFlags: MOUSEEVENTF_RIGHTUP,
+                        dwExtraInfo: (((self.replay_id as u64) << 32)
+                            | u64::from(REPAIR_RELEASE_TAG))
+                            as usize,
+                        ..Default::default()
+                    };
+                    let release = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 { mi: mouse },
+                    };
+                    (unsafe { SendInput(1, &release, size_of::<INPUT>() as i32) }) == 1
+                },
+            );
         }
         // A stable click can survive scheduling delays. After the user has moved
         // on, only redirect a recent click to its original live recipient.
@@ -255,65 +348,23 @@ impl Click {
             return false;
         }
         timing::mark(self.id, "direct_click_begin");
-        let delivered = self.deliver_direct(
-            &right.owner,
-            stopping,
+        let messages = self.target.directed_messages(
+            self.down,
+            self.up,
             || !stopping.load(Ordering::Acquire) && fresh() && self.input_unchanged(),
             can_deliver,
         );
+        let delivered = messages.is_some_and(|(down, up)| {
+            right.post_pair(
+                self.replay_id as u32,
+                stopping,
+                down.as_ref().map(|event| || self.target.post_button(event)),
+                || self.target.post_button(&up),
+                || self.target.recipient_valid(),
+            )
+        });
         timing::mark(self.id, "direct_click_end");
         delivered
-    }
-
-    fn deliver_direct(
-        &self,
-        right: &Mutex<RightOwner>,
-        stopping: &AtomicBool,
-        can_activate: impl Fn() -> bool,
-        can_deliver: impl Fn() -> bool,
-    ) -> bool {
-        let Some((down, up)) =
-            self.target
-                .directed_messages(self.down, self.up, can_activate, can_deliver)
-        else {
-            return false;
-        };
-        let id = RightOwner::Directed(self.replay_id as u32);
-        {
-            // Serialize only the nonblocking Posts with forwarded right-button
-            // ownership. Never hold this lock over SendInput or a target query.
-            let mut owner = right.lock().unwrap();
-            if *owner == RightOwner::Native || stopping.load(Ordering::Acquire) {
-                return false;
-            }
-            if let Some(down) = down {
-                if !self.target.post_button(&down) {
-                    return false;
-                }
-                *owner = id;
-            } else {
-                // The activation decision ate the DOWN, so there is no debt.
-                return self.target.post_button(&up);
-            }
-            if self.target.post_button(&up) {
-                *owner = RightOwner::Released;
-                return true;
-            }
-        }
-        finish_release(|| {
-            if !self.target.recipient_valid() {
-                return None;
-            }
-            let mut owner = right.lock().unwrap();
-            if *owner != id {
-                return None;
-            }
-            let posted = self.target.post_button(&up);
-            if posted {
-                *owner = RightOwner::Released;
-            }
-            Some(posted)
-        })
     }
 
     fn native_events(&self) -> Option<[INPUT; 2]> {
@@ -395,3 +446,6 @@ pub(super) fn start(
     startup.recv().map_err(|e| e.to_string())??;
     Ok((send, worker))
 }
+
+#[cfg(test)]
+mod tests;
