@@ -60,7 +60,7 @@ pub(crate) enum TrayCommand {
 }
 
 struct Registration {
-    tray_context: Option<PanelRequest>,
+    tray: TrayGesture,
     open_panel: async_channel::Sender<PanelRequest>,
     prefs: Preferences,
     missing_keys: BTreeMap<String, Destination>,
@@ -71,6 +71,39 @@ struct Registration {
     icon: bool,
     explorer_restart: u32,
 }
+
+#[derive(Default)]
+struct TrayGesture {
+    pressed: Option<PanelRequest>,
+    pending: Option<(POINT, Option<PanelRequest>)>,
+    sequence: usize,
+}
+
+impl TrayGesture {
+    fn press(&mut self, context: PanelRequest) {
+        self.pending = None;
+        self.pressed = Some(context);
+    }
+
+    fn queue(&mut self, point: POINT) -> usize {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.pending = Some((point, self.pressed.take()));
+        self.sequence
+    }
+
+    fn open(&mut self, sequence: usize) -> Option<(POINT, Option<PanelRequest>)> {
+        if sequence != self.sequence {
+            return None;
+        }
+        self.pending.take()
+    }
+
+    fn cancel(&mut self) {
+        self.pressed = None;
+        self.pending = None;
+    }
+}
+
 thread_local! { static WINDOWS:RefCell<BTreeMap<usize,Registration>>=const {RefCell::new(BTreeMap::new())}; }
 
 pub(crate) fn parse_chord(value: &str) -> Result<(String, u32, u32), String> {
@@ -193,7 +226,7 @@ impl Desktop {
                 }
             };
         let reg = Registration {
-            tray_context: None,
+            tray: TrayGesture::default(),
             commands,
             tray_commands,
             open_panel,
@@ -509,23 +542,21 @@ unsafe extern "system" fn window_proc(
                 let context = PanelRequest::tray();
                 WINDOWS.with_borrow_mut(|map| {
                     if let Some(r) = map.get_mut(&key) {
-                        r.tray_context = Some(context);
+                        r.tray.press(context);
                     }
                 });
             }
             WM_RBUTTONUP => {
                 let mut pt = POINT::default();
-                unsafe {
-                    GetCursorPos(&mut pt);
+                unsafe { GetCursorPos(&mut pt) };
+                WINDOWS.with_borrow_mut(|map| {
+                    let Some(r) = map.get_mut(&key) else { return };
+                    let sequence = r.tray.queue(pt);
                     // Return to Explorer before entering TrackPopupMenu's modal loop.
-                    if PostMessageW(hwnd, OPEN_TRAY_MENU, pt.x as WPARAM, pt.y as LPARAM) == 0 {
-                        WINDOWS.with_borrow_mut(|map| {
-                            if let Some(r) = map.get_mut(&key) {
-                                r.tray_context.take();
-                            }
-                        });
+                    if unsafe { PostMessageW(hwnd, OPEN_TRAY_MENU, sequence, 0) } == 0 {
+                        r.tray.cancel();
                     }
-                }
+                });
             }
             _ => {}
         }
@@ -534,17 +565,19 @@ unsafe extern "system" fn window_proc(
     if msg == OPEN_TRAY_MENU {
         let route = WINDOWS.with_borrow_mut(|map| {
             let r = map.get_mut(&key)?;
+            let (point, context) = r.tray.open(w)?;
             Some((
-                r.tray_context.take(),
+                point,
+                context,
                 r.open_panel.clone(),
                 r.tray_commands.clone(),
             ))
         });
-        if let Some((context, open_panel, commands)) = route {
+        if let Some((point, context, open_panel, commands)) = route {
             let context = context
                 .and_then(PanelRequest::menu_opened)
                 .unwrap_or_else(|| PanelRequest::pinned(None));
-            match track_tray_menu(hwnd, w as i32, l as i32) {
+            match track_tray_menu(hwnd, point.x, point.y) {
                 TRAY_LIBRARY => {
                     let _ = commands.try_send(TrayCommand::Manage);
                     show(hwnd);
@@ -598,7 +631,7 @@ unsafe extern "system" fn window_proc(
     if matches!(msg, WM_CANCELMODE | WM_CAPTURECHANGED) {
         WINDOWS.with_borrow_mut(|map| {
             if let Some(r) = map.get_mut(&key) {
-                r.tray_context.take();
+                r.tray.cancel();
             }
         });
     }
@@ -627,7 +660,7 @@ unsafe extern "system" fn window_proc(
         let available = add_icon(hwnd);
         WINDOWS.with_borrow_mut(|m| {
             if let Some(r) = m.get_mut(&key) {
-                r.tray_context.take();
+                r.tray.cancel();
                 r.icon = available;
             }
         });
