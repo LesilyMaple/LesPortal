@@ -1,10 +1,12 @@
-"""从 VS x64 命令环境运行。只调用 M4 的无界面用例，不启动 Host 主程序。"""
+"""在 VS x64 命令环境中验证冻结的 M4 发行物或当前工作区。"""
 
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import tempfile
 import zipfile
@@ -64,23 +66,39 @@ def check_archives(run):
     return dist / example
 
 
+def workspace_example(run):
+    manifest = ROOT / "examples/process-plugin/package/manifest.json"
+    entry = json.loads(manifest.read_bytes())["entrypoint"]
+    executable = BUILD / "cargo" / TRIPLE / "release" / entry
+    package = run / "example.zip"
+    with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        archive.write(manifest, "manifest.json")
+        archive.write(executable, entry)
+    return package
+
+
 def main():
-    VERIFICATION.mkdir(parents=True, exist_ok=True)
-    run = Path(tempfile.mkdtemp(prefix="run-", dir=VERIFICATION))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", action="store_true", help="使用当前 Release 示例运行整个工作区，含隔离发行用例")
+    workspace = parser.parse_args().workspace
+    verification = ROOT / "target/workspace-verification" if workspace else VERIFICATION
+    verification.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix="run-", dir=verification))
     print(run, flush=True)
     tmp = run / "temp"
     tmp.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("LESPORTAL_")}
-    package = check_archives(run)
+    package = workspace_example(run) if workspace else check_archives(run)
     env.update(
         TEMP=str(tmp), TMP=str(tmp), LESPORTAL_M4_CASE_DIR=str(run),
         LESPORTAL_M4_EXAMPLE_ZIP=str(package),
     )
     command = [
         "cargo", "+1.98.1-x86_64-pc-windows-msvc", "test", "--manifest-path",
-        str(ROOT / "Cargo.toml"), "-p", "lesportal-host", "--bin", "lesportal-host",
+        str(ROOT / "Cargo.toml"),
+        *(["--workspace"] if workspace else ["-p", "lesportal-host", "--bin", "lesportal-host"]),
         "--locked", "--offline", "--release", "--target", TRIPLE,
-        "--target-dir", str(BUILD / "cargo"), "-j", "6", "m4_",
+        "--target-dir", str(BUILD / "cargo"), "-j", "6", *([] if workspace else ["m4_"]),
         "--", "--include-ignored", "--nocapture", "--test-threads=1",
     ]
     with (run / "suite.log").open("wb") as log:
@@ -94,10 +112,10 @@ def main():
     (run / "command.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), "utf8")
     result.check_returncode()
     lines = (run / "suite.log").read_text("utf8", errors="replace").splitlines()
-    summary = next(line for line in reversed(lines) if line.startswith("test result:"))
-    if " 0 passed;" in summary:
-        raise RuntimeError("没有匹配到 M4 验证用例")
-    print(summary)
+    passed = sum(int(m[1]) for line in lines if (m := re.match(r"test result: ok\. (\d+) passed;", line)))
+    if not passed:
+        raise RuntimeError("没有匹配到验证用例")
+    print(f"{passed} 项通过，日志 {run / 'suite.log'}")
 
 
 if __name__ == "__main__":
