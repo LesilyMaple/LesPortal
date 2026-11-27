@@ -15,6 +15,9 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+#[cfg(test)]
+mod tests;
+
 thread_local! { static PANEL_FIELDS:Cell<ContextFields> = const {Cell::new(ContextFields {app:false, selection:false})}; }
 
 pub(super) fn needs_selection() -> bool {
@@ -571,6 +574,10 @@ impl SelectionRead<'_> {
         failure: &'static str,
         action: impl FnOnce() -> windows::core::Result<T>,
     ) -> Result<T, String> {
+        self.with_timeout(|| action().map_err(|_| failure.into()))
+    }
+
+    fn with_timeout<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let remaining = self
             .deadline
             .saturating_duration_since(Instant::now())
@@ -592,7 +599,7 @@ impl SelectionRead<'_> {
         if Instant::now() >= self.deadline {
             return Err(lesportal_ui::zh!("context.timedOut").into());
         }
-        result.map_err(|_| failure.into())
+        result
     }
 
     fn anchor(&self, stamp: Stamp) -> Result<Anchor, String> {
@@ -704,18 +711,17 @@ impl SelectionRead<'_> {
             if protected()? {
                 return Err(lesportal_ui::zh!("context.protected").into());
             }
-            if !current() {
-                return Err(changed.into());
-            }
-            anchor.stamp.ensure_readable()?;
-            // SetConnectionTimeout and provider checks can themselves stall. Claim
-            // the read locally inside the callback, immediately before GetText.
-            let value = self.call(lesportal_ui::zh!("context.readFailed"), || {
-                if !permit.ready_now() {
-                    return Ok(None);
-                }
-                // The extra UTF-16 unit distinguishes a complete result from truncation.
-                unsafe { anchor.range.GetText(4097) }.map(Some)
+            let value = self.with_timeout(|| {
+                read_body(
+                    anchor.stamp,
+                    &current,
+                    || permit.ready_now(),
+                    self.deadline,
+                    || {
+                        // The extra UTF-16 unit distinguishes a complete result from truncation.
+                        unsafe { anchor.range.GetText(4097) }
+                    },
+                )
             })?;
             if let Some(value) = value {
                 break value;
@@ -736,6 +742,7 @@ impl SelectionRead<'_> {
         if !current() || Instant::now() >= self.deadline {
             return Err(changed.into());
         }
+        anchor.stamp.ensure_readable()?;
         Ok(Some(value.to_string()))
     }
 
@@ -756,4 +763,28 @@ impl SelectionRead<'_> {
             ranges.GetElement(0)
         })
     }
+}
+
+// Timeout configuration and provider metadata calls may stall. Recheck native
+// protection, source identity and consent at the point where GetText is entered.
+fn read_body<T>(
+    stamp: Stamp,
+    current: impl FnOnce() -> bool,
+    permitted: impl FnOnce() -> bool,
+    deadline: Instant,
+    read: impl FnOnce() -> windows::core::Result<T>,
+) -> Result<Option<T>, String> {
+    if !current() {
+        return Err(lesportal_ui::zh!("context.changedDuring").into());
+    }
+    stamp.ensure_readable()?;
+    if Instant::now() >= deadline {
+        return Err(lesportal_ui::zh!("context.timedOut").into());
+    }
+    if !permitted() {
+        return Ok(None);
+    }
+    read()
+        .map(Some)
+        .map_err(|_| lesportal_ui::zh!("context.readFailed").into())
 }

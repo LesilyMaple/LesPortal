@@ -287,6 +287,23 @@ pub(super) fn revision() -> u64 {
 }
 
 impl Stamp {
+    #[cfg(test)]
+    pub(super) fn for_test_window(hwnd: HWND) -> Self {
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        assert_ne!(thread, 0);
+        Self {
+            window: hwnd as usize,
+            pid,
+            thread,
+            focus: hwnd as usize,
+            caret: 0,
+            caret_rect: [0; 4],
+            revision: revision(),
+            fallback_input: None,
+        }
+    }
+
     pub(super) fn ensure_readable(self) -> Result<(), String> {
         let focus = self.focus as HWND;
         if unsafe { GetWindowLongPtrW(focus, GWL_STYLE) } & ES_PASSWORD as isize != 0
