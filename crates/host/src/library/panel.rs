@@ -368,7 +368,7 @@ impl Library {
         }
         // Report a denied invocation even when it requires context that we did not collect.
         if self.state.activity.risk_policy(&target.plugin, action) == "deny" {
-            let _ = c.diagnostic(&target.plugin, "RISK_DENIED");
+            self.diagnostics.host(&target.plugin, "RISK_DENIED");
             return Err(super::activity::RISK_DENIED.into());
         }
         let explicit = edited.is_some() || target.config.is_some();

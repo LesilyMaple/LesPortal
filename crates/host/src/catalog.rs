@@ -34,7 +34,16 @@ use serde_json::Value;
 
 use crate::plugin_process::host_log;
 
-type CatalogResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+pub(crate) type CatalogResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+pub(crate) fn storage_busy(error: &(dyn Error + 'static)) -> bool {
+    error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+        matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    })
+}
 
 #[derive(Clone)]
 pub(crate) struct Catalog {

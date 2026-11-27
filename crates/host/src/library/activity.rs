@@ -525,7 +525,7 @@ impl Library {
         a.input.validate(&input).map_err(|e| e.to_string())?;
         match self.state.activity.risk_policy(&plugin, a) {
             "deny" => {
-                let _ = c.diagnostic(&plugin, "RISK_DENIED");
+                self.diagnostics.host(&plugin, "RISK_DENIED");
                 return Err(RISK_DENIED.into());
             }
             "allow" => {}
@@ -747,6 +747,10 @@ impl Library {
                     )
                     .collect();
                 let deleted = c.clear_history(&id, cached).map_err(|e| e.to_string())?;
+                self.diagnostics.discard(&id);
+                if let Some(session) = self.live.get(&id) {
+                    session.take_diagnostics(usize::MAX);
+                }
                 self.awaiting_feedback
                     .retain(|execution| !deleted.contains(execution));
                 self.frozen_feedback.retain(|id, _| !deleted.contains(id));

@@ -416,14 +416,7 @@ impl Library {
         let mut blocked_plugins = None;
         let mut changed = false;
         for (id, s) in &self.live {
-            for (level, code, execution) in s.take_diagnostics() {
-                changed = true;
-                if let Err(error) =
-                    catalog.plugin_diagnostic(id, &level, &code, execution.as_deref())
-                {
-                    self.state.notice = Some(Err(error.to_string()));
-                }
-            }
+            self.diagnostics.collect(id, s, 16);
             // An accepted action can still need its existing grants while draining.
             // New child submissions are rejected separately by the admission check below.
             let managed = (!self.state.activity.closing

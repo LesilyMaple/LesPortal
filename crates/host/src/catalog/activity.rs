@@ -284,6 +284,15 @@ pub(crate) struct Binding {
     pub config: Option<String>,
     pub use_saved: bool,
 }
+pub(crate) enum DiagnosticEvent {
+    Host(&'static str),
+    Plugin {
+        level: String,
+        code: String,
+        execution: Option<String>,
+    },
+}
+
 #[derive(Clone)]
 pub(crate) struct Diagnostic {
     pub plugin: String,
@@ -948,50 +957,53 @@ impl Catalog {
         self.activity_revisions.changed(true, true);
         Ok(())
     }
-    pub(crate) fn diagnostic(&self, id: &str, category: &str) -> CatalogResult<()> {
-        self.insert_diagnostic(&self.connection()?, id, category)
-    }
-
-    pub(crate) fn session_diagnostic(&self, id: &str, category: &str) -> CatalogResult<()> {
-        self.insert_diagnostic(
-            &self.connection_with_timeout(std::time::Duration::ZERO)?,
-            id,
-            category,
-        )
-    }
-
-    fn insert_diagnostic(&self, db: &Connection, id: &str, category: &str) -> CatalogResult<()> {
-        db.execute(
-            "INSERT INTO diagnostic_events(plugin_id, category) VALUES(?1,?2)",
-            params![id, category],
-        )?;
-        self.activity_revisions.changed(false, true);
-        Ok(())
-    }
-    pub(crate) fn plugin_diagnostic(
+    pub(crate) fn write_diagnostics(
         &self,
-        id: &str,
-        level: &str,
-        code: &str,
-        exec: Option<&str>,
+        events: &[(String, DiagnosticEvent)],
     ) -> CatalogResult<()> {
-        if !matches!(level, "info" | "warn" | "error")
-            || code.is_empty()
-            || code.len() > 64
-            || !code
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.connection_with_timeout(std::time::Duration::ZERO)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut inserted = 0;
         {
-            return Err("无效的插件诊断事件".into());
+            let mut insert = tx.prepare("INSERT INTO diagnostic_events(plugin_id,category,origin,level,execution)
+                SELECT plugin_id,?2,?3,?4,?5 FROM installations WHERE plugin_id=?1
+                AND (?5 IS NULL OR EXISTS(SELECT 1 FROM task_history WHERE plugin_id=?1 AND id=?5))")?;
+            for (id, event) in events {
+                let (code, origin, level, execution) = match event {
+                    DiagnosticEvent::Host(code) => (*code, "host", "info", None),
+                    DiagnosticEvent::Plugin {
+                        code,
+                        level,
+                        execution,
+                    } => {
+                        if !matches!(level.as_str(), "info" | "warn" | "error")
+                            || code.is_empty()
+                            || code.len() > 64
+                            || !code
+                                .bytes()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                        {
+                            continue;
+                        }
+                        (
+                            code.as_str(),
+                            "plugin",
+                            level.as_str(),
+                            execution.as_deref(),
+                        )
+                    }
+                };
+                inserted += insert.execute(params![id, code, origin, level, execution])?;
+            }
         }
-        let db = self.connection()?;
-        let inserted=db.execute("INSERT INTO diagnostic_events(plugin_id,category,origin,level,execution) SELECT ?1,?2,'plugin',?3,?4 WHERE ?4 IS NULL OR EXISTS(SELECT 1 FROM task_history WHERE plugin_id=?1 AND id=?4)",params![id,code,level,exec])?;
-        if inserted == 0 {
-            return Err("诊断执行标识无效".into());
-        }
-        self.activity_revisions.changed(false, true);
+        tx.commit()?;
+        self.activity_revisions.changed(false, inserted != 0);
         Ok(())
     }
+
     pub(crate) fn events(db: &Connection, filter: Option<&str>) -> CatalogResult<Vec<Diagnostic>> {
         let mut q=db.prepare("SELECT plugin_id,stamp,category,origin,level,execution FROM diagnostic_events WHERE (?1 IS NULL OR plugin_id=?1) ORDER BY rowid DESC LIMIT 200")?;
         Ok(q.query_map([filter], |r| {

@@ -733,9 +733,9 @@ impl Session {
             .drain(..)
             .collect()
     }
-    pub(crate) fn take_diagnostics(&self) -> Vec<(String, String, Option<String>)> {
+    pub(crate) fn take_diagnostics(&self, limit: usize) -> Vec<(String, String, Option<String>)> {
         let mut queue = self.stopping.diagnostics.lock().unwrap();
-        let count = queue.len().min(16);
+        let count = queue.len().min(limit);
         queue.drain(..count).collect()
     }
     pub(crate) fn reply_public(&self, reply: Message) {

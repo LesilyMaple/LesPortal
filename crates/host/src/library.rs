@@ -13,6 +13,7 @@ mod governance;
 mod upgrade;
 pub(crate) use governance::GovernanceCommand;
 mod activity;
+mod diagnostics;
 mod exit;
 pub(crate) use activity::{ActivityCommand, SelectionTrigger};
 pub(crate) use exit::{ExitHistoryErrors, ExitTarget};
@@ -309,6 +310,7 @@ struct Library {
     // The current snapshot remains in state.sessions. Unpersisted terminal calls stay
     // pinned by awaiting_feedback until the write succeeds or shutdown hands them off.
     history_retries: BTreeMap<String, std::time::Instant>,
+    diagnostics: diagnostics::Diagnostics,
     cleared_history: BTreeSet<String>,
     next_detail_expiry: Option<SystemTime>,
     loaded_tasks: activity::HistoryRead<(Option<String>, Option<u32>)>,
@@ -394,7 +396,7 @@ impl Library {
                             SessionPhase::Exited { .. } => "PLUGIN_EXITED",
                             SessionPhase::Failed(_) => "PLUGIN_FAILED",
                         };
-                        let _ = catalog.session_diagnostic(id, category);
+                        self.diagnostics.host(id, category);
                     }
                     if let Some(record) = self.state.force_uninstalls.get_mut(id) {
                         record.observe(&snapshot);
@@ -456,6 +458,13 @@ impl Library {
                 changed |= self.advance_upgrades(catalog);
             }
             changed |= self.advance_runtime(catalog);
+            match self.diagnostics.flush(catalog, std::time::Instant::now()) {
+                Ok(persisted) => changed |= persisted,
+                Err(error) => {
+                    self.state.notice = Some(Err(format!("保存诊断失败：{error}")));
+                    changed = true;
+                }
+            }
             // 依赖恢复或故障恢复可能刚创建新运行代，须继续轮询它的首次注册或失败。
             observing |= self
                 .live
@@ -494,9 +503,14 @@ impl Library {
             let wait = retry_feedback.map_or(wait, |at| {
                 wait.min(at.saturating_duration_since(std::time::Instant::now()))
             });
-            let wait = self.history_retries.values().min().map_or(wait, |at| {
-                wait.min(at.saturating_duration_since(std::time::Instant::now()))
-            });
+            let wait = self
+                .history_retries
+                .values()
+                .chain(self.diagnostics.retry_at.iter())
+                .min()
+                .map_or(wait, |at| {
+                    wait.min(at.saturating_duration_since(std::time::Instant::now()))
+                });
             // Publish eligibility only between mutations. Read-only queries can share
             // this idle interval and do not restart the deadline for scheduled work.
             selection_permits.revalidate(&self.state);
@@ -648,9 +662,17 @@ impl Library {
                     .observe_executions(&id, &snapshot)
                     .map_err(|e| io::Error::other(e.to_string()))
             });
+            self.diagnostics.collect(&id, &session, usize::MAX);
             if let Err(error) = result {
                 first_error.get_or_insert(error);
             }
+        }
+        // Shutdown has a single best-effort diagnostic write regardless of plugin count.
+        self.diagnostics.retry_at = None;
+        if let Err(error) = self.diagnostics.flush(catalog, std::time::Instant::now()) {
+            host_log(format_args!("event=final_diagnostics_failed error={error}"));
+        } else if self.diagnostics.retry_at.is_some() {
+            host_log(format_args!("event=final_diagnostics_busy"));
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -692,6 +714,7 @@ impl Library {
             } else {
                 self.state.issues.remove(id);
             }
+            self.diagnostics.collect(id, session, usize::MAX);
             self.live.remove(id);
             self.history_retries.remove(id);
             self.state.activity.exit_history_errors.sessions.remove(id);
@@ -832,6 +855,7 @@ impl Library {
             self.state.uninstall_operations.remove(id);
             self.state.issues.remove(id);
             if delete_data {
+                self.diagnostics.discard(id);
                 self.state.previous.remove(id);
                 Arc::make_mut(&mut self.state.activity.feedback).retain(|f| f.plugin != id);
             }

@@ -256,7 +256,7 @@ impl Library {
             .name("system-session-cleanup".into())
             .spawn(move || {
                 for id in self.live.keys() {
-                    let _ = catalog.diagnostic(id, "SYSTEM_SESSION_ENDING");
+                    self.diagnostics.host(id, "SYSTEM_SESSION_ENDING");
                 }
                 self.finish_sessions(&catalog)
             })?;
