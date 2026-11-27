@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::activity::PolicyChange;
 use crate::library::{ActivityCommand, RuntimeCommand};
 
 impl LibraryWindow {
@@ -323,6 +324,8 @@ impl LibraryWindow {
         .enumerate()
         {
             let plugin = id.clone();
+            let hash = p.content_hash.clone();
+            let source = p.source.clone();
             policy = policy.child(
                 Button::new(("risk-policy", i))
                     .outline()
@@ -333,8 +336,9 @@ impl LibraryWindow {
                         v.send(
                             Command::Activity(ActivityCommand::SetPolicy {
                                 plugin: plugin.clone(),
-                                risk: key.into(),
-                                days,
+                                hash: hash.clone(),
+                                source: source.clone(),
+                                change: PolicyChange::Risk(key.into()),
                             }),
                             cx,
                         )
@@ -352,7 +356,8 @@ impl LibraryWindow {
         .enumerate()
         {
             let plugin = id.clone();
-            let risk = risk.to_owned();
+            let hash = p.content_hash.clone();
+            let source = p.source.clone();
             days_row = days_row.child(
                 Button::new(("history-policy", i))
                     .outline()
@@ -363,8 +368,9 @@ impl LibraryWindow {
                         v.send(
                             Command::Activity(ActivityCommand::SetPolicy {
                                 plugin: plugin.clone(),
-                                risk: risk.clone(),
-                                days: n,
+                                hash: hash.clone(),
+                                source: source.clone(),
+                                change: PolicyChange::Retention(n),
                             }),
                             cx,
                         )

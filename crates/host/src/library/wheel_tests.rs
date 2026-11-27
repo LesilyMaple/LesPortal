@@ -228,8 +228,9 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
     conn.commands
         .send(Command::Activity(ActivityCommand::SetPolicy {
             plugin: PLUGIN.into(),
-            risk: "confirm".into(),
-            days: 1,
+            hash: state.packages[0].content_hash.clone(),
+            source: state.packages[0].source.clone(),
+            change: crate::catalog::activity::PolicyChange::Retention(1),
         }))
         .unwrap();
     for name in ["甲", "乙"] {

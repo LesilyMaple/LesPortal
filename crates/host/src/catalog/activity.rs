@@ -128,6 +128,11 @@ pub(crate) struct Preferences {
     pub risk: String,
 }
 
+pub(crate) enum PolicyChange {
+    Risk(String),
+    Retention(i64),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum FeedbackChannel {
     Copy,
@@ -459,18 +464,32 @@ impl Catalog {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
-    pub(crate) fn set_activity_preferences(
+    pub(crate) fn set_activity_policy(
         &self,
         id: &str,
-        days: i64,
-        risk: &str,
+        hash: &str,
+        source: &str,
+        change: &PolicyChange,
     ) -> CatalogResult<()> {
-        if !(0..=30).contains(&days) || !["confirm", "allow", "deny"].contains(&risk) {
-            return Err("无效的历史期限或风险策略".into());
-        }
         let mut db = self.connection()?;
-        let tx = db.transaction()?;
-        tx.execute("INSERT INTO activity_preferences(plugin_id,detail_days,risk) VALUES (?1,?2,?3) ON CONFLICT(plugin_id) DO UPDATE SET detail_days=excluded.detail_days,risk=excluded.risk",params![id,days,risk])?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM installations WHERE plugin_id=?1 AND content_hash=?2 AND source=?3 AND state='installed')",
+            params![id, hash, source], |row| row.get(0),
+        )?;
+        if !matches {
+            return Err("插件安装已改变，请在当前版本的设置页重新选择。".into());
+        }
+        let days = match change {
+            PolicyChange::Risk(risk) if matches!(risk.as_str(), "confirm" | "allow" | "deny") => {
+                tx.execute("INSERT INTO activity_preferences(plugin_id,risk) VALUES (?1,?2) ON CONFLICT(plugin_id) DO UPDATE SET risk=excluded.risk",params![id,risk])?;
+                tx.commit()?;
+                return Ok(());
+            }
+            PolicyChange::Retention(days) if (0..=30).contains(days) => *days,
+            _ => return Err("无效的历史期限或风险策略".into()),
+        };
+        tx.execute("INSERT INTO activity_preferences(plugin_id,detail_days) VALUES (?1,?2) ON CONFLICT(plugin_id) DO UPDATE SET detail_days=excluded.detail_days",params![id,days])?;
         tx.execute("UPDATE task_history SET expires=min(expires,submitted+?2*86400) WHERE plugin_id=?1 AND expires IS NOT NULL",params![id,days])?;
         Self::expire_details(&tx)?;
         let mut retention = self.activity_revisions.retention.lock().unwrap();

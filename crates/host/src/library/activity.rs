@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::activity::{Binding, Preferences, TaskRow};
+use crate::catalog::activity::{Binding, PolicyChange, Preferences, TaskRow};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -116,8 +116,9 @@ pub(crate) enum ActivityCommand {
     },
     SetPolicy {
         plugin: String,
-        risk: String,
-        days: i64,
+        hash: String,
+        source: String,
+        change: PolicyChange,
     },
     Confirm(String),
     Dismiss(String),
@@ -681,10 +682,24 @@ impl Library {
                 c.set_feedback_notify(&plugin, notify)
                     .map_err(|e| e.to_string())?;
             }
-            ActivityCommand::SetPolicy { plugin, risk, days } => {
-                c.set_activity_preferences(&plugin, days, &risk)
+            ActivityCommand::SetPolicy {
+                plugin,
+                hash,
+                source,
+                change,
+            } => {
+                c.set_activity_policy(&plugin, &hash, &source, &change)
                     .map_err(|e| e.to_string())?;
-                self.state.activity.prompt = None;
+                if matches!(change, PolicyChange::Risk(_))
+                    && self
+                        .state
+                        .activity
+                        .prompt
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.plugin == plugin)
+                {
+                    self.state.activity.prompt = None;
+                }
             }
             ActivityCommand::Dismiss(token) => {
                 self.check_prompt(&token)?;

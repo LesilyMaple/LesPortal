@@ -6,7 +6,7 @@ const PLUGIN: &str = "org.lesportal.example";
 
 #[test]
 fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()> {
-    use super::activity::{FeedbackChannel, FeedbackStatus};
+    use super::activity::{FeedbackChannel, FeedbackStatus, PolicyChange};
     let root = tempfile::tempdir()?;
     let catalog = Catalog::open(root.path())?;
     let db = catalog.connection()?;
@@ -15,6 +15,7 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
         params![PLUGIN, MANIFEST],
     )?;
     let packages = catalog.list()?;
+    let policy = |change| catalog.set_activity_policy(PLUGIN, "example-hash", "local", &change);
     let permit = || -> CatalogResult<_> {
         Ok(catalog
             .activity_preferences(&packages)?
@@ -50,9 +51,11 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
     assert!(first.present(|access| access.copy && access.notification) == Ok(true));
     catalog.set_feedback_notify(PLUGIN, false)?;
     catalog.set_feedback_notify(PLUGIN, true)?;
-    catalog.set_activity_preferences(PLUGIN, 1, "deny")?;
+    policy(PolicyChange::Risk("deny".into()))?;
+    policy(PolicyChange::Retention(1))?;
     assert!(first.present(|access| access.copy && !access.notification) == Ok(true));
-    catalog.set_activity_preferences(PLUGIN, 0, "confirm")?;
+    policy(PolicyChange::Risk("confirm".into()))?;
+    policy(PolicyChange::Retention(0))?;
     catalog.set_feedback_mode(PLUGIN, "example-hash", "local", "task")?;
     assert!(first.present(|access| access.copy) == Ok(false));
     catalog.set_feedback_mode(PLUGIN, "example-hash", "local", "copy")?;
@@ -83,7 +86,7 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
             .map(|(_, result)| (id, result))
     };
     let (session_id, session_only) = submit()?;
-    catalog.set_activity_preferences(PLUGIN, 1, "confirm")?;
+    policy(PolicyChange::Retention(1))?;
     let (retained_id, retained) = submit()?;
     let (_, another) = submit()?;
     db.execute(
@@ -91,8 +94,8 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
         [],
     )?;
     assert!(retained.current());
-    catalog.set_activity_preferences(PLUGIN, 0, "confirm")?;
-    catalog.set_activity_preferences(PLUGIN, 30, "confirm")?;
+    policy(PolicyChange::Retention(0))?;
+    policy(PolicyChange::Retention(30))?;
     assert!(!retained.current());
     assert!(!another.current());
     assert!(session_only.current());
@@ -140,6 +143,42 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
     catalog.clear_history(PLUGIN, Default::default())?;
     assert!(!session_only.current());
     assert!(!newest.current());
+    Ok(())
+}
+
+#[test]
+fn stale_settings_cannot_cross_installations_or_overwrite_other_policies() -> CatalogResult<()> {
+    use super::activity::PolicyChange::{Retention, Risk};
+    let root = tempfile::tempdir()?;
+    let catalog = Catalog::open(root.path())?;
+    let db = catalog.connection()?;
+    db.execute(
+        "INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'hash1','local')",
+        params![PLUGIN, MANIFEST],
+    )?;
+    let set = |change| catalog.set_activity_policy(PLUGIN, "hash1", "local", &change);
+    set(Risk("deny".into()))?;
+    set(Retention(7))?;
+    let packages = catalog.list()?;
+    assert_eq!(
+        catalog.activity_preferences(&packages)?[PLUGIN].risk,
+        "deny"
+    );
+    set(Retention(0))?;
+    set(Risk("confirm".into()))?;
+    assert_eq!(
+        catalog.activity_preferences(&packages)?[PLUGIN].detail_days,
+        0
+    );
+    db.execute(
+        "UPDATE installations SET content_hash='hash2' WHERE plugin_id=?1",
+        [PLUGIN],
+    )?;
+    assert!(set(Risk("allow".into())).is_err());
+    assert!(set(Retention(30)).is_err());
+    let prefs = catalog.activity_preferences(&catalog.list()?)?;
+    assert_eq!(prefs[PLUGIN].risk, "confirm");
+    assert_eq!(prefs[PLUGIN].detail_days, 0);
     Ok(())
 }
 
