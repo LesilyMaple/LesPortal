@@ -2,11 +2,20 @@ use super::*;
 use std::{ptr::null_mut, sync::Weak, thread};
 use windows_sys::Win32::UI::Controls::EM_SETSEL;
 
-// A message-only EDIT never takes focus or sends input to the interactive desktop.
+thread_local! { static GET_TEXT_CALLS: Cell<u32> = const { Cell::new(0) }; }
+
+pub(super) fn note_get_text() {
+    GET_TEXT_CALLS.set(GET_TEXT_CALLS.get() + 1);
+}
+
 struct HiddenEdit(HWND);
 
 impl HiddenEdit {
     fn new() -> Self {
+        Self::create(HWND_MESSAGE, 0)
+    }
+
+    fn create(parent: HWND, style: WINDOW_STYLE) -> Self {
         let class = "EDIT\0".encode_utf16().collect::<Vec<_>>();
         let text = "test fixture\0".encode_utf16().collect::<Vec<_>>();
         let hwnd = unsafe {
@@ -14,12 +23,12 @@ impl HiddenEdit {
                 0,
                 class.as_ptr(),
                 text.as_ptr(),
+                style,
                 0,
                 0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
+                250,
+                100,
+                parent,
                 null_mut(),
                 null_mut(),
                 std::ptr::null(),
@@ -29,6 +38,98 @@ impl HiddenEdit {
         unsafe { SendMessageW(hwnd, EM_SETSEL, 0, 4) };
         Self(hwnd)
     }
+}
+
+// The Windows UIA proxy for a standard EDIT needs a native window with a
+// message loop. WS_POPUP without WS_VISIBLE keeps it off the interactive desktop.
+struct PumpedEdit {
+    hwnd: HWND,
+    owner: Option<thread::JoinHandle<()>>,
+}
+
+impl PumpedEdit {
+    fn new() -> Self {
+        let (created, hwnd) = mpsc::sync_channel(1);
+        let owner = thread::spawn(move || {
+            let edit = HiddenEdit::create(null_mut(), WS_POPUP);
+            created.send(edit.0 as usize).unwrap();
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 && msg.message != WM_APP {
+                unsafe { DispatchMessageW(&msg) };
+            }
+        });
+        Self {
+            hwnd: hwnd.recv_timeout(Duration::from_secs(3)).unwrap() as HWND,
+            owner: Some(owner),
+        }
+    }
+}
+
+impl Drop for PumpedEdit {
+    fn drop(&mut self) {
+        unsafe { PostMessageW(self.hwnd, WM_APP, 0, 0) };
+        self.owner.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn native_uia_get_text_runs_once_for_plain_text_and_never_after_revocation_or_masking() {
+    let edit = PumpedEdit::new();
+    let stamp = Stamp::for_test_window(edit.hwnd);
+    let session = SelectionApi::open().unwrap();
+    let reader = SelectionRead {
+        api: &session.api,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    let handle = windows::Win32::Foundation::HWND(edit.hwnd);
+    let element = unsafe { reader.api.ElementFromHandle(handle) }.unwrap();
+    let anchor = reader.anchor_element(element, stamp).unwrap();
+    let (plain_permit, plain_manager) = SelectionPermit::for_test_panel();
+    GET_TEXT_CALLS.set(0);
+    assert_eq!(
+        reader.text(&anchor, || true, false, plain_permit),
+        Ok(Some("test".into()))
+    );
+    assert_eq!(GET_TEXT_CALLS.get(), 1);
+    drop(plain_manager);
+
+    let (permit, revoke) = SelectionPermit::for_test_panel();
+    let (checking, entered) = mpsc::sync_channel(1);
+    let (ack, revoked) = mpsc::sync_channel(1);
+    let manager = thread::spawn(move || {
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        revoke();
+        ack.send(()).unwrap();
+    });
+    let checks = Cell::new(0);
+    let slow_source = || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 1 {
+            checking.send(()).unwrap();
+            revoked.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        true
+    };
+    assert_eq!(reader.text(&anchor, slow_source, false, permit), Ok(None));
+    manager.join().unwrap();
+    assert_eq!(GET_TEXT_CALLS.get(), 1);
+
+    let (permit, _manager) = SelectionPermit::for_test_panel();
+    let checks = Cell::new(0);
+    let mask_before_read = || {
+        checks.set(checks.get() + 1);
+        // The two earlier native checks bracket UIA focus/range/password metadata.
+        if checks.get() == 3 {
+            let style = unsafe { GetWindowLongPtrW(edit.hwnd, GWL_STYLE) };
+            unsafe { SetWindowLongPtrW(edit.hwnd, GWL_STYLE, style | ES_PASSWORD as isize) };
+        }
+        true
+    };
+    assert_eq!(
+        reader.text(&anchor, mask_before_read, false, permit),
+        Err(lesportal_ui::zh!("context.protected").into())
+    );
+    assert_eq!(GET_TEXT_CALLS.get(), 1);
 }
 
 impl Drop for HiddenEdit {

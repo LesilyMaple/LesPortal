@@ -719,6 +719,8 @@ impl SelectionRead<'_> {
                     self.deadline,
                     || {
                         // The extra UTF-16 unit distinguishes a complete result from truncation.
+                        #[cfg(test)]
+                        tests::note_get_text();
                         unsafe { anchor.range.GetText(4097) }
                     },
                 )

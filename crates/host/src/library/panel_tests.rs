@@ -23,6 +23,22 @@ fn catalog_fixture(risk: &str) -> (tempfile::TempDir, Catalog, Library) {
     (root, c, library)
 }
 
+impl SelectionPermit {
+    pub(crate) fn for_test_panel() -> (Self, impl FnOnce()) {
+        let (_root, _catalog, mut library) = catalog_fixture("readOnly");
+        let mut permits = selection::SelectionPermits::default();
+        let permit = permits
+            .issue(&library.state, SelectionTrigger::Panel)
+            .unwrap()
+            .unwrap();
+        (permit, move || {
+            permits.suspend();
+            library.state.activity.closing = true;
+            permits.revalidate(&library.state);
+        })
+    }
+}
+
 #[test]
 fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
     let (_root, catalog, mut library) = catalog_fixture("readOnly");
