@@ -481,3 +481,119 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
         "disabled_count_after=5 retained_wheel=restored reinstall_enabled=false explicit_trust=true permanently_removed=plugin_slots,history,hotkeys"
     );
 }
+
+#[test]
+#[ignore = "需要隔离的发行示例 ZIP 和证据目录"]
+fn release_manager_handles_cancel_exit_and_terminal_history_under_a_writer_lock() {
+    let root = PathBuf::from(std::env::var_os("LESPORTAL_M4_CASE_DIR").unwrap())
+        .join(format!("locked-manager-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let zip = PathBuf::from(std::env::var_os("LESPORTAL_M4_EXAMPLE_ZIP").unwrap());
+    let catalog = Catalog::open(&root).unwrap();
+    let preview = catalog.preview_install(&zip).unwrap();
+    let package = catalog.import_confirmed(&preview).unwrap();
+    catalog
+        .set_enabled(&package.manifest.plugin_id, true)
+        .unwrap();
+    drop(catalog);
+
+    let (service, conn) = LibraryService::open(root.clone()).unwrap();
+    let state = wait_state(&conn, |s| s.runtime_discoverable(PLUGIN));
+    let action = state
+        .panel_entries()
+        .into_iter()
+        .find(|e| e.target.action == "echo")
+        .unwrap();
+    let (reply, rx) = async_channel::bounded(1);
+    conn.commands
+        .send(Command::Panel(PanelCommand::Submit {
+            target: action.target,
+            contract: action.contract,
+            input: Some(json!({"text":"写锁验收","delayMs":2400})),
+            context: PanelContext::default(),
+            reply,
+        }))
+        .unwrap();
+    let PanelReceipt::Submitted(id) = rx.recv_blocking().unwrap().unwrap() else {
+        panic!("合成回显应被受理");
+    };
+    wait_state(&conn, |s| {
+        s.sessions[PLUGIN]
+            .executions
+            .iter()
+            .any(|e| e.id == id && e.state == ExecutionState::Running)
+    });
+    let db = rusqlite::Connection::open(root.join("data/platform/platform.sqlite")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let cancel_at = Instant::now();
+    conn.commands
+        .send(Command::Runtime(RuntimeCommand::Cancel {
+            plugin: PLUGIN.into(),
+            execution: id.clone(),
+        }))
+        .unwrap();
+    wait_state(&conn, |s| {
+        s.runtime
+            .force_review
+            .get(PLUGIN)
+            .is_some_and(|(_, e)| e == &id)
+    });
+    let cancel = cancel_at.elapsed();
+    let exit_at = Instant::now();
+    conn.commands
+        .send(Command::Activity(ActivityCommand::RequestExit))
+        .unwrap();
+    wait_state(&conn, |s| s.activity.choosing_exit);
+    let exit = exit_at.elapsed();
+    conn.commands
+        .send(Command::Activity(ActivityCommand::KeepRunning))
+        .unwrap();
+    wait_state(&conn, |s| !s.activity.closing);
+    wait_state(&conn, |s| {
+        s.sessions[PLUGIN]
+            .executions
+            .iter()
+            .any(|e| e.id == id && matches!(e.state, ExecutionState::Succeeded(_)))
+    });
+    let before: Option<i64> = db
+        .query_row(
+            "SELECT finished FROM task_history WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(before.is_none());
+    let (reply, rx) = mpsc::sync_channel(1);
+    let ping = Instant::now();
+    conn.commands
+        .send(Command::SelectionNeeded {
+            trigger: SelectionTrigger::Panel,
+            reply,
+        })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    let ping = ping.elapsed();
+    db.execute_batch("ROLLBACK").unwrap();
+    wait_state(&conn, |s| {
+        s.activity
+            .tasks
+            .iter()
+            .any(|t| t.id == id && t.status == "已完成")
+    });
+    service.shutdown().unwrap();
+    let finished: i64 = db
+        .query_row(
+            "SELECT count(*) FROM task_history WHERE id=?1 AND finished IS NOT NULL",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(finished, 1);
+    assert!(cancel < Duration::from_secs(2) && exit < Duration::from_secs(2));
+    println!(
+        "execution={id} writer_lock=true cancel_ms={} exit_ms={} terminal_query_ms={} persisted_terminal_rows={finished}",
+        cancel.as_millis(),
+        exit.as_millis(),
+        ping.as_millis()
+    );
+}
