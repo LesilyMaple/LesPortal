@@ -1,8 +1,7 @@
 use super::*;
 use std::fs;
 
-#[test]
-fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause() {
+fn installed_fixture() -> (tempfile::TempDir, Catalog, Library, String) {
     let root = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(root.path()).unwrap();
     let source = root.path().join("source");
@@ -27,7 +26,11 @@ fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause(
         ..Library::default()
     };
     library.refresh(&catalog).unwrap();
-    let old = Session::finished_for_recovery(
+    (root, catalog, library, id.into())
+}
+
+fn old_session(id: &str) -> Session {
+    Session::finished_for_recovery(
         id,
         Execution {
             id: "old-task".into(),
@@ -35,7 +38,14 @@ fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause(
             result: None,
             state: ExecutionState::Interrupted,
         },
-    );
+    )
+}
+
+#[test]
+fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause() {
+    let (_root, catalog, mut library, plugin) = installed_fixture();
+    let id = plugin.as_str();
+    let old = old_session(id);
     let original = old.snapshot().runtime_id;
     library.live.insert(id.into(), old);
     let db = catalog.connection().unwrap();
@@ -94,4 +104,49 @@ fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause(
         "recoveryPaused".into(),
         "true".into()
     )));
+}
+
+#[test]
+fn disable_and_uninstall_keep_the_pending_operation_under_writer_contention() {
+    let (_root, catalog, mut library, id) = installed_fixture();
+    let db = catalog.connection().unwrap();
+    library.live.insert(id.clone(), old_session(&id));
+    db.execute("INSERT INTO task_history(id,plugin_id,action_id,root,status) VALUES('old-task',?1,'echo','old-task','执行中')", [&id]).unwrap();
+    library
+        .apply(Command::Disable(id.clone()), &catalog)
+        .unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(!library.advance_stops(&catalog));
+    assert!(library.state.pending_disables.contains(&id));
+    assert!(library.live.contains_key(&id));
+    assert!(!library.state.issues.contains_key(&id));
+    db.execute_batch("ROLLBACK").unwrap();
+    library.lifecycle_retries.remove(&id);
+    assert!(library.advance_stops(&catalog));
+    assert!(!library.state.pending_disables.contains(&id));
+    assert!(!library.live.contains_key(&id));
+    assert_eq!(library.state.previous[&id].len(), 1);
+
+    library
+        .apply(
+            Command::Uninstall {
+                plugin: id.clone(),
+                delete_data: true,
+            },
+            &catalog,
+        )
+        .unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let now = Instant::now();
+    assert!(!library.advance_stops(&catalog));
+    assert!(now.elapsed() < Duration::from_secs(2));
+    assert_eq!(library.state.pending_uninstalls.get(&id), Some(&true));
+    assert!(library.state.previous.contains_key(&id));
+    db.execute_batch("ROLLBACK").unwrap();
+    library.lifecycle_retries.remove(&id);
+    assert!(library.advance_stops(&catalog));
+    assert!(!library.state.pending_uninstalls.contains_key(&id));
+    assert!(!library.state.previous.contains_key(&id));
+    assert!(catalog.list().unwrap().is_empty());
+    assert!(catalog.task_rows(Some(&id)).unwrap().is_empty());
 }

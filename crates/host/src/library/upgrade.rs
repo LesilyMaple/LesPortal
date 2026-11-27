@@ -346,7 +346,9 @@ impl Library {
         }
         let flow = self.upgrades.get_mut(id).ok_or(stale)?;
         let process = snapshot.process.ok_or(stale)?;
-        catalog.guard_upgrade_old(id, &flow.op, &process)?;
+        catalog
+            .guard_upgrade_process(id, &flow.op, &process, false)
+            .map_err(|e| format!("登记升级进程失败：{e}"))?;
         flow.old_guard = Some(process);
         session.request_upgrade_force_stop(target.revision, target.active_executions.iter().map(|(id, _)| id.clone()).collect(), || {
             host_log(format_args!(
@@ -611,18 +613,24 @@ impl Library {
     ) -> Result<bool, String> {
         if let Some(session) = self.live.get(id) {
             let snapshot = session.snapshot();
+            let finished = session.is_finished();
             if let Some(process) = snapshot.process
                 && flow.old_guard != Some(process)
             {
-                catalog.guard_upgrade_old(id, &flow.op, &process)?;
+                if !self.background_storage(id, |_| {
+                    catalog.guard_upgrade_process(id, &flow.op, &process, false)
+                })? {
+                    return Ok(false);
+                }
                 flow.old_guard = Some(process);
             }
-            if !session.is_finished()
+            if !finished
                 || matches!(
                     snapshot.force_stop,
                     Some(ForceStopState::Requested | ForceStopState::Failed(_))
                 )
             {
+                let session = &self.live[id];
                 if !flow.old_stop_sent && !session.has_active_execution() {
                     flow.old_stop_sent = true;
                     session.request_stop();
@@ -635,7 +643,12 @@ impl Library {
                 }
                 return Ok(false);
             }
-            self.archive(id).or_else(|_| self.archive(id))?;
+            if !self
+                .background_archive(id)
+                .or_else(|_| self.background_archive(id))?
+            {
+                return Ok(false);
+            }
         }
         let store = catalog.clone();
         let plugin = id.to_owned();
@@ -664,7 +677,11 @@ impl Library {
         if let Some(process) = snapshot.process
             && flow.candidate_guard != Some(process)
         {
-            catalog.guard_upgrade_candidate(id, &flow.op, &process)?;
+            if !self.background_storage(id, |_| {
+                catalog.guard_upgrade_process(id, &flow.op, &process, true)
+            })? {
+                return Ok(false);
+            }
             flow.candidate_guard = Some(process);
         }
         if let SessionPhase::Failed(reason) = snapshot.phase {
@@ -775,7 +792,12 @@ impl Library {
                 }
                 return Ok(false);
             }
-            self.archive(id).or_else(|_| self.archive(id))?;
+            if !self
+                .background_archive(id)
+                .or_else(|_| self.background_archive(id))?
+            {
+                return Ok(false);
+            }
         }
         let store = catalog.clone();
         let plugin = id.to_owned();
@@ -855,7 +877,12 @@ impl Library {
                         }
                         return Ok(false);
                     }
-                    self.archive(id).or_else(|_| self.archive(id))?;
+                    if !self
+                        .background_archive(id)
+                        .or_else(|_| self.background_archive(id))?
+                    {
+                        return Ok(false);
+                    }
                     if flow.restore_started {
                         return Err(format!("活动版本注册后提前退出：{:?}", snapshot.phase));
                     }

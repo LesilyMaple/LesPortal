@@ -448,21 +448,32 @@ impl Library {
                     }
                     continue;
                 }
-                if let Err(e) = self.archive(&id) {
-                    self.state.issues.insert(id.clone(), e);
-                    continue;
+                match self.background_archive(&id) {
+                    Ok(false) => continue,
+                    Err(e) => {
+                        self.state.issues.insert(id.clone(), e);
+                        continue;
+                    }
+                    Ok(true) => {}
                 }
                 changed = true;
                 index = None;
             }
             if !blocked {
+                if self.start_on_enable(&id) {
+                    match self.background_storage(&id, |lib| {
+                        let package = catalog.runtime_with_timeout(&id, Duration::ZERO)?;
+                        Ok(lib.start_verified(&id, package)?)
+                    }) {
+                        Ok(false) => continue,
+                        Err(e) => {
+                            self.state.issues.insert(id.clone(), e);
+                        }
+                        Ok(true) => {}
+                    }
+                }
                 self.waiting_dependencies.remove(&id);
                 index = None;
-                if self.start_on_enable(&id)
-                    && let Err(e) = self.start(catalog, &id)
-                {
-                    self.state.issues.insert(id, e);
-                }
                 changed = true;
             }
         }

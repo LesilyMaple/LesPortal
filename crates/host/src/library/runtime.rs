@@ -726,9 +726,7 @@ impl Library {
             "event=runtime_restart plugin_id={id} attempt={}",
             attempts.len()
         ));
-        let session = Session::enable(verified)?;
-        self.live.insert(id.into(), session);
-        self.state.issues.remove(id);
+        self.start_verified(id, verified)?;
         Ok(())
     }
 }

@@ -420,57 +420,38 @@ impl Catalog {
         run().map_err(|e| format!("准备候选运行环境失败：{e}"))
     }
 
-    pub(crate) fn guard_upgrade_old(
-        &self,
-        id: &str,
-        op: &str,
-        p: &ProcessIdentity,
-    ) -> Result<(), String> {
-        self.guard_upgrade_process(id, op, p, false)
-    }
-    pub(crate) fn guard_upgrade_candidate(
-        &self,
-        id: &str,
-        op: &str,
-        p: &ProcessIdentity,
-    ) -> Result<(), String> {
-        self.guard_upgrade_process(id, op, p, true)
-    }
-    fn guard_upgrade_process(
+    pub(crate) fn guard_upgrade_process(
         &self,
         id: &str,
         op: &str,
         p: &ProcessIdentity,
         candidate: bool,
-    ) -> Result<(), String> {
-        let run = || -> CatalogResult<_> {
-            let mut db = self.connection()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let o = load(&tx, id, op)?;
-            let (previous, sql) = if candidate && o.phase == "probing" {
-                (
-                    o.new_process,
-                    "UPDATE upgrade_operations SET new_pid=?2,new_created=?3 WHERE operation=?1",
-                )
-            } else if !candidate && o.phase == "draining" {
-                (
-                    o.old_process,
-                    "UPDATE upgrade_operations SET old_pid=?2,old_created=?3 WHERE operation=?1",
-                )
-            } else {
-                return Err("升级运行实例阶段已改变".into());
-            };
-            if previous != Some(*p) {
-                exited(previous, "上次登记的")?;
-            }
-            if p.pid == 0 || p.creation_time <= 0 {
-                return Err("升级进程身份无效".into());
-            }
-            tx.execute(sql, params![op, p.pid, p.creation_time])?;
-            tx.commit()?;
-            Ok(())
+    ) -> CatalogResult<()> {
+        let mut db = self.connection_with_timeout(std::time::Duration::ZERO)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let o = load(&tx, id, op)?;
+        let (previous, sql) = if candidate && o.phase == "probing" {
+            (
+                o.new_process,
+                "UPDATE upgrade_operations SET new_pid=?2,new_created=?3 WHERE operation=?1",
+            )
+        } else if !candidate && o.phase == "draining" {
+            (
+                o.old_process,
+                "UPDATE upgrade_operations SET old_pid=?2,old_created=?3 WHERE operation=?1",
+            )
+        } else {
+            return Err("升级运行实例阶段已改变".into());
         };
-        run().map_err(|e| format!("登记升级进程失败：{e}"))
+        if previous != Some(*p) {
+            exited(previous, "上次登记的")?;
+        }
+        if p.pid == 0 || p.creation_time <= 0 {
+            return Err("升级进程身份无效".into());
+        }
+        tx.execute(sql, params![op, p.pid, p.creation_time])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn commit_upgrade(&self, id: &str, op: &str) -> Result<(), String> {

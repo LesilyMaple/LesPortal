@@ -383,8 +383,9 @@ impl Catalog {
         prepare().map_err(|e| format!("准备卸载失败：{e}"))
     }
 
+    #[cfg(test)]
     pub(crate) fn uninstall(&self, id: &str, delete_data: bool) -> Result<(), String> {
-        self.uninstall_inner(id, delete_data)
+        self.uninstall_with_timeout(id, delete_data, Duration::from_secs(3))
             .map_err(|e| format!("卸载未完成：{e}。排除问题后可按原选择重试。"))
     }
 
@@ -419,8 +420,13 @@ impl Catalog {
         record().map_err(|e| format!("记录强制停止的插件进程失败：{e}"))
     }
 
-    fn uninstall_inner(&self, id: &str, delete_data: bool) -> CatalogResult<()> {
-        let mut db = self.connection()?;
+    pub(crate) fn uninstall_with_timeout(
+        &self,
+        id: &str,
+        delete_data: bool,
+        timeout: Duration,
+    ) -> CatalogResult<()> {
+        let mut db = self.connection_with_timeout(timeout)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active = tx
             .query_row(

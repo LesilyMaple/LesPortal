@@ -311,6 +311,7 @@ struct Library {
     // pinned by awaiting_feedback until the write succeeds or shutdown hands them off.
     history_retries: BTreeMap<String, std::time::Instant>,
     diagnostics: diagnostics::Diagnostics,
+    lifecycle_retries: BTreeMap<String, std::time::Instant>,
     cleared_history: BTreeSet<String>,
     next_detail_expiry: Option<SystemTime>,
     loaded_tasks: activity::HistoryRead<(Option<String>, Option<u32>)>,
@@ -359,6 +360,8 @@ impl Library {
         let mut retry_feedback: Option<std::time::Instant> = None;
         loop {
             let mut observing = false;
+            self.lifecycle_retries
+                .retain(|_, at| *at > std::time::Instant::now());
             if self.pending_feedback.is_empty() {
                 retry_feedback = None;
             } else if retry_feedback.is_none_or(|at| at <= std::time::Instant::now()) {
@@ -508,6 +511,7 @@ impl Library {
                 .values()
                 .chain(self.diagnostics.retry_at.iter())
                 .chain(self.runtime.recovery_deadlines())
+                .chain(self.lifecycle_retries.values())
                 .min()
                 .map_or(wait, |at| {
                     wait.min(at.saturating_duration_since(std::time::Instant::now()))
@@ -683,6 +687,32 @@ impl Library {
             .map_err(|e| e.to_string())
     }
 
+    fn background_storage(
+        &mut self,
+        id: &str,
+        work: impl FnOnce(&mut Self) -> crate::catalog::CatalogResult<()>,
+    ) -> Result<bool, String> {
+        let now = std::time::Instant::now();
+        if self.lifecycle_retries.get(id).is_some_and(|at| *at > now) {
+            return Ok(false);
+        }
+        match work(self) {
+            Err(error) if crate::catalog::storage_busy(error.as_ref()) => {
+                self.lifecycle_retries
+                    .insert(id.into(), now + Duration::from_secs(1));
+                Ok(false)
+            }
+            result => {
+                self.lifecycle_retries.remove(id);
+                result.map(|()| true).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    fn background_archive(&mut self, id: &str) -> Result<bool, String> {
+        self.background_storage(id, |lib| lib.archive_preparing(id, || Ok(())))
+    }
+
     fn archive_preparing<T>(
         &mut self,
         id: &str,
@@ -743,7 +773,15 @@ impl Library {
             return Err(issue);
         }
         let verified = catalog.runtime(id)?;
-        let session = Session::enable(verified).map_err(|e| e.to_string())?;
+        self.start_verified(id, verified).map_err(|e| e.to_string())
+    }
+
+    fn start_verified(
+        &mut self,
+        id: &str,
+        verified: crate::catalog::RuntimePackage,
+    ) -> io::Result<()> {
+        let session = Session::enable(verified)?;
         self.live.insert(id.to_owned(), session);
         self.state.issues.remove(id);
         Ok(())
@@ -824,15 +862,15 @@ impl Library {
                 ready.push(id.clone());
             }
         }
-        let changed = !ready.is_empty();
+        let mut changed = false;
         for id in ready {
-            if let Some(delete_data) = self.state.pending_uninstalls.remove(&id) {
-                self.state.pending_disables.remove(&id);
-                self.finish_uninstall(catalog, &id, delete_data);
+            if let Some(&delete_data) = self.state.pending_uninstalls.get(&id) {
+                changed |= self.finish_uninstall(catalog, &id, delete_data);
                 continue;
             }
-            self.state.notice = Some(match self.archive(&id) {
-                Ok(()) => {
+            self.state.notice = Some(match self.background_archive(&id) {
+                Ok(false) => continue,
+                Ok(true) => {
                     self.state.pending_disables.remove(&id);
                     host_log(format_args!("event=plugin_disabled plugin_id={id:?}"));
                     Ok(format!("已停用 {id}，保存的参数仍可在下次启用时使用。"))
@@ -843,14 +881,23 @@ impl Library {
                     Err(reason)
                 }
             });
+            changed = true;
         }
         changed
     }
 
-    fn finish_uninstall(&mut self, catalog: &Catalog, id: &str, delete_data: bool) {
-        let result = self
-            .archive(id)
-            .and_then(|_| catalog.uninstall(id, delete_data));
+    fn finish_uninstall(&mut self, catalog: &Catalog, id: &str, delete_data: bool) -> bool {
+        let result = match self.background_storage(id, |lib| {
+            lib.archive_preparing(id, || {
+                catalog.uninstall_with_timeout(id, delete_data, Duration::ZERO)
+            })
+        }) {
+            Ok(false) => return false,
+            Ok(true) => Ok(()),
+            Err(error) => Err(format!("卸载未完成：{error}。排除问题后可按原选择重试。")),
+        };
+        self.state.pending_uninstalls.remove(id);
+        self.state.pending_disables.remove(id);
         if let Some(record) = self.state.force_uninstalls.get_mut(id)
             && self.state.uninstall_operations.get(id) == Some(&record.target.operation)
         {
@@ -881,6 +928,7 @@ impl Library {
                 format!("已卸载 {id}，已保留配置和标准数据。")
             }
         }));
+        true
     }
 
     fn force_uninstall(
