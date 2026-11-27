@@ -313,7 +313,7 @@ impl LibraryWindow {
         let id = &p.manifest.plugin_id;
         let prefs = self.state.activity.prefs.get(id);
         let days = prefs.map_or(0, |p| p.detail_days);
-        let risk = prefs.map_or("confirm", |p| p.risk.as_str());
+        let risk = prefs.map_or("confirm", |policy| policy.risk_for(p));
         let mut policy = div().flex().flex_wrap().gap_2();
         for (i, (key, label)) in [
             ("confirm", lesportal_ui::zh!("task.riskDefault")),

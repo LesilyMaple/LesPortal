@@ -146,7 +146,7 @@ impl Catalog {
                 );
                 PRAGMA user_version = 1;",
             )?,
-            1..=9 => {}
+            1..=10 => {}
             other => return Err(format!("不支持的平台数据库版本 {other}").into()),
         }
         if schema < 2 {
@@ -200,6 +200,14 @@ impl Catalog {
                  CREATE INDEX failed_feedback_plugin_time ON task_history(plugin_id, submitted)
                     WHERE window_failed OR notification_failed OR copy_failed;
                  PRAGMA user_version=9;",
+            )?;
+        }
+        if schema < 10 {
+            tx.execute_batch(
+                "ALTER TABLE activity_preferences ADD COLUMN risk_hash TEXT;
+                 ALTER TABLE activity_preferences ADD COLUMN risk_source TEXT;
+                 UPDATE activity_preferences SET risk='confirm' WHERE risk='allow';
+                 PRAGMA user_version=10;",
             )?;
         }
         tx.commit()?;

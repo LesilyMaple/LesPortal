@@ -39,6 +39,35 @@ impl SelectionPermit {
     }
 }
 
+fn set_test_risk(catalog: &Catalog, library: &mut Library, risk: &str) {
+    let package = &library.state.packages[0];
+    catalog
+        .set_activity_policy(
+            PLUGIN,
+            &package.content_hash,
+            &package.source,
+            &crate::catalog::activity::PolicyChange::Risk(risk.into()),
+        )
+        .unwrap();
+    library.read_activity(catalog).unwrap();
+}
+
+#[test]
+fn a_replaced_package_requires_confirmation_even_with_cached_allow() {
+    let (_root, catalog, mut library) = catalog_fixture("destructive");
+    set_test_risk(&catalog, &mut library, "allow");
+    library.state.packages[0].source = "different source".into();
+    let receipt = library
+        .request_target(
+            &catalog,
+            TargetId::action(PLUGIN, "echo"),
+            json!({"text":"synthetic", "delayMs":0}),
+            true,
+        )
+        .unwrap();
+    assert!(matches!(receipt, PanelReceipt::Confirmation(_)));
+}
+
 #[test]
 fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
     let (_root, catalog, mut library) = catalog_fixture("readOnly");
@@ -276,10 +305,7 @@ fn selection_preflight_rechecks_denial_binding_and_installation() {
     permits.revalidate(&library.state);
     assert!(permit.ready_now());
     permits.suspend();
-    Arc::make_mut(&mut library.state.activity.prefs)
-        .get_mut(PLUGIN)
-        .unwrap()
-        .risk = "deny".into();
+    set_test_risk(&catalog, &mut library, "deny");
     permits.revalidate(&library.state);
     assert!(!permit.ready_now());
     for trigger in [&hotkey, &wheel] {
@@ -301,10 +327,7 @@ fn selection_preflight_rechecks_denial_binding_and_installation() {
             .unwrap_err(),
         activity::RISK_DENIED
     );
-    Arc::make_mut(&mut library.state.activity.prefs)
-        .get_mut(PLUGIN)
-        .unwrap()
-        .risk = "allow".into();
+    set_test_risk(&catalog, &mut library, "allow");
     permits.revalidate(&library.state);
     assert!(!permit.ready_now());
     Arc::make_mut(&mut library.state.activity.bindings).clear();
@@ -338,20 +361,7 @@ fn panel_selection_stops_when_its_last_eligible_consumer_is_denied() {
         .unwrap();
     action.risk = "destructive".into();
     permits.suspend();
-    let package = &library.state.packages[0];
-    let (hash, source) = (package.content_hash.clone(), package.source.clone());
-    let set_risk = |risk: &str| {
-        catalog
-            .set_activity_policy(
-                PLUGIN,
-                &hash,
-                &source,
-                &crate::catalog::activity::PolicyChange::Risk(risk.into()),
-            )
-            .unwrap();
-    };
-    set_risk("deny");
-    library.read_activity(&catalog).unwrap();
+    set_test_risk(&catalog, &mut library, "deny");
     permits.revalidate(&library.state);
     assert!(!permit.ready_now());
     assert!(!library.state.panel_context_fields().selection);
@@ -361,8 +371,7 @@ fn panel_selection_stops_when_its_last_eligible_consumer_is_denied() {
             .unwrap()
             .is_none()
     );
-    set_risk("allow");
-    library.read_activity(&catalog).unwrap();
+    set_test_risk(&catalog, &mut library, "allow");
     assert!(
         permits
             .issue(&library.state, trigger)

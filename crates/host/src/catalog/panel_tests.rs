@@ -161,7 +161,7 @@ fn stale_settings_cannot_cross_installations_or_overwrite_other_policies() -> Ca
     set(Retention(7))?;
     let packages = catalog.list()?;
     assert_eq!(
-        catalog.activity_preferences(&packages)?[PLUGIN].risk,
+        catalog.activity_preferences(&packages)?[PLUGIN].risk_for(&packages[0]),
         "deny"
     );
     set(Retention(0))?;
@@ -177,8 +177,93 @@ fn stale_settings_cannot_cross_installations_or_overwrite_other_policies() -> Ca
     assert!(set(Risk("allow".into())).is_err());
     assert!(set(Retention(30)).is_err());
     let prefs = catalog.activity_preferences(&catalog.list()?)?;
-    assert_eq!(prefs[PLUGIN].risk, "confirm");
+    assert_eq!(prefs[PLUGIN].risk_for(&catalog.list()?[0]), "confirm");
     assert_eq!(prefs[PLUGIN].detail_days, 0);
+    Ok(())
+}
+
+#[test]
+fn v9_risk_migration_keeps_denial_and_retention_and_resets_unproven_allow() -> CatalogResult<()> {
+    for (old, expected) in [("allow", "confirm"), ("deny", "deny")] {
+        let root = tempfile::tempdir()?;
+        {
+            let catalog = Catalog::open(root.path())?;
+            let db = catalog.connection()?;
+            db.execute(
+                "INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'old','local')",
+                params![PLUGIN, MANIFEST],
+            )?;
+            db.execute(
+                "INSERT INTO activity_preferences(plugin_id,risk,detail_days) VALUES(?1,?2,7)",
+                params![PLUGIN, old],
+            )?;
+            // Recreate the v9 table shape. That version never recorded who granted allow.
+            db.execute_batch(
+                "ALTER TABLE activity_preferences DROP COLUMN risk_hash;
+                              ALTER TABLE activity_preferences DROP COLUMN risk_source;
+                              PRAGMA user_version=9;",
+            )?;
+        }
+        // Open once for migration and a second time with the migrated database.
+        for _ in 0..2 {
+            let catalog = Catalog::open(root.path())?;
+            let packages = catalog.list()?;
+            let prefs = catalog.activity_preferences(&packages)?;
+            assert_eq!(prefs[PLUGIN].risk_for(&packages[0]), expected);
+            assert_eq!(prefs[PLUGIN].detail_days, 7);
+            let version: i64 = catalog
+                .connection()?
+                .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(version, 10);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn high_risk_allow_is_bound_to_content_and_source_across_replacements() -> CatalogResult<()> {
+    use super::activity::PolicyChange::Risk;
+    let root = tempfile::tempdir()?;
+    let catalog = Catalog::open(root.path())?;
+    let db = catalog.connection()?;
+    db.execute("INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'hash1','local')", params![PLUGIN,MANIFEST])?;
+    let policy = |p: &InstalledPackage, risk: &str| {
+        catalog.set_activity_policy(PLUGIN, &p.content_hash, &p.source, &Risk(risk.into()))
+    };
+    let mut previous = catalog.list()?;
+    policy(&previous[0], "allow")?;
+    for (hash, source) in [("hash2", "local"), ("hash2", "external")] {
+        let cached = catalog.activity_preferences(&previous)?;
+        assert_eq!(cached[PLUGIN].risk_for(&previous[0]), "allow");
+        db.execute(
+            "UPDATE installations SET content_hash=?1,source=?2 WHERE plugin_id=?3",
+            params![hash, source, PLUGIN],
+        )?;
+        let current = catalog.list()?;
+        assert_eq!(cached[PLUGIN].risk_for(&current[0]), "confirm");
+        assert_eq!(
+            catalog.activity_preferences(&current)?[PLUGIN].risk_for(&current[0]),
+            "confirm"
+        );
+        assert!(policy(&previous[0], "allow").is_err());
+        policy(&current[0], "allow")?;
+        previous = current;
+    }
+    let reopened = Catalog::open(root.path())?;
+    assert_eq!(
+        reopened.activity_preferences(&previous)?[PLUGIN].risk_for(&previous[0]),
+        "allow"
+    );
+    policy(&previous[0], "deny")?;
+    db.execute(
+        "UPDATE installations SET source='other' WHERE plugin_id=?1",
+        [PLUGIN],
+    )?;
+    let current = catalog.list()?;
+    assert_eq!(
+        catalog.activity_preferences(&current)?[PLUGIN].risk_for(&current[0]),
+        "deny"
+    );
     Ok(())
 }
 

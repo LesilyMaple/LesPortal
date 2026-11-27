@@ -87,7 +87,7 @@ impl SelectionTrigger {
                 resolved
             }
         };
-        if state.activity.risk_policy(&pkg.manifest.plugin_id, action) == "deny" {
+        if state.activity.risk_policy(pkg, action) == "deny" {
             return Err(RISK_DENIED.into());
         }
         Ok(ContextFields::for_action(pkg, action, input, explicit).selection)
@@ -197,13 +197,13 @@ pub(crate) struct ActivityState {
 impl ActivityState {
     pub(super) fn risk_policy(
         &self,
-        plugin: &str,
+        package: &InstalledPackage,
         action: &lesportal_protocol::ActionDefinition,
-    ) -> &str {
+    ) -> &'static str {
         if matches!(action.risk.as_str(), "privileged" | "destructive") {
             self.prefs
-                .get(plugin)
-                .map_or("confirm", |p| p.risk.as_str())
+                .get(&package.manifest.plugin_id)
+                .map_or("confirm", |p| p.risk_for(package))
         } else {
             "allow"
         }
@@ -470,7 +470,8 @@ impl Library {
             .and_then(|stamp| u64::try_from(stamp).ok())
             .and_then(|stamp| UNIX_EPOCH.checked_add(Duration::from_secs(stamp)));
         let revision = c.activity_revisions().0;
-        let (tasks, more) = c.task_page(&db, a.filter.as_deref(), a.failed_feedback_page)
+        let (tasks, more) = c
+            .task_page(&db, a.filter.as_deref(), a.failed_feedback_page)
             .map_err(|e| e.to_string())?;
         self.next_detail_expiry = next;
         a.tasks = Arc::new(tasks);
@@ -523,7 +524,7 @@ impl Library {
             .find(|a| a.action_id == action)
             .ok_or("动作不可用")?;
         a.input.validate(&input).map_err(|e| e.to_string())?;
-        match self.state.activity.risk_policy(&plugin, a) {
+        match self.state.activity.risk_policy(pkg, a) {
             "deny" => {
                 self.diagnostics.host(&plugin, "RISK_DENIED");
                 return Err(RISK_DENIED.into());
@@ -580,12 +581,7 @@ impl Library {
         let (pkg, a, _) = self.state.resolve_target(&target)?;
         if pkg.content_hash != p.hash
             || pkg.source != p.source
-            || self
-                .state
-                .activity
-                .prefs
-                .get(&target.plugin)
-                .is_some_and(|pref| pref.risk == "deny")
+            || self.state.activity.risk_policy(pkg, a) == "deny"
         {
             return Err("插件授权、来源或风险策略已改变。".into());
         }

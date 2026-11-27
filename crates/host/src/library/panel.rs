@@ -204,7 +204,7 @@ impl LibraryState {
         for pkg in &self.packages {
             for a in &pkg.manifest.actions {
                 if a.context_inputs.is_empty()
-                    || self.activity.risk_policy(&pkg.manifest.plugin_id, a) == "deny"
+                    || self.activity.risk_policy(pkg, a) == "deny"
                     || !available.contains(&(pkg.manifest.plugin_id.clone(), a.action_id.clone()))
                     || self
                         .pending_uninstalls
@@ -367,7 +367,7 @@ impl Library {
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
         // Report a denied invocation even when it requires context that we did not collect.
-        if self.state.activity.risk_policy(&target.plugin, action) == "deny" {
+        if self.state.activity.risk_policy(pkg, action) == "deny" {
             self.diagnostics.host(&target.plugin, "RISK_DENIED");
             return Err(super::activity::RISK_DENIED.into());
         }

@@ -126,7 +126,32 @@ pub(crate) struct Preferences {
     pub feedback: String,
     pub notify: bool,
     pub detail_days: i64,
-    pub risk: String,
+    risk: RiskPolicy,
+}
+
+#[derive(Clone, Debug, Default)]
+enum RiskPolicy {
+    #[default]
+    Confirm,
+    Deny,
+    Allow {
+        hash: String,
+        source: String,
+    },
+}
+
+impl Preferences {
+    pub(crate) fn risk_for(&self, package: &super::InstalledPackage) -> &'static str {
+        match &self.risk {
+            RiskPolicy::Deny => "deny",
+            RiskPolicy::Allow { hash, source }
+                if hash == &package.content_hash && source == &package.source =>
+            {
+                "allow"
+            }
+            _ => "confirm",
+        }
+    }
 }
 
 pub(crate) enum PolicyChange {
@@ -441,9 +466,13 @@ impl Catalog {
             })
             .collect();
         let db = self.connection()?;
-        let mut stmt = db.prepare("SELECT i.plugin_id,coalesce(p.detail_days,0),coalesce(p.risk,'confirm'),
+        let mut stmt = db.prepare("SELECT i.plugin_id,coalesce(p.detail_days,0),
+            CASE WHEN p.risk='deny' THEN 'deny'
+                 WHEN p.risk='allow' AND i.state='installed' AND p.risk_hash=i.content_hash AND p.risk_source=i.source THEN 'allow'
+                 ELSE 'confirm' END,
             CASE WHEN p.feedback != 'copy' OR (p.feedback_hash = i.content_hash AND p.feedback_source = i.source) THEN p.feedback ELSE 'auto' END,
-            coalesce(p.notify,1),i.state,i.content_hash,i.source FROM installations i LEFT JOIN activity_preferences p USING(plugin_id)")?;
+            coalesce(p.notify,1),i.state,i.content_hash,i.source
+            FROM installations i LEFT JOIN activity_preferences p USING(plugin_id)")?;
         Ok(stmt
             .query_map([], |r| {
                 let id: String = r.get(0)?;
@@ -458,6 +487,11 @@ impl Catalog {
                     })
                     .map(|(_, permit)| permit)
                     .unwrap_or_default();
+                let risk = match r.get::<_, String>(2)?.as_str() {
+                    "allow" => RiskPolicy::Allow { hash, source },
+                    "deny" => RiskPolicy::Deny,
+                    _ => RiskPolicy::Confirm,
+                };
                 Ok((
                     id,
                     Preferences {
@@ -465,7 +499,7 @@ impl Catalog {
                         feedback: r.get(3)?,
                         notify: r.get(4)?,
                         detail_days: r.get(1)?,
-                        risk: r.get(2)?,
+                        risk,
                     },
                 ))
             })?
@@ -489,7 +523,12 @@ impl Catalog {
         }
         let days = match change {
             PolicyChange::Risk(risk) if matches!(risk.as_str(), "confirm" | "allow" | "deny") => {
-                tx.execute("INSERT INTO activity_preferences(plugin_id,risk) VALUES (?1,?2) ON CONFLICT(plugin_id) DO UPDATE SET risk=excluded.risk",params![id,risk])?;
+                let allow = risk == "allow";
+                tx.execute(
+                    "INSERT INTO activity_preferences(plugin_id,risk,risk_hash,risk_source) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(plugin_id) DO UPDATE SET risk=excluded.risk,risk_hash=excluded.risk_hash,risk_source=excluded.risk_source",
+                    params![id, risk, allow.then_some(hash), allow.then_some(source)],
+                )?;
                 tx.commit()?;
                 return Ok(());
             }
