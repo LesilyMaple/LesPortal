@@ -2,6 +2,8 @@ mod child;
 mod dispatch;
 mod force_stop;
 mod receipts;
+#[cfg(test)]
+mod tests;
 use child::Child;
 pub(crate) use dispatch::PublicCall;
 use force_stop::ForceProcess;
@@ -139,6 +141,29 @@ pub(crate) struct SessionSnapshot {
 }
 
 impl SessionSnapshot {
+    fn starting(instance: &Instance) -> Self {
+        Self {
+            revision: 1,
+            runtime_id: instance.runtime_id.clone(),
+            generation: instance.generation,
+            phase: SessionPhase::Starting,
+            process: None,
+            force_stop: None,
+            unresolved_process_alive: false,
+            upgrade_force: false,
+            task_force: false,
+            force_executions: Vec::new(),
+            background: false,
+            health: None,
+            write_closed: false,
+            executions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ready_for_calls(&self) -> bool {
+        matches!(self.phase, SessionPhase::Ready { .. }) && !self.write_closed
+    }
+
     pub(crate) fn confirmed_force_for(&self, id: &str) -> bool {
         self.force_stop == Some(ForceStopState::Stopped)
             && self
@@ -258,22 +283,7 @@ impl Session {
             runtime_id: Uuid::new_v4().to_string(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
         };
-        let state = Arc::new(Mutex::new(SessionSnapshot {
-            revision: 1,
-            runtime_id: instance.runtime_id.clone(),
-            generation: instance.generation,
-            phase: SessionPhase::Starting,
-            process: None,
-            force_stop: None,
-            unresolved_process_alive: false,
-            upgrade_force: false,
-            task_force: false,
-            force_executions: Vec::new(),
-            background: false,
-            health: None,
-            write_closed: false,
-            executions: Vec::new(),
-        }));
+        let state = Arc::new(Mutex::new(SessionSnapshot::starting(&instance)));
         let (requests, receiver) = mpsc::sync_channel(64);
         let stop = Arc::new(StopSignal::default());
         let actions = package.manifest.actions.clone();
@@ -361,7 +371,9 @@ impl Session {
     }
 
     pub(crate) fn allow_new_executions(&self) -> bool {
-        if self.stopping.requested.load(Ordering::Acquire) {
+        if self.stopping.requested.load(Ordering::Acquire)
+            || self.state.lock().unwrap().write_closed
+        {
             return false;
         }
         self.stopping.wait_for_exit.store(false, Ordering::Release);
@@ -670,6 +682,7 @@ impl Session {
 
     pub(crate) fn cancel(&self, id: &str) -> Result<(), String> {
         let mut snapshot = self.state.lock().unwrap();
+        let write_closed = snapshot.write_closed;
         let e = snapshot
             .executions
             .iter_mut()
@@ -678,16 +691,16 @@ impl Session {
         if !e.state.active() {
             return Err("此执行已结束，请查看最终结果。".into());
         }
-        if e.state != ExecutionState::Queued {
-            self.stopping
-                .preserve_after_cancel
-                .store(true, Ordering::Release);
-        }
         if e.state == ExecutionState::Queued {
             e.state = ExecutionState::Cancelled;
+        } else if write_closed {
+            return Err("IPC_WRITE_CLOSED · 无法发送取消请求，仍在等待原任务回执。".into());
         } else if find_action(&self.actions, &e.action_id)
             .is_some_and(|a| a.cancellation == "cooperative")
         {
+            self.stopping
+                .preserve_after_cancel
+                .store(true, Ordering::Release);
             e.state = ExecutionState::CancelRequested;
         } else {
             return Err(
@@ -889,7 +902,7 @@ fn run_worker(
         package, identity, &pipe, &mut child, requests, state, stopping,
     );
     let closing = stop.load(Ordering::Acquire);
-    let registered = matches!(state.lock().unwrap().phase, SessionPhase::Ready { .. });
+    let registered = state.lock().unwrap().ready_for_calls();
     if let Err(error) = &outcome
         && !closing
     {
@@ -1259,7 +1272,14 @@ fn serve(
         ));
     }
     dispatch::drive(
-        package, identity, pipe, child, requests, state, stopping, &features,
+        package,
+        identity,
+        pipe,
+        || Ok(child.try_wait()?.is_some()),
+        requests,
+        state,
+        stopping,
+        &features,
     )
 }
 

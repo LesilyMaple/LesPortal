@@ -699,7 +699,7 @@ impl Library {
             }
             return Ok(true);
         }
-        if !matches!(snapshot.phase, SessionPhase::Ready { .. }) {
+        if !snapshot.ready_for_calls() {
             return Ok(false);
         }
         if flow.candidate_guard.is_none() {
@@ -844,7 +844,7 @@ impl Library {
                         && session.allow_new_executions());
                 if reuse && !session.is_finished() {
                     match snapshot.phase {
-                        SessionPhase::Ready { .. } => {}
+                        SessionPhase::Ready { .. } if snapshot.ready_for_calls() => {}
                         SessionPhase::Failed(reason) => return Err(reason),
                         _ => return Ok(false),
                     }

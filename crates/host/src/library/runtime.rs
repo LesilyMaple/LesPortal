@@ -56,7 +56,7 @@ impl LibraryState {
             && !self.pending_disables.contains(id)
             && !self.runtime.blocked.contains(id)
             && match self.sessions.get(id) {
-                Some(session) => matches!(session.phase, SessionPhase::Ready { .. }),
+                Some(session) => session.ready_for_calls(),
                 None => package.manifest.runtime.is_some(),
             }
     }
@@ -515,6 +515,9 @@ impl Library {
                     return Err("PERMISSION_DENIED · 调用方未授权或正停止接单".into());
                 }
                 let parent = self.live[&caller].snapshot();
+                if !parent.ready_for_calls() {
+                    return Err("ACTION_UNAVAILABLE · 调用方无法接收子任务回执".into());
+                }
                 if !parent
                     .executions
                     .iter()
@@ -595,7 +598,8 @@ impl Library {
             let Some(parent) = self.live.get(&link.plugin) else {
                 return false;
             };
-            if parent.snapshot().runtime_id != link.runtime {
+            let caller = parent.snapshot();
+            if caller.runtime_id != link.runtime || !caller.ready_for_calls() {
                 return false;
             }
             let result = self

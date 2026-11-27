@@ -182,7 +182,7 @@ pub(super) fn drive(
     package: &RuntimePackage,
     identity: &Instance,
     pipe: &Server,
-    child: &mut Child,
+    mut child_exited: impl FnMut() -> io::Result<bool>,
     requests: &Receiver<Invocation>,
     state: &Shared,
     stopping: &StopSignal,
@@ -246,9 +246,7 @@ pub(super) fn drive(
             match pipe.has_data() {
                 Ok(true) => {}
                 Ok(false) => break,
-                Err(error)
-                    if error.kind() == io::ErrorKind::BrokenPipe && child.try_wait()?.is_some() =>
-                {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe && child_exited()? => {
                     break;
                 }
                 Err(error) => return Err(error),
@@ -322,7 +320,7 @@ pub(super) fn drive(
                     if request_id.len() <= 128 && key.len() <= 128 =>
                 {
                     // The peer may already have sent other buffered terminal frames.
-                    if child.try_wait()?.is_some() {
+                    if child_exited()? {
                         continue;
                     }
                     let allowed = identity.probe_from.is_none()
@@ -373,7 +371,7 @@ pub(super) fn drive(
                 return Err(error);
             }
             // Check exit before peeking: a child can write its final result just before exiting.
-            let exited = child.try_wait()?.is_some();
+            let exited = child_exited()?;
             match pipe.has_data() {
                 Ok(true) => {}
                 Ok(false) if !exited => {
@@ -384,7 +382,7 @@ pub(super) fn drive(
             write_drain = Some((deadline, error));
             continue;
         }
-        if child.try_wait()?.is_some() {
+        if child_exited()? {
             let buffered = pipe.has_data().unwrap_or(false);
             if buffered {
                 continue;

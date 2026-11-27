@@ -78,6 +78,22 @@ pub(crate) struct RuntimePackage {
     _guards: Vec<File>,
 }
 
+#[cfg(test)]
+impl RuntimePackage {
+    pub(crate) fn test_package(manifest: Manifest, directory: &Path) -> Self {
+        Self {
+            manifest,
+            settings_json: "{}".into(),
+            sealed_settings: BTreeMap::new(),
+            executable: directory.join("fixture.exe"),
+            standard_data: directory.to_owned(),
+            cache: directory.to_owned(),
+            temporary: directory.to_owned(),
+            _guards: Vec::new(),
+        }
+    }
+}
+
 impl Catalog {
     pub(crate) fn open(root: &Path) -> Result<Self, String> {
         Self::open_inner(root).map_err(|e| format!("打开便携插件数据失败：{e}"))
