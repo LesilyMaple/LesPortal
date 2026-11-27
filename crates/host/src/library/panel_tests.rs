@@ -296,6 +296,48 @@ fn selection_preflight_rechecks_denial_binding_and_installation() {
 }
 
 #[test]
+fn panel_selection_stops_when_its_last_eligible_consumer_is_denied() {
+    let (_root, catalog, mut library) = catalog_fixture("readOnly");
+    let trigger = SelectionTrigger::Panel;
+    let mut permits = selection::SelectionPermits::default();
+    let permit = permits
+        .issue(&library.state, trigger.clone())
+        .unwrap()
+        .unwrap();
+    let action = library.state.packages[0]
+        .manifest
+        .actions
+        .iter_mut()
+        .find(|action| action.action_id == "print-selection")
+        .unwrap();
+    action.risk = "destructive".into();
+    permits.suspend();
+    catalog.set_activity_preferences(PLUGIN, 0, "deny").unwrap();
+    library.read_activity(&catalog).unwrap();
+    permits.revalidate(&library.state);
+    assert!(!permit.ready_now());
+    assert!(!library.state.panel_context_fields().selection);
+    assert!(
+        permits
+            .issue(&library.state, trigger.clone())
+            .unwrap()
+            .is_none()
+    );
+    catalog
+        .set_activity_preferences(PLUGIN, 0, "allow")
+        .unwrap();
+    library.read_activity(&catalog).unwrap();
+    assert!(
+        permits
+            .issue(&library.state, trigger)
+            .unwrap()
+            .unwrap()
+            .ready_now()
+    );
+    assert!(!permit.ready_now());
+}
+
+#[test]
 fn queued_hotkey_rejects_replacement_with_compatible_action_version() {
     let (_root, c, mut lib) = catalog_fixture("readOnly");
     c.bind_action(PLUGIN, "echo", "1.0.0", None, false, Some("Ctrl+Alt+Q"))

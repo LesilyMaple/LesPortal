@@ -229,7 +229,9 @@ impl Desktop {
         theme: &gpui_kit::component::Theme,
     ) -> Option<Vec<String>> {
         let catalog_changed = previous.revision == 0 || state.panel_index_changed(previous);
-        if catalog_changed {
+        if catalog_changed
+            || !std::sync::Arc::ptr_eq(&previous.activity.prefs, &state.activity.prefs)
+        {
             let fields = state.panel_context_fields();
             context::set_panel_fields(fields);
         }
@@ -583,7 +585,7 @@ unsafe extern "system" fn window_proc(
                         commands.clone(),
                         SelectionTrigger::Hotkey(binding.clone(), contract.clone()),
                     );
-                    TargetContext::at_trigger(fields, target, Some(authority), move |target| {
+                    TargetContext::at_trigger(fields, target, authority, move |target| {
                         let _ = commands.send(Command::Activity(
                             ActivityCommand::HotkeyWithContext(binding, contract, target.into()),
                         ));

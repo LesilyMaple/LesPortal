@@ -61,6 +61,7 @@ impl<K: PartialEq> HistoryRead<K> {
 pub(super) const RISK_DENIED: &str = "按此插件的高风险策略拒绝执行";
 #[derive(Clone)]
 pub(crate) enum SelectionTrigger {
+    Panel,
     Wheel(WheelTrigger),
     Hotkey(Binding, String),
 }
@@ -68,6 +69,7 @@ pub(crate) enum SelectionTrigger {
 impl SelectionTrigger {
     pub(super) fn selection_needed(&self, state: &LibraryState) -> Result<bool, String> {
         let (pkg, action, input, explicit) = match self {
+            Self::Panel => return Ok(state.panel_context_fields().selection),
             Self::Wheel(trigger) => {
                 let (pkg, action, input) = trigger.resolve(state)?;
                 (pkg, action, input, trigger.binding.target.config.is_some())

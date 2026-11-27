@@ -95,13 +95,14 @@ impl PanelRequest {
         Some(self)
     }
 
-    pub(crate) async fn resolve(self) -> Option<TargetContext> {
+    pub(crate) async fn resolve(self, commands: mpsc::Sender<Command>) -> Option<TargetContext> {
         let current = PANEL_FIELDS.get();
         let fields = ContextFields {
             app: self.fields.app && current.app,
             selection: self.fields.selection && current.selection,
         };
         let (tx, rx) = async_channel::bounded(1);
+        let authority = SelectionAuthority::new(commands, SelectionTrigger::Panel);
         if self.open_menu_by.is_some() {
             let mut snapshot = TargetContext::default();
             if fields.app {
@@ -118,13 +119,13 @@ impl PanelRequest {
                 snapshot,
                 Source::Tray(source),
                 Instant::now(),
-                None,
+                authority,
                 move |result| {
                     let _ = tx.try_send(result);
                 },
             );
         } else {
-            TargetContext::at_trigger(fields, self.target, None, move |result| {
+            TargetContext::at_trigger(fields, self.target, authority, move |result| {
                 let _ = tx.try_send(result);
             });
         }
@@ -139,7 +140,7 @@ impl TargetContext {
     pub(super) fn at_trigger(
         fields: ContextFields,
         target: Option<hotkey::Target>,
-        authorize: Option<SelectionAuthority>,
+        authorize: SelectionAuthority,
         done: impl FnOnce(Self) + Send + 'static,
     ) {
         let mut snapshot = Self::default();
@@ -176,7 +177,7 @@ impl TargetContext {
         snapshot: Self,
         stamp: Stamp,
         started: Instant,
-        authorize: Option<SelectionAuthority>,
+        authorize: SelectionAuthority,
         done: impl FnOnce(Self) + Send + 'static,
     ) {
         Self::read_selection(snapshot, Source::Focused(stamp), started, authorize, done);
@@ -186,7 +187,7 @@ impl TargetContext {
         snapshot: Self,
         source: Source,
         started: Instant,
-        authorize: Option<SelectionAuthority>,
+        authorize: SelectionAuthority,
         done: impl FnOnce(Self) + Send + 'static,
     ) {
         let job = CaptureWork {
@@ -198,7 +199,7 @@ impl TargetContext {
         };
         static CAPTURES: Worker<CaptureWork> = Worker::new("lesportal-context", 2, capture_jobs);
         if let Err((job, reason)) = CAPTURES.enqueue(job) {
-            job.finish(Err(reason.into()));
+            (job.done)(job.snapshot.with_read_result(Err(reason.into())));
         }
     }
 
@@ -232,18 +233,18 @@ impl TargetContext {
 }
 struct CaptureWork {
     source: Source,
-    authorize: Option<SelectionAuthority>,
+    authorize: SelectionAuthority,
     snapshot: TargetContext,
     started: Instant,
     done: Box<dyn FnOnce(TargetContext) + Send>,
 }
-impl CaptureWork {
-    fn finish(mut self, text: ReadResult) {
+impl TargetContext {
+    fn with_read_result(mut self, text: ReadResult) -> Self {
         match text {
-            Ok(s) => self.snapshot.selected_text = s,
-            Err(reason) => self.snapshot.unavailable = Some(reason),
+            Ok(s) => self.selected_text = s,
+            Err(reason) => self.unavailable = Some(reason),
         }
-        (self.done)(self.snapshot);
+        self
     }
 }
 pub(super) struct SelectionAuthority {
@@ -377,28 +378,24 @@ impl<T: Send + 'static> Worker<T> {
 }
 
 fn capture_jobs(jobs: mpsc::Receiver<CaptureWork>) {
-    for mut job in jobs {
+    for job in jobs {
         let deadline = job.started + CAPTURE_BUDGET;
         let text = if Instant::now() >= deadline {
             Err(lesportal_ui::zh!("context.expired").into())
         } else {
-            selected_text(&job.source, deadline, job.authorize.take())
+            selected_text(&job.source, deadline, job.authorize)
         };
-        job.finish(text);
+        (job.done)(job.snapshot.with_read_result(text));
     }
 }
 
 struct Request {
     deadline: Instant,
-    authorize: Option<SelectionAuthority>,
+    authorize: SelectionAuthority,
     reply: mpsc::SyncSender<ReadResult>,
 }
 
-fn selected_text(
-    source: &Source,
-    deadline: Instant,
-    authorize: Option<SelectionAuthority>,
-) -> ReadResult {
+fn selected_text(source: &Source, deadline: Instant, authorize: SelectionAuthority) -> ReadResult {
     static WORK: Worker<(Stamp, Request)> = Worker::new("lesportal-selection", 1, selection_jobs);
     let (tx, rx) = mpsc::sync_channel(1);
     let request = Request {
@@ -498,13 +495,8 @@ fn selection_jobs(requests: mpsc::Receiver<(Stamp, Request)>) {
     let mut session = None;
     for (stamp, request) in requests {
         let result = (|| {
-            let permit = if let Some(authority) = request.authorize {
-                let Some(permit) = authority.permit(request.deadline)? else {
-                    return Ok(None);
-                };
-                Some(permit)
-            } else {
-                None
+            let Some(permit) = request.authorize.permit(request.deadline)? else {
+                return Ok(None);
             };
             let reader = SelectionApi::get(&mut session, request.deadline)?;
             let anchor = reader.anchor(stamp)?;
@@ -546,12 +538,15 @@ fn tray_jobs(requests: mpsc::Receiver<TrayPin>) {
             continue;
         };
         let result = (|| {
+            let Some(permit) = request.authorize.permit(request.deadline)? else {
+                return Ok(None);
+            };
             let reader = SelectionApi::get(&mut session, request.deadline)?;
             let anchor = match anchor? {
                 Some(anchor) => anchor,
                 None => reader.native_anchor(&pin.watch)?,
             };
-            reader.text(&anchor, || pin.watch.current(), false, None)
+            reader.text(&anchor, || pin.watch.current(), false, permit)
         })()
         .map_err(|reason| format!("{reason}。{}", lesportal_ui::zh!("context.useGlobal")));
         let _ = request.reply.try_send(result);
@@ -666,7 +661,7 @@ impl SelectionRead<'_> {
         anchor: &Anchor,
         current: impl Fn() -> bool,
         require_foreground_focus: bool,
-        permit: Option<SelectionPermit>,
+        permit: SelectionPermit,
     ) -> ReadResult {
         let changed = lesportal_ui::zh!("context.changedDuring");
         let protected = || {
@@ -702,9 +697,7 @@ impl SelectionRead<'_> {
             Ok(())
         };
         let value = loop {
-            if let Some(permit) = &permit
-                && !permit.wait_ready(self.deadline)?
-            {
+            if !permit.wait_ready(self.deadline)? {
                 return Ok(None);
             }
             check()?;
@@ -718,7 +711,7 @@ impl SelectionRead<'_> {
             // SetConnectionTimeout and provider checks can themselves stall. Claim
             // the read locally inside the callback, immediately before GetText.
             let value = self.call(lesportal_ui::zh!("context.readFailed"), || {
-                if permit.as_ref().is_some_and(|permit| !permit.ready_now()) {
+                if !permit.ready_now() {
                     return Ok(None);
                 }
                 // The extra UTF-16 unit distinguishes a complete result from truncation.
@@ -737,9 +730,7 @@ impl SelectionRead<'_> {
             return Err(lesportal_ui::zh!("context.empty").into());
         }
         check()?;
-        if let Some(permit) = permit
-            && !permit.wait_ready(self.deadline)?
-        {
+        if !permit.wait_ready(self.deadline)? {
             return Ok(None);
         }
         if !current() || Instant::now() >= self.deadline {

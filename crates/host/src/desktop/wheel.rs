@@ -203,10 +203,10 @@ impl Dispatch {
             self.context,
             stamp,
             self.selected_at,
-            Some(context::SelectionAuthority::new(
+            context::SelectionAuthority::new(
                 commands.clone(),
                 SelectionTrigger::Wheel(self.trigger.clone()),
-            )),
+            ),
             move |result| {
                 let _ = ready.try_send(result);
             },

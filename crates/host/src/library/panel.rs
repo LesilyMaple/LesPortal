@@ -204,6 +204,7 @@ impl LibraryState {
         for pkg in &self.packages {
             for a in &pkg.manifest.actions {
                 if a.context_inputs.is_empty()
+                    || self.activity.risk_policy(&pkg.manifest.plugin_id, a) == "deny"
                     || !available.contains(&(pkg.manifest.plugin_id.clone(), a.action_id.clone()))
                     || self
                         .pending_uninstalls

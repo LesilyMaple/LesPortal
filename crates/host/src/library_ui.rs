@@ -124,6 +124,7 @@ impl LibraryWindow {
                 }
             })
             .detach();
+            let panel_commands = connection.commands.clone();
             cx.spawn_in(window, async move |view, cx| {
                 while let Ok(request) = open_rx.recv().await {
                     match cx.update(|_, app| {
@@ -135,7 +136,7 @@ impl LibraryWindow {
                         Ok(Ok(false)) => {}
                         _ => break,
                     }
-                    let Some(context) = request.resolve().await else {
+                    let Some(context) = request.resolve(panel_commands.clone()).await else {
                         continue;
                     };
                     if !matches!(
