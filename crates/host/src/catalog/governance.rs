@@ -264,22 +264,30 @@ impl Catalog {
         key: &str,
         value: &str,
     ) -> Result<(), String> {
-        let run = || -> CatalogResult<()> {
-            let mut db = self.connection()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            upgrade::require_idle(&tx, id)?;
-            if !(key == "background" || key == "recoveryPaused" || key.starts_with("concurrency/"))
-                || key.len() > 180
-                || value.len() > 64
-            {
-                return Err("未知运行设置".into());
-            }
-            if tx.execute("INSERT INTO runtime_choices SELECT plugin_id,?2,?3,content_hash FROM installations WHERE plugin_id=?1 AND state='installed'
+        self.set_runtime_choice_with_timeout(id, key, value, std::time::Duration::from_secs(3))
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn set_runtime_choice_with_timeout(
+        &self,
+        id: &str,
+        key: &str,
+        value: &str,
+        timeout: std::time::Duration,
+    ) -> CatalogResult<()> {
+        let mut db = self.connection_with_timeout(timeout)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upgrade::require_idle(&tx, id)?;
+        if !(key == "background" || key == "recoveryPaused" || key.starts_with("concurrency/"))
+            || key.len() > 180
+            || value.len() > 64
+        {
+            return Err("未知运行设置".into());
+        }
+        if tx.execute("INSERT INTO runtime_choices SELECT plugin_id,?2,?3,content_hash FROM installations WHERE plugin_id=?1 AND state='installed'
                 ON CONFLICT(plugin_id,choice_key) DO UPDATE SET choice_value=excluded.choice_value,trusted_hash=excluded.trusted_hash",params![id,key,value])?!=1{return Err("插件未安装或正在卸载".into());}
-            tx.commit()?;
-            Ok(())
-        };
-        run().map_err(|e| e.to_string())
+        tx.commit()?;
+        Ok(())
     }
 }
 

@@ -506,10 +506,16 @@ impl Catalog {
     }
 
     pub(crate) fn runtime(&self, id: &str) -> Result<RuntimePackage, String> {
-        let acquire = || -> CatalogResult<RuntimePackage> {
-            self.verified_record(&self.connection()?, id, true)
-        };
-        acquire().map_err(|e| format!("准备插件运行环境失败：{e}"))
+        self.runtime_with_timeout(id, Duration::from_secs(3))
+            .map_err(|e| format!("准备插件运行环境失败：{e}"))
+    }
+
+    pub(crate) fn runtime_with_timeout(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> CatalogResult<RuntimePackage> {
+        self.verified_record(&self.connection_with_timeout(timeout)?, id, true)
     }
 
     fn verified_record(

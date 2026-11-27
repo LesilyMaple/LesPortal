@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use super::*;
 use lesportal_protocol::Message;
 use std::{collections::VecDeque, time::Instant};
@@ -118,9 +121,22 @@ struct Link {
 #[derive(Default)]
 pub(super) struct Coordinator {
     attempts: BTreeMap<String, VecDeque<Instant>>,
+    recovery_retries: BTreeMap<String, RecoveryRetry>,
     links: Vec<Link>,
     // Only active calls need ancestry for child admission. Durable history is held by Catalog.
     ancestry: BTreeMap<String, (String, Vec<String>)>,
+}
+
+struct RecoveryRetry {
+    generation: u64,
+    at: Instant,
+    pause: bool,
+}
+
+impl Coordinator {
+    pub(super) fn recovery_deadlines(&self) -> impl Iterator<Item = &Instant> {
+        self.recovery_retries.values().map(|retry| &retry.at)
+    }
 }
 
 impl Library {
@@ -154,6 +170,7 @@ impl Library {
                 .remove(&(id.into(), "recoveryPaused".into()));
         }
         self.runtime.attempts.remove(id);
+        self.runtime.recovery_retries.remove(id);
         self.state.runtime.blocked.remove(id);
         self.state.issues.remove(id);
         self.state.runtime.force_review.remove(id);
@@ -484,7 +501,7 @@ impl Library {
                 failed.push(id.clone());
             }
         }
-        changed |= !calls.is_empty() || !failed.is_empty();
+        changed |= !calls.is_empty();
         for (caller, runtime, call) in calls {
             let result = (|| {
                 if self.state.activity.closing {
@@ -628,31 +645,90 @@ impl Library {
         self.runtime
             .ancestry
             .retain(|id, _| self.live.values().any(|s| s.has_execution(id)));
+        // Discard retries for sessions that have since been disabled, removed or superseded.
+        let mut retries = std::mem::take(&mut self.runtime.recovery_retries);
         for id in failed {
-            let snap = self.live[&id].snapshot();
-            let attempts = self.runtime.attempts.entry(id.clone()).or_default();
-            attempts.retain(|t| t.elapsed() < Duration::from_secs(60));
-            if snap.force_stop.is_some() || attempts.len() >= 2 {
-                self.state.runtime.blocked.insert(id.clone());
-                if let Err(error) = catalog.set_runtime_choice(&id, "recoveryPaused", "true") {
-                    self.state.notice = Some(Err(error));
-                }
-                self.state.issues.insert(
-                    id,
-                    "运行实例已停止，自动恢复已暂停。可重新启用以人工恢复。".into(),
-                );
-                continue;
-            }
-            attempts.push_back(Instant::now());
-            host_log(format_args!(
-                "event=runtime_restart plugin_id={id} attempt={}",
-                attempts.len()
-            ));
-            if let Err(reason) = self.archive(&id).and_then(|()| self.start(catalog, &id)) {
-                self.state.runtime.blocked.insert(id.clone());
-                self.state.issues.insert(id, reason);
-            }
+            changed |= self.recover_runtime(catalog, &id, retries.remove(&id), Instant::now());
         }
         changed
+    }
+
+    fn recover_runtime(
+        &mut self,
+        catalog: &Catalog,
+        id: &str,
+        previous: Option<RecoveryRetry>,
+        now: Instant,
+    ) -> bool {
+        let (generation, forced) =
+            self.live[id].inspect_exit(|s| (s.generation, s.force_stop.is_some()));
+        let pending_pause = match previous.filter(|retry| retry.generation == generation) {
+            Some(retry) if retry.at > now => {
+                self.runtime.recovery_retries.insert(id.into(), retry);
+                return false;
+            }
+            Some(retry) => retry.pause,
+            None => false,
+        };
+        let attempts = self.runtime.attempts.entry(id.into()).or_default();
+        attempts.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(60));
+        let pause = pending_pause || attempts.len() >= 2 || forced;
+        let result = if pause {
+            catalog
+                .set_runtime_choice_with_timeout(id, "recoveryPaused", "true", Duration::ZERO)
+                .map(|()| {
+                    self.state.runtime.blocked.insert(id.into());
+                    self.state
+                        .runtime
+                        .choices
+                        .insert((id.into(), "recoveryPaused".into()), "true".into());
+                    self.state.issues.insert(
+                        id.into(),
+                        "运行实例已停止，自动恢复已暂停。可重新启用以人工恢复。".into(),
+                    );
+                })
+        } else {
+            self.restart_after_archive(catalog, id, now)
+        };
+        if let Err(error) = result {
+            if crate::catalog::storage_busy(error.as_ref()) {
+                self.runtime.recovery_retries.insert(
+                    id.into(),
+                    RecoveryRetry {
+                        at: now + Duration::from_secs(1),
+                        generation,
+                        pause,
+                    },
+                );
+                return false;
+            }
+            self.state.runtime.blocked.insert(id.into());
+            self.state.issues.insert(id.into(), error.to_string());
+        }
+        true
+    }
+
+    fn restart_after_archive(
+        &mut self,
+        catalog: &Catalog,
+        id: &str,
+        now: Instant,
+    ) -> crate::catalog::CatalogResult<()> {
+        if let Some(issue) = self.state.dependency_issue(id) {
+            return Err(issue.into());
+        }
+        // Complete both fallible storage operations before retiring the session or spending a restart.
+        let verified =
+            self.archive_preparing(id, || catalog.runtime_with_timeout(id, Duration::ZERO))?;
+        let attempts = self.runtime.attempts.entry(id.into()).or_default();
+        attempts.push_back(now);
+        host_log(format_args!(
+            "event=runtime_restart plugin_id={id} attempt={}",
+            attempts.len()
+        ));
+        let session = Session::enable(verified)?;
+        self.live.insert(id.into(), session);
+        self.state.issues.remove(id);
+        Ok(())
     }
 }

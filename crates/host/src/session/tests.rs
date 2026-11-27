@@ -165,3 +165,25 @@ fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
         matches!(session.execution_state("large"), Some(ExecutionState::Failed { code, .. }) if code == "ACTION_UNAVAILABLE")
     );
 }
+
+impl Session {
+    pub(crate) fn finished_for_recovery(plugin: &str, execution: Execution) -> Self {
+        let mut snapshot = SessionSnapshot::starting(&Instance {
+            probe_from: None,
+            standby: false,
+            plugin_id: plugin.into(),
+            runtime_id: Uuid::new_v4().to_string(),
+            generation: 0,
+        });
+        snapshot.set_phase(SessionPhase::Failed("fixture exit".into()));
+        snapshot.executions.push(execution);
+        Self {
+            state: Arc::new(Mutex::new(snapshot)),
+            actions: Vec::new(),
+            modern: false,
+            requests: mpsc::sync_channel(1).0,
+            stopping: Arc::default(),
+            worker: None,
+        }
+    }
+}

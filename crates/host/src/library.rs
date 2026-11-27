@@ -507,6 +507,7 @@ impl Library {
                 .history_retries
                 .values()
                 .chain(self.diagnostics.retry_at.iter())
+                .chain(self.runtime.recovery_deadlines())
                 .min()
                 .map_or(wait, |at| {
                     wait.min(at.saturating_duration_since(std::time::Instant::now()))
@@ -678,54 +679,63 @@ impl Library {
     }
 
     fn archive(&mut self, id: &str) -> Result<(), String> {
-        if let Some(session) = self.live.get_mut(id) {
-            let snapshot = session
-                .shutdown_with_snapshot()
-                .map_err(|e| e.to_string())?;
-            Self::freeze_feedback(
-                &self.awaiting_feedback,
-                &mut self.frozen_feedback,
-                &self.state.activity,
-                &self.state.packages,
-                id,
-                &snapshot.executions,
-            );
-            if let Some(c) = &self.activity_store {
-                c.observe_executions(id, &snapshot)
-                    .map_err(|e| e.to_string())?;
-            }
-            if let Some(record) = self.state.force_uninstalls.get_mut(id) {
-                record.observe(&snapshot);
-            }
-            Self::publish_feedback(
-                &mut self.awaiting_feedback,
-                &mut self.frozen_feedback,
-                &mut self.feedback_sequence,
-                &mut self.state.activity,
-                id,
-                &snapshot.executions,
-            );
-            // An unresolved result from a reaped process can no longer arrive.
-            for execution in &snapshot.executions {
-                self.awaiting_feedback.remove(&execution.id);
-            }
-            if let SessionPhase::Failed(reason) = snapshot.phase {
-                self.state.issues.insert(id.to_owned(), reason);
-            } else {
-                self.state.issues.remove(id);
-            }
-            self.diagnostics.collect(id, session, usize::MAX);
-            self.live.remove(id);
-            self.history_retries.remove(id);
-            self.state.activity.exit_history_errors.sessions.remove(id);
-            self.state.sessions.remove(id);
-            let history = self.state.previous.entry(id.to_owned()).or_default();
-            history.extend(snapshot.executions);
-            if history.len() > 100 {
-                history.drain(..history.len() - 100);
-            }
+        self.archive_preparing(id, || Ok(()))
+            .map_err(|e| e.to_string())
+    }
+
+    fn archive_preparing<T>(
+        &mut self,
+        id: &str,
+        prepare: impl FnOnce() -> crate::catalog::CatalogResult<T>,
+    ) -> crate::catalog::CatalogResult<T> {
+        let Some(session) = self.live.get_mut(id) else {
+            return prepare();
+        };
+        let snapshot = session.shutdown_with_snapshot()?;
+        Self::freeze_feedback(
+            &self.awaiting_feedback,
+            &mut self.frozen_feedback,
+            &self.state.activity,
+            &self.state.packages,
+            id,
+            &snapshot.executions,
+        );
+        if let Some(c) = &self.activity_store {
+            c.observe_executions(id, &snapshot)?;
         }
-        Ok(())
+        // Keep the old generation until storage and preparation for its successor both succeed.
+        let prepared = prepare()?;
+        if let Some(record) = self.state.force_uninstalls.get_mut(id) {
+            record.observe(&snapshot);
+        }
+        Self::publish_feedback(
+            &mut self.awaiting_feedback,
+            &mut self.frozen_feedback,
+            &mut self.feedback_sequence,
+            &mut self.state.activity,
+            id,
+            &snapshot.executions,
+        );
+        // An unresolved result from a reaped process can no longer arrive.
+        for execution in &snapshot.executions {
+            self.awaiting_feedback.remove(&execution.id);
+        }
+        if let SessionPhase::Failed(reason) = snapshot.phase {
+            self.state.issues.insert(id.to_owned(), reason);
+        } else {
+            self.state.issues.remove(id);
+        }
+        self.diagnostics.collect(id, session, usize::MAX);
+        self.live.remove(id);
+        self.history_retries.remove(id);
+        self.state.activity.exit_history_errors.sessions.remove(id);
+        self.state.sessions.remove(id);
+        let history = self.state.previous.entry(id.to_owned()).or_default();
+        history.extend(snapshot.executions);
+        if history.len() > 100 {
+            history.drain(..history.len() - 100);
+        }
+        Ok(prepared)
     }
 
     fn start(&mut self, catalog: &Catalog, id: &str) -> Result<(), String> {

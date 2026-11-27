@@ -1,0 +1,97 @@
+use super::*;
+use std::fs;
+
+#[test]
+fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause() {
+    let root = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(root.path()).unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let manifest = include_bytes!("../../../../../examples/process-plugin/package/manifest.json");
+    fs::write(source.join("manifest.json"), manifest).unwrap();
+    // A header-only fixture passes package inspection and cannot launch a Windows process.
+    let mut header = [0_u8; 90];
+    header[..2].copy_from_slice(b"MZ");
+    header[60] = 64;
+    header[64..68].copy_from_slice(b"PE\0\0");
+    header[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+    header[86] = 2;
+    header[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+    fs::write(source.join("lesportal-example.exe"), header).unwrap();
+    let preview = catalog.preview_install(&source).unwrap();
+    catalog.import_confirmed(&preview).unwrap();
+    let id = preview.manifest.plugin_id.as_str();
+    catalog.set_enabled(id, true).unwrap();
+    let mut library = Library {
+        activity_store: Some(catalog.clone()),
+        ..Library::default()
+    };
+    library.refresh(&catalog).unwrap();
+    let old = Session::finished_for_recovery(
+        id,
+        Execution {
+            id: "old-task".into(),
+            action_id: "echo".into(),
+            result: None,
+            state: ExecutionState::Interrupted,
+        },
+    );
+    let original = old.snapshot().runtime_id;
+    library.live.insert(id.into(), old);
+    let db = catalog.connection().unwrap();
+    db.execute("INSERT INTO task_history(id,plugin_id,action_id,root,status) VALUES('old-task',?1,'echo','old-task','执行中')", [id]).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = Instant::now();
+    library.advance_runtime(&catalog);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!library.state.runtime.blocked.contains(id));
+    assert_eq!(library.live[id].snapshot().runtime_id, original);
+    assert!(library.runtime.attempts[id].is_empty());
+    assert!(library.runtime.recovery_retries.contains_key(id));
+    db.execute_batch("ROLLBACK").unwrap();
+    library.advance_runtime(&catalog);
+    assert_eq!(library.live[id].snapshot().runtime_id, original);
+    library.runtime.recovery_retries.get_mut(id).unwrap().at = Instant::now();
+    library.advance_runtime(&catalog);
+    assert_ne!(library.live[id].snapshot().runtime_id, original);
+    assert_eq!(library.runtime.attempts[id].len(), 1);
+    let status: String = db
+        .query_row(
+            "SELECT status FROM task_history WHERE id='old-task'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "异常中断");
+    assert!(library.runtime.recovery_retries.is_empty());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !library.live[id].is_finished() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    library
+        .runtime
+        .attempts
+        .get_mut(id)
+        .unwrap()
+        .push_back(Instant::now());
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = Instant::now();
+    library.advance_runtime(&catalog);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(library.runtime.recovery_retries[id].pause);
+    assert!(!library.state.runtime.blocked.contains(id));
+    // A lock can outlive the restart rate-limit window. Preserve the pause decision.
+    library.runtime.attempts.get_mut(id).unwrap().clear();
+    db.execute_batch("ROLLBACK").unwrap();
+    library.runtime.recovery_retries.get_mut(id).unwrap().at = Instant::now();
+    library.advance_runtime(&catalog);
+    assert!(library.state.runtime.blocked.contains(id));
+    assert!(library.runtime.recovery_retries.is_empty());
+    assert!(catalog.runtime_choices().unwrap().contains(&(
+        id.into(),
+        "recoveryPaused".into(),
+        "true".into()
+    )));
+}
