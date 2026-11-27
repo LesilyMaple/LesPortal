@@ -249,19 +249,26 @@ fn high_risk_allow_is_bound_to_content_and_source_across_replacements() -> Catal
         policy(&current[0], "allow")?;
         previous = current;
     }
+    drop(db);
+    drop(catalog);
     let reopened = Catalog::open(root.path())?;
     assert_eq!(
         reopened.activity_preferences(&previous)?[PLUGIN].risk_for(&previous[0]),
         "allow"
     );
-    policy(&previous[0], "deny")?;
-    db.execute(
+    reopened.set_activity_policy(
+        PLUGIN,
+        &previous[0].content_hash,
+        &previous[0].source,
+        &Risk("deny".into()),
+    )?;
+    reopened.connection()?.execute(
         "UPDATE installations SET source='other' WHERE plugin_id=?1",
         [PLUGIN],
     )?;
-    let current = catalog.list()?;
+    let current = reopened.list()?;
     assert_eq!(
-        catalog.activity_preferences(&current)?[PLUGIN].risk_for(&current[0]),
+        reopened.activity_preferences(&current)?[PLUGIN].risk_for(&current[0]),
         "deny"
     );
     Ok(())
