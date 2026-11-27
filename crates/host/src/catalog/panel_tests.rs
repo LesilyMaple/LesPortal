@@ -136,7 +136,7 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
         &BTreeMap::from([(key.clone(), FeedbackStatus::UnsupportedText)]),
         false,
     )?;
-    let failed = Catalog::task_page(&db, Some(PLUGIN), Some(0))?.0;
+    let failed = catalog.task_page(&db, Some(PLUGIN), Some(0))?.0;
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].copy_status, FeedbackStatus::UnsupportedText);
     assert!(catalog.feedback_task(PLUGIN, &key.0, key.1).is_err());

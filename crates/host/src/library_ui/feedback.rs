@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::activity::{FeedbackChannel, FeedbackStatus, PermitError};
+use crate::catalog::activity::{FeedbackChannel, FeedbackStatus, PermitError, SessionResult};
 use crate::{library::ActivityCommand, session::Execution};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::{App, WindowBounds, WindowOptions, px, size};
@@ -252,12 +252,16 @@ pub(super) fn task_result(execution: &Execution, cx: &mut Context<LibraryWindow>
     if let ExecutionState::Succeeded(value) = &execution.state
         && let Some(path) = result_file(value)
     {
+        let visibility = execution.result.clone();
         row = row.child(
             Button::new("reveal-result")
                 .outline()
                 .label(zh!("feedback.file"))
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    if path.is_file() {
+                    if !visibility.as_ref().is_some_and(SessionResult::current) {
+                        view.local_error = Some(zh!("feedback.historyExpired").into());
+                        cx.notify();
+                    } else if path.is_file() {
                         cx.reveal_path(&path);
                     } else {
                         view.local_error = Some(zh!("feedback.missing").into());
@@ -274,9 +278,60 @@ struct ResultWindow {
     id: String,
     body: String,
     file: Option<PathBuf>,
+    visibility: Option<SessionResult>,
+    expiry_wakeup: Option<(std::time::SystemTime, gpui_kit::Task<()>)>,
 }
+
+impl ResultWindow {
+    fn discard_expired(&mut self) -> bool {
+        if self
+            .visibility
+            .as_ref()
+            .is_some_and(|result| !result.current())
+        {
+            self.body = zh!("feedback.historyExpired").into();
+            self.file = None;
+            self.visibility = None;
+            self.expiry_wakeup = None;
+            return true;
+        }
+        false
+    }
+
+    fn sync_visibility(&mut self, cx: &mut Context<Self>) {
+        if self.discard_expired() {
+            cx.notify();
+            return;
+        }
+        let Some(at) = self.visibility.as_ref().and_then(SessionResult::expires_at) else {
+            return;
+        };
+        if self
+            .expiry_wakeup
+            .as_ref()
+            .is_some_and(|(scheduled, _)| *scheduled == at)
+        {
+            return;
+        }
+        let delay = at
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
+        self.expiry_wakeup = Some((
+            at,
+            cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = view.update(cx, |view, cx| {
+                    view.expiry_wakeup = None;
+                    view.sync_visibility(cx);
+                });
+            }),
+        ));
+    }
+}
+
 impl Render for ResultWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.discard_expired();
         let mut content = div()
             .id("result-scroll")
             .size_full()
@@ -292,14 +347,16 @@ impl Render for ResultWindow {
                     .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
                     .text_color(cx.theme().muted_foreground),
             );
-        if let Some(path) = self.file.clone() {
+        if self.file.is_some() {
             content = content.child(
                 Button::new("result-file")
                     .outline()
                     .label(zh!("feedback.file"))
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        if path.is_file() {
-                            cx.reveal_path(&path);
+                        if view.discard_expired() {
+                            cx.notify();
+                        } else if let Some(path) = view.file.as_deref().filter(|p| p.is_file()) {
+                            cx.reveal_path(path);
                         } else {
                             view.body = zh!("feedback.missing").into();
                             view.file = None;
@@ -638,6 +695,8 @@ impl LibraryWindow {
                         .map(str::to_owned)
                         .unwrap_or_else(|| saved.to_string()),
                     file: result_file(&saved),
+                    visibility: task.visibility.clone(),
+                    expiry_wakeup: None,
                 };
                 open_feedback_window(result, cx)
             } else if task.code.is_some() {
@@ -651,6 +710,8 @@ impl LibraryWindow {
                             task.code.as_deref().unwrap_or_default()
                         ),
                         file: None,
+                        visibility: None,
+                        expiry_wakeup: None,
                     },
                     cx,
                 )
@@ -841,17 +902,117 @@ fn show_feedback_window(
             ExecutionState::Succeeded(value) => result_file(value),
             _ => None,
         },
+        visibility: execution.result.clone(),
+        expiry_wakeup: None,
     };
     open_feedback_window(result, cx)
 }
 
-fn open_feedback_window(result: ResultWindow, cx: &mut Context<LibraryWindow>) -> bool {
+fn open_feedback_window(mut result: ResultWindow, cx: &mut Context<LibraryWindow>) -> bool {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(size(px(540.), px(320.)), cx)),
         ..Default::default()
     };
-    lesportal_ui::open_window(zh!("feedback.result"), options, cx, |_, cx| {
-        cx.new(|_| result)
+    let owner = cx.entity();
+    lesportal_ui::open_window(zh!("feedback.result"), options, cx, move |_, cx| {
+        cx.new(|cx| {
+            cx.observe(&owner, |view: &mut ResultWindow, _, cx| {
+                view.sync_visibility(cx)
+            })
+            .detach();
+            result.sync_visibility(cx);
+            result
+        })
     })
     .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Catalog, activity::PolicyChange};
+
+    #[test]
+    fn open_results_and_history_snapshots_follow_revocation()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const PLUGIN: &str = "org.lesportal.example";
+        let root = tempfile::tempdir()?;
+        let catalog = Catalog::open(root.path())?;
+        let db = catalog.connection()?;
+        let hash = "0".repeat(64);
+        let manifest =
+            include_bytes!("../../../../examples/process-plugin/package/manifest.json").as_slice();
+        db.execute("INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,?3,'local')", rusqlite::params![PLUGIN, manifest, hash])?;
+        let packages = catalog.list()?;
+        let policy = |days| {
+            catalog.set_activity_policy(PLUGIN, &hash, "local", &PolicyChange::Retention(days))
+        };
+        let mut connection = None;
+        let mut submit = || {
+            let id = uuid::Uuid::new_v4().to_string();
+            let (_, lifetime) = catalog.record_submission(
+                &mut connection,
+                PLUGIN,
+                &packages[0].manifest.actions[0],
+                &id,
+                &id,
+                None,
+                None,
+                &serde_json::json!({}),
+            )?;
+            Ok::<_, String>((id, lifetime))
+        };
+        let window = |lifetime| ResultWindow {
+            title: "fixture".into(),
+            id: "fixture".into(),
+            body: "synthetic result".into(),
+            file: Some(root.path().join("synthetic.txt")),
+            visibility: Some(lifetime),
+            expiry_wakeup: None,
+        };
+        let assert_hidden = |mut view: ResultWindow| {
+            assert!(view.discard_expired());
+            assert_eq!(view.body, zh!("feedback.historyExpired"));
+            assert!(view.file.is_none());
+        };
+        policy(7)?;
+        let (id, lifetime) = submit()?;
+        db.execute("UPDATE task_history SET window_failed=1, detail_output='{\"text\":\"synthetic result\"}' WHERE id=?1", [&id])?;
+        let mut live_window = window(lifetime);
+        assert!(!live_window.discard_expired());
+        let (retry, _) = catalog.feedback_task(PLUGIN, &id, FeedbackChannel::Window)?;
+        assert!(retry.saved_feedback.is_some());
+        let saved_window = window(retry.visibility.unwrap());
+        let history = catalog.task_rows(Some(PLUGIN))?.pop().unwrap();
+        assert!(history.detail.is_some() && history.detail_current());
+        policy(0)?;
+        policy(7)?;
+        assert_hidden(live_window);
+        assert_hidden(saved_window);
+        assert!(!history.detail_current());
+
+        let (id, _) = submit()?;
+        db.execute(
+            "UPDATE task_history SET window_failed=1,expires=unixepoch()-1 WHERE id=?1",
+            [&id],
+        )?;
+        let (expired, _) = catalog.feedback_task(PLUGIN, &id, FeedbackChannel::Window)?;
+        assert_hidden(window(expired.visibility.unwrap()));
+
+        policy(0)?;
+        let (_, lifetime) = submit()?;
+        let session_window = window(lifetime);
+        let session_row = catalog.task_rows(Some(PLUGIN))?.remove(0);
+        assert!(session_row.session_feedback_current());
+        catalog.clear_history(PLUGIN, Default::default())?;
+        assert!(!session_row.session_feedback_current());
+        assert_hidden(session_window);
+
+        let (_, lifetime) = submit()?;
+        let removed_window = window(lifetime);
+        catalog.begin_uninstall(PLUGIN, true)?;
+        catalog.uninstall(PLUGIN, true)?;
+        assert_hidden(removed_window);
+        Ok(())
+    }
 }

@@ -470,7 +470,7 @@ impl Library {
             .and_then(|stamp| u64::try_from(stamp).ok())
             .and_then(|stamp| UNIX_EPOCH.checked_add(Duration::from_secs(stamp)));
         let revision = c.activity_revisions().0;
-        let (tasks, more) = Catalog::task_page(&db, a.filter.as_deref(), a.failed_feedback_page)
+        let (tasks, more) = c.task_page(&db, a.filter.as_deref(), a.failed_feedback_page)
             .map_err(|e| e.to_string())?;
         self.next_detail_expiry = next;
         a.tasks = Arc::new(tasks);

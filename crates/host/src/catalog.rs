@@ -449,9 +449,10 @@ impl Catalog {
                 [id],
             )?;
         }
-        self.commit_feedback_change(id, tx)?;
         if delete_data {
-            self.activity_revisions.changed(true, true);
+            self.commit_history_clear(id, tx)?;
+        } else {
+            self.commit_feedback_change(id, tx)?;
         }
         Ok(())
     }

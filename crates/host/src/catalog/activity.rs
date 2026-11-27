@@ -17,6 +17,7 @@ use std::{
 pub(super) struct ActivityRevisions {
     tasks: std::sync::atomic::AtomicU64,
     events: std::sync::atomic::AtomicU64,
+    retention_revision: std::sync::atomic::AtomicU64,
     retention: Mutex<BTreeMap<String, RetentionLimits>>,
     feedback_scopes: Mutex<BTreeMap<String, Arc<RwLock<FeedbackVersions>>>>,
 }
@@ -168,7 +169,7 @@ pub(crate) struct TaskRow {
     pub code: Option<String>,
     pub delivery: String,
     pub saved_feedback: Option<String>,
-    retry_result: Option<SessionResult>,
+    pub(crate) visibility: Option<SessionResult>,
     expires: Option<i64>,
     detail_expired: bool,
     pub copy_status: FeedbackStatus,
@@ -265,15 +266,12 @@ impl TaskRow {
     }
 
     pub(crate) fn session_feedback_current(&self) -> bool {
-        !self.detail_expired && (self.expires.is_none() || self.detail_current())
+        !self.detail_expired && self.visibility.as_ref().is_some_and(SessionResult::current)
     }
 
     pub(crate) fn detail_current(&self) -> bool {
         self.expires.is_some_and(before_deadline)
-            && self
-                .retry_result
-                .as_ref()
-                .is_none_or(SessionResult::current)
+            && self.visibility.as_ref().is_some_and(SessionResult::current)
     }
 }
 
@@ -497,6 +495,9 @@ impl Catalog {
             if let Some(limits) = retention.get_mut(id) {
                 limits.limit(days);
             }
+            self.activity_revisions
+                .retention_revision
+                .fetch_add(1, Ordering::Release);
         })?;
         self.activity_revisions.changed(true, false);
         Ok(())
@@ -739,18 +740,47 @@ impl Catalog {
     }
 
     pub(crate) fn task_rows(&self, filter: Option<&str>) -> CatalogResult<Vec<TaskRow>> {
-        Self::task_page(&self.connection()?, filter, None).map(|(rows, _)| rows)
+        self.task_page(&self.connection()?, filter, None)
+            .map(|(rows, _)| rows)
     }
 
     pub(crate) fn task_page(
+        &self,
         db: &Connection,
         filter: Option<&str>,
         failed_page: Option<u32>,
     ) -> CatalogResult<(Vec<TaskRow>, bool)> {
-        let mut rows = Self::query_tasks(db, filter, failed_page, None)?;
-        let more = rows.len() > 200;
-        rows.truncate(200);
-        Ok((rows, more))
+        loop {
+            let revision = self
+                .activity_revisions
+                .retention_revision
+                .load(Ordering::Acquire);
+            let mut rows = Self::query_tasks(db, filter, failed_page, None)?;
+            let mut groups = self.activity_revisions.retention.lock().unwrap();
+            // Do not attach fresh lifetimes to an old database snapshot across a clear.
+            if self
+                .activity_revisions
+                .retention_revision
+                .load(Ordering::Acquire)
+                != revision
+            {
+                continue;
+            }
+            let more = rows.len() > 200;
+            rows.truncate(200);
+            for task in &mut rows {
+                task.visibility = Some(SessionResult {
+                    submitted: task.timestamp,
+                    expires: task.expires,
+                    days_limit: groups
+                        .entry(task.plugin.clone())
+                        .or_default()
+                        .current
+                        .clone(),
+                });
+            }
+            return Ok((rows, more));
+        }
     }
 
     pub(crate) fn feedback_task(
@@ -794,7 +824,7 @@ impl Catalog {
             }
             FeedbackChannel::Window => {}
         }
-        task.retry_result = Some(SessionResult {
+        task.visibility = Some(SessionResult {
             submitted: task.timestamp,
             expires: task.expires,
             days_limit,
@@ -846,7 +876,7 @@ impl Catalog {
                     detail: r.get(9)?,
                     config: r.get(10)?,
                     saved_feedback: None,
-                    retry_result: None,
+                    visibility: None,
                     expires: r.get(16)?,
                     copy_status: match r.get::<_, i64>(17)? {
                         0 => FeedbackStatus::NoFailure,
@@ -896,15 +926,27 @@ impl Catalog {
             [id],
         )?;
         tx.execute("DELETE FROM diagnostic_events WHERE plugin_id=?1", [id])?;
+        self.commit_history_clear(id, tx)?;
+        Ok(deleted)
+    }
+
+    pub(super) fn commit_history_clear(
+        &self,
+        id: &str,
+        tx: rusqlite::Transaction<'_>,
+    ) -> rusqlite::Result<()> {
         let mut retention = self.activity_revisions.retention.lock().unwrap();
         self.commit_feedback_update(id, tx, |versions| {
             versions.retired = true;
             if let Some(mut limits) = retention.remove(id) {
                 limits.limit(-1);
             }
+            self.activity_revisions
+                .retention_revision
+                .fetch_add(1, Ordering::Release);
         })?;
         self.activity_revisions.changed(true, true);
-        Ok(deleted)
+        Ok(())
     }
     pub(crate) fn diagnostic(&self, id: &str, category: &str) -> CatalogResult<()> {
         self.insert_diagnostic(&self.connection()?, id, category)
