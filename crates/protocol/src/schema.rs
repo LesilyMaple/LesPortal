@@ -1,8 +1,9 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use crate::invalid;
 
@@ -39,9 +40,9 @@ pub struct Schema {
     #[serde(default)]
     items: Option<Box<Schema>>,
     #[serde(default)]
-    minimum: Option<i64>,
+    minimum: Option<Number>,
     #[serde(default)]
-    maximum: Option<i64>,
+    maximum: Option<Number>,
     #[serde(default)]
     min_length: Option<usize>,
     #[serde(default)]
@@ -155,8 +156,9 @@ impl Schema {
         }
         if self
             .minimum
-            .zip(self.maximum)
-            .is_some_and(|(low, high)| low > high)
+            .as_ref()
+            .zip(self.maximum.as_ref())
+            .is_some_and(|(low, high)| compare_numbers(low, high).is_gt())
             || self
                 .min_length
                 .zip(self.max_length)
@@ -227,22 +229,18 @@ impl Schema {
             }
             (ValueType::Boolean, Value::Bool(_)) => {}
             (ValueType::Integer | ValueType::Number, Value::Number(number)) => {
-                // 整数先转 i128 比较，以保留 i64 和 u64 的全部精度。
-                let integer = number
-                    .as_i64()
-                    .map(i128::from)
-                    .or_else(|| number.as_u64().map(i128::from));
-                let out_of_range = if let Some(n) = integer {
-                    self.minimum.is_some_and(|min| n < i128::from(min))
-                        || self.maximum.is_some_and(|max| n > i128::from(max))
-                } else if self.kind == ValueType::Integer {
+                if self.kind == ValueType::Integer && number.as_i128().is_none() {
                     return fail("需要整数");
-                } else {
-                    let n = number.as_f64().ok_or_else(|| invalid("非有限数"))?;
-                    self.minimum.is_some_and(|min| n < min as f64)
-                        || self.maximum.is_some_and(|max| n > max as f64)
-                };
-                if out_of_range {
+                }
+                if self
+                    .minimum
+                    .as_ref()
+                    .is_some_and(|min| compare_numbers(number, min).is_lt())
+                    || self
+                        .maximum
+                        .as_ref()
+                        .is_some_and(|max| compare_numbers(number, max).is_gt())
+                {
                     return fail("数值超出范围");
                 }
             }
@@ -274,5 +272,67 @@ impl Schema {
             _ => return fail("数据类型不匹配"),
         }
         Ok(())
+    }
+}
+
+fn compare_numbers(left: &Number, right: &Number) -> Ordering {
+    // JSON integers fit i64 or u64. Comparing the truncated float against the
+    // exact integer avoids rounding a bound past 2^53. The fraction breaks ties.
+    fn integer_float(integer: i128, float: f64) -> Ordering {
+        integer.cmp(&(float as i128)).then_with(|| {
+            0.0_f64
+                .partial_cmp(&float.fract())
+                .expect("finite JSON number")
+        })
+    }
+
+    match (left.as_i128(), right.as_i128()) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(a), None) => integer_float(a, right.as_f64().expect("finite JSON number")),
+        (None, Some(b)) => integer_float(b, left.as_f64().expect("finite JSON number")).reverse(),
+        (None, None) => left
+            .as_f64()
+            .partial_cmp(&right.as_f64())
+            .expect("finite JSON numbers"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn numeric_ranges_preserve_fractional_bounds_and_integer_precision() {
+        for (low, high, value, expected) in [
+            (json!(-1.5), json!(2.5), json!(-1.5), true),
+            (json!(-1.5), json!(2.5), json!(2.5), true),
+            (json!(-1.5), json!(2.5), json!(-2), false),
+            (json!(-1.5), json!(2.5), json!(3), false),
+            (
+                json!(9007199254740993_i64),
+                json!(u64::MAX),
+                json!(9007199254740992.0),
+                false,
+            ),
+            (
+                json!(0),
+                json!(9007199254740995_i64),
+                json!(9007199254740996.0),
+                false,
+            ),
+            (json!(i64::MIN), json!(u64::MAX), json!(u64::MAX), true),
+            (json!(-1e100), json!(1e100), json!(i64::MIN), true),
+        ] {
+            let schema: Schema =
+                serde_json::from_value(json!({"type":"number","minimum":low,"maximum":high}))
+                    .unwrap();
+            schema.check_definition("$").unwrap();
+            assert_eq!(
+                schema.validate(&value).is_ok(),
+                expected,
+                "{low} <= {value} <= {high}"
+            );
+        }
     }
 }
