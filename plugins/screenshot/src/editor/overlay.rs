@@ -41,6 +41,9 @@ impl Render for Overlay {
                 self.paint = Some((revision, clip, texture(crop(pixels, clip, *bounds))));
             }
         }
+        let show_toolbar_here = m
+            .selected
+            .is_some_and(|r| m.toolbar_screen(r) == Some(screen));
         let rect = m.selected.or(m.hover);
         if let Some(r) = rect {
             let x = dx(r.x);
@@ -70,6 +73,27 @@ impl Render for Overlay {
                         .border_1()
                         .border_color(cx.theme().primary),
                 );
+                if show_toolbar_here {
+                    let label_x = l.clamp(4., (screen_w - 112.).max(4.));
+                    let label_y = if t >= 25. {
+                        t - 24.
+                    } else {
+                        (t + 4.).min((screen_h - 20.).max(0.))
+                    };
+                    view = view.child(
+                        div()
+                            .absolute()
+                            .left(px(label_x))
+                            .top(px(label_y))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(3.))
+                            .text_xs()
+                            .bg(cx.theme().popover)
+                            .text_color(cx.theme().popover_foreground)
+                            .child(format!("{} × {}", r.w, r.h)),
+                    );
+                }
                 if m.selected.is_some() && m.tool == Tool::Select {
                     for (pt, _, _) in r.handles() {
                         view = view.child(
@@ -238,132 +262,13 @@ impl Render for Overlay {
         }
         if let Some(r) = m.selected
             && m.gesture.is_none()
-            && m.bar_screen == screen
+            && show_toolbar_here
         {
-            let width = (screen_w - 8.).clamp(100., 720.);
-            let x = dx(r.x).clamp(4., (screen_w - width - 4.).max(4.));
-            let height = if m.tool == Tool::Text {
-                196.
-            } else if m.tool != Tool::Select {
-                160.
-            } else {
-                120.
-            };
-            let y = if dy(r.bottom()) + height < screen_h {
-                dy(r.bottom()) + 4.
-            } else {
-                (dy(r.y) - height).clamp(4., (screen_h - height).max(4.))
-            };
-            let mut bar = div()
-                .occlude()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(width))
-                .p_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().background)
-                .text_color(cx.theme().foreground)
-                .flex()
-                .flex_col()
-                .gap_1();
-            let mut row = div().flex().flex_wrap().gap_1();
-            for t in [
-                Tool::Select,
-                Tool::Rect,
-                Tool::Ellipse,
-                Tool::Arrow,
-                Tool::Pen,
-                Tool::Text,
-                Tool::Mosaic,
-                Tool::Badge,
-            ] {
-                let mut b = Button::new(t.label()).small().label(t.label());
-                if m.tool == t {
-                    b = b.primary();
-                }
-                row = row.child(b.on_click(cx.listener(move |v, _, w, c| {
-                    v.model.borrow_mut().tool = t;
-                    w.focus(&v.focus, c);
-                    c.refresh_windows();
-                })));
-            }
-            for label in ["撤销", "重做"] {
-                row = row.child(
-                    Button::new(label)
-                        .small()
-                        .label(label)
-                        .on_click(cx.listener(move |v, _, w, c| v.cmd(label, w, c))),
-                );
-            }
-            bar = bar.child(row);
-            if m.tool != Tool::Select {
-                let mut properties = div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .child("粗细")
-                    .child(
-                        div()
-                            .w(px(100.))
-                            .child(Slider::new(&self.weight).accessibility_label("标注粗细")),
-                    )
-                    .child(format!("{} px", self.weight.read(cx).value().end().round()));
-                if m.tool != Tool::Mosaic {
-                    for (i, name) in ["红", "黄", "绿", "蓝", "白", "黑"].into_iter().enumerate()
-                    {
-                        let mut b = Button::new(("color", i)).small().label(name);
-                        if m.color == i {
-                            b = b.primary();
-                        }
-                        properties =
-                            properties.child(b.on_click(cx.listener(move |v, _, _, c| {
-                                v.model.borrow_mut().color = i;
-                                c.refresh_windows();
-                            })));
-                    }
-                }
-                bar = bar.child(properties);
-            }
-            if m.tool == Tool::Text {
-                bar = bar.child(
-                    lesportal_ui::Input::new(&self.input)
-                        .aria_label("输入标注文字，再点击选区放置"),
-                );
-            }
-            let mut actions = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
-                .child(format!("{} × {}", r.w, r.h));
-            for (label, phase) in [
-                ("文字识别", 2),
-                ("二维码", 2),
-                ("长截图", 3),
-                ("录屏", 4),
-                ("钉图", 1),
-                ("另存", 1),
-                ("取消", 1),
-                ("确认", 1),
-            ] {
-                if m.run.ticket.phase >= phase {
-                    let mut b = Button::new(label).small().label(label);
-                    if label == "确认" {
-                        b = b.primary();
-                    }
-                    actions = actions
-                        .child(b.on_click(cx.listener(move |v, _, w, c| v.cmd(label, w, c))));
-                }
-            }
-            bar = bar.child(actions);
-            if !m.notice.is_empty() {
-                bar = bar.child(div().text_sm().child(m.notice.clone()));
-            }
-            view = view.child(bar);
+            let selection = Bounds::from_corners(
+                point(px(dx(r.x)), px(dy(r.y))),
+                point(px(dx(r.right())), px(dy(r.bottom()))),
+            );
+            view = view.child(self.toolbar(&m, selection, px((screen_w - 8.).max(1.)), cx));
         }
         view
     }

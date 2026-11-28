@@ -1,4 +1,5 @@
 mod overlay;
+mod toolbar;
 use crate::{
     annotation::{self, COLORS, Mark, Tool},
     geometry::{Area, Pt},
@@ -92,6 +93,8 @@ struct Model {
     hover: Option<Area>,
     gesture: Option<Gesture>,
     tool: Tool,
+    last_shape: Tool,
+    palette_open: bool,
     marks: Vec<Mark>,
     redo: Vec<Mark>,
     draft: Option<Mark>,
@@ -103,9 +106,18 @@ struct Model {
     revision: u64,
     preview: Option<AnnotationPreview>,
     busy: bool,
-    bar_screen: Area,
 }
 impl Model {
+    fn toolbar_screen(&self, selection: Area) -> Option<Area> {
+        let corner = Pt::new(selection.right() - 1, selection.bottom() - 1);
+        // A staggered multi-monitor desktop can have a gap at the selection corner.
+        self.monitors.iter().copied().min_by_key(|screen| {
+            let p = screen.clamp(corner);
+            let dx = i64::from(p.x) - i64::from(corner.x);
+            let dy = i64::from(p.y) - i64::from(corner.y);
+            dx * dx + dy * dy
+        })
+    }
     fn target(&self, p: Pt) -> Option<Area> {
         self.windows
             .iter()
@@ -257,12 +269,6 @@ impl Model {
                 self.marks.push(mark);
                 self.redo.clear();
             }
-            self.bar_screen = self
-                .monitors
-                .iter()
-                .find(|m| m.has(p))
-                .copied()
-                .unwrap_or(self.bar_screen);
             self.revision += 1;
         }
     }
@@ -402,6 +408,7 @@ impl Overlay {
                 cx.refresh_windows();
             } else if !model.busy && model.tool != Tool::Select {
                 model.tool = Tool::Select;
+                model.palette_open = false;
                 cx.refresh_windows();
             } else {
                 model.run.finish(Ok(None), cx);
@@ -488,6 +495,8 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
         hover: None,
         gesture: None,
         tool: Tool::Select,
+        last_shape: Tool::Rect,
+        palette_open: false,
         marks: vec![],
         redo: vec![],
         draft: None,
@@ -499,7 +508,6 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
         revision: 0,
         preview: None,
         busy: false,
-        bar_screen: current,
     }));
     model.borrow_mut().motion(p);
     let weight = cx.new(|_| {
