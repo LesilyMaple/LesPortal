@@ -530,12 +530,24 @@ impl Catalog {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+    #[cfg(test)]
     pub(crate) fn set_activity_policy(
         &self,
         id: &str,
         hash: &str,
         source: &str,
         change: &PolicyChange,
+    ) -> CatalogResult<()> {
+        self.set_activity_policy_with(id, hash, source, change, |tx| tx.commit())
+    }
+
+    pub(crate) fn set_activity_policy_with(
+        &self,
+        id: &str,
+        hash: &str,
+        source: &str,
+        change: &PolicyChange,
+        commit_risk: impl FnOnce(rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
     ) -> CatalogResult<()> {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -554,7 +566,7 @@ impl Catalog {
                      ON CONFLICT(plugin_id) DO UPDATE SET risk=excluded.risk,risk_hash=excluded.risk_hash,risk_source=excluded.risk_source",
                     params![id, risk, allow.then_some(hash), allow.then_some(source)],
                 )?;
-                tx.commit()?;
+                commit_risk(tx)?;
                 return Ok(());
             }
             PolicyChange::Retention(days) if (0..=30).contains(days) => *days,

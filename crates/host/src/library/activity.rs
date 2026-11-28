@@ -686,8 +686,16 @@ impl Library {
                 source,
                 change,
             } => {
-                c.set_activity_policy(&plugin, &hash, &source, &change)
-                    .map_err(|e| e.to_string())?;
+                c.set_activity_policy_with(&plugin, &hash, &source, &change, |tx| {
+                    if let (PolicyChange::Risk(risk), Some(session)) =
+                        (&change, self.live.get(&plugin))
+                    {
+                        session.commit_risk_change(risk, || tx.commit())
+                    } else {
+                        tx.commit()
+                    }
+                })
+                .map_err(|e| e.to_string())?;
                 if matches!(change, PolicyChange::Risk(_))
                     && self
                         .state

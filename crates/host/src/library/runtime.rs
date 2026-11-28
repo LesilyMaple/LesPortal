@@ -217,6 +217,7 @@ impl Library {
             .iter()
             .find(|a| a.action_id == action)
             .ok_or("ACTION_UNAVAILABLE · 缺少动作定义")?;
+        let individually_confirmed = self.state.activity.risk_policy(pkg, def) == "confirm";
         let policy = self
             .state
             .runtime
@@ -254,6 +255,7 @@ impl Library {
             action,
             input,
             &policy,
+            individually_confirmed,
             queued,
             &self.awaiting_feedback,
             |definition, input| {

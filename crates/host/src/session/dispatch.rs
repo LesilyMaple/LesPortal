@@ -547,14 +547,29 @@ pub(super) fn drive(
                 )?;
                 continue;
             }
+            // A committed revocation and the bounded IPC send share this admission boundary.
+            let risk_guard = request.risk.map(|_| stopping.risk.lock().unwrap());
+            if let (Some(receipt), Some(risk)) = (request.risk, risk_guard.as_ref())
+                && !risk.valid(receipt)
+            {
+                record_state(
+                    state,
+                    stopping,
+                    &id,
+                    ExecutionState::platform_error(
+                        "RISK_REVOKED",
+                        "排队期间高风险授权已撤销，请重新发起。",
+                    ),
+                )?;
+                continue;
+            }
             host_log(format_args!(
                 "event=action_invoke runtime_id={} execution_id={id} action_id={action}",
                 identity.runtime_id
             ));
-            if write_failed(
-                pipe.until(now + ACK, stop).write_all(&bytes),
-                &mut write_drain,
-            ) {
+            let sent = pipe.until(now + ACK, stop).write_all(&bytes);
+            drop(risk_guard);
+            if write_failed(sent, &mut write_drain) {
                 record_state(
                     state,
                     stopping,

@@ -226,6 +226,7 @@ struct StopSignal {
     // Keep a disconnected process available for review only while a user cancellation
     // still lacks a terminal receipt. Each execution releases its own hold.
     pending_cancellations: Mutex<std::collections::BTreeSet<String>>,
+    risk: Mutex<DispatchRisk>,
     desired_background: AtomicBool,
     public_calls: Mutex<VecDeque<PublicCall>>,
     capability_queries: Mutex<VecDeque<(String, String)>>,
@@ -245,6 +246,43 @@ struct Invocation {
     action_id: String,
     input: Value,
     limit: usize,
+    risk: Option<RiskReceipt>,
+}
+
+#[derive(Default)]
+struct DispatchRisk {
+    denied: u64,
+    confirmation_required: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RiskReceipt {
+    denied: u64,
+    automatic: Option<u64>,
+}
+
+impl DispatchRisk {
+    fn receipt(&self, individually_confirmed: bool) -> RiskReceipt {
+        RiskReceipt {
+            denied: self.denied,
+            automatic: (!individually_confirmed).then_some(self.confirmation_required),
+        }
+    }
+
+    fn valid(&self, receipt: RiskReceipt) -> bool {
+        receipt.denied == self.denied
+            && receipt
+                .automatic
+                .is_none_or(|generation| generation == self.confirmation_required)
+    }
+
+    fn update(&mut self, policy: &str) {
+        match policy {
+            "deny" => self.denied += 1,
+            "confirm" => self.confirmation_required += 1,
+            _ => {}
+        }
+    }
 }
 
 pub(crate) struct Session {
@@ -551,12 +589,24 @@ impl Session {
         Some(snapshot.clone())
     }
 
+    pub(crate) fn commit_risk_change<T, E>(
+        &self,
+        policy: &str,
+        commit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut risk = self.stopping.risk.lock().unwrap();
+        let value = commit()?;
+        risk.update(policy);
+        Ok(value)
+    }
+
     pub(crate) fn submit(
         &mut self,
         id: &str,
         action_id: &str,
         input: Value,
         policy: &str,
+        individually_confirmed: bool,
         global_queued: usize,
         awaiting_feedback: &std::collections::BTreeSet<String>,
         persist: impl FnOnce(
@@ -626,6 +676,13 @@ impl Session {
         // IPC worker can advance existing executions while the database is busy.
         drop(snapshot);
         let (receipt, result) = persist(action, &input)?;
+        let risk = matches!(action.risk.as_str(), "privileged" | "destructive").then(|| {
+            self.stopping
+                .risk
+                .lock()
+                .unwrap()
+                .receipt(individually_confirmed)
+        });
         let mut snapshot = self.state.lock().unwrap();
         if !accepting(&snapshot) {
             return Err("ACTION_UNAVAILABLE · 插件已停止接单".into());
@@ -636,6 +693,7 @@ impl Session {
                 action_id: action_id.into(),
                 input,
                 limit,
+                risk,
             })
             .map_err(|_| "ACTION_UNAVAILABLE · 运行环境无法接受请求".to_owned())?;
         if policy == "safeReplace" {

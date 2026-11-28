@@ -39,6 +39,7 @@ fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
                 action_id: action.into(),
                 input,
                 limit: 2,
+                risk: None,
             })
             .unwrap();
     };
@@ -142,6 +143,7 @@ fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
                     "echo",
                     json!({"text": "新请求"}),
                     "rejectDuplicate",
+                    false,
                     0,
                     &Default::default(),
                     |_, _| panic!("写侧关闭后不应创建任务记录")
@@ -247,4 +249,122 @@ fn remote_cancel_requires_a_live_dispatcher_and_each_terminal_releases_its_own_h
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn dispatch_checks_queued_risk_receipts_before_writing_the_invoke_frame() {
+    let mut manifest = Manifest::parse(include_bytes!(
+        "../../../../examples/process-plugin/package/manifest.json"
+    ))
+    .unwrap();
+    let action = manifest
+        .actions
+        .iter_mut()
+        .find(|a| a.action_id == "echo")
+        .unwrap();
+    action.risk = "privileged".into();
+    action.concurrency = "queue".into();
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = crate::catalog::Catalog::open(dir.path()).unwrap();
+    catalog.connection().unwrap().execute(
+        "INSERT INTO installations(plugin_id,manifest,content_hash,source,enabled) VALUES(?1,?2,'hash','local',1)",
+        rusqlite::params![manifest.plugin_id, serde_json::to_vec(&manifest).unwrap()],
+    ).unwrap();
+    let identity = Instance {
+        probe_from: None,
+        standby: false,
+        plugin_id: manifest.plugin_id.clone(),
+        runtime_id: Uuid::new_v4().to_string(),
+        generation: 1,
+    };
+    let (requests, receiver) = mpsc::sync_channel(8);
+    let mut session = Session {
+        state: Arc::new(Mutex::new(SessionSnapshot::starting(&identity))),
+        actions: manifest.actions.clone(),
+        modern: false,
+        requests,
+        stopping: Arc::default(),
+        worker: None,
+    };
+    let queue = |session: &mut Session, id: &str, confirmed| {
+        session
+            .submit(
+                id,
+                "echo",
+                json!({"text":"synthetic","delayMs":0}),
+                "queue",
+                confirmed,
+                0,
+                &Default::default(),
+                |action, input| {
+                    catalog.record_submission(
+                        &mut None,
+                        &manifest.plugin_id,
+                        action,
+                        id,
+                        id,
+                        None,
+                        None,
+                        input,
+                    )
+                },
+            )
+            .unwrap();
+    };
+    queue(&mut session, "previous-confirmation", true);
+    session
+        .commit_risk_change("deny", || Ok::<_, ()>(()))
+        .unwrap();
+    session
+        .commit_risk_change("allow", || Ok::<_, ()>(()))
+        .unwrap();
+    queue(&mut session, "previous-allow", false);
+    queue(&mut session, "explicit", true);
+    assert!(
+        session
+            .commit_risk_change("deny", || Err::<(), _>("busy"))
+            .is_err()
+    );
+    session
+        .commit_risk_change("confirm", || Ok::<_, ()>(()))
+        .unwrap();
+    let package = RuntimePackage::test_package(manifest, dir.path());
+    let name = format!("{PIPE_PREFIX}{}", Uuid::new_v4());
+    let server = Server::create(&name).unwrap();
+    let mut client = connect_client(&name, process::id()).unwrap();
+    assert!(server.connected_to(process::id()).unwrap());
+    thread::scope(|scope| {
+        let state = session.state.clone();
+        let stopping = session.stopping.clone();
+        let worker = scope.spawn(move || {
+            dispatch::drive(
+                &package,
+                &identity,
+                &server,
+                || Ok(false),
+                &receiver,
+                &state,
+                &stopping,
+                &[],
+            )
+        });
+        let deadline = Instant::now() + ACK;
+        while !client_has_data(&client).unwrap() && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        // Always release the worker before an assertion can unwind the scoped thread.
+        let first = client_has_data(&client)
+            .unwrap()
+            .then(|| read_frame(&mut client).unwrap());
+        session.request_stop();
+        let _ = worker.join().unwrap();
+        assert!(
+            matches!(first.map(|f| f.message), Some(Message::Invoke { execution_id, .. }) if execution_id == "explicit")
+        );
+    });
+    for id in ["previous-allow", "previous-confirmation"] {
+        assert!(
+            matches!(session.execution_state(id), Some(ExecutionState::Failed { code, .. }) if code == "RISK_REVOKED")
+        );
+    }
 }
