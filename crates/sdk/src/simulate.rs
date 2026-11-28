@@ -52,6 +52,9 @@ pub(super) fn run(
     )?;
     let result = (|| {
         let (manifest, bytes) = checked(&pkg.join("manifest.json"))?;
+        if let Some(reason) = manifest.platform_issue() {
+            return Err(invalid(format!("VERSION_INCOMPATIBLE · {reason}")));
+        }
         let def = manifest
             .actions
             .iter()
