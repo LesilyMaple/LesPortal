@@ -24,6 +24,30 @@ struct Field {
     mode: FieldMode,
 }
 
+fn parse_field_value(name: &str, schema: &Schema, text: &str) -> Result<Value, String> {
+    if text.is_empty() && schema.required && schema.type_name() != "string" {
+        return Err(format!(lesportal_ui::zh!("form.missingField"), name = name));
+    }
+    if text.len() > lesportal_protocol::MAX_FRAME_BYTES {
+        return Err(format!(lesportal_ui::zh!("form.tooLong"), name = name));
+    }
+    match schema.type_name() {
+        "string" => Ok(Value::String(text.to_owned())),
+        "boolean" => match text.trim() {
+            "true" | lesportal_ui::zh!("form.yes") => Ok(Value::Bool(true)),
+            "false" | lesportal_ui::zh!("form.no") => Ok(Value::Bool(false)),
+            _ => Err(format!(lesportal_ui::zh!("form.expectsBool"), name = name)),
+        },
+        _ => parse_json(text.trim().as_bytes()).map_err(|_| {
+            format!(
+                lesportal_ui::zh!("form.expectsType"),
+                type_label(schema),
+                name = name
+            )
+        }),
+    }
+}
+
 pub(super) struct Editor {
     target: Choice,
     title: String,
@@ -54,36 +78,10 @@ impl Editor {
                 FieldMode::Null => Value::Null,
                 FieldMode::Value => {
                     let text = field.input.read(cx).value();
-                    // An untouched optional field can be omitted; required text must be supplied.
                     if text.is_empty() && run && field.contextual {
                         continue;
                     }
-                    if text.is_empty() && field.schema.required {
-                        return Err(format!(lesportal_ui::zh!("form.missingField"), name = name));
-                    }
-                    if text.len() > lesportal_protocol::MAX_FRAME_BYTES {
-                        return Err(format!(lesportal_ui::zh!("form.tooLong"), name = name));
-                    }
-                    match field.schema.type_name() {
-                        "string" => Value::String(text.to_string()),
-                        "boolean" => match text.trim() {
-                            "true" | lesportal_ui::zh!("form.yes") => Value::Bool(true),
-                            "false" | lesportal_ui::zh!("form.no") => Value::Bool(false),
-                            _ => {
-                                return Err(format!(
-                                    lesportal_ui::zh!("form.expectsBool"),
-                                    name = name
-                                ));
-                            }
-                        },
-                        _ => parse_json(text.trim().as_bytes()).map_err(|_| {
-                            format!(
-                                lesportal_ui::zh!("form.expectsType"),
-                                type_label(&field.schema),
-                                name = name
-                            )
-                        })?,
-                    }
+                    parse_field_value(name, &field.schema, &text)?
                 }
             };
             field
@@ -249,6 +247,33 @@ fn type_label(s: &Schema) -> &'static str {
         "object" => lesportal_ui::zh!("form.object"),
         "array" => lesportal_ui::zh!("form.array"),
         _ => "JSON",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn required_string_field_preserves_an_allowed_empty_value() {
+        let field: Schema =
+            serde_json::from_value(json!({"type":"string", "required":true})).unwrap();
+        let value = parse_field_value("text", &field, "").unwrap();
+        assert_eq!(value, json!(""));
+        assert!(field.validate(&value).is_ok());
+
+        let nonempty: Schema =
+            serde_json::from_value(json!({"type":"string", "required":true, "minLength":1}))
+                .unwrap();
+        assert!(
+            nonempty
+                .validate(&parse_field_value("text", &nonempty, "").unwrap())
+                .is_err()
+        );
+        let integer: Schema =
+            serde_json::from_value(json!({"type":"integer", "required":true})).unwrap();
+        assert!(parse_field_value("count", &integer, "").is_err());
     }
 }
 
