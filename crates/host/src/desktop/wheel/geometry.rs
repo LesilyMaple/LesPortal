@@ -152,7 +152,10 @@ pub(super) fn scroll_source(
     *delta += movement;
     let steps = *delta / 120;
     *delta %= 120;
-    if steps % 2 != 0 && available[usize::from(!local)] {
+    if steps != 0
+        && available[usize::from(!local)]
+        && (!available[usize::from(local)] || steps % 2 != 0)
+    {
         !local
     } else {
         local
@@ -329,6 +332,23 @@ mod m4_tests {
         println!(
             "threshold_dip=5 dpi=144 threshold_px=8 at_limit=replay above_limit=open early_release=0 double_release=1 relocation_without_motion=0"
         );
+    }
+    #[test]
+    fn batched_center_scroll_skips_an_empty_starting_source() {
+        // The application may explicitly clear every inherited global binding.
+        for movement in [-240, 240] {
+            for (available, expected) in [([true, false], false), ([true, true], true)] {
+                let mut delta = 0;
+                let step = movement / 2;
+                let first = scroll_source(&mut delta, step, true, true, available);
+                let second = scroll_source(&mut delta, step, true, first, available);
+                assert_eq!(second, expected);
+                assert_eq!(
+                    scroll_source(&mut delta, movement, true, true, available),
+                    second
+                );
+            }
+        }
     }
     #[test]
     fn center_scroll_skips_empty_sources_and_ignores_sector() {
