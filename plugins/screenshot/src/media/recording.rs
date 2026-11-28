@@ -1,0 +1,430 @@
+use super::{
+    asset_dir,
+    process::{self, Child},
+};
+use std::{
+    fs,
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecordingRegion {
+    pub monitor_index: u32,
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub width: u32,
+    pub height: u32,
+    absolute_x: i32,
+    absolute_y: i32,
+}
+
+pub fn recording_region(
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+) -> Result<RecordingRegion, String> {
+    let cmd = Command::new(asset_dir()?.join("screenshot-displays.exe"));
+    let output = process::run(&cmd, &[], 65536, Duration::from_secs(5))?;
+    let display_list = String::from_utf8(output).map_err(|e| e.to_string())?;
+    let mut largest = 0;
+    let mut region = None;
+    for row in display_list.lines() {
+        let values: Vec<i64> = row
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|_| "显示器坐标无效")?;
+        let [index, x1, y1, x2, y2] = values.as_slice() else {
+            return Err("显示器输出无效".into());
+        };
+        let x = (*x1).max(i64::from(left));
+        let y = (*y1).max(i64::from(top));
+        let w = (*x2).min(i64::from(left) + i64::from(width)) - x;
+        let h = (*y2).min(i64::from(top) + i64::from(height)) - y;
+        if w < 2 || h < 2 || w * h <= largest {
+            continue;
+        }
+        largest = w * h;
+        region = Some(RecordingRegion {
+            monitor_index: u32::try_from(*index).unwrap_or(u32::MAX),
+            offset_x: (x - x1) as u32,
+            offset_y: (y - y1) as u32,
+            width: w as u32 & !1,
+            height: h as u32 & !1,
+            absolute_x: x as i32,
+            absolute_y: y as i32,
+        });
+    }
+    region.ok_or_else(|| "选区在可录制屏幕外，或裁切后小于 2×2 像素".into())
+}
+
+#[derive(Clone, Copy)]
+struct Encoder {
+    name: &'static str,
+    args: &'static [&'static str],
+    gpu: bool,
+}
+const ENCODERS: &[Encoder] = &[
+    Encoder {
+        name: "h264_nvenc",
+        args: &["-preset", "p4", "-cq", "23"],
+        gpu: true,
+    },
+    Encoder {
+        name: "h264_qsv",
+        args: &["-global_quality", "23"],
+        gpu: true,
+    },
+    Encoder {
+        name: "h264_amf",
+        args: &["-quality", "balanced"],
+        gpu: true,
+    },
+    Encoder {
+        name: "libx264",
+        args: &["-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"],
+        gpu: false,
+    },
+];
+
+pub(super) fn ffmpeg() -> Result<Command, String> {
+    let mut cmd = Command::new(asset_dir()?.join("ffmpeg.exe"));
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostats"]);
+    Ok(cmd)
+}
+fn capture_cmd(r: RecordingRegion, dda: bool, enc: Encoder) -> Result<Command, String> {
+    let mut cmd = ffmpeg()?;
+    let size = format!("{}x{}", r.width, r.height);
+    if dda {
+        cmd.args(["-f", "lavfi", "-i"]).arg(format!(
+            "ddagrab=output_idx={}:framerate=30:offset_x={}:offset_y={}:video_size={size}",
+            r.monitor_index, r.offset_x, r.offset_y
+        ));
+        if !enc.gpu {
+            cmd.args(["-vf", "hwdownload,format=bgra"]);
+        }
+    } else {
+        cmd.args(["-f", "gdigrab", "-framerate", "30", "-offset_x"])
+            .arg(r.absolute_x.to_string())
+            .arg("-offset_y")
+            .arg(r.absolute_y.to_string())
+            .args(["-video_size", &size, "-i", "desktop"]);
+    }
+    cmd.args(["-an", "-c:v", enc.name]).args(enc.args);
+    Ok(cmd)
+}
+fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err("录屏已取消".into())
+    } else {
+        Ok(())
+    }
+}
+fn probe(cmd: &Command, cancel: &AtomicBool) -> Result<(), String> {
+    let mut child = Child::spawn(cmd, 0).map_err(|e| e.to_string())?;
+    child.stdin.take();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        check_cancel(cancel)?;
+        if child
+            .done(Duration::from_millis(50))
+            .map_err(|e| e.to_string())?
+        {
+            break;
+        }
+    }
+    child.finish(Duration::ZERO).map(|_| ())
+}
+fn choose_encoder(r: RecordingRegion, cancel: &AtomicBool) -> Result<(bool, Encoder), String> {
+    let mut error = String::new();
+    for dda in [true, false] {
+        if dda && r.monitor_index == u32::MAX {
+            continue;
+        }
+        for &enc in ENCODERS {
+            check_cancel(cancel)?;
+            if !dda && enc.gpu {
+                continue;
+            }
+            let mut cmd = capture_cmd(r, dda, enc)?;
+            cmd.args(["-frames:v", "1", "-f", "null", "-"]);
+            match probe(&cmd, cancel) {
+                Ok(_) => return Ok((dda, enc)),
+                Err(e) => error = e,
+            }
+        }
+    }
+    Err(format!("屏幕采集或 H.264 编码不可用 · {error}"))
+}
+
+pub struct Recording {
+    dir: PathBuf,
+    region: RecordingRegion,
+    dda: bool,
+    encoder: Encoder,
+    segments: Vec<String>,
+    child: Option<Child>,
+    segment_started: Option<Instant>,
+    captured: Duration,
+    next_segment: u32,
+    finished: bool,
+}
+impl Recording {
+    pub fn start_cancellable(
+        region: RecordingRegion,
+        session_parent: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let (dda, encoder) = choose_encoder(region, cancel)?;
+        check_cancel(cancel)?;
+        fs::create_dir_all(session_parent).map_err(|e| e.to_string())?;
+        let dir = session_parent
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let mut rec = Self {
+            dir,
+            region,
+            dda,
+            encoder,
+            segments: Vec::new(),
+            child: None,
+            segment_started: None,
+            captured: Duration::ZERO,
+            next_segment: 0,
+            finished: false,
+        };
+        if let Err(e) = check_cancel(cancel).and_then(|_| rec.resume()) {
+            let _ = fs::remove_dir(&rec.dir);
+            return Err(e);
+        }
+        if let Err(e) = check_cancel(cancel) {
+            rec.discard()?;
+            return Err(e);
+        }
+        Ok(rec)
+    }
+    pub fn directory(&self) -> &Path {
+        &self.dir
+    }
+    pub fn elapsed(&self) -> Duration {
+        self.captured
+            + self
+                .segment_started
+                .map(|i| i.elapsed())
+                .unwrap_or_default()
+    }
+    /// Detect a driver disconnect or encoder termination before a user clicks Stop.
+    pub fn check_running(&mut self) -> Result<(), String> {
+        let exited = self
+            .child
+            .as_ref()
+            .map(|c| c.done(Duration::ZERO))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+        if exited {
+            self.pause()?;
+            return Err(format!("采集已提前结束，片段保留于 {}", self.dir.display()));
+        }
+        Ok(())
+    }
+    pub fn resume(&mut self) -> Result<(), String> {
+        if self.finished {
+            return Err("录屏已经结束".into());
+        }
+        if self.child.is_some() {
+            return Ok(());
+        }
+        self.next_segment += 1;
+        let name = format!("segment-{:06}.mkv", self.next_segment);
+        let mut cmd = capture_cmd(self.region, self.dda, self.encoder)?;
+        // Matroska keeps completed clusters recoverable if Windows interrupts the process before the trailer.
+        cmd.args(["-n", "-g", "60", "-cluster_time_limit", "1000"])
+            .arg(self.dir.join(&name));
+        self.child = Some(Child::spawn(&cmd, 0).map_err(|e| format!("无法启动录制 · {e}"))?);
+        self.segment_started = Some(Instant::now());
+        Ok(())
+    }
+    pub fn pause(&mut self) -> Result<(), String> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        if let Some(start) = self.segment_started.take() {
+            self.captured += start.elapsed();
+        }
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"q\n");
+        }
+        let name = format!("segment-{:06}.mkv", self.next_segment);
+        let exit = child.finish(Duration::from_secs(8));
+        if !fs::metadata(self.dir.join(&name)).is_ok_and(|m| m.len() > 0) {
+            let error = exit.err().unwrap_or_else(|| "没有生成有效视频片段".into());
+            return Err(format!("{error} · {}", self.dir.display()));
+        }
+        // A stopped encoder may still have written valid Matroska clusters. Keep
+        // its file in the explicit retry-merge list alongside completed segments.
+        self.segments.push(name);
+        exit.map(|_| ())
+            .map_err(|e| format!("{e} · 原始片段保留于 {}", self.dir.display()))
+    }
+    pub fn finish(&mut self) -> Result<PathBuf, String> {
+        let file = self.dir.join("recording.mp4");
+        if self.finished {
+            return Ok(file);
+        }
+        self.pause()?;
+        if self.segments.is_empty() {
+            return Err(format!("没有可合并的视频片段 · {}", self.dir.display()));
+        }
+        let list = self.dir.join("segments.ffconcat");
+        let entries = self
+            .segments
+            .iter()
+            .map(|n| format!("file '{n}'\n"))
+            .collect::<String>();
+        fs::write(&list, entries).map_err(|e| e.to_string())?;
+        let mut cmd = ffmpeg()?;
+        cmd.args(["-nostdin", "-f", "concat", "-safe", "1", "-i"])
+            .arg(&list)
+            .args(["-an", "-c:v", "copy", "-movflags", "+faststart", "-y"])
+            .arg(&file);
+        process::run(&cmd, &[], 0, Duration::from_secs(600))
+            .map_err(|e| format!("合并失败 · {e} · 原始片段保留于 {}", self.dir.display()))?;
+        self.captured = movie_duration(&file).map_err(|e| {
+            format!(
+                "读取视频时长失败 · {e} · 原始片段保留于 {}",
+                self.dir.display()
+            )
+        })?;
+        self.finished = true;
+        Ok(file)
+    }
+    pub fn save(&mut self, destination: &Path) -> Result<(), String> {
+        let src = self.finish()?;
+        let target_parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = target_parent.canonicalize().map_err(|e| e.to_string())?;
+        let canonical_session = self.dir.canonicalize().map_err(|e| e.to_string())?;
+        if parent.ancestors().any(|p| {
+            p.as_os_str()
+                .eq_ignore_ascii_case(canonical_session.as_os_str())
+        }) {
+            return Err("请选择录制临时目录以外的保存位置".into());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| e.to_string())?;
+        let mut from = fs::File::open(src).map_err(|e| e.to_string())?;
+        io::copy(&mut from, tmp.as_file_mut()).map_err(|e| e.to_string())?;
+        drop(from);
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp.persist(destination).map_err(|e| e.to_string())?;
+        self.cleanup()
+            .map_err(|e| format!("视频已保存，原始片段清理失败 · {e}"))
+    }
+    fn cleanup(&self) -> io::Result<()> {
+        // Only remove generated names in the private UUID directory. Leave any user additions intact.
+        if !self.dir.try_exists()? {
+            return Ok(());
+        }
+        if fs::symlink_metadata(&self.dir)?.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("临时目录已被替换"));
+        }
+        for name in (1..=self.next_segment)
+            .map(|n| format!("segment-{n:06}.mkv"))
+            .chain(["segments.ffconcat".into(), "recording.mp4".into()])
+        {
+            let path = self.dir.join(name);
+            if let Err(e) = fs::remove_file(path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+        }
+        match fs::remove_dir(&self.dir) {
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+            other => other,
+        }
+    }
+    pub fn discard(&mut self) -> Result<(), String> {
+        let _ = self.pause();
+        self.finished = true;
+        self.cleanup().map_err(|e| e.to_string())
+    }
+}
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let _ = self.pause();
+    }
+}
+
+// The wall clock includes encoder startup and graceful shutdown. Use the actual
+// ISO BMFF movie timescale for the player's time cursor and final frame.
+fn movie_duration(path: &Path) -> io::Result<Duration> {
+    let mut file = fs::File::open(path)?;
+    let mut end = file.metadata()?.len();
+    let mut in_movie = false;
+    while file.stream_position()?.saturating_add(8) <= end {
+        let start = file.stream_position()?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header)?;
+        let size = u32::from_be_bytes(header[0..4].try_into().unwrap());
+        let len = match size {
+            0 => end - start,
+            1 => {
+                let mut extended = [0; 8];
+                file.read_exact(&mut extended)?;
+                u64::from_be_bytes(extended)
+            }
+            n => u64::from(n),
+        };
+        let next = start
+            .checked_add(len)
+            .ok_or_else(|| io::Error::other("MP4 长度溢出"))?;
+        if next < file.stream_position()? || next > end {
+            return Err(io::Error::other("无效 MP4 容器"));
+        }
+        if !in_movie && &header[4..] == b"moov" {
+            end = next;
+            in_movie = true;
+            continue;
+        }
+        if in_movie && &header[4..] == b"mvhd" {
+            let mut vf = [0; 4];
+            file.read_exact(&mut vf)?;
+            let (skip, bytes) = match vf[0] {
+                0 => (8, 4),
+                1 => (16, 8),
+                _ => return Err(io::Error::other("未知 MP4 版本")),
+            };
+            if file.stream_position()? + skip + 4 + bytes > next {
+                return Err(io::Error::other("视频时长字段不完整"));
+            }
+            file.seek(SeekFrom::Current(skip as i64))?;
+            let mut scale = [0; 4];
+            file.read_exact(&mut scale)?;
+            let timescale = u32::from_be_bytes(scale);
+            let mut ticks = [0u8; 8];
+            file.read_exact(&mut ticks[8 - bytes as usize..])?;
+            if timescale == 0 {
+                return Err(io::Error::other("无效视频时间基"));
+            }
+            let ticks = u64::from_be_bytes(ticks);
+            let denominator = u64::from(timescale);
+            return Ok(Duration::new(
+                ticks / denominator,
+                ((ticks % denominator) * 1_000_000_000 / denominator) as u32,
+            ));
+        }
+        file.seek(SeekFrom::Start(next))?;
+    }
+    Err(io::Error::other("未找到 MP4 视频时长"))
+}

@@ -1,0 +1,260 @@
+use std::{
+    ffi::OsStr,
+    io::{self, PipeReader, PipeWriter, Read, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    process::Command,
+    ptr::{null, null_mut},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{JobObjects::*, Threading::*},
+};
+
+pub(super) struct Child {
+    process: OwnedHandle,
+    job: OwnedHandle,
+    pub stdin: Option<PipeWriter>,
+    output: JoinHandle<io::Result<Vec<u8>>>,
+    errors: JoinHandle<io::Result<Vec<u8>>>,
+}
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+struct Attributes(Vec<usize>);
+impl Attributes {
+    fn new() -> io::Result<Self> {
+        let mut size = 0;
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
+        check(unsafe {
+            InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 2, 0, &mut size)
+        })?;
+        Ok(Self(buf))
+    }
+    fn set(&mut self, key: u32, vals: &[HANDLE]) -> io::Result<()> {
+        check(unsafe {
+            UpdateProcThreadAttribute(
+                self.0.as_mut_ptr().cast(),
+                0,
+                key as usize,
+                vals.as_ptr().cast(),
+                size_of_val(vals),
+                null_mut(),
+                null(),
+            )
+        })
+    }
+}
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) }
+    }
+}
+
+// Quote a single argv element for the Windows CRT, including trailing backslashes.
+fn quote(out: &mut Vec<u16>, text: &OsStr) -> io::Result<()> {
+    out.push(34);
+    let mut slashes = 0;
+    for ch in text.encode_wide() {
+        match ch {
+            0 => return Err(io::Error::other("进程参数包含 NUL")),
+            92 => slashes += 1,
+            _ => {
+                let n = if ch == 34 { slashes * 2 + 1 } else { slashes };
+                out.extend(std::iter::repeat_n(92, n));
+                slashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n(92, slashes * 2));
+    out.push(34);
+    Ok(())
+}
+
+fn inheritable(raw: HANDLE) -> io::Result<OwnedHandle> {
+    let current = unsafe { GetCurrentProcess() };
+    let mut dup = null_mut();
+    check(unsafe {
+        DuplicateHandle(current, raw, current, &mut dup, 0, 1, DUPLICATE_SAME_ACCESS)
+    })?;
+    Ok(unsafe { OwnedHandle::from_raw_handle(dup) })
+}
+
+fn collect(mut stream: impl Read + Send + 'static, max: usize) -> JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(data);
+            }
+            data.extend_from_slice(&chunk[..n.min(max.saturating_sub(data.len()))]);
+        }
+    })
+}
+
+impl Child {
+    // Atomically attach each executable to its own kill-on-close job. Duplicated pipe
+    // handles are the only inherited handles, including when OCR and recording overlap.
+    pub fn spawn(cmd: &Command, output_limit: usize) -> io::Result<Self> {
+        Self::spawn_with_output(cmd, move |stream| collect(stream, output_limit))
+    }
+    pub fn spawn_with_output(
+        cmd: &Command,
+        output_reader: impl FnOnce(PipeReader) -> JoinHandle<io::Result<Vec<u8>>>,
+    ) -> io::Result<Self> {
+        let path: Vec<u16> = cmd.get_program().encode_wide().chain(Some(0)).collect();
+        let mut args = Vec::new();
+        quote(&mut args, cmd.get_program())?;
+        for arg in cmd.get_args() {
+            args.push(32);
+            quote(&mut args, arg)?;
+        }
+        args.push(0);
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        check(unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&limits) as u32,
+            )
+        })?;
+        let (input, stdin) = io::pipe()?;
+        let (stdout, output) = io::pipe()?;
+        let (stderr, errors) = io::pipe()?;
+        let inherited = [
+            inheritable(input.as_raw_handle())?,
+            inheritable(output.as_raw_handle())?,
+            inheritable(errors.as_raw_handle())?,
+        ];
+        let handles = inherited.each_ref().map(|h| h.as_raw_handle());
+        let mut attrs = Attributes::new()?;
+        attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &[job.as_raw_handle()])?;
+        attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of_val(&startup) as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        [
+            startup.StartupInfo.hStdInput,
+            startup.StartupInfo.hStdOutput,
+            startup.StartupInfo.hStdError,
+        ] = handles;
+        startup.lpAttributeList = attrs.0.as_mut_ptr().cast();
+        let mut info = PROCESS_INFORMATION::default();
+        // Set cwd to the selected binary's verified asset directory to avoid searching a user document directory.
+        let cwd = std::path::Path::new(cmd.get_program())
+            .parent()
+            .ok_or_else(|| io::Error::other("缺少工具目录"))?;
+        let cwd: Vec<u16> = cwd.as_os_str().encode_wide().chain(Some(0)).collect();
+        check(unsafe {
+            CreateProcessW(
+                path.as_ptr(),
+                args.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                null(),
+                cwd.as_ptr(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        })?;
+        let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+        drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
+        Ok(Self {
+            process,
+            job,
+            stdin: Some(stdin),
+            output: output_reader(stdout),
+            errors: collect(stderr, 8192),
+        })
+    }
+    pub fn done(&self, wait: Duration) -> io::Result<bool> {
+        match unsafe {
+            WaitForSingleObject(
+                self.process.as_raw_handle(),
+                wait.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+            )
+        } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+    pub fn finish(mut self, wait: Duration) -> Result<Vec<u8>, String> {
+        self.stdin.take();
+        let timed_out = !self.done(wait).map_err(|e| e.to_string())?;
+        if timed_out {
+            drop(self.job);
+            unsafe { WaitForSingleObject(self.process.as_raw_handle(), 5000) };
+        }
+        let mut code = 0;
+        check(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })
+            .map_err(|e| e.to_string())?;
+        let collect = |h: JoinHandle<io::Result<Vec<u8>>>| {
+            h.join()
+                .map_err(|_| "媒体管道中断".to_string())?
+                .map_err(|e| e.to_string())
+        };
+        let out = collect(self.output)?;
+        let err = collect(self.errors)?;
+        if timed_out {
+            return Err("媒体任务超时，进程已收尾".into());
+        }
+        if code != 0 {
+            return Err(format!(
+                "媒体工具退出 {code} · {}",
+                String::from_utf8_lossy(&err).trim()
+            ));
+        }
+        Ok(out)
+    }
+}
+
+pub(super) fn run(
+    cmd: &Command,
+    parts: &[&[u8]],
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let mut child = Child::spawn(cmd, limit).map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take().expect("piped input");
+    thread::scope(|s| {
+        let input = s.spawn(move || -> io::Result<()> {
+            for part in parts {
+                stdin.write_all(part)?;
+            }
+            Ok(())
+        });
+        let output = child.finish(timeout)?;
+        input
+            .join()
+            .map_err(|_| "写入媒体输入失败".to_owned())?
+            .map_err(|e| e.to_string())?;
+        Ok(output)
+    })
+}
