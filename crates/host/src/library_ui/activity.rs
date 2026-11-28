@@ -823,6 +823,8 @@ impl LibraryWindow {
             use crate::catalog::activity::{FeedbackChannel, FeedbackStatus};
             if task.copy_status == FeedbackStatus::UnsupportedText {
                 row = row.child(Label::new(lesportal_ui::zh!("feedback.copyUnsupported")));
+            } else if task.copy_status == FeedbackStatus::ClearedWithoutCopy {
+                row = row.child(Label::new(lesportal_ui::zh!("feedback.copyCleared")));
             }
             for (channel, failed, label) in [
                 (

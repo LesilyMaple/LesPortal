@@ -212,6 +212,10 @@ fn copy_feedback(window: &Window, text: &str) -> Result<(), (FeedbackStatus, &'s
         crate::desktop::CopyError::ClipboardUnavailable => {
             (FeedbackStatus::Retryable, zh!("feedback.copyFailed"))
         }
+        crate::desktop::CopyError::ClearedWithoutCopy => (
+            FeedbackStatus::ClearedWithoutCopy,
+            zh!("feedback.copyCleared"),
+        ),
         crate::desktop::CopyError::EmbeddedNul => (
             FeedbackStatus::UnsupportedText,
             zh!("feedback.copyUnsupported"),
@@ -777,9 +781,11 @@ impl LibraryWindow {
                 status
             }
         };
-        if status != FeedbackStatus::Retryable {
+        if !status.retryable() {
             self.feedback_retried.insert(key);
-            if self
+        }
+        if (!status.retryable() || (channel == FeedbackChannel::Copy && status != task.copy_status))
+            && self
                 .commands
                 .send(Command::FeedbackOutcome {
                     execution: id.into(),
@@ -787,9 +793,8 @@ impl LibraryWindow {
                     status,
                 })
                 .is_err()
-            {
-                self.local_error = Some(zh!("palette.disconnected").into());
-            }
+        {
+            self.local_error = Some(zh!("palette.disconnected").into());
         }
         cx.notify();
     }

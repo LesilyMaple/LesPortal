@@ -237,6 +237,7 @@
   "feedback.sourceChanged": "插件安装已改变，原执行的自动反馈已停止。可在任务中心查看。",
   "feedback.failedFilter": "投递失败",
   "feedback.copyFailed": "写入剪贴板失败，可在任务中心重试复制。",
+  "feedback.copyCleared": "剪贴板已清空，结果文本写入失败。可重试复制。",
   "feedback.copyUnsupported": "结果含空字符（U+0000），文本剪贴板无法完整保存。可在结果有效时查看或保存到文件。",
   "feedback.historyExpired": "结果正文已超过留存期限，无法查看或另存。",
   "feedback.copyExpired": "本次执行的文本已释放或超过留存期限，无法再次复制。",

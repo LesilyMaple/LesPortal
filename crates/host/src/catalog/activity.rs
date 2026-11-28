@@ -199,6 +199,13 @@ pub(crate) enum FeedbackStatus {
     Retryable = 1,
     // The v9 copy_failed INTEGER originally contained only 0 or 1.
     UnsupportedText = 2,
+    ClearedWithoutCopy = 3,
+}
+
+impl FeedbackStatus {
+    pub(crate) fn retryable(self) -> bool {
+        matches!(self, Self::Retryable | Self::ClearedWithoutCopy)
+    }
 }
 
 #[derive(Clone)]
@@ -393,7 +400,7 @@ mod expiry_tests {
 impl TaskRow {
     pub(crate) fn channel_failed(&self, channel: FeedbackChannel) -> bool {
         match channel {
-            FeedbackChannel::Copy => self.copy_status == FeedbackStatus::Retryable,
+            FeedbackChannel::Copy => self.copy_status.retryable(),
             FeedbackChannel::Window => self.window_failed,
             FeedbackChannel::Notification => self.notification_failed,
         }
@@ -1113,6 +1120,7 @@ impl Catalog {
                 copy_status: match r.get::<_, i64>(16)? {
                     0 => FeedbackStatus::NoFailure,
                     2 => FeedbackStatus::UnsupportedText,
+                    3 => FeedbackStatus::ClearedWithoutCopy,
                     _ => FeedbackStatus::Retryable,
                 },
                 detail_expired: r.get(17)?,

@@ -8,9 +8,24 @@ use windows_sys::Win32::{
     },
 };
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CopyError {
     ClipboardUnavailable,
+    ClearedWithoutCopy,
     EmbeddedNul,
+}
+
+fn replace_contents(
+    empty: impl FnOnce() -> bool,
+    set: impl FnOnce() -> bool,
+) -> Result<(), CopyError> {
+    if !empty() {
+        return Err(CopyError::ClipboardUnavailable);
+    }
+    if !set() {
+        return Err(CopyError::ClearedWithoutCopy);
+    }
+    Ok(())
 }
 
 pub(crate) fn copy_result(window: &gpui_kit::Window, text: &str) -> Result<(), CopyError> {
@@ -41,14 +56,52 @@ pub(crate) fn copy_result(window: &gpui_kit::Window, text: &str) -> Result<(), C
             GlobalFree(allocation);
             return Err(CopyError::ClipboardUnavailable);
         }
-        let transferred = EmptyClipboard() != 0
-            && !SetClipboardData(u32::from(CF_UNICODETEXT), allocation).is_null();
+        let result = replace_contents(
+            || EmptyClipboard() != 0,
+            || !SetClipboardData(u32::from(CF_UNICODETEXT), allocation).is_null(),
+        );
         CloseClipboard();
         // SetClipboardData transfers ownership to the system only on success.
-        if !transferred {
+        if result.is_err() {
             GlobalFree(allocation);
-            return Err(CopyError::ClipboardUnavailable);
         }
-        Ok(())
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_failure_reports_whether_the_previous_contents_were_cleared() {
+        let clipboard = std::cell::Cell::new("old");
+        assert_eq!(
+            replace_contents(|| false, || panic!("cannot write without clearing")),
+            Err(CopyError::ClipboardUnavailable)
+        );
+        assert_eq!(clipboard.get(), "old");
+        assert_eq!(
+            replace_contents(
+                || {
+                    clipboard.set("");
+                    true
+                },
+                || false
+            ),
+            Err(CopyError::ClearedWithoutCopy)
+        );
+        assert_eq!(clipboard.get(), "");
+        assert_eq!(
+            replace_contents(
+                || true,
+                || {
+                    clipboard.set("new");
+                    true
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(clipboard.get(), "new");
     }
 }

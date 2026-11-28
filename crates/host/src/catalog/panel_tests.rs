@@ -133,6 +133,13 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
     )?;
     assert!(catalog.feedback_task(PLUGIN, &key.0, key.1).is_ok());
     catalog.write_feedback_outcomes(
+        &BTreeMap::from([(key.clone(), FeedbackStatus::ClearedWithoutCopy)]),
+        false,
+    )?;
+    let (cleared, _) = catalog.feedback_task(PLUGIN, &key.0, key.1)?;
+    assert_eq!(cleared.copy_status, FeedbackStatus::ClearedWithoutCopy);
+    assert!(cleared.channel_failed(FeedbackChannel::Copy));
+    catalog.write_feedback_outcomes(
         &BTreeMap::from([(key.clone(), FeedbackStatus::UnsupportedText)]),
         false,
     )?;
