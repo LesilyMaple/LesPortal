@@ -220,20 +220,64 @@ fn submit_wheel(
     )
 }
 
+fn isolated_case_directory(prefix: &str) -> PathBuf {
+    let base = PathBuf::from(std::env::var_os("LESPORTAL_M4_CASE_DIR").unwrap());
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(base)
+        .unwrap()
+        .keep()
+}
+
+fn check_fixture_path(entry: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let units = entry.as_os_str().encode_wide().count();
+    if units >= 260 {
+        return Err(format!(
+            "验收插件启动路径过长（{units} 个 UTF-16 单元）：{}。请通过 --case-root 指定较短目录。",
+            entry.display()
+        ));
+    }
+    Ok(())
+}
+
+fn check_installed_fixture(root: &std::path::Path, preview: &crate::catalog::InstallPreview) {
+    let entry = root
+        .canonicalize()
+        .unwrap()
+        .join("plugins")
+        .join(&preview.content_hash)
+        .join(&preview.manifest.entrypoint);
+    check_fixture_path(&entry).unwrap();
+}
+
+#[test]
+fn fixture_path_limit_uses_the_actual_utf16_launch_path() {
+    let short = PathBuf::from("a".repeat(259));
+    assert!(check_fixture_path(&short).is_ok());
+    let long = PathBuf::from(format!("{}🦀", "a".repeat(258)));
+    let error = check_fixture_path(&long).unwrap_err();
+    assert!(
+        error.contains("260")
+            && error.contains(long.to_str().unwrap())
+            && error.contains("--case-root")
+    );
+}
+
 #[test]
 #[ignore = "需要独立的 M4 发行示例 ZIP 和后台证据目录"]
 fn m4_release_echo_wheel_identity_and_lifecycle() {
     let zip = PathBuf::from(std::env::var_os("LESPORTAL_M4_EXAMPLE_ZIP").unwrap());
-    let base = PathBuf::from(std::env::var_os("LESPORTAL_M4_CASE_DIR").unwrap());
-    let root = base.join(format!("real-echo-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = isolated_case_directory("e-");
     println!("case={} zip={}", root.display(), zip.display());
     let (service, conn) = LibraryService::open(root.clone()).unwrap();
     let empty = wait_state(&conn, |s| s.writable);
     assert!(empty.wheel.slots.is_empty() && empty.panel_entries().is_empty());
     conn.commands.send(Command::Import(zip.clone())).unwrap();
     let preview = wait_state(&conn, |s| s.install_review.is_some());
-    let token = preview.install_review.as_ref().unwrap().token.clone();
+    let review = preview.install_review.as_ref().unwrap();
+    check_installed_fixture(&root, &review.package);
+    let token = review.token.clone();
     conn.commands
         .send(Command::Governance(GovernanceCommand::Confirm {
             token,
@@ -507,12 +551,11 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
 #[test]
 #[ignore = "需要隔离的发行示例 ZIP 和证据目录"]
 fn release_manager_handles_cancel_exit_and_terminal_history_under_a_writer_lock() {
-    let root = PathBuf::from(std::env::var_os("LESPORTAL_M4_CASE_DIR").unwrap())
-        .join(format!("locked-manager-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = isolated_case_directory("m-");
     let zip = PathBuf::from(std::env::var_os("LESPORTAL_M4_EXAMPLE_ZIP").unwrap());
     let catalog = Catalog::open(&root).unwrap();
     let preview = catalog.preview_install(&zip).unwrap();
+    check_installed_fixture(&root, &preview);
     let package = catalog.import_confirmed(&preview).unwrap();
     catalog
         .set_enabled(&package.manifest.plugin_id, true)

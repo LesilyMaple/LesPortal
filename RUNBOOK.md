@@ -14,7 +14,7 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 ## 当前工作区的隔离回归
 
-在 VS x64 命令环境中完成下方工作区 Release 构建后，运行 `python -X utf8 scripts\Verify-M4.py --workspace`。驱动用本次编译的独立示例和仓库清单生成临时 ZIP，在新建便携目录中运行全工作区测试，含需要实际插件进程的用例。每次运行的命令、系统版本、数据库与日志位于 `target/workspace-verification/run-*`。核对冻结的 M4 发行包仍使用下方原命令。
+在 VS x64 命令环境中完成下方工作区 Release 构建后，运行 `python -X utf8 scripts\Verify-M4.py --workspace`。驱动用本次编译的独立示例和仓库清单生成临时 ZIP，在新建便携目录中运行全工作区测试，含需要实际插件进程的用例。每次运行的命令、系统版本、数据库与日志位于 `target/workspace-verification/run-*`。若工作区位于深层目录，可运行 `python -X utf8 scripts\Verify-M4.py --workspace --case-root D:\lp-qa`。驱动将本次独立目录和证据写入所选根目录。真实插件用例在启动前检查最终受管入口的 UTF-16 长度。核对冻结的 M4 发行包仍使用下方原命令。
 
 ## 当前 Release · M4 鼠标轮盘（2026-11-22 边缘就近内移）
 

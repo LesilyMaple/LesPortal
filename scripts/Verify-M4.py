@@ -80,8 +80,10 @@ def workspace_example(run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", action="store_true", help="使用当前 Release 示例运行整个工作区，含隔离发行用例")
-    workspace = parser.parse_args().workspace
-    verification = ROOT / "target/workspace-verification" if workspace else VERIFICATION
+    parser.add_argument("--case-root", type=Path, help="为本次隔离用例选择较短的本地目录，例如 D:\\lp-qa")
+    args = parser.parse_args()
+    workspace = args.workspace
+    verification = (args.case_root or (ROOT / "target/workspace-verification" if workspace else VERIFICATION)).resolve()
     verification.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="run-", dir=verification))
     print(run, flush=True)
