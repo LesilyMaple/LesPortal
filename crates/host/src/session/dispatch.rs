@@ -8,7 +8,50 @@ pub(crate) struct PublicCall {
     pub input: Value,
 }
 
+#[derive(Default)]
+struct Interaction {
+    origin: std::sync::Weak<crate::desktop::interaction::Origin>,
+    risk: Option<RiskReceipt>,
+    lease: Option<crate::desktop::interaction::Lease>,
+    used: bool,
+}
+
+impl Interaction {
+    fn admitted(&self, stopping: &StopSignal) -> bool {
+        self.risk
+            .is_some_and(|r| stopping.risk.lock().unwrap().valid(r))
+            && !stopping.wait_for_exit.load(Ordering::Acquire)
+            && !stopping.requested.load(Ordering::Acquire)
+    }
+
+    fn begin(&mut self) -> Option<Result<(), &'static str>> {
+        if self.used {
+            return if self.lease.is_none() {
+                Some(Err("INTERACTION_CLOSED"))
+            } else {
+                None
+            };
+        }
+        match crate::desktop::interaction::Lease::begin(self.origin.clone()) {
+            Ok(lease) => {
+                self.lease = Some(lease);
+                self.used = true;
+                None
+            }
+            Err(code) => Some(Err(code)),
+        }
+    }
+}
+
+fn interaction_reply(id: &str, result: Result<(), &str>) -> Message {
+    Message::InteractionReady {
+        execution_id: id.to_owned(),
+        error: result.err().map(str::to_owned),
+    }
+}
+
 struct InFlight {
+    interaction: Interaction,
     action: String,
     limit: usize,
     sent: Instant,
@@ -51,7 +94,9 @@ fn receive(
         Message::Accepted { execution_id }
         | Message::Result { execution_id, .. }
         | Message::Error { execution_id, .. }
-        | Message::Cancelled { execution_id } => execution_id.clone(),
+        | Message::Cancelled { execution_id }
+        | Message::BeginInteraction { execution_id }
+        | Message::EndInteraction { execution_id } => execution_id.clone(),
         Message::PublicInvoke { parent, .. } => parent.clone(),
         _ => return Err(invalid("调用阶段收到不支持的消息")),
     };
@@ -83,7 +128,39 @@ fn receive(
                 )
             }
         }
-        Message::Cancelled { .. } if call.cancelling => ExecutionState::Cancelled,
+        Message::BeginInteraction { .. }
+            if call.accepted && negotiated.iter().any(|f| f == "desktop.interaction") =>
+        {
+            let allowed = manifest
+                .requested_permissions
+                .iter()
+                .any(|p| p == "screen.capture")
+                && find_action(&manifest.actions, &call.action)
+                    .is_some_and(|a| a.risk == "privileged" && a.cancellation == "cooperative")
+                && !call.cancelling
+                && call.interaction.admitted(stopping)
+                && state_of(state, &id) == Some(ExecutionState::Running);
+            let result = if allowed {
+                call.interaction.begin()
+            } else {
+                Some(Err("INTERACTION_DENIED"))
+            };
+            if let Some(result) = result {
+                stopping
+                    .public_replies
+                    .lock()
+                    .unwrap()
+                    .push_back(interaction_reply(&id, result));
+            }
+            return Ok(());
+        }
+        Message::EndInteraction { .. } if call.interaction.used => {
+            call.interaction.lease.take();
+            return Ok(());
+        }
+        Message::Cancelled { .. } if call.cancelling || call.interaction.used => {
+            ExecutionState::Cancelled
+        }
         Message::Error {
             namespace,
             code,
@@ -443,7 +520,20 @@ pub(super) fn drive(
         };
         set_health(state, warning);
         for (id, call) in &mut pending {
+            if call.interaction.used && !call.cancelling && !call.interaction.admitted(stopping) {
+                // A revoked grant or a draining plugin must relinquish the wheel
+                // immediately. The execution still awaits its real terminal receipt.
+                call.interaction.lease.take();
+                let mut snapshot = state.lock().unwrap();
+                if let Some(e) = snapshot.executions.iter_mut().find(|e| e.id == *id)
+                    && e.state == ExecutionState::Running
+                {
+                    e.request_cancellation(stopping);
+                    snapshot.revision += 1;
+                }
+            }
             if !call.cancelling && state_of(state, id) == Some(ExecutionState::CancelRequested) {
+                call.interaction.lease.take();
                 if write_failed(
                     sent(Message::Cancel {
                         execution_id: id.clone(),
@@ -453,6 +543,27 @@ pub(super) fn drive(
                     continue 'drive;
                 }
                 call.cancelling = true;
+            }
+            if let Some(mut result) = call
+                .interaction
+                .lease
+                .as_mut()
+                .and_then(|lease| lease.poll())
+            {
+                let risk = stopping.risk.lock().unwrap();
+                if !call
+                    .interaction
+                    .risk
+                    .is_some_and(|receipt| risk.valid(receipt))
+                {
+                    result = Err("INTERACTION_DENIED");
+                }
+                if result.is_err() {
+                    call.interaction.lease.take();
+                }
+                if write_failed(sent(interaction_reply(id, result)), &mut write_drain) {
+                    continue 'drive;
+                }
             }
         }
         let replies: Vec<_> = stopping.public_replies.lock().unwrap().drain(..).collect();
@@ -585,6 +696,11 @@ pub(super) fn drive(
             pending.insert(
                 id,
                 InFlight {
+                    interaction: Interaction {
+                        origin: request.origin,
+                        risk: request.risk,
+                        ..Default::default()
+                    },
                     action,
                     limit: request.limit,
                     sent: now,
@@ -634,6 +750,7 @@ mod tests {
         let mut pending = BTreeMap::from([(
             "parent".into(),
             InFlight {
+                interaction: Interaction::default(),
                 action: "relay".into(),
                 limit: 1,
                 sent: Instant::now(),

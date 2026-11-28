@@ -35,6 +35,7 @@ fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
         session
             .requests
             .send(Invocation {
+                origin: Default::default(),
                 id: id.into(),
                 action_id: action.into(),
                 input,
@@ -144,6 +145,7 @@ fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
                     json!({"text": "新请求"}),
                     "rejectDuplicate",
                     false,
+                    Default::default(),
                     0,
                     &Default::default(),
                     |_, _| panic!("写侧关闭后不应创建任务记录")
@@ -313,6 +315,7 @@ fn safe_replace_holds_only_dispatched_calls_until_their_terminal_receipts() {
             json!({}),
             "safeReplace",
             false,
+            Default::default(),
             0,
             &Default::default(),
             |action, input| {
@@ -409,6 +412,7 @@ fn dispatch_checks_queued_risk_receipts_before_writing_the_invoke_frame() {
                 json!({"text":"synthetic","delayMs":0}),
                 "queue",
                 confirmed,
+                Default::default(),
                 0,
                 &Default::default(),
                 |action, input| {

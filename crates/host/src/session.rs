@@ -257,6 +257,7 @@ struct StopSignal {
 }
 
 struct Invocation {
+    origin: std::sync::Weak<crate::desktop::interaction::Origin>,
     id: String,
     action_id: String,
     input: Value,
@@ -635,6 +636,7 @@ impl Session {
         input: Value,
         policy: &str,
         individually_confirmed: bool,
+        origin: std::sync::Weak<crate::desktop::interaction::Origin>,
         global_queued: usize,
         awaiting_feedback: &std::collections::BTreeSet<String>,
         persist: impl FnOnce(
@@ -717,6 +719,7 @@ impl Session {
         }
         self.requests
             .try_send(Invocation {
+                origin,
                 id: id.into(),
                 action_id: action_id.into(),
                 input,

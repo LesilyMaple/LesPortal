@@ -306,6 +306,12 @@ pub(super) fn repaint_selection(hwnd: HWND) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn hide_current(hwnd: HWND) {
+    if let Some(id) = SURFACE.with_borrow(|s| s.frame.as_ref().map(|f| f.gesture_id)) {
+        hide_gesture(hwnd, id);
+    }
+}
+
 pub(super) fn hide_gesture(hwnd: HWND, id: usize) {
     if SURFACE.with_borrow(|s| s.frame.as_ref().is_none_or(|frame| frame.gesture_id != id)) {
         return;

@@ -256,6 +256,7 @@ impl Library {
             input,
             &policy,
             individually_confirmed,
+            self.entry_surface.clone(),
             queued,
             &self.awaiting_feedback,
             |definition, input| {

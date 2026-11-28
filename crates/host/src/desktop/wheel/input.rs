@@ -146,6 +146,9 @@ impl DriverState {
         if self.session.is_some() {
             return true;
         }
+        if super::super::interaction::active() {
+            return false;
+        }
         let inputs = self.latest.try_lock().ok().and_then(|s| s.clone());
         let Some(inputs) = inputs.filter(|s| s.enabled) else {
             return false;
@@ -223,6 +226,9 @@ impl DriverState {
         }
     }
     fn cancel_key(&mut self, key: CancelKey, down: bool) -> bool {
+        if super::super::interaction::active() {
+            return self.cancel.route(None, key, down).0;
+        }
         if down {
             self.discard_early();
         }

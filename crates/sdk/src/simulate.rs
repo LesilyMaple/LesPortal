@@ -197,6 +197,16 @@ pub(super) fn run(
                         .map_err(|e| invalid(format!("OUTPUT_INVALID · {e}")))?;
                     break Ok(output);
                 }
+                Message::BeginInteraction { execution_id }
+                    if execution_id == execution
+                        && features.iter().any(|f| f == "desktop.interaction") =>
+                {
+                    // The headless simulator has no originating desktop or user authorization.
+                    Message::InteractionReady {
+                        execution_id,
+                        error: Some("INTERACTION_UNAVAILABLE".into()),
+                    }
+                }
                 Message::QueryCapability {
                     request_id,
                     capability_id,

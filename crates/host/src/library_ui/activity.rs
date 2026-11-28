@@ -3,6 +3,52 @@ use crate::catalog::activity::PolicyChange;
 use crate::library::{ActivityCommand, RuntimeCommand};
 
 impl LibraryWindow {
+    pub(super) fn sync_interaction_prompt(
+        &mut self,
+        state: &LibraryState,
+        show_risk: bool,
+        window: &mut Window,
+    ) {
+        let prompt = state.activity.prompt.as_ref();
+        if self
+            .prompt_presentation
+            .as_ref()
+            .is_some_and(|(token, _)| prompt.is_none_or(|p| &p.token != token))
+            && let Some((_, old)) = self.prompt_presentation.take()
+            && let Some(desktop) = &self.desktop
+        {
+            desktop.dismiss_prompt(old);
+        }
+        if self
+            .prompt_origin
+            .as_ref()
+            .is_some_and(|(token, _)| prompt.is_none_or(|p| &p.token != token))
+            && let Some((_, origin)) = self.prompt_origin.take()
+            && origin.visible()
+        {
+            // GPUI calls next-frame callbacks before drawing. The second
+            // frame proves the first one painted the updated prompt state.
+            window.on_next_frame(move |w, _| {
+                w.on_next_frame(move |_, _| drop(origin));
+                w.refresh();
+            });
+            window.refresh();
+        }
+        if show_risk
+            && let (Some(prompt), Some(desktop)) = (prompt, &self.desktop)
+            && state.packages.iter().any(|p| {
+                p.manifest.plugin_id == prompt.plugin
+                    && p.manifest
+                        .required_features
+                        .iter()
+                        .chain(&p.manifest.optional_features)
+                        .any(|f| f == "desktop.interaction")
+            })
+        {
+            self.prompt_presentation = Some((prompt.token.clone(), desktop.before_prompt()));
+        }
+    }
+
     pub(super) fn request_exit(&mut self, cx: &mut Context<Self>) {
         if self.state.activity.closing {
             if let Some(desktop) = &self.desktop {
@@ -290,13 +336,23 @@ impl LibraryWindow {
                                 Button::new("risk-allow-once")
                                     .primary()
                                     .label(lesportal_ui::zh!("palette.confirm"))
-                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        if v.pending.is_some() {
+                                            return;
+                                        }
+                                        let origin = crate::desktop::interaction::Origin::new(w);
                                         v.send(
-                                            Command::Activity(ActivityCommand::Confirm(
-                                                token.clone(),
-                                            )),
+                                            Command::FromSurface(
+                                                Arc::downgrade(&origin),
+                                                Box::new(Command::Activity(
+                                                    ActivityCommand::Confirm(token.clone()),
+                                                )),
+                                            ),
                                             cx,
-                                        )
+                                        );
+                                        if v.pending.is_some() {
+                                            v.prompt_origin = Some((token.clone(), origin));
+                                        }
                                     })),
                             ),
                     ),

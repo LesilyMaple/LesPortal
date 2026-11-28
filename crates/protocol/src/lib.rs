@@ -22,6 +22,7 @@ pub const FEATURES: &[&str] = &[
     "upgrade.prepare",
     "runtime.control",
     "actions.cancel",
+    "desktop.interaction",
     "publicAction.invoke",
     "settings.secret.read",
     "capability.query",
@@ -136,6 +137,15 @@ pub enum Message {
     },
     #[serde(rename = "action.accepted")]
     Accepted { execution_id: String },
+    #[serde(rename = "desktop.interaction.begin")]
+    BeginInteraction { execution_id: String },
+    #[serde(rename = "desktop.interaction.ready")]
+    InteractionReady {
+        execution_id: String,
+        error: Option<String>,
+    },
+    #[serde(rename = "desktop.interaction.end")]
+    EndInteraction { execution_id: String },
     #[serde(rename = "action.cancel")]
     Cancel { execution_id: String },
     #[serde(rename = "action.cancelled")]

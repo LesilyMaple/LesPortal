@@ -1,6 +1,7 @@
 mod clipboard;
 mod context;
 mod hotkey;
+pub(crate) mod interaction;
 mod preferences;
 mod selection;
 mod wheel;
@@ -192,6 +193,39 @@ fn parse_key(value: &str) -> Result<(String, u32, u32), String> {
     Ok((parts.join("+"), modifiers, key))
 }
 
+#[derive(Clone, Copy)]
+struct PromptWindow {
+    hwnd: usize,
+    thread: u32,
+    process: u32,
+}
+
+impl PromptWindow {
+    fn capture(hwnd: HWND) -> Self {
+        let mut process = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+        Self {
+            hwnd: hwnd as usize,
+            thread,
+            process,
+        }
+    }
+
+    fn current(self) -> Option<HWND> {
+        let hwnd = self.hwnd as HWND;
+        let current = Self::capture(hwnd);
+        (self.thread != 0 && current.thread == self.thread && current.process == self.process)
+            .then_some(hwnd)
+    }
+}
+
+pub(crate) struct PromptPresentation {
+    previous: PromptWindow,
+    above: PromptWindow,
+    hidden: bool,
+    minimized: bool,
+}
+
 pub(crate) struct Desktop {
     window: usize,
     wheel: Option<wheel::Driver>,
@@ -239,6 +273,7 @@ impl Desktop {
             explorer_restart: unsafe { RegisterWindowMessageW(msg.as_ptr()) },
         };
         WINDOWS.with_borrow_mut(|m| m.insert(hwnd as usize, reg));
+        interaction::set_desktop(true);
         Some(Self {
             window: hwnd as usize,
             _hotkey_fallback: if wheel.is_none() {
@@ -346,6 +381,54 @@ impl Desktop {
         }
         available
     }
+    pub(crate) fn before_prompt(&self) -> PromptPresentation {
+        let hwnd = self.window as HWND;
+        unsafe {
+            PromptPresentation {
+                previous: PromptWindow::capture(GetForegroundWindow()),
+                above: PromptWindow::capture(GetWindow(hwnd, GW_HWNDPREV)),
+                hidden: IsWindowVisible(hwnd) == 0,
+                minimized: IsIconic(hwnd) != 0,
+            }
+        }
+    }
+
+    pub(crate) fn dismiss_prompt(&self, previous: PromptPresentation) {
+        let hwnd = self.window as HWND;
+        unsafe {
+            let owns_focus = GetForegroundWindow() == hwnd;
+            if previous.hidden {
+                ShowWindow(hwnd, SW_HIDE);
+            } else if previous.minimized {
+                ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            } else if owns_focus
+                && previous.previous.hwnd != self.window
+                && let Some(above) = previous.above.current()
+            {
+                SetWindowPos(
+                    hwnd,
+                    if GetWindowLongPtrW(above, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 {
+                        HWND_TOP
+                    } else {
+                        above
+                    },
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                );
+            }
+            if owns_focus
+                && let Some(before) = previous.previous.current()
+                && before != hwnd
+                && IsWindowVisible(before) != 0
+            {
+                SetForegroundWindow(before);
+            }
+        }
+    }
+
     pub(crate) fn reveal(&self) {
         show(self.window as HWND);
     }
@@ -639,6 +722,7 @@ unsafe extern "system" fn window_proc(
         });
     }
     if msg == WM_NCDESTROY {
+        interaction::set_desktop(false);
         WINDOWS.with_borrow_mut(|m| {
             if let Some(r) = m.remove(&key) {
                 hotkey::unregister(&r.keys.keys().copied().collect());

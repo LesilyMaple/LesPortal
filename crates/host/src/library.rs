@@ -39,6 +39,7 @@ use crate::session::{
 };
 
 pub(crate) enum Command {
+    FromSurface(std::sync::Weak<crate::desktop::interaction::Origin>, Box<Command>),
     SystemEnding,
     FeedbackPresented(u64),
     ExitFeedbackDrained(u64),
@@ -295,6 +296,7 @@ impl LibraryService {
 
 #[derive(Default)]
 struct Library {
+    entry_surface: std::sync::Weak<crate::desktop::interaction::Origin>,
     exit_started: Option<std::time::Instant>,
     skipped_exit_history: ExitHistoryErrors,
     waiting_dependencies: BTreeSet<String>,
@@ -542,6 +544,10 @@ impl Library {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
+            let (origin, command) = match command {
+                Command::FromSurface(origin, inner) => (origin, *inner),
+                command => (Default::default(), command),
+            };
             if matches!(command, Command::SystemEnding) {
                 return self.end_system_session(catalog.clone(), &updates);
             }
@@ -615,7 +621,9 @@ impl Library {
                 changed = true;
                 continue;
             }
+            self.entry_surface = origin;
             let result = self.apply(command, catalog);
+            self.entry_surface = Default::default();
             self.state.notice = Some(result);
             changed = true;
         }
@@ -1029,6 +1037,7 @@ impl Library {
             _ => {}
         }
         match command {
+            Command::FromSurface(..) => unreachable!("source extracted before admission"),
             Command::SelectionNeeded { .. } => {
                 unreachable!("read-only preflight handled by serve")
             }

@@ -51,6 +51,8 @@ pub(crate) struct LibraryWindow {
     feedback_retried:
         std::collections::HashSet<(String, crate::catalog::activity::FeedbackChannel)>,
     setting_editor: Option<governance::SettingEditor>,
+    prompt_presentation: Option<(String, crate::desktop::PromptPresentation)>,
+    prompt_origin: Option<(String, Arc<crate::desktop::interaction::Origin>)>,
     package_filter: &'static str,
     desktop: Option<std::rc::Rc<crate::desktop::Desktop>>,
     chord_input: Entity<InputState>,
@@ -239,6 +241,7 @@ impl LibraryWindow {
                             state.activity.choosing_exit && !view.state.activity.choosing_exit;
                         let waiting_for_stop =
                             !view.state.activity.exit_delayed && state.activity.exit_delayed;
+                        view.sync_interaction_prompt(&state, show_risk, window);
                         if show_risk || show_exit || waiting_for_stop {
                             if let Some(d) = &view.desktop {
                                 d.reveal();
@@ -365,6 +368,8 @@ impl LibraryWindow {
             upgrade_force_confirmation: None,
             task_force_confirmation: None,
             setting_editor: None,
+            prompt_presentation: None,
+            prompt_origin: None,
             package_filter: "all",
             expanded_parameters: None,
             config_page: 0,

@@ -119,3 +119,12 @@ $runs = Join-Path $project 'dev-runs'
 ## 验收门禁
 
 使用同一项目的可丢弃副本进行两次负例。先删掉 `pluginId`，另一次将 `actions[0].output.type` 改为不受支持的类型，在每种情况下分别调用 `check` 和 `package`，并指定尚不存在的输出路径。预期返回非零、给出原因，目标目录或 ZIP 均不产生。恢复合法清单并重编后可生成正式包。单独记录已执行的模拟场景、结果、正式包 SHA-256 和成功导入的版本。
+
+## 截图动作的桌面交互会话
+
+交互式截图动作在清单中声明 `screen.capture` 权限、`privileged` 风险和 `cooperative` 取消。将 `desktop.interaction` 与 `actions.cancel` 列入 `requiredFeatures` 并在注册时确认。动作照常由命令面板、鼠标轮盘、插件库或已配置的快捷键发起。临时窗面与最终图片由插件进程管理。
+
+1. 收到 `action.invoke` 后立即回复 `action.accepted`。沿用同一帧身份与 `executionId` 发送 `desktop.interaction.begin`。
+2. Host 核对当前运行代、在途执行及授权，等待此次入口退场与桌面合成确认，随后回复 `desktop.interaction.ready`。只有 `error` 为空时才能冻结画面并展示选择窗口。另一执行正在占用桌面时返回 `INTERACTION_BUSY`，授权失效时返回 `INTERACTION_DENIED`，桌面环境缺失时返回 `INTERACTION_UNAVAILABLE`，窗口或桌面合成没有及时就绪时返回 `INTERACTION_NOT_READY`。无桌面的 SDK 模拟器返回 `INTERACTION_UNAVAILABLE`。
+3. 排他选择期间 Host 将右键交还桌面。插件关闭遮罩、转入滚动截取或录制时，发送 `desktop.interaction.end` 提前归还右键。每个执行至多创建一次会话。执行结束或管道断开也会释放占用。
+4. 用户退出已开始的交互时，插件完成清理并发送 `action.cancelled`。Host 发出的 `action.cancel` 同样需要真实的终态回执。图片由插件按明确的用户操作复制或保存，IPC 返回完成方式和尺寸等元数据。Host 的文本复制反馈只读取字符串结果或顶层 `text` 字符串。

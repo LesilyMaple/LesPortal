@@ -525,7 +525,12 @@ impl Palette {
             return;
         }
         let (send, recv) = async_channel::bounded(1);
-        if self.commands.send(Command::Panel(build(send))).is_err() {
+        let origin = crate::desktop::interaction::Origin::new(w);
+        let command = Command::FromSurface(
+            Arc::downgrade(&origin),
+            Box::new(Command::Panel(build(send))),
+        );
+        if self.commands.send(command).is_err() {
             self.error = Some(lesportal_ui::zh!("palette.disconnected").into());
             cx.notify();
             return;
@@ -547,7 +552,10 @@ impl Palette {
                 view.update(app, |p, cx| {
                     p.pending = false;
                     match receipt {
-                        Ok(PanelReceipt::Submitted(_execution)) => w.remove_window(),
+                        Ok(PanelReceipt::Submitted(_execution)) => {
+                            origin.hide_transient();
+                            w.remove_window();
+                        }
                         Ok(PanelReceipt::Confirmation(token)) => {
                             p.confirm = Some(token);
                             p.cancel_focus.focus(w, cx);

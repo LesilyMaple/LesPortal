@@ -43,6 +43,7 @@ const HIDE: u32 = WM_APP + 72;
 const REFRESH: u32 = WM_APP + 73;
 const REPAINT_SELECTION: u32 = WM_APP + 74;
 const PREWARM: u32 = WM_APP + 77;
+pub(super) const RETIRE: u32 = WM_APP + 78;
 const REPLAY_TAG: usize = 0x4c505234;
 
 fn replay_tag(trace_id: usize) -> usize {
@@ -342,6 +343,7 @@ fn run(
             integrity,
         }));
         super::selection::hooks_running(true);
+        super::interaction::set_wheel(GetCurrentThreadId());
         let _ = ready.send(Ok(GetCurrentThreadId()));
         let mut msg = MSG::default();
         while !stopping.load(Ordering::Acquire) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -349,6 +351,16 @@ fn run(
                 match msg.message {
                     OPEN => open(msg.wParam, hwnd),
                     HIDE => overlay::hide_gesture(hwnd, msg.wParam),
+                    RETIRE if super::interaction::owns(msg.wParam) => {
+                        state(|driver| {
+                            driver.early.clear();
+                            if let Some(gesture) = driver.session.as_mut() {
+                                gesture.phase = Phase::Cancelled;
+                            }
+                        });
+                        overlay::hide_current(hwnd);
+                        super::interaction::wheel_retired(msg.wParam);
+                    }
                     REFRESH => refresh(msg.wParam, hwnd),
                     REPAINT_SELECTION => repaint_selection(msg.wParam, hwnd),
                     PREWARM => prewarm(hwnd, probe, &latest),
@@ -370,6 +382,7 @@ fn run(
         DestroyWindow(probe);
         DestroyWindow(hwnd);
         lesportal_ui::WheelBackdrop::shutdown_thread();
+        super::interaction::set_wheel(0);
     }
     Ok(())
 }
