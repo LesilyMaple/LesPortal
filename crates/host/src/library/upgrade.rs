@@ -104,6 +104,7 @@ enum JobOutput {
     ProbePackage(RuntimePackage),
     FormalPackage(RuntimePackage),
     Committed,
+    RecoveryBusy,
     Recovered(bool),
     OriginalPackage(RuntimePackage),
 }
@@ -575,6 +576,12 @@ impl Library {
                     "候选探活已通过，正在私下核对新版本正式运行实例的注册。",
                 );
             }
+            JobOutput::RecoveryBusy => {
+                self.lifecycle_retries.insert(
+                    id.to_owned(),
+                    std::time::Instant::now() + std::time::Duration::from_secs(1),
+                );
+            }
             JobOutput::Committed => {
                 // 提交标记是恢复边界。此后即便刷新或进程失败，也不能把旧数据指针写回。
                 flow.restored = Some(true);
@@ -771,6 +778,13 @@ impl Library {
         id: &str,
         flow: &mut UpgradeFlow,
     ) -> Result<bool, String> {
+        if self
+            .lifecycle_retries
+            .get(id)
+            .is_some_and(|at| *at > std::time::Instant::now())
+        {
+            return Ok(false);
+        }
         // 候选从未发布过普通调用。必须等本次确切进程退出后，才可释放候选数据目录。
         if let Some(candidate) = flow.candidate.as_mut() {
             if !candidate.is_finished() {
@@ -806,16 +820,22 @@ impl Library {
         let cancel = flow.cancel;
         let recover = flow.recovering;
         flow.submit(move || {
-            let committed = if cancel {
-                store.cancel_upgrade(&plugin, &op)?;
-                false
+            let restored = if cancel {
+                store.cancel_upgrade(&plugin, &op).map(|()| false)
             } else if recover {
-                store.recover_upgrade(&plugin, &op)?
+                store.recover_upgrade(&plugin, &op)
             } else {
-                store.rollback_upgrade(&plugin, &op, &reason)?;
-                false
+                store
+                    .rollback_upgrade(&plugin, &op, &reason)
+                    .map(|()| false)
             };
-            Ok(JobOutput::Recovered(committed))
+            match restored {
+                Ok(committed) => Ok(JobOutput::Recovered(committed)),
+                Err(error) if crate::catalog::storage_busy(error.as_ref()) => {
+                    Ok(JobOutput::RecoveryBusy)
+                }
+                Err(error) => Err(format!("恢复升级事务失败：{error}")),
+            }
         });
         Ok(true)
     }

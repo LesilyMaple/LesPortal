@@ -498,34 +498,31 @@ impl Catalog {
         run().map_err(|e| format!("提交升级失败：{e}"))
     }
 
-    pub(crate) fn cancel_upgrade(&self, id: &str, op: &str) -> Result<(), String> {
-        let run = || -> CatalogResult<_> {
-            let mut db = self.connection()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut o = load(&tx, id, op)?;
-            if o.phase == "rolled_back" {
-                return Ok(());
-            }
-            if o.phase != "draining" {
-                return Err("已开始准备数据，无法取消等待".into());
-            }
-            old_matches(&tx, id, &o)?;
-            self.adopt_verified_program(&tx, &mut o)?;
-            tx.execute("UPDATE upgrade_operations SET phase='rolled_back',diagnostic='用户已取消等待' WHERE operation=?1",[op])?;
-            tx.execute(
-                "UPDATE installations SET enabled=?2 WHERE plugin_id=?1",
-                params![id, o.was_enabled],
-            )?;
-            tx.commit()?;
-            self.discard_rolled_back(id, &o);
-            Ok(())
-        };
-        run().map_err(|e| format!("取消升级失败：{e}"))
+    pub(crate) fn cancel_upgrade(&self, id: &str, op: &str) -> CatalogResult<()> {
+        let mut db = self.connection_with_timeout(std::time::Duration::ZERO)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut o = load(&tx, id, op)?;
+        if o.phase == "rolled_back" {
+            return Ok(());
+        }
+        if o.phase != "draining" {
+            return Err("已开始准备数据，无法取消等待".into());
+        }
+        old_matches(&tx, id, &o)?;
+        self.adopt_verified_program(&tx, &mut o)?;
+        tx.execute("UPDATE upgrade_operations SET phase='rolled_back',diagnostic='用户已取消等待' WHERE operation=?1",[op])?;
+        tx.execute(
+            "UPDATE installations SET enabled=?2 WHERE plugin_id=?1",
+            params![id, o.was_enabled],
+        )?;
+        tx.commit()?;
+        self.discard_rolled_back(id, &o);
+        Ok(())
     }
 
-    pub(crate) fn rollback_upgrade(&self, id: &str, op: &str, reason: &str) -> Result<(), String> {
+    pub(crate) fn rollback_upgrade(&self, id: &str, op: &str, reason: &str) -> CatalogResult<()> {
         let run = || -> CatalogResult<_> {
-            let mut db = self.connection()?;
+            let mut db = self.connection_with_timeout(std::time::Duration::ZERO)?;
             let mut o = load(&db, id, op)?;
             if o.phase == "rolled_back" {
                 return Ok(());
@@ -557,13 +554,16 @@ impl Catalog {
             Ok(())
         };
         run().map_err(|error|{
+            if super::storage_busy(error.as_ref()) {
+                return error;
+            }
             let message=format!("恢复失败/需人工处理：{error}");
             if let Ok(db)=self.connection() {
                 if let Err(e)=db.execute("UPDATE upgrade_operations SET phase='recovery_failed',diagnostic=COALESCE(diagnostic,?3),recovery_error=?4 WHERE plugin_id=?1 AND operation=?2 AND phase NOT IN ('committed','rolled_back')",params![id,op,reason,message]){
                     host_log(format_args!("event=upgrade_diagnostic_write_failed operation={op} error={e}"));
                 }
             }
-            message
+            message.into()
         })
     }
 
@@ -675,17 +675,12 @@ impl Catalog {
         };
         run().map_err(|e| format!("读取升级恢复日志失败：{e}"))
     }
-    pub(crate) fn recover_upgrade(&self, id: &str, op: &str) -> Result<bool, String> {
-        let db = self.connection().map_err(|e| e.to_string())?;
-        let o = load(&db, id, op).map_err(|e| format!("无法读取升级恢复点：{e}"))?;
+    pub(crate) fn recover_upgrade(&self, id: &str, op: &str) -> CatalogResult<bool> {
+        let db = self.connection_with_timeout(std::time::Duration::ZERO)?;
+        let o = load(&db, id, op)?;
         if o.phase == "committed" {
-            if super::data_generation(&db, id)
-                .map_err(|e| e.to_string())?
-                .as_deref()
-                == Some(op)
-            {
-                self.runtime_version(&o.new, false)
-                    .map_err(|e| format!("已提交版本校验失败：{e}"))?;
+            if super::data_generation(&db, id)?.as_deref() == Some(op) {
+                self.runtime_version(&o.new, false)?;
             }
             return Ok(true);
         }

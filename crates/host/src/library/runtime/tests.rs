@@ -251,3 +251,82 @@ fn upgrade_waits_for_the_old_generations_history_without_entering_rollback() {
     assert_eq!(status, "异常中断");
     library.close_upgrade_workers();
 }
+
+#[test]
+fn both_cancel_and_failed_candidate_resume_the_same_rollback_after_a_writer() {
+    for cancel in [true, false] {
+        let (root, catalog, mut library, id) = installed_fixture();
+        let source = root.path().join("source");
+        let path = source.join("manifest.json");
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["version"] = "0.2.0".into();
+        fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let drive_until = |lib: &mut Library, done: &dyn Fn(&Library) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !done(lib) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{}",
+                    lib.state.upgrades[&id].detail
+                );
+                lib.advance_upgrades(&catalog);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        library
+            .apply(
+                Command::PrepareUpgrade {
+                    plugin: id.clone(),
+                    source,
+                },
+                &catalog,
+            )
+            .unwrap();
+        drive_until(&mut library, &|lib| {
+            lib.state.upgrades[&id].phase == UpgradePhase::Preview
+        });
+        let token = library.state.upgrades[&id].token.clone();
+        library
+            .apply(
+                Command::ApproveUpgrade {
+                    plugin: id.clone(),
+                    token: token.clone(),
+                },
+                &catalog,
+            )
+            .unwrap();
+        drive_until(&mut library, &|lib| {
+            lib.state.upgrades[&id].phase == UpgradePhase::Draining
+        });
+        let operation = catalog.pending_upgrades().unwrap().remove(&id).unwrap();
+        if cancel {
+            library
+                .apply(
+                    Command::CancelUpgrade {
+                        plugin: id.clone(),
+                        token,
+                    },
+                    &catalog,
+                )
+                .unwrap();
+        }
+        // The header-only candidate in the other case cannot start a Windows process.
+        drive_until(&mut library, &|lib| {
+            lib.state.upgrades[&id].phase == UpgradePhase::RollingBack
+        });
+        let db = catalog.connection().unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        drive_until(&mut library, &|lib| lib.lifecycle_retries.contains_key(&id));
+        assert_eq!(library.state.upgrades[&id].phase, UpgradePhase::RollingBack);
+        db.execute_batch("ROLLBACK").unwrap();
+        drive_until(&mut library, &|lib| {
+            lib.state.upgrades[&id].phase == UpgradePhase::Restoring
+        });
+        let restored: bool = db.query_row(
+            "SELECT phase='rolled_back' AND enabled FROM upgrade_operations JOIN installations USING(plugin_id) WHERE operation=?1",
+            [&operation], |row| row.get(0),
+        ).unwrap();
+        assert!(restored, "原操作应恢复升级前的启用选择");
+        library.close_upgrade_workers();
+    }
+}
