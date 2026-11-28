@@ -258,7 +258,7 @@ impl Library {
                 for id in self.live.keys() {
                     self.diagnostics.host(id, "SYSTEM_SESSION_ENDING");
                 }
-                self.finish_sessions(&catalog)
+                self.finish_sessions(&catalog, Some(deadline))
             })?;
         while !cleanup.is_finished() {
             if Instant::now() >= deadline {

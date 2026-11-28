@@ -42,6 +42,38 @@ fn old_session(id: &str) -> Session {
 }
 
 #[test]
+fn system_session_ending_retries_a_known_terminal_until_the_shared_deadline() {
+    let (_root, catalog, mut library, id) = installed_fixture();
+    let db = catalog.connection().unwrap();
+    library.live.insert(id.clone(), old_session(&id));
+    db.execute("INSERT INTO task_history(id,plugin_id,action_id,root,status) VALUES('old-task',?1,'echo','old-task','执行中')", [&id]).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        db.execute_batch("ROLLBACK").unwrap();
+    });
+    let (updates, _receiver) = async_channel::bounded(1);
+    let saved = library.end_system_session(catalog.clone(), &updates);
+    release.join().unwrap();
+    saved.unwrap();
+
+    catalog.reopen_tasks().unwrap();
+    let (status, code): (String, String) = catalog
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT status, code FROM task_history WHERE id='old-task' AND finished IS NOT NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (status.as_str(), code.as_str()),
+        ("异常中断", "PROCESS_EXITED")
+    );
+}
+
+#[test]
 fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause() {
     let (_root, catalog, mut library, plugin) = installed_fixture();
     let id = plugin.as_str();

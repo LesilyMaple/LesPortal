@@ -617,7 +617,7 @@ impl Library {
             self.state.notice = Some(result);
             changed = true;
         }
-        self.finish_sessions(catalog)
+        self.finish_sessions(catalog, None)
     }
 
     fn flush_feedback(&mut self, catalog: &Catalog, final_attempt: bool) -> io::Result<()> {
@@ -638,7 +638,11 @@ impl Library {
         Ok(())
     }
 
-    fn finish_sessions(mut self, catalog: &Catalog) -> io::Result<()> {
+    fn finish_sessions(
+        mut self,
+        catalog: &Catalog,
+        system_deadline: Option<std::time::Instant>,
+    ) -> io::Result<()> {
         let mut first_error = self.flush_feedback(catalog, true).err();
         self.close_upgrade_workers();
         for (id, mut session) in self.live {
@@ -663,9 +667,25 @@ impl Library {
                 {
                     return Ok(());
                 }
-                catalog
-                    .observe_executions(&id, &snapshot)
-                    .map_err(|e| io::Error::other(e.to_string()))
+                loop {
+                    match catalog.observe_executions(&id, &snapshot) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            let remaining = system_deadline
+                                .map(|deadline| {
+                                    deadline.saturating_duration_since(std::time::Instant::now())
+                                })
+                                .unwrap_or_default();
+                            if remaining.is_zero() || !crate::catalog::storage_busy(error.as_ref())
+                            {
+                                return Err(io::Error::other(error));
+                            }
+                            // Release the SQLite transaction between attempts. Every plugin
+                            // shares the absolute Windows session-ending deadline.
+                            thread::sleep(remaining.min(Duration::from_millis(25)));
+                        }
+                    }
+                }
             });
             self.diagnostics.collect(&id, &session, usize::MAX);
             if let Err(error) = result {
