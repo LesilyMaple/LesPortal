@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import zipfile
 
 PLUGIN = Path(__file__).resolve().parent
@@ -30,8 +31,8 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def build_package(phase, binary_dir, media_dir, target):
-    version = f"0.{phase}.0"
+def build_package(phase, manifest, binary_dir, media_dir, target):
+    version = manifest["version"]
     archive = target / f"LesPortal-Screenshot-{version}-win-x64.zip"
     if archive.exists():
         raise FileExistsError(f"当前目录已有同名发行包：{archive}")
@@ -39,8 +40,6 @@ def build_package(phase, binary_dir, media_dir, target):
         scratch = Path(scratch)
         source = scratch / "input"
         source.mkdir()
-        manifest = json.loads((PLUGIN / "package/manifest.json").read_text(encoding="utf-8"))
-        manifest.update(version=version, description=DESCRIPTIONS[phase])
         files = []
 
         def add(relative, origin):
@@ -50,6 +49,8 @@ def build_package(phase, binary_dir, media_dir, target):
             files.append({"path": relative, "size": dest.stat().st_size, "sha256": digest(dest)})
 
         add("licenses/LesTool-MIT.txt", PLUGIN / "LICENSE")
+        add("licenses/Lucide.txt", PLUGIN / "assets/toolbar/LICENSE-LUCIDE.txt")
+        add("licenses/toolbar-NOTICE.txt", PLUGIN / "assets/toolbar/NOTICE.txt")
         if phase >= 2:
             inventory = json.loads((media_dir / "media-index.json").read_text(encoding="utf-8"))
             selected = [f for f in inventory["files"]
@@ -106,14 +107,22 @@ def package_host(binary_dir, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--with-host", action="store_true", help="同时归档本次兼容 Host")
-    parser.add_argument("--stage", choices=DESCRIPTIONS, type=int, action="append")
+    parser.add_argument("--stage", choices=DESCRIPTIONS, type=int, action="append",
+                        help="选择累计发行阶段，可多次指定；默认生成全部四期")
     parser.add_argument("--bin", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--media", type=Path, default=DEFAULT_MEDIA)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    template = json.loads((PLUGIN / "package/manifest.json").read_text(encoding="utf-8"))
+    with (PLUGIN / "Cargo.toml").open("rb") as source:
+        latest = tomllib.load(source)["package"]["version"]
+    series, patch = template["version"].rsplit(".", 1)
+    if series != "0.1" or not patch.isdecimal() or latest != f"0.{max(DESCRIPTIONS)}.{patch}":
+        raise ValueError("第一期清单与完整版 Cargo 版本必须使用相同的发行补丁号")
     args.output.mkdir(parents=True, exist_ok=True)
     for stage in dict.fromkeys(args.stage or DESCRIPTIONS):
-        build_package(stage, args.bin.resolve(), args.media.resolve(), args.output.resolve())
+        manifest = dict(template, version=f"0.{stage}.{patch}", description=DESCRIPTIONS[stage])
+        build_package(stage, manifest, args.bin.resolve(), args.media.resolve(), args.output.resolve())
     if args.with_host:
         package_host(args.bin.resolve(), args.output.resolve())
 

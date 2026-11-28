@@ -86,11 +86,19 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
         .ok_or_else(|| Error::other("缺少插件目录"))?
         .join("manifest.json");
     let manifest = Manifest::parse(&std::fs::read(manifest_path)?)?;
-    let phase = match manifest.version.as_str() {
-        "0.1.0" => 1,
-        "0.2.0" => 2,
-        "0.3.0" => 3,
-        "0.4.0" => 4,
+    let supported_patch = env!("CARGO_PKG_VERSION_PATCH")
+        .parse::<u64>()
+        .map_err(Error::other)?;
+    let (series, _) = manifest
+        .version
+        .rsplit_once('.')
+        .filter(|(_, patch)| patch.parse::<u64>().is_ok_and(|p| p <= supported_patch))
+        .ok_or_else(|| Error::other("截图包补丁版本不匹配"))?;
+    let phase = match series {
+        "0.1" => 1,
+        "0.2" => 2,
+        "0.3" => 3,
+        "0.4" => 4,
         _ => return Err(Error::other("截图包版本不匹配")),
     };
     if manifest.plugin_id != plugin {
