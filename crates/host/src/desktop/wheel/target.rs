@@ -55,6 +55,29 @@ pub(super) fn host_integrity() -> Option<u32> {
 }
 pub(super) struct ButtonMessage(u32, WPARAM, LPARAM);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct MouseRecipient {
+    pub(super) root: usize,
+    pub(super) child: usize,
+    pub(super) pid: u32,
+}
+
+impl MouseRecipient {
+    pub(super) fn at(point: Point) -> Option<Self> {
+        let child = Target::recipient_at(point);
+        let root = unsafe { GetAncestor(child, GA_ROOT) };
+        let mut pid = 0;
+        if root.is_null() || unsafe { GetWindowThreadProcessId(child, &mut pid) } == 0 {
+            return None;
+        }
+        Some(Self {
+            root: root as usize,
+            child: child as usize,
+            pid,
+        })
+    }
+}
+
 pub(super) struct Target {
     window: usize,
     pub pid: u32,
@@ -64,6 +87,14 @@ pub(super) struct Target {
     ceiling: u32,
 }
 impl Target {
+    pub(super) fn receiver(&self) -> MouseRecipient {
+        MouseRecipient {
+            root: self.window,
+            child: self.recipient,
+            pid: self.pid,
+        }
+    }
+
     pub fn hwnd(&self) -> HWND {
         self.window as HWND
     }
@@ -182,18 +213,22 @@ impl Target {
     }
 
     pub(super) fn recipient_valid(&self) -> bool {
+        self.same_recipient() && self.valid()
+    }
+
+    fn same_recipient(&self) -> bool {
         let hwnd = self.recipient as HWND;
         let mut pid = 0;
-        self.valid()
-            && unsafe {
-                GetAncestor(hwnd, GA_ROOT) == self.hwnd()
-                    && GetWindowThreadProcessId(hwnd, &mut pid) != 0
-                    && pid == self.pid
-            }
+        unsafe {
+            GetAncestor(hwnd, GA_ROOT) == self.hwnd()
+                && GetWindowThreadProcessId(hwnd, &mut pid) != 0
+                && pid == self.pid
+        }
     }
 
     pub(super) fn post_button(&self, msg: &ButtonMessage) -> bool {
-        unsafe { PostMessageW(self.recipient as HWND, msg.0, msg.1, msg.2) != 0 }
+        self.same_recipient()
+            && unsafe { PostMessageW(self.recipient as HWND, msg.0, msg.1, msg.2) != 0 }
     }
 
     /// A sub-threshold click can cross a child-window boundary. Pin both
@@ -203,6 +238,27 @@ impl Target {
         down: Endpoint,
         up: Endpoint,
         can_activate: impl Fn() -> bool,
+        can_deliver: impl FnMut() -> bool,
+    ) -> Option<(Option<ButtonMessage>, ButtonMessage)> {
+        self.button_messages(
+            down,
+            up,
+            |hwnd, hit| self.activate_for_click(hwnd, hit, can_activate),
+            can_deliver,
+        )
+    }
+
+    /// Pair an already forwarded native DOWN. This path never changes activation.
+    pub(super) fn directed_release(&self, down: Endpoint, up: Endpoint) -> Option<ButtonMessage> {
+        self.button_messages(down, up, |_, _| Some(false), || true)
+            .map(|(_, up)| up)
+    }
+
+    fn button_messages(
+        &self,
+        down: Endpoint,
+        up: Endpoint,
+        allow_down: impl FnOnce(HWND, usize) -> Option<bool>,
         mut can_deliver: impl FnMut() -> bool,
     ) -> Option<(Option<ButtonMessage>, ButtonMessage)> {
         fn packed(p: POINT) -> isize {
@@ -210,11 +266,7 @@ impl Target {
         }
         unsafe {
             let hwnd = self.recipient as HWND;
-            let mut pid = 0;
-            if GetAncestor(hwnd, GA_ROOT) != self.hwnd()
-                || GetWindowThreadProcessId(hwnd, &mut pid) == 0
-                || pid != self.pid
-            {
+            if !self.same_recipient() {
                 return None;
             }
             let mut start = POINT {
@@ -247,7 +299,7 @@ impl Target {
             if !can_deliver() {
                 return None;
             }
-            let down_allowed = self.activate_for_click(hwnd, hit, can_activate)?;
+            let down_allowed = allow_down(hwnd, hit)?;
             if !self.recipient_valid() || !can_deliver() {
                 return None;
             }

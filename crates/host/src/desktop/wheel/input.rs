@@ -8,7 +8,8 @@ pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM)
         let info = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
         let msg = w as u32;
         if info.flags & LLMHF_INJECTED != 0
-            && let Some(current) = replay::repair_current(info.dwExtraInfo, msg)
+            && let Some(current) =
+                replay::repair_current(info.dwExtraInfo, msg, Point(info.pt.x, info.pt.y))
         {
             return if current {
                 unsafe { CallNextHookEx(null_mut(), code, w, l) }
@@ -27,7 +28,7 @@ pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM)
             if right_button && info.dwExtraInfo as u32 == REPLAY_TAG as u32 {
                 let id = ((info.dwExtraInfo as u64) >> 32) as usize;
                 let down = msg == WM_RBUTTONDOWN;
-                if !replay::route_replay(id as u32, down) {
+                if !replay::route_replay(id as u32, down, Point(info.pt.x, info.pt.y)) {
                     return 1;
                 }
                 timing::mouse(
@@ -36,6 +37,9 @@ pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM)
                     info.time,
                 );
                 let result = unsafe { CallNextHookEx(null_mut(), code, w, l) };
+                if down {
+                    replay::acknowledge_down(id as u32, result == 0);
+                }
                 timing::mark(
                     id,
                     if down {
