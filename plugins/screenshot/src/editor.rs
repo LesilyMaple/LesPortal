@@ -115,7 +115,7 @@ impl Model {
             let p = screen.clamp(corner);
             let dx = i64::from(p.x) - i64::from(corner.x);
             let dy = i64::from(p.y) - i64::from(corner.y);
-            dx * dx + dy * dy
+            (selection.intersect(*screen).is_none(), dx * dx + dy * dy)
         })
     }
     fn target(&self, p: Pt) -> Option<Area> {

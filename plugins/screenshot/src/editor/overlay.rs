@@ -264,9 +264,10 @@ impl Render for Overlay {
             && m.gesture.is_none()
             && show_toolbar_here
         {
+            let visible = r.intersect(screen).unwrap_or(r);
             let selection = Bounds::from_corners(
-                point(px(dx(r.x)), px(dy(r.y))),
-                point(px(dx(r.right())), px(dy(r.bottom()))),
+                point(px(dx(visible.x)), px(dy(visible.y))),
+                point(px(dx(visible.right())), px(dy(visible.bottom()))),
             );
             view = view.child(self.toolbar(&m, selection, px((screen_w - 8.).max(1.)), cx));
         }
