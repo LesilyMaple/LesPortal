@@ -1,7 +1,6 @@
 use super::{
     Notices,
     geometry::Point,
-    replay_tag,
     target::{MouseRecipient, Target},
     timing,
 };
@@ -26,8 +25,8 @@ use windows_sys::Win32::{
 const MAX_REDIRECT_AGE: Duration = Duration::from_millis(250);
 static PHYSICAL_PRESSES: AtomicUsize = AtomicUsize::new(0);
 
-const REPAIR_RELEASE_TAG: u32 = 0x4c505255;
-static NEXT_REPLAY: AtomicUsize = AtomicUsize::new(1);
+mod tokens;
+use tokens::{NativePair, NativeQueue, ReleasePost};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum RightOwner {
@@ -35,36 +34,44 @@ enum RightOwner {
     Released,
     Native,
     Replay(u32, MouseRecipient),
-    Directed(u32),
+    Directed,
 }
 
 #[derive(Default)]
 struct ButtonStream {
     owner: Mutex<RightOwner>,
-    native: Mutex<Option<NativePair>>,
+    native: Mutex<NativeQueue>,
     observed: Condvar,
 }
 
-// Only the replay worker inserts pairs. Low-level hook callbacks may arrive
-// after SendInput returns, including when User32 accepted both events.
-struct NativePair {
-    id: u32,
-    recipient: MouseRecipient,
-    down: Option<bool>,
-    forwarded_down: bool,
-    up: Option<bool>,
-}
-
 impl ButtonStream {
+    fn native_token(&self, mut candidate: impl FnMut() -> u32) -> Option<u32> {
+        // Only the replay worker starts new pairs. Hooks can only release slots.
+        if !self.native.lock().unwrap().can_insert() {
+            return None;
+        }
+        loop {
+            let token = candidate();
+            // The Windows touch/pen signature must not be used for mouse clicks.
+            if token == 0 || token & 0xffff_ff00 == 0xff51_5700 {
+                continue;
+            }
+            let queue = self.native.lock().unwrap();
+            if queue.trace_id(token).is_none()
+                && !matches!(*self.owner.lock().unwrap(), RightOwner::Replay(owner, _) if owner == token)
+            {
+                return Some(token);
+            }
+        }
+    }
+
     fn post_pair(
         &self,
-        id: u32,
         stopping: &AtomicBool,
         down: Option<impl FnOnce() -> bool>,
         mut up: impl FnMut() -> bool,
         recipient_valid: impl Fn() -> bool,
     ) -> bool {
-        let id = RightOwner::Directed(id);
         {
             // Serialize the nonblocking Posts with forwarded right-button ownership.
             // Do not hold this lock over SendInput or a target query.
@@ -76,7 +83,7 @@ impl ButtonStream {
             if !down() {
                 return false;
             }
-            *owner = id;
+            *owner = RightOwner::Directed;
             if up() {
                 *owner = RightOwner::Released;
                 return true;
@@ -87,7 +94,7 @@ impl ButtonStream {
                 return None;
             }
             let mut owner = self.owner.lock().unwrap();
-            if *owner != id {
+            if *owner != RightOwner::Directed {
                 return None;
             }
             let posted = up();
@@ -100,15 +107,10 @@ impl ButtonStream {
 
     fn route_native(&self, id: u32, down: bool, recipient: Option<MouseRecipient>) -> bool {
         let mut native = self.native.lock().unwrap();
-        let Some(pair) = native.as_mut().filter(|pair| pair.id == id) else {
+        let Some(pair) = native.active.as_mut().filter(|pair| pair.token == id) else {
             // A slow hook can outlive the sender's bounded wait. Only an UP for
             // the very same previously forwarded DOWN may still pass.
-            let mut owner = self.owner.lock().unwrap();
-            if !down && recipient.is_some_and(|target| *owner == RightOwner::Replay(id, target)) {
-                *owner = RightOwner::Released;
-                return true;
-            }
-            return false;
+            return native.route_late(id, down, recipient, &mut self.owner.lock().unwrap());
         };
         let mut owner = self.owner.lock().unwrap();
         if down {
@@ -125,7 +127,7 @@ impl ButtonStream {
             if pair.up.is_some() {
                 return false;
             }
-            let allowed = pair.down == Some(true)
+            let allowed = pair.forwarded_down
                 && recipient == Some(pair.recipient)
                 && *owner == RightOwner::Replay(id, pair.recipient);
             if allowed {
@@ -140,25 +142,27 @@ impl ButtonStream {
     fn acknowledge_down(&self, id: u32, forwarded: bool) {
         let mut native = self.native.lock().unwrap();
         if let Some(pair) = native
+            .active
             .as_mut()
-            .filter(|p| p.id == id && p.down == Some(true))
+            .filter(|p| p.token == id && p.down == Some(true))
         {
             pair.forwarded_down = forwarded;
             if !forwarded {
                 pair.down = Some(false);
             }
         }
-        if !forwarded {
-            let mut owner = self.owner.lock().unwrap();
-            if matches!(*owner, RightOwner::Replay(current, _) if current == id) {
-                *owner = RightOwner::Released;
-            }
+        let mut owner = self.owner.lock().unwrap();
+        native.acknowledge_late(id, forwarded, &mut owner);
+        if !forwarded && matches!(*owner, RightOwner::Replay(current, _) if current == id) {
+            *owner = RightOwner::Released;
         }
+        self.observed.notify_one();
     }
 
-    fn insert_pair<Post: FnOnce() -> bool>(
+    fn insert_pair<Post: FnOnce() -> bool + Send + 'static>(
         &self,
         id: u32,
+        trace_id: usize,
         recipient: MouseRecipient,
         stopping: &AtomicBool,
         insert: impl FnOnce() -> u32,
@@ -168,14 +172,16 @@ impl ButtonStream {
         if stopping.load(Ordering::Acquire) {
             return false;
         }
-        *self.native.lock().unwrap() = Some(NativePair {
-            id,
+        self.native.lock().unwrap().active = Some(NativePair {
+            token: id,
+            trace_id,
             recipient,
             down: None,
             forwarded_down: false,
             up: None,
         });
-        let enqueued = match insert() {
+        let inserted = insert();
+        let enqueued = match inserted {
             2 => true,
             1 => finish_release(|| {
                 if *self.owner.lock().unwrap() == RightOwner::Native {
@@ -186,40 +192,45 @@ impl ButtonStream {
             _ => false,
         };
         let mut pair = self.native.lock().unwrap();
-        if enqueued {
-            // Wait for the hook's ownership decision for the ordinary UP too.
-            // A missing callback never justifies inserting another successful UP.
+        if inserted > 0 {
+            // Keep pumping for an outstanding UP or for a DOWN still inside a
+            // downstream hook. Neither is proof that the target received it.
             (pair, _) = self
                 .observed
-                .wait_timeout_while(pair, MAX_REDIRECT_AGE, |pair| {
-                    pair.as_ref().is_some_and(|p| p.up.is_none())
+                .wait_timeout_while(pair, MAX_REDIRECT_AGE, |queue| {
+                    queue
+                        .active
+                        .as_ref()
+                        .is_some_and(|p| (enqueued && p.up.is_none()) || p.awaiting_down_ack())
                 })
                 .unwrap();
         }
-        let Some(observed) = pair.take() else {
-            return false;
-        };
+        let mut post = None;
+        if pair
+            .active
+            .as_ref()
+            .is_some_and(|p| p.down == Some(true) && p.up != Some(true))
+        {
+            // The target lookup may contact another UI thread. Never do that in
+            // the hook or under the registry lock. ACKs may arrive during it.
+            drop(pair);
+            post = prepare_directed_up().map(|post| Box::new(post) as ReleasePost);
+            pair = self.native.lock().unwrap();
+        }
+        let observed = pair.retire(inserted, enqueued, &mut post);
         if observed.up == Some(true) {
             return true;
         }
-        if !observed.forwarded_down || observed.up != Some(false) {
+        let Some(post) = post else { return false };
+        if !observed.forwarded_down || (enqueued && observed.up != Some(false)) {
             return false;
-        }
-        {
-            let mut owner = self.owner.lock().unwrap();
-            if *owner != RightOwner::Replay(id, recipient) {
-                return false;
-            }
-            // Reserve this one confirmed missing UP before late callbacks can run.
-            *owner = RightOwner::Directed(id);
         }
         drop(pair);
-        let post = prepare_directed_up();
         let mut owner = self.owner.lock().unwrap();
-        if *owner != RightOwner::Directed(id) {
+        if *owner != RightOwner::Replay(id, recipient) {
             return false;
         }
-        let sent = post.is_some_and(|post| post());
+        let sent = post();
         *owner = RightOwner::Released;
         sent
     }
@@ -230,11 +241,16 @@ thread_local! {
     static RIGHT: Arc<ButtonStream> = Arc::default();
 }
 
-// The x64 input stream orders the repair relative to real button presses.
-// A new press can arrive after the replay thread's last check but before insertion.
-pub(super) fn repair_current(extra: usize, message: u32, point: Point) -> Option<bool> {
-    (extra as u32 == REPAIR_RELEASE_TAG).then(|| {
-        message == WM_RBUTTONUP && route_replay(((extra as u64) >> 32) as u32, false, point)
+// Only events carrying a token from this installation may change replay ownership.
+pub(super) fn tagged(extra: usize) -> Option<(u32, usize)> {
+    let token = u32::try_from(extra).ok().filter(|&token| token != 0)?;
+    RIGHT.with(|right| {
+        right
+            .native
+            .lock()
+            .unwrap()
+            .trace_id(token)
+            .map(|trace| (token, trace))
     })
 }
 
@@ -277,6 +293,19 @@ pub(super) fn note_physical_press() {
     PHYSICAL_PRESSES.fetch_add(1, Ordering::Relaxed);
 }
 
+fn repair_release(token: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSEEVENTF_RIGHTUP,
+                dwExtraInfo: token as usize,
+                ..Default::default()
+            },
+        },
+    }
+}
+
 /// The client-message key flags at one physical endpoint. The right button
 /// itself is supplied by the down/up message, before User32 updates its async state.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,32 +334,24 @@ impl Endpoint {
 }
 
 pub(super) struct Click {
-    pub(super) target: Target,
+    pub(super) target: Arc<Target>,
     pub(super) down: Endpoint,
     pub(super) up: Endpoint,
     pub(super) id: usize,
     queued: Instant,
     presses: usize,
-    replay_id: usize,
     foreground: usize,
 }
 
 impl Click {
     pub(super) fn new(target: Target, down: Endpoint, up: Endpoint, id: usize) -> Self {
         Self {
-            target,
+            target: Arc::new(target),
             down,
             up,
             id,
             queued: Instant::now(),
             presses: PHYSICAL_PRESSES.load(Ordering::Relaxed),
-            // Diagnostic clicks already carry an ID. Ordinary clicks need a
-            // distinct owner as well when two short clicks are queued together.
-            replay_id: if id == 0 {
-                NEXT_REPLAY.fetch_add(1, Ordering::Relaxed)
-            } else {
-                id
-            },
             foreground: unsafe { GetForegroundWindow() } as usize,
         }
     }
@@ -374,12 +395,14 @@ impl Click {
             && self.down.keys == self.up.keys
             && self.up == Endpoint::capture(self.up.point)
             && self.target.still_at(self.down.point)
-            && let Some(events) = self.native_events()
+            && let Some(token) = right.native_token(|| uuid::Uuid::new_v4().as_fields().0)
+            && let Some(events) = Self::native_events(self.down.point, self.up.point, token)
             && self.at_release_target() == Some(true)
             && can_deliver()
         {
             return right.insert_pair(
-                self.replay_id as u32,
+                token,
+                self.id,
                 self.target.receiver(),
                 stopping,
                 || {
@@ -395,22 +418,13 @@ impl Click {
                     }
                     // The hook accepts this repair only while the inserted DOWN
                     // still owns the button; a consumed wheel gesture never takes it.
-                    let mouse = MOUSEINPUT {
-                        dwFlags: MOUSEEVENTF_RIGHTUP,
-                        dwExtraInfo: (((self.replay_id as u64) << 32)
-                            | u64::from(REPAIR_RELEASE_TAG))
-                            as usize,
-                        ..Default::default()
-                    };
-                    let release = INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 { mi: mouse },
-                    };
+                    let release = repair_release(token);
                     (unsafe { SendInput(1, &release, size_of::<INPUT>() as i32) }) == 1
                 },
                 || {
                     let up = self.target.directed_release(self.down, self.up)?;
-                    Some(move || self.target.post_button(&up))
+                    let target = self.target.clone();
+                    Some(move || target.post_button(&up))
                 },
             );
         }
@@ -428,7 +442,6 @@ impl Click {
         );
         let delivered = messages.is_some_and(|(down, up)| {
             right.post_pair(
-                self.replay_id as u32,
                 stopping,
                 down.as_ref().map(|event| || self.target.post_button(event)),
                 || self.target.post_button(&up),
@@ -439,15 +452,15 @@ impl Click {
         delivered
     }
 
-    fn native_events(&self) -> Option<[INPUT; 2]> {
+    fn native_events(down: Point, up: Point, token: u32) -> Option<[INPUT; 2]> {
         // User32 applies native hit-testing and activation to both endpoints in order.
         // SendInput inserts the pair together, ending at the physical release position.
         let mut events = [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP].map(|flags| MOUSEINPUT {
             dwFlags: flags,
-            dwExtraInfo: replay_tag(self.replay_id),
+            dwExtraInfo: token as usize,
             ..Default::default()
         });
-        if self.down.point != self.up.point {
+        if down != up {
             let origin = unsafe {
                 (
                     GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -471,7 +484,7 @@ impl Click {
                 let after = ((offset + 1) * 65536 + extent - 1) / extent;
                 Some(((first + after - 1) / 2) as i32)
             };
-            for (event, point) in events.iter_mut().zip([self.down.point, self.up.point]) {
+            for (event, point) in events.iter_mut().zip([down, up]) {
                 event.dx = absolute(point.0, origin.0, span.0)?;
                 event.dy = absolute(point.1, origin.1, span.1)?;
                 event.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;

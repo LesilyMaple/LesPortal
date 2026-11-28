@@ -7,50 +7,45 @@ pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM)
     if code == HC_ACTION as i32 && l != 0 {
         let info = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
         let msg = w as u32;
-        if info.flags & LLMHF_INJECTED != 0
-            && let Some(current) =
-                replay::repair_current(info.dwExtraInfo, msg, Point(info.pt.x, info.pt.y))
-        {
-            return if current {
-                unsafe { CallNextHookEx(null_mut(), code, w, l) }
-            } else {
-                1
-            };
-        }
         let right_button = matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONUP);
-        if info.dwExtraInfo as u32 != REPLAY_TAG as u32 {
+        let injected = info.flags & LLMHF_INJECTED != 0;
+        let tag = if injected && (right_button || msg == WM_MOUSEMOVE) {
+            replay::tagged(info.dwExtraInfo)
+        } else {
+            None
+        };
+        if tag.is_none() {
             crate::desktop::selection::pointer_message(msg);
         }
-        if info.flags & LLMHF_INJECTED != 0 {
-            if right_button && info.dwExtraInfo as u32 != REPLAY_TAG as u32 {
-                replay::note_forwarded_right(msg == WM_RBUTTONDOWN);
-            }
-            if right_button && info.dwExtraInfo as u32 == REPLAY_TAG as u32 {
-                let id = ((info.dwExtraInfo as u64) >> 32) as usize;
+        if injected {
+            if right_button {
                 let down = msg == WM_RBUTTONDOWN;
-                if !replay::route_replay(id as u32, down, Point(info.pt.x, info.pt.y)) {
-                    return 1;
-                }
-                timing::mouse(
-                    id,
-                    if down { "injected_down" } else { "injected_up" },
-                    info.time,
-                );
-                let result = unsafe { CallNextHookEx(null_mut(), code, w, l) };
-                if down {
-                    replay::acknowledge_down(id as u32, result == 0);
-                }
-                timing::mark(
-                    id,
+                if let Some((token, trace_id)) = tag {
+                    if !replay::route_replay(token, down, Point(info.pt.x, info.pt.y)) {
+                        return 1;
+                    }
+                    timing::mouse(
+                        trace_id,
+                        if down { "injected_down" } else { "injected_up" },
+                        info.time,
+                    );
+                    let result = unsafe { CallNextHookEx(null_mut(), code, w, l) };
                     if down {
-                        "injected_down_forwarded"
-                    } else {
-                        "injected_up_forwarded"
-                    },
-                );
-                return result;
+                        replay::acknowledge_down(token, result == 0);
+                    }
+                    timing::mark(
+                        trace_id,
+                        if down {
+                            "injected_down_forwarded"
+                        } else {
+                            "injected_up_forwarded"
+                        },
+                    );
+                    return result;
+                }
+                replay::note_forwarded_right(down);
             }
-        } else if info.dwExtraInfo as u32 != REPLAY_TAG as u32 {
+        } else {
             if matches!(
                 msg,
                 WM_RBUTTONDOWN | WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN

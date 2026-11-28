@@ -44,11 +44,6 @@ const REFRESH: u32 = WM_APP + 73;
 const REPAINT_SELECTION: u32 = WM_APP + 74;
 const PREWARM: u32 = WM_APP + 77;
 pub(super) const RETIRE: u32 = WM_APP + 78;
-const REPLAY_TAG: usize = 0x4c505234;
-
-fn replay_tag(trace_id: usize) -> usize {
-    (((trace_id as u64) << 32) | REPLAY_TAG as u64) as usize
-}
 
 struct Inputs {
     layout: Arc<WheelLayout>,
