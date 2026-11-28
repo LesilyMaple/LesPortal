@@ -424,7 +424,9 @@ impl Palette {
         input.read(cx).focus_handle(cx).focus(w, cx);
     }
     fn on_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(nav) = self.state.activity.desktop.navigation(key) else {
+        let Some(nav) = self.state.activity.desktop.navigation(key, |binding| {
+            cx.keyboard_mapper().map_key_equivalent(binding, true)
+        }) else {
             return false;
         };
         // Leave the composition editor in control of Enter, Esc and the arrows.

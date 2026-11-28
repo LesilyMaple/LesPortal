@@ -59,7 +59,14 @@ impl PanelHome {
                 {
                     return;
                 }
-                let Some(nav) = v.state.activity.desktop.navigation(&event.keystroke) else {
+                let Some(nav) = v
+                    .state
+                    .activity
+                    .desktop
+                    .navigation(&event.keystroke, |binding| {
+                        cx.keyboard_mapper().map_key_equivalent(binding, true)
+                    })
+                else {
                     return;
                 };
                 v.home.sync(&v.state, cx);

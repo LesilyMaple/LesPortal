@@ -1,5 +1,5 @@
 use super::{Binding, parse_chord, parse_key};
-use gpui_kit::Keystroke;
+use gpui_kit::{KeybindingKeystroke, Keystroke, OperatingSystem};
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -115,30 +115,25 @@ impl Preferences {
             .map(String::as_str)
             .unwrap_or_else(|| nav.default_key())
     }
-    pub(crate) fn navigation(&self, key: &Keystroke) -> Option<Navigation> {
-        let m = &key.modifiers;
-        if m.platform || m.function {
+    pub(crate) fn navigation(
+        &self,
+        key: &Keystroke,
+        map_binding: impl Fn(Keystroke) -> KeybindingKeystroke,
+    ) -> Option<Navigation> {
+        let m = key.modifiers;
+        if m.platform || m.function || (!m.control && !m.alt && is_search_input(&key.key)) {
             return None;
         }
-        let mut parts = Vec::new();
-        if m.control {
-            parts.push("Ctrl");
-        }
-        if m.alt {
-            parts.push("Alt");
-        }
-        if m.shift {
-            parts.push("Shift");
-        }
-        parts.push(key.key.as_str());
-        let chord = parts.join("+");
-        // Older versions allowed Shift with printable keys. Leave those events in the input.
-        if is_search_input(&chord) {
-            return None;
-        }
-        Navigation::ALL
-            .into_iter()
-            .find(|&n| self.nav_key(n).eq_ignore_ascii_case(&chord))
+        Navigation::ALL.into_iter().find(|&nav| {
+            let chord = self.nav_key(nav);
+            // Older settings can contain printable shortcuts that belong to the search input.
+            if is_search_input(chord) {
+                return false;
+            }
+            let binding = chord.to_ascii_lowercase().replace('+', "-");
+            Keystroke::parse_with_os(&binding, OperatingSystem::Windows)
+                .is_ok_and(|binding| key.should_match(&map_binding(binding)))
+        })
     }
     pub(crate) fn validate_plugin_chord(&self, key: &str) -> Result<String, String> {
         let (key, _, _) = parse_chord(key)?;
@@ -319,7 +314,10 @@ mod tests {
         assert!(baseline.close_on_blur);
         assert_eq!(baseline.panel_key, "Ctrl+Alt+Space");
         assert_eq!(
-            baseline.navigation(&Keystroke::parse("enter").unwrap()),
+            baseline.navigation(
+                &Keystroke::parse("enter").unwrap(),
+                KeybindingKeystroke::from_keystroke
+            ),
             Some(Navigation::Submit)
         );
         save_change(
@@ -350,11 +348,17 @@ mod tests {
         save_change(&mut db, Change::HomeOrder(HomeOrder::Frequent), &[]).unwrap();
         let reloaded = load_preferences(&db).unwrap();
         assert_eq!(
-            reloaded.navigation(&Keystroke::parse("enter").unwrap()),
+            reloaded.navigation(
+                &Keystroke::parse("enter").unwrap(),
+                KeybindingKeystroke::from_keystroke
+            ),
             None
         );
         assert_eq!(
-            reloaded.navigation(&Keystroke::parse("f6").unwrap()),
+            reloaded.navigation(
+                &Keystroke::parse("f6").unwrap(),
+                KeybindingKeystroke::from_keystroke
+            ),
             Some(Navigation::Submit)
         );
         assert_eq!(
@@ -384,7 +388,10 @@ mod tests {
             .unwrap();
             let prefs = load_preferences(&db).unwrap();
             assert_eq!(
-                prefs.navigation(&Keystroke::parse(event).unwrap()),
+                prefs.navigation(
+                    &Keystroke::parse(event).unwrap(),
+                    KeybindingKeystroke::from_keystroke
+                ),
                 None,
                 "{saved}"
             );
@@ -398,6 +405,32 @@ mod tests {
                 "{saved}"
             );
         }
+    }
+
+    #[test]
+    fn shifted_digit_navigation_matches_the_symbol_reported_by_gpui() {
+        let mut prefs = Preferences::default();
+        prefs.keys.insert(Navigation::Menu, "Ctrl+Shift+1".into());
+        // Windows GPUI reports Shift+1 as "!" without the Shift bit on a US layout.
+        let us_layout = |mut binding: Keystroke| {
+            if binding.key == "1" && binding.modifiers.shift {
+                binding.key = "!".into();
+                binding.modifiers.shift = false;
+            }
+            KeybindingKeystroke::from_keystroke(binding)
+        };
+        assert_eq!(
+            prefs.navigation(&Keystroke::parse("ctrl-!").unwrap(), us_layout),
+            Some(Navigation::Menu)
+        );
+        assert_eq!(
+            prefs.navigation(&Keystroke::parse("ctrl-1").unwrap(), us_layout),
+            None
+        );
+        assert_eq!(
+            prefs.navigation(&Keystroke::parse("!").unwrap(), us_layout),
+            None
+        );
     }
 
     #[test]
