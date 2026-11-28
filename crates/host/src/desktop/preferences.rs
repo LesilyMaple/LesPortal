@@ -102,6 +102,12 @@ impl Default for Preferences {
         }
     }
 }
+
+fn is_search_input(chord: &str) -> bool {
+    let key = chord.strip_prefix("Shift+").unwrap_or(chord);
+    key.chars().count() == 1 || key.eq_ignore_ascii_case("space")
+}
+
 impl Preferences {
     pub(crate) fn nav_key(&self, nav: Navigation) -> &str {
         self.keys
@@ -126,6 +132,10 @@ impl Preferences {
         }
         parts.push(key.key.as_str());
         let chord = parts.join("+");
+        // Older versions allowed Shift with printable keys. Leave those events in the input.
+        if is_search_input(&chord) {
+            return None;
+        }
         Navigation::ALL
             .into_iter()
             .find(|&n| self.nav_key(n).eq_ignore_ascii_case(&chord))
@@ -263,7 +273,7 @@ pub(crate) fn save_change(
                 _ => unreachable!(),
             };
             let (key, mods, vk) = parsed?;
-            if nav.is_some() && mods == 0 && (key.len() == 1 || key == "Space") {
+            if nav.is_some() && is_search_input(&key) {
                 return Err(lesportal_ui::zh!("navigation.printableKey").into());
             }
             if nav.map(|n| prefs.nav_key(n)).unwrap_or(&prefs.panel_key) == key {
@@ -355,6 +365,39 @@ mod tests {
         assert_eq!(reloaded.close_mode, CloseMode::Minimize);
         assert!(!reloaded.close_on_blur);
         assert_eq!(reloaded.home_order, HomeOrder::Frequent);
+    }
+
+    #[test]
+    fn shifted_search_characters_cannot_be_bound_or_intercepted() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        for (saved, event) in [
+            ("Shift+A", "shift-a"),
+            ("Shift+1", "!"),
+            ("Shift+Space", "shift-space"),
+        ] {
+            // Versions that accepted these shortcuts may already have stored one.
+            db.execute(
+                "INSERT OR REPLACE INTO desktop_preferences VALUES ('submit', ?1)",
+                [saved],
+            )
+            .unwrap();
+            let prefs = load_preferences(&db).unwrap();
+            assert_eq!(
+                prefs.navigation(&Keystroke::parse(event).unwrap()),
+                None,
+                "{saved}"
+            );
+            assert!(
+                save_change(
+                    &mut db,
+                    Change::Navigation(Navigation::Submit, saved.into()),
+                    &[]
+                )
+                .is_err(),
+                "{saved}"
+            );
+        }
     }
 
     #[test]
