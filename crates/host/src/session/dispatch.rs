@@ -131,10 +131,16 @@ fn receive(
         Message::BeginInteraction { .. }
             if call.accepted && negotiated.iter().any(|f| f == "desktop.interaction") =>
         {
-            let allowed = manifest
-                .requested_permissions
+            let declared = manifest
+                .required_features
                 .iter()
-                .any(|p| p == "screen.capture")
+                .chain(&manifest.optional_features)
+                .any(|feature| feature == "desktop.interaction");
+            let allowed = declared
+                && manifest
+                    .requested_permissions
+                    .iter()
+                    .any(|p| p == "screen.capture")
                 && find_action(&manifest.actions, &call.action)
                     .is_some_and(|a| a.risk == "privileged" && a.cancellation == "cooperative")
                 && !call.cancelling
@@ -557,6 +563,26 @@ pub(super) fn drive(
                     .is_some_and(|receipt| risk.valid(receipt))
                 {
                     result = Err("INTERACTION_DENIED");
+                }
+                if result.is_ok() {
+                    // Ready.pid comes from the Child whose identity was verified
+                    // against the named-pipe client; the peer never supplies this PID.
+                    let phase = state.lock().unwrap().phase.clone();
+                    if let SessionPhase::Ready { pid } = phase
+                        && !child_exited()?
+                        && !stopping.wait_for_exit.load(Ordering::Acquire)
+                        && !stopping.requested.load(Ordering::Acquire)
+                    {
+                        // A background Host may lack foreground rights. Leave the
+                        // visible plugin surface usable by an explicit user click.
+                        unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                                pid,
+                            )
+                        };
+                    } else {
+                        result = Err("INTERACTION_UNAVAILABLE");
+                    }
                 }
                 if result.is_err() {
                     call.interaction.lease.take();
