@@ -43,6 +43,7 @@ fn receive(
     completed: &mut CompletedCalls,
     identity: &Instance,
     manifest: &Manifest,
+    negotiated: &[String],
     state: &Shared,
     stopping: &StopSignal,
 ) -> io::Result<()> {
@@ -113,6 +114,7 @@ fn receive(
             action,
             input,
         } if call.accepted
+            && negotiated.iter().any(|f| f == "publicAction.invoke")
             && (1..=128).contains(&request_id.len())
             && request_id
                 .bytes()
@@ -120,6 +122,7 @@ fn receive(
             && manifest
                 .required_features
                 .iter()
+                .chain(&manifest.optional_features)
                 .any(|f| f == "publicAction.invoke") =>
         {
             if let Some(prior) = call.child_requests.get(&request_id) {
@@ -361,6 +364,7 @@ pub(super) fn drive(
                     &mut completed,
                     identity,
                     manifest,
+                    features,
                     state,
                     stopping,
                 )?,
@@ -595,4 +599,84 @@ pub(super) fn drive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_public_invocation_requires_successful_feature_negotiation() {
+        let mut raw: Value = serde_json::from_slice(include_bytes!(
+            "../../../../examples/process-plugin/package-runtime-a/manifest.json"
+        ))
+        .unwrap();
+        let name = "publicAction.invoke";
+        raw["requiredFeatures"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|f| f != name);
+        raw["optionalFeatures"]
+            .as_array_mut()
+            .unwrap()
+            .push(name.into());
+        let manifest = Manifest::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        let identity = Instance {
+            probe_from: None,
+            standby: false,
+            plugin_id: manifest.plugin_id.clone(),
+            runtime_id: Uuid::new_v4().to_string(),
+            generation: 1,
+        };
+        let state = Arc::new(Mutex::new(SessionSnapshot::starting(&identity)));
+        let stopping = StopSignal::default();
+        let mut completed = CompletedCalls::default();
+        let mut pending = BTreeMap::from([(
+            "parent".into(),
+            InFlight {
+                action: "relay".into(),
+                limit: 1,
+                sent: Instant::now(),
+                accepted: true,
+                cancelling: false,
+                child_requests: BTreeMap::new(),
+            },
+        )]);
+        let send = |request: &str| Message::PublicInvoke {
+            request_id: request.into(),
+            parent: "parent".into(),
+            plugin: "org.lesportal.runtime-b".into(),
+            action: "relay".into(),
+            input: serde_json::json!({}),
+        };
+        assert!(
+            receive(
+                send("unavailable"),
+                &mut pending,
+                &mut completed,
+                &identity,
+                &manifest,
+                &[],
+                &state,
+                &stopping
+            )
+            .is_err()
+        );
+        assert!(stopping.public_calls.lock().unwrap().is_empty());
+        let negotiated = [name.into()];
+        receive(
+            send("optional"),
+            &mut pending,
+            &mut completed,
+            &identity,
+            &manifest,
+            &negotiated,
+            &state,
+            &stopping,
+        )
+        .unwrap();
+        let queue = stopping.public_calls.lock().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].request_id, "optional");
+    }
 }
