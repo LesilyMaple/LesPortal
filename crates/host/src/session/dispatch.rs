@@ -164,9 +164,8 @@ fn receive(
             call.interaction.lease.take();
             return Ok(());
         }
-        Message::Cancelled { .. } if call.cancelling || call.interaction.used => {
-            ExecutionState::Cancelled
-        }
+        Message::Cancelled { .. } if call.interaction.used => ExecutionState::InteractionDismissed,
+        Message::Cancelled { .. } if call.cancelling => ExecutionState::Cancelled,
         Message::Error {
             namespace,
             code,
@@ -249,7 +248,7 @@ fn receive(
     let code = match &next {
         ExecutionState::Succeeded(_) => "succeeded",
         ExecutionState::Failed { code, .. } => code.as_str(),
-        ExecutionState::Cancelled => "cancelled",
+        ExecutionState::Cancelled | ExecutionState::InteractionDismissed => "cancelled",
         _ => "running",
     };
     host_log(format_args!(

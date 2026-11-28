@@ -61,6 +61,7 @@ pub(crate) enum ExecutionState {
     Running,
     CancelRequested,
     Cancelled,
+    InteractionDismissed,
     Succeeded(Arc<Value>),
     Failed {
         namespace: String,
@@ -89,7 +90,7 @@ impl ExecutionState {
             Self::Pending => "等待接受".into(),
             Self::Running => "执行中".into(),
             Self::CancelRequested => "取消请求已发出，等待安全检查点".into(),
-            Self::Cancelled => "已取消".into(),
+            Self::Cancelled | Self::InteractionDismissed => "已取消".into(),
             Self::Succeeded(_) => "已完成".into(),
             Self::Failed { code, message, .. } => format!("失败 · {code} · {message}"),
             Self::Interrupted => "运行环境已中断".into(),

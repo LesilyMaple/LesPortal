@@ -171,14 +171,24 @@ fn a_replaced_package_requires_confirmation_even_with_cached_allow() {
 #[test]
 fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
     let (_root, catalog, mut library) = catalog_fixture("readOnly");
-    let executions = [Execution {
-        id: "first".into(),
-        action_id: "echo".into(),
-        result: None,
-        state: ExecutionState::Succeeded(Arc::new(json!("synthetic result"))),
-    }];
+    let executions = [
+        Execution {
+            id: "first".into(),
+            action_id: "echo".into(),
+            result: None,
+            state: ExecutionState::Succeeded(Arc::new(json!("synthetic result"))),
+        },
+        Execution {
+            id: "dismissed".into(),
+            action_id: "echo".into(),
+            result: None,
+            state: ExecutionState::InteractionDismissed,
+        },
+    ];
+    for execution in &executions {
+        library.awaiting_feedback.insert(execution.id.clone());
+    }
     let id = &executions[0].id;
-    library.awaiting_feedback.insert(id.clone());
     catalog
         .set_feedback_mode(PLUGIN, "synthetic", "local", "copy")
         .unwrap();
@@ -215,10 +225,12 @@ fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
             &executions,
         );
     }
-    assert!(!library.awaiting_feedback.contains(id));
+    assert!(library.awaiting_feedback.is_empty());
+    assert!(library.frozen_feedback.is_empty());
     let [item] = library.state.activity.feedback.as_slice() else {
         panic!("one handoff expected")
     };
+    assert_eq!(&item.execution.id, id);
     assert_eq!(item.sequence, 1);
     assert!(
         item.plan

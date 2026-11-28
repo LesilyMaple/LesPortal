@@ -321,6 +321,11 @@ impl Library {
             {
                 continue;
             }
+            if execution.state == ExecutionState::InteractionDismissed {
+                // Closing the interactive surface is feedback enough. Keep the history handoff.
+                frozen.insert(execution.id.clone(), None);
+                continue;
+            }
             let package = packages.iter().find(|p| p.manifest.plugin_id == plugin);
             let action = package.and_then(|p| {
                 p.manifest

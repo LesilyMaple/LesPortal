@@ -820,7 +820,9 @@ impl Catalog {
                 }
                 ExecutionState::Queued => ("已排队", None, false, None),
                 ExecutionState::CancelRequested => ("已请求取消", None, false, None),
-                ExecutionState::Cancelled => ("已取消", None, true, None),
+                ExecutionState::Cancelled | ExecutionState::InteractionDismissed => {
+                    ("已取消", None, true, None)
+                }
             };
             let code = code.map(|s| {
                 if s.len() <= 80

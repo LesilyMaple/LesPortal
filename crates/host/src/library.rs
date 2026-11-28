@@ -140,7 +140,8 @@ impl ForceUninstallRecord {
                     ExecutionState::Pending => "等待插件接受".into(),
                     ExecutionState::Queued
                     | ExecutionState::CancelRequested
-                    | ExecutionState::Cancelled => entry.state.label(),
+                    | ExecutionState::Cancelled
+                    | ExecutionState::InteractionDismissed => entry.state.label(),
                     ExecutionState::Running => "执行中".into(),
                     ExecutionState::Succeeded(_) => "已完成".into(),
                     ExecutionState::Failed { code, .. } => format!("失败 · {code}"),
