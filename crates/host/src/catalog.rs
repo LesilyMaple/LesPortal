@@ -70,6 +70,24 @@ pub(crate) struct InstalledPackage {
     pub pending_uninstall: Option<bool>,
 }
 
+pub(crate) fn action_contract(
+    action: &lesportal_protocol::ActionDefinition,
+    hash: &str,
+    source: &str,
+) -> String {
+    format!("{}@{}@{}", action.contract_version, hash, source)
+}
+
+impl InstalledPackage {
+    pub(crate) fn action_contract(&self, id: &str) -> Option<String> {
+        self.manifest
+            .actions
+            .iter()
+            .find(|a| a.action_id == id)
+            .map(|a| action_contract(a, &self.content_hash, &self.source))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct UnavailableConfig {
     pub parameters: String,
@@ -578,31 +596,29 @@ impl Catalog {
         &self,
         id: &str,
         action_id: &str,
+        contract: &str,
         value: &Value,
     ) -> Result<(), String> {
-        self.save_config_inner(id, action_id, value)
+        self.store_config(id, action_id, contract, value, None)
             .map_err(|e| format!("保存动作配置失败：{e}"))
-    }
-
-    fn save_config_inner(&self, id: &str, action_id: &str, value: &Value) -> CatalogResult<()> {
-        self.store_config(id, action_id, value, None)
     }
 
     pub(crate) fn store_config(
         &self,
         id: &str,
         action_id: &str,
+        contract: &str,
         value: &Value,
         name: Option<&str>,
     ) -> CatalogResult<()> {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         upgrade::require_idle(&tx, id)?;
-        let bytes: Vec<u8> = tx
+        let (bytes, hash, source): (Vec<u8>, String, String) = tx
             .query_row(
-                "SELECT manifest FROM installations WHERE plugin_id = ?1 AND state = 'installed'",
+                "SELECT manifest,content_hash,source FROM installations WHERE plugin_id = ?1 AND state = 'installed'",
                 [id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or("插件未安装或正在卸载")?;
@@ -615,6 +631,9 @@ impl Catalog {
             .iter()
             .find(|a| a.action_id == action_id)
             .ok_or("插件未声明指定动作")?;
+        if action_contract(action, &hash, &source) != contract {
+            return Err(lesportal_ui::zh!("invoke.replaced").into());
+        }
         action.input.validate(value)?;
         if action.input.contains_sensitive_value(value) {
             return Err("包含敏感字段的动作参数仅用于本次调用，不能保存到普通配置".into());

@@ -238,6 +238,7 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
         conn.commands
             .send(Command::Panel(PanelCommand::Save {
                 target: original.target.clone(),
+                contract: original.contract.clone(),
                 name: format!("回显{name}"),
                 input: json!({"text":name}),
                 reply: Some(reply),

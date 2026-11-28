@@ -403,6 +403,7 @@ impl Palette {
             Ok(input) => self.mutate(
                 |r| PanelCommand::Save {
                     target,
+                    contract: choice.contract,
                     name,
                     input,
                     reply: Some(r),

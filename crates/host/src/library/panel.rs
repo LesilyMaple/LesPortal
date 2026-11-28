@@ -128,6 +128,7 @@ type SubmitReply = async_channel::Sender<Result<PanelReceipt, String>>;
 pub(crate) enum PanelCommand {
     Save {
         target: TargetId,
+        contract: String,
         name: String,
         input: Value,
         reply: WriteReply,
@@ -349,7 +350,7 @@ impl LibraryState {
 
 // 同身份重新安装不同内容后，已打开的会话须重新选择当前动作契约。
 pub(super) fn selection_contract(pkg: &InstalledPackage, a: &ActionDefinition) -> String {
-    format!("{}@{}@{}", a.contract_version, pkg.content_hash, pkg.source)
+    crate::catalog::action_contract(a, &pkg.content_hash, &pkg.source)
 }
 
 impl Library {
@@ -461,6 +462,7 @@ impl Library {
             ),
             PanelCommand::Save {
                 target,
+                contract,
                 name,
                 input,
                 reply,
@@ -468,8 +470,14 @@ impl Library {
                 reply,
                 (|| {
                     self.state.resolve_target(&target)?;
-                    c.store_config(&target.plugin, &target.action, &input, Some(&name))
-                        .map_err(|e| e.to_string())?;
+                    c.store_config(
+                        &target.plugin,
+                        &target.action,
+                        &contract,
+                        &input,
+                        Some(&name),
+                    )
+                    .map_err(|e| e.to_string())?;
                     self.state.packages = c.list()?;
                     Ok(())
                 })(),

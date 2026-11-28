@@ -69,6 +69,7 @@ pub(crate) struct LibraryWindow {
     commands: Sender<Command>,
     selected: String,
     action: String,
+    draft_contract: Option<String>,
     input: Entity<InputState>,
     pending: Option<u64>,
     uninstall_delete_data: Option<bool>,
@@ -185,6 +186,8 @@ impl LibraryWindow {
                             return;
                         }
                         let imported = state.imported != view.state.imported;
+                        let replaced = view.package().zip(state.packages.iter().find(|p| p.manifest.plugin_id == view.selected))
+                            .is_some_and(|(old, new)| old.content_hash != new.content_hash || old.source != new.source);
                         // 窗口可能直接收到下一代的 Ready，跳过停用与启动快照。
                         let ready_generation = |library: &LibraryState| {
                             library
@@ -300,7 +303,7 @@ impl LibraryWindow {
                             if next != view.selected {
                                 view.select(next, window, cx);
                             }
-                        } else if activated {
+                        } else if activated || replaced {
                             let action = view
                                 .package()
                                 .and_then(|package| {
@@ -354,6 +357,7 @@ impl LibraryWindow {
             commands: connection.commands,
             selected: String::new(),
             action: String::new(),
+            draft_contract: None,
             input,
             pending: None,
             uninstall_delete_data: None,
@@ -426,6 +430,7 @@ impl LibraryWindow {
 
     fn select_action(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.action = id;
+        self.draft_contract = self.package().and_then(|p| p.action_contract(&self.action));
         self.local_error = None;
         let value = self
             .package()
@@ -552,6 +557,11 @@ impl LibraryWindow {
     }
 
     fn submit(&mut self, save: bool, cx: &mut Context<Self>) {
+        let Some(contract) = self.draft_contract.clone() else {
+            self.local_error = Some(lesportal_ui::zh!("invoke.replaced").into());
+            cx.notify();
+            return;
+        };
         let text = self.input.read(cx).value();
         let value = if text.len() <= 1_048_576 {
             lesportal_protocol::parse_json(text.as_bytes())
@@ -568,12 +578,14 @@ impl LibraryWindow {
                         Command::Save {
                             plugin,
                             action,
+                            contract,
                             input,
                         }
                     } else {
                         Command::Invoke {
                             plugin,
                             action,
+                            contract,
                             input,
                         }
                     },

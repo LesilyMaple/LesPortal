@@ -53,6 +53,69 @@ fn set_test_risk(catalog: &Catalog, library: &mut Library, risk: &str) {
 }
 
 #[test]
+fn cold_manager_and_panel_drafts_require_the_installation_seen_by_the_editor() {
+    let (_root, catalog, mut lib) = catalog_fixture("destructive");
+    let db = catalog.connection().unwrap();
+    for (hash, source) in [("new-content", "local"), ("new-content", "new-source")] {
+        let contract = lib.state.packages[0].action_contract("echo").unwrap();
+        db.execute(
+            "UPDATE installations SET content_hash=?1,source=?2 WHERE plugin_id=?3",
+            params![hash, source, PLUGIN],
+        )
+        .unwrap();
+        lib.refresh(&catalog).unwrap();
+        assert!(lib.live.is_empty());
+        let input = json!({"text":"synthetic draft"});
+        let commands = [
+            Command::Invoke {
+                plugin: PLUGIN.into(),
+                action: "echo".into(),
+                contract: contract.clone(),
+                input: input.clone(),
+            },
+            Command::Save {
+                plugin: PLUGIN.into(),
+                action: "echo".into(),
+                contract: contract.clone(),
+                input: input.clone(),
+            },
+            Command::Panel(PanelCommand::Save {
+                target: TargetId::action(PLUGIN, "echo"),
+                contract,
+                name: "draft".into(),
+                input,
+                reply: None,
+            }),
+        ];
+        for command in commands {
+            assert!(
+                lib.apply(command, &catalog)
+                    .unwrap_err()
+                    .contains(lesportal_ui::zh!("invoke.replaced"))
+            );
+        }
+        assert!(lib.state.activity.prompt.is_none());
+        assert!(catalog.task_rows(None).unwrap().is_empty());
+        assert!(catalog.list().unwrap()[0].named_configs.is_empty());
+    }
+    let current = lib.state.packages[0].action_contract("echo").unwrap();
+    lib.apply(
+        Command::Save {
+            plugin: PLUGIN.into(),
+            action: "echo".into(),
+            contract: current,
+            input: json!({"text":"current draft"}),
+        },
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        catalog.list().unwrap()[0].configs["echo"]["text"],
+        "current draft"
+    );
+}
+
+#[test]
 fn committed_policy_is_published_without_reloading_unrelated_preferences() {
     let (_root, catalog, mut library) = catalog_fixture("destructive");
     set_test_risk(&catalog, &mut library, "allow");
@@ -213,6 +276,7 @@ fn m3_panel_three_instances_and_definition_keep_identity_after_rename_and_restar
         c.store_config(
             PLUGIN,
             "echo",
+            &library.state.packages[0].action_contract("echo").unwrap(),
             &json!({"text":text}),
             Some(&format!("回显{text}")),
         )

@@ -483,9 +483,15 @@ impl Library {
         c: &Catalog,
         plugin: String,
         action: String,
+        contract: &str,
         input: Value,
     ) -> Result<String, String> {
-        self.request_target(c, TargetId::action(&plugin, &action), input, false)
+        let target = TargetId::action(&plugin, &action);
+        let (package, definition, _) = self.state.resolve_target(&target)?;
+        if super::panel::selection_contract(package, definition) != contract {
+            return Err(lesportal_ui::zh!("invoke.replaced").into());
+        }
+        self.request_target(c, target, input, false)
             .map(|r| r.notice())
     }
 

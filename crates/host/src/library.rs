@@ -84,11 +84,13 @@ pub(crate) enum Command {
     Save {
         plugin: String,
         action: String,
+        contract: String,
         input: Value,
     },
     Invoke {
         plugin: String,
         action: String,
+        contract: String,
         input: Value,
     },
     Close,
@@ -1115,17 +1117,19 @@ impl Library {
             Command::Save {
                 plugin,
                 action,
+                contract,
                 input,
             } => {
-                catalog.save_config(&plugin, &action, &input)?;
+                catalog.save_config(&plugin, &action, &contract, &input)?;
                 self.state.packages = catalog.list()?;
                 Ok("已保存此动作的参数。".into())
             }
             Command::Invoke {
                 plugin,
                 action,
+                contract,
                 input,
-            } => self.request_action(catalog, plugin, action, input),
+            } => self.request_action(catalog, plugin, action, &contract, input),
             Command::Close | Command::SystemEnding => unreachable!(),
         }
     }

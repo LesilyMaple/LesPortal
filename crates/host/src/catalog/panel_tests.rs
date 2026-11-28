@@ -327,7 +327,8 @@ fn m3_panel_v5_records_remain_editable_and_keep_the_original_contract() -> Catal
     let mut legacy = TargetId::action(PLUGIN, "echo");
     legacy.config = Some("saved".into());
     catalog.rename_config(&legacy, "旧配置")?;
-    catalog.save_config(PLUGIN, "echo", &json!({"text":"更新"}))?;
+    let contract = catalog.list()?[0].action_contract("echo").unwrap();
+    catalog.save_config(PLUGIN, "echo", &contract, &json!({"text":"更新"}))?;
     let package = catalog.list()?.pop().unwrap();
     let item = package
         .named_configs
