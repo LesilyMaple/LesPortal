@@ -18,8 +18,8 @@ impl Geometry {
         // Even a cardinal outward drag needs reachable pixels beyond the drawn circle.
         let extension = dip(16, dpi);
         let radius = dip(174, dpi)
-            .min((right.checked_sub(left)? - 2) / 2 - extension)
-            .min((bottom.checked_sub(top)? - 2) / 2 - extension);
+            .min(right.checked_sub(left)?.checked_sub(1)? / 2 - extension)
+            .min(bottom.checked_sub(top)?.checked_sub(1)? / 2 - extension);
         if radius < dip(48, dpi) {
             return None;
         }
@@ -213,6 +213,18 @@ pub(super) fn after(time: u32, marker: u32) -> bool {
 #[cfg(test)]
 mod m4_tests {
     use super::*;
+    #[test]
+    fn odd_work_area_preserves_a_radius_that_fits_exactly() {
+        for (width, radius) in [(381, 174), (129, 48)] {
+            let reach = radius + 16;
+            let work = [-width, 0, 0, width];
+            let g = Geometry::place(Point(-1, 0), work, 96).unwrap();
+            assert_eq!(g.radius, radius);
+            assert_eq!(g.center, Point(-width + reach, reach));
+            assert_eq!(g.hit(Point(-1, reach)), Some(18));
+        }
+        assert!(Geometry::place(Point(0, 0), [0, 0, 128, 129], 96).is_none());
+    }
     #[test]
     fn all_slots_and_monitor_geometry() {
         // Hard-coded physical bounds also check the DIP conversion and the last
