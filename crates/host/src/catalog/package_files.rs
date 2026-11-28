@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -5,7 +7,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use lesportal_protocol::{
     Manifest,
-    package::{MAX_EXECUTABLE_BYTES, entry_path, validate_pe},
+    package::{MAX_EXECUTABLE_BYTES, PackageFile, entry_path, package_path, validate_pe},
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -89,31 +91,41 @@ pub(super) fn local_directory(path: &Path) -> CatalogResult<PathBuf> {
     }
 }
 
-// M1 installs exactly two files. Reject later side-loaded DLLs or other additions.
-fn verify_layout(directory: &Path, entry: &Path) -> CatalogResult<()> {
-    let mut current = directory.to_path_buf();
-    for (index, component) in entry.components().enumerate() {
-        let expected = component.as_os_str();
-        for child in fs::read_dir(&current)? {
-            let name = child?.file_name();
-            if name != expected && !(index == 0 && name == "manifest.json") {
-                return Err(
-                    format!("受管包出现额外文件或目录：{}", current.join(name).display()).into(),
-                );
-            }
-        }
-        current.push(expected);
+fn package_paths(manifest: &Manifest) -> CatalogResult<Vec<PathBuf>> {
+    let mut files = vec![
+        PathBuf::from("manifest.json"),
+        entry_path(&manifest.entrypoint)?,
+    ];
+    for file in &manifest.package_files {
+        files.push(package_path(&file.path)?);
     }
-    Ok(())
+    Ok(files)
 }
 
-fn pin_dirs(base: &Path, entry: &Path) -> CatalogResult<Vec<File>> {
+// Keep every parent pinned while verifying names or opening files. A replaced
+// directory must never redirect the importer or a running plugin's resources.
+fn pin_layout(directory: &Path, manifest: &Manifest) -> CatalogResult<Vec<File>> {
+    let mut layout = BTreeMap::<PathBuf, BTreeSet<OsString>>::new();
+    for file in package_paths(manifest)? {
+        let mut parent = PathBuf::new();
+        for component in file.components() {
+            let name = component.as_os_str();
+            layout
+                .entry(parent.clone())
+                .or_default()
+                .insert(name.into());
+            parent.push(name);
+        }
+    }
     let mut guards = Vec::new();
-    let mut parent = base.to_path_buf();
-    if let Some(ancestors) = entry.parent() {
-        for component in ancestors.components() {
-            parent.push(component);
-            guards.push(directory_handle(&parent)?);
+    for (parent, expected) in layout {
+        let path = directory.join(parent);
+        guards.push(directory_handle(&path)?);
+        let actual = fs::read_dir(&path)?
+            .map(|child| child.map(|item| item.file_name()))
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        if actual != expected {
+            return Err(format!("包目录的文件或目录与清单声明不符：{}", path.display()).into());
         }
     }
     Ok(guards)
@@ -130,11 +142,7 @@ fn read_manifest(file: &File) -> CatalogResult<Vec<u8>> {
 }
 
 // The manifest's length separates its bytes from the executable in the package hash.
-fn hash_and_copy(
-    manifest: &[u8],
-    executable: &mut File,
-    mut target: impl Write,
-) -> CatalogResult<String> {
+fn package_hash(manifest: &[u8], executable: &mut File) -> CatalogResult<String> {
     let size = executable.metadata()?.len();
     if size == 0 || size > MAX_EXECUTABLE_BYTES {
         return Err("entrypoint 文件必须非空且不超过 128 MiB".into());
@@ -154,7 +162,6 @@ fn hash_and_copy(
             return Err("读取期间 entrypoint 文件大小发生变化".into());
         }
         digest.update(&buffer[..len]);
-        target.write_all(&buffer[..len])?;
     }
     if count != size {
         return Err("读取期间 entrypoint 文件长度不符".into());
@@ -170,64 +177,98 @@ pub(super) struct StagedPackage {
     pub(super) dir: TempDir,
 }
 
-pub(super) fn stage(source: &Path, packages: &Path, data: &Path) -> CatalogResult<StagedPackage> {
-    if fs::symlink_metadata(source)?.is_file() {
-        let mut zip = super::archive::PackageZip::open(source)?;
-        let origin = local_directory(source)?;
-        if inside(&origin, packages) || inside(&origin, data) {
-            return Err("请选择便携受管目录之外的原始插件包".into());
-        }
-        let (bytes, manifest) = zip.manifest()?;
-        let entry = entry_path(&manifest.entrypoint)?;
-        let mut exe = tempfile::tempfile_in(packages)?;
-        zip.executable(&manifest.entrypoint, &mut exe)?;
-        exe.rewind()?;
-        return stage_files(origin, packages, bytes, manifest, entry, exe);
-    }
-    let _root_guard = directory_handle(source)?;
-    let source = local_directory(source)?;
-    if inside(&source, packages) || inside(&source, data) {
-        return Err("请选择便携受管目录之外的原始插件包".into());
-    }
-    let manifest_file = file_handle(&source.join("manifest.json"))?;
-    let bytes = read_manifest(&manifest_file)?;
-    let manifest = Manifest::parse(&bytes)?;
-    let entry = entry_path(&manifest.entrypoint)?;
-    let _parents = pin_dirs(&source, &entry)?;
-    let source_exe = source.join(&entry);
-    if inside(&source_exe, packages) || inside(&source_exe, data) {
-        return Err("导入源的入口不能位于便携受管目录".into());
-    }
-    let executable = file_handle(&source_exe)?;
-    stage_files(source, packages, bytes, manifest, entry, executable)
+enum PackageSource {
+    Directory(PathBuf),
+    Zip(super::archive::PackageZip),
 }
 
-fn stage_files(
-    source: PathBuf,
-    packages: &Path,
-    bytes: Vec<u8>,
-    manifest: Manifest,
-    entry: PathBuf,
-    mut executable: File,
-) -> CatalogResult<StagedPackage> {
-    validate_pe(&mut executable)?;
+impl PackageSource {
+    fn copy(&mut self, file: &Path, limit: u64, destination: &mut File) -> CatalogResult<()> {
+        match self {
+            Self::Zip(zip) => zip.package_file(file, limit, destination),
+            Self::Directory(root) => {
+                let input = file_handle(&root.join(file))?;
+                if input.metadata()?.len() > limit
+                    || io::copy(&mut input.take(limit + 1), destination)? > limit
+                {
+                    return Err(format!("包文件超过大小限制：{}", file.display()).into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
+fn staged_file(dir: &Path, relative: &Path) -> CatalogResult<File> {
+    let path = dir.join(relative);
+    fs::create_dir_all(path.parent().ok_or("包文件缺少上级目录")?)?;
+    Ok(File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(path)?)
+}
+
+pub(super) fn stage(source: &Path, packages: &Path, data: &Path) -> CatalogResult<StagedPackage> {
+    // Check the original path before canonicalization, which would follow a reparse point.
+    let (mut input, bytes, manifest, origin, _guards) = if fs::symlink_metadata(source)?.is_file() {
+        let mut zip = super::archive::PackageZip::open(source)?;
+        let origin = local_directory(source)?;
+        let (bytes, manifest) = zip.manifest()?;
+        zip.check_files(&manifest)?;
+        (PackageSource::Zip(zip), bytes, manifest, origin, Vec::new())
+    } else {
+        let guard = directory_handle(source)?;
+        let origin = local_directory(source)?;
+        let bytes = read_manifest(&file_handle(&origin.join("manifest.json"))?)?;
+        let manifest = Manifest::parse(&bytes)?;
+        for relative in package_paths(&manifest)? {
+            let path = origin.join(relative);
+            if inside(&path, packages) || inside(&path, data) {
+                return Err("导入源的文件不能位于便携受管目录".into());
+            }
+        }
+        let mut guards = pin_layout(&origin, &manifest)?;
+        guards.push(guard);
+        (
+            PackageSource::Directory(origin.clone()),
+            bytes,
+            manifest,
+            origin,
+            guards,
+        )
+    };
+    if inside(&origin, packages) || inside(&origin, data) {
+        return Err("请选择便携受管目录之外的原始插件包".into());
+    }
     let dir = tempfile::Builder::new()
         .prefix(".import-")
         .tempdir_in(packages)?;
     let mut saved_manifest = File::create_new(dir.path().join("manifest.json"))?;
     saved_manifest.write_all(&bytes)?;
     saved_manifest.sync_all()?;
-    let destination = dir.path().join(entry);
-    fs::create_dir_all(destination.parent().ok_or("入口缺少上级目录")?)?;
-    let mut saved_exe = File::create_new(destination)?;
-    let hash = hash_and_copy(&bytes, &mut executable, &mut saved_exe)?;
-    saved_exe.sync_all()?;
+    let entry = entry_path(&manifest.entrypoint)?;
+    let mut exe = staged_file(dir.path(), &entry)?;
+    input.copy(&entry, MAX_EXECUTABLE_BYTES, &mut exe)?;
+    exe.sync_all()?;
+    exe.rewind()?;
+    validate_pe(&mut exe)?;
+    // The original identity format remains valid. Its manifest bytes commit to
+    // the size, path and SHA-256 of every resource, verified on import and launch.
+    let hash = package_hash(&bytes, &mut exe)?;
+    for resource in &manifest.package_files {
+        let path = package_path(&resource.path)?;
+        let mut stored = staged_file(dir.path(), &path)?;
+        input.copy(&path, resource.size, &mut stored)?;
+        stored.sync_all()?;
+        stored.rewind()?;
+        resource.verify_copy(stored, io::sink())?;
+    }
     Ok(StagedPackage {
         manifest,
         bytes,
         hash,
-        source: source.display().to_string(),
+        source: origin.display().to_string(),
         dir,
     })
 }
@@ -247,15 +288,25 @@ pub(super) struct EntryCheck {
     manifest_bytes: Vec<u8>,
     expected_hash: String,
     file: File,
+    resources: Vec<(PackageFile, File)>,
 }
 
 impl EntryCheck {
     fn verify(&mut self) -> CatalogResult<()> {
         self.file.rewind()?;
-        if hash_and_copy(&self.manifest_bytes, &mut self.file, io::sink())? != self.expected_hash {
+        if package_hash(&self.manifest_bytes, &mut self.file)? != self.expected_hash {
             return Err("受管包入口文件的 SHA-256 已改变，拒绝启动".into());
         }
+        for (declared, file) in &mut self.resources {
+            file.rewind()?;
+            declared.verify_copy(file, io::sink())?;
+        }
         Ok(())
+    }
+
+    fn into_guards(self, guards: &mut Vec<File>) {
+        guards.push(self.file);
+        guards.extend(self.resources.into_iter().map(|(_, file)| file));
     }
 }
 
@@ -280,8 +331,12 @@ fn pin_program(
     }
     let manifest = Manifest::parse(&bytes)?;
     let entry = entry_path(&manifest.entrypoint)?;
-    guards.extend(pin_dirs(&directory, &entry)?);
-    verify_layout(&directory, &entry)?;
+    guards.extend(pin_layout(&directory, &manifest)?);
+    let mut resources = Vec::new();
+    for resource in &manifest.package_files {
+        let path = directory.join(package_path(&resource.path)?);
+        resources.push((resource.clone(), file_handle(&path)?));
+    }
     let executable = directory.join(&entry);
     let file = file_handle(&executable)?;
     guards.push(manifest_file);
@@ -293,6 +348,7 @@ fn pin_program(
             manifest_bytes: bytes,
             expected_hash: expected_hash.to_owned(),
             file,
+            resources,
         },
     })
 }
@@ -304,7 +360,7 @@ pub(super) fn verified_program(
 ) -> CatalogResult<(PathBuf, Manifest, Vec<File>)> {
     let mut program = pin_program(packages, expected_manifest, expected_hash)?;
     program.check.verify()?;
-    program.guards.push(program.check.file);
+    program.check.into_guards(&mut program.guards);
     Ok((program.executable, program.manifest, program.guards))
 }
 
@@ -312,7 +368,10 @@ impl RuntimePackage {
     pub(crate) fn verify_entrypoint(&mut self) -> CatalogResult<()> {
         if let Some(check) = self.entry_check.as_mut() {
             check.verify()?;
-            self._guards.push(self.entry_check.take().unwrap().file);
+            self.entry_check
+                .take()
+                .unwrap()
+                .into_guards(&mut self._guards);
         }
         Ok(())
     }
@@ -472,25 +531,27 @@ fn remove_package_file(path: &Path) -> CatalogResult<()> {
     }
 }
 
-// 沿已验证的入口相对路径逐层固定父目录，只删除 Host 导入的 EXE、清单和空目录。
-// 每一步允许目标已不存在，因此部分删除后可以按同一份数据库清单重试。
-fn remove_program(directory: &Path, entry: &Path, package_root: bool) -> CatalogResult<()> {
-    match fs::symlink_metadata(directory) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-        Ok(_) => {}
+// Delete only manifest-owned names. An interrupted uninstall can be resumed
+// from its database manifest even if some files or directories are already gone.
+fn remove_program(directory: &Path, files: &[PathBuf]) -> CatalogResult<()> {
+    let Some(guard) = existing_directory(directory)? else {
+        return Ok(());
+    };
+    let mut children = BTreeMap::<OsString, Vec<PathBuf>>::new();
+    for path in files {
+        let mut parts = path.components();
+        let name = parts.next().ok_or("受管文件路径为空")?.as_os_str();
+        if parts.as_path().as_os_str().is_empty() {
+            remove_package_file(&directory.join(name))?;
+        } else {
+            children
+                .entry(name.into())
+                .or_default()
+                .push(parts.as_path().into());
+        }
     }
-    let guard = directory_handle(directory)?;
-    let mut parts = entry.components();
-    let name = parts.next().ok_or("缺少受管程序入口")?;
-    let child = directory.join(name);
-    if parts.as_path().as_os_str().is_empty() {
-        remove_package_file(&child)?;
-    } else {
-        remove_program(&child, parts.as_path(), false)?;
-    }
-    if package_root {
-        remove_package_file(&directory.join("manifest.json"))?;
+    for (name, nested) in children {
+        remove_program(&directory.join(name), &nested)?;
     }
     drop(guard);
     fs::remove_dir(directory).map_err(|e| match e.kind() {
@@ -583,7 +644,7 @@ pub(super) fn discard_private_program(
 ) -> CatalogResult<()> {
     let dir = package_directory(packages, hash)?;
     protect_sources(&dir, originals)?;
-    remove_program(&dir, &entry_path(&manifest.entrypoint)?, true)
+    remove_program(&dir, &package_paths(manifest)?)
 }
 
 pub(super) fn uninstall(
@@ -600,11 +661,12 @@ pub(super) fn uninstall(
     let mut originals = Vec::new();
     for (v, keep) in versions {
         let manifest = Manifest::parse(&v.manifest)?;
-        let entry = entry_path(&manifest.entrypoint)?;
+        let files = package_paths(&manifest)?;
         let source = PathBuf::from(&v.source);
-        originals.extend([source.join(&entry), source]);
+        originals.extend(files.iter().map(|file| source.join(file)));
+        originals.push(source);
         if v.owns_program || verified_program(packages, &v.manifest, &v.hash).is_ok() {
-            programs.insert(package_directory(packages, &v.hash)?, entry);
+            programs.insert(package_directory(packages, &v.hash)?, files);
         }
         if !v.owns_data {
             continue;
@@ -652,8 +714,8 @@ pub(super) fn uninstall(
     for scope in programs.keys().chain(&cache).chain(&standards) {
         protect_sources(scope, &originals)?;
     }
-    for (program, entry) in programs {
-        remove_program(&program, &entry, true)?;
+    for (program, files) in programs {
+        remove_program(&program, &files)?;
     }
     for path in cache.iter().chain(&standards) {
         remove_owned_tree(path)?;

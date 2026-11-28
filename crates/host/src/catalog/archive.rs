@@ -1,13 +1,16 @@
 use super::{CatalogResult, package_files::file_handle};
-use lesportal_protocol::{MAX_MANIFEST_BYTES, Manifest, package::MAX_EXECUTABLE_BYTES};
+use lesportal_protocol::{
+    MAX_MANIFEST_BYTES, Manifest,
+    package::{MAX_EXECUTABLE_BYTES, MAX_TOTAL_RESOURCE_BYTES},
+};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
-const LIMIT: u64 = MAX_EXECUTABLE_BYTES + 8 * 1024 * 1024;
+const LIMIT: u64 = MAX_EXECUTABLE_BYTES + MAX_TOTAL_RESOURCE_BYTES + 8 * 1024 * 1024;
 fn u16at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
 }
@@ -26,6 +29,7 @@ struct Entry {
 pub(super) struct PackageZip {
     file: File,
     entries: BTreeMap<String, Entry>,
+    directories: Vec<String>,
     manifest: String,
     central: u64,
 }
@@ -67,6 +71,7 @@ impl PackageZip {
         }
         file.seek(SeekFrom::Start(central))?;
         let mut entries = BTreeMap::new();
+        let mut directories = Vec::new();
         let mut names = std::collections::BTreeSet::new();
         for _ in 0..count {
             let mut b = [0; 46];
@@ -105,7 +110,9 @@ impl PackageZip {
                 return Err("不支持加密、链接或此压缩格式".into());
             }
             file.seek_relative(i64::from(u16at(&b, 30)) + i64::from(u16at(&b, 32)))?;
-            if !name.ends_with('/') {
+            if name.ends_with('/') {
+                directories.push(name);
+            } else {
                 entries.insert(
                     name,
                     Entry {
@@ -134,6 +141,7 @@ impl PackageZip {
         Ok(Self {
             file,
             entries,
+            directories,
             manifest: manifest.clone(),
             central,
         })
@@ -198,17 +206,45 @@ impl PackageZip {
         let manifest = Manifest::parse(&bytes)?;
         Ok((bytes, manifest))
     }
-    pub(super) fn executable(&mut self, entry: &str, output: &mut File) -> CatalogResult<()> {
-        if self.entries.len() != 2 {
-            return Err("正式插件 ZIP 只包含 manifest.json 与清单声明的 EXE".into());
+    pub(super) fn check_files(&self, manifest: &Manifest) -> CatalogResult<()> {
+        let folder = self.manifest.strip_suffix("manifest.json").unwrap();
+        let mut expected = BTreeSet::from([
+            self.manifest.clone(),
+            format!("{folder}{}", manifest.entrypoint.replace('\\', "/")),
+        ]);
+        for file in &manifest.package_files {
+            let name = format!("{folder}{}", file.path.replace('\\', "/"));
+            if !self
+                .entries
+                .get(&name)
+                .is_some_and(|entry| u64::from(entry.size) == file.size)
+            {
+                return Err(format!("ZIP 资源缺失或大小不符：{}", file.path).into());
+            }
+            expected.insert(name);
         }
-        let folder = self.manifest.strip_suffix("manifest.json").unwrap_or("");
-        self.copy(
-            &format!("{folder}{}", entry.replace('\\', "/")),
-            MAX_EXECUTABLE_BYTES,
-            output,
-        )?;
-        output.flush().map_err(io::Error::other)?;
+        if expected.iter().ne(self.entries.keys())
+            || self
+                .directories
+                .iter()
+                .any(|dir| !expected.iter().any(|name| name.starts_with(dir)))
+        {
+            return Err("ZIP 成员与清单声明的文件集合不符".into());
+        }
         Ok(())
+    }
+
+    pub(super) fn package_file(
+        &mut self,
+        path: &Path,
+        limit: u64,
+        output: &mut File,
+    ) -> CatalogResult<()> {
+        let folder = self.manifest.strip_suffix("manifest.json").unwrap();
+        self.copy(
+            &format!("{folder}{}", path.to_string_lossy().replace('\\', "/")),
+            limit,
+            output,
+        )
     }
 }
