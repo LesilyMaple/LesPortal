@@ -14,6 +14,12 @@ pub use material::{WheelBackdrop, wheel_backdrop_inset};
 pub use scroll::ScrollContainer;
 pub use titlebar::open_window;
 
+/// Native Windows build used when selecting supported desktop window behavior.
+#[cfg(windows)]
+pub fn windows_build_number() -> u32 {
+    material::build_number()
+}
+
 /// Secondary text on reading surfaces, independent of the Kit rem scale.
 pub const SECONDARY_TEXT_SIZE: gpui_kit::Pixels = gpui_kit::px(13.);
 pub const RESULT_ROW_HEIGHT: gpui_kit::Pixels = gpui_kit::px(48.);
