@@ -14,6 +14,7 @@
 | 领取 M4 鼠标轮盘，核对 16 个主责与 API-008 | [发行包和复建命令](RUNBOOK.md)、[Win10 顺序验收清单](07_质量测试与验收/21_M4_鼠标轮盘_Win10统一验收.md)、[逐条覆盖与后台证据](07_质量测试与验收/22_M4_需求覆盖与后台验证.md) |
 | 调整右键轮盘的材质、轮廓、扇区和文字 | [圆形磨砂与高斯背景](crates/ui/src/material/wheel.rs)、[浮层](crates/host/src/desktop/wheel/overlay.rs)、[像素覆盖率与描边](crates/host/src/desktop/wheel/overlay/raster.rs)、[文字合成](crates/host/src/desktop/wheel/overlay/labels.rs)、[共享透明位图](crates/ui/src/layered_bitmap.rs) |
 | 修改 M4 数据、编辑器或真实手势 | [v7 布局与继承](crates/host/src/catalog/wheel.rs)、[统一服务](crates/host/src/library/wheel.rs)、[独立编辑器](crates/host/src/library_ui/wheel_editor.rs)、[Win32 输入与浮层](crates/host/src/desktop/wheel.rs)、[Shell 状态与托盘命中判断](crates/host/src/desktop/wheel/shell.rs)、[几何与可见状态](crates/host/src/desktop/wheel/geometry.rs) |
+| 定位桌面和其他应用的短右键送达失败 | [钩子入口](crates/host/src/desktop/wheel/input.rs)、[短按补发](crates/host/src/desktop/wheel/replay.rs)、[接收窗口身份与权限](crates/host/src/desktop/wheel/target.rs)、[送达验收](RISKS.md#短右键补发与跨进程窗口2026-11-28待用户验收) |
 | 定位桌面和其他应用的短右键延迟 | [诊断入口](scripts/Trace-RightClick.cmd)、[实机操作与预期](RISKS.md#桌面右键响应2026-11-24待实机复核)、[短按补发](crates/host/src/desktop/wheel/replay.rs)、[计时记录](crates/host/src/desktop/wheel/timing.rs) |
 | 构建并验证 M0 | [PowerShell 验证清单](07_质量测试与验收/07_M0_PowerShell验证.md)、[workspace](Cargo.toml)、[工具链](rust-toolchain.toml) |
 | 构建与验收 M1 | [Win10 验证清单](07_质量测试与验收/08_M1_Win10验证.md)、[构建记录](RUNBOOK.md)、[分包脚本](scripts/Package-M1.ps1)、[构建依赖](06_数据隐私与安全/04_M1构建依赖.md) |

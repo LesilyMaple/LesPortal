@@ -3,8 +3,9 @@ use std::{cell::Cell, ptr::null_mut};
 
 const ORIGINAL: MouseRecipient = MouseRecipient {
     root: 1,
+    root_pid: 3,
     child: 2,
-    pid: 3,
+    child_pid: 3,
 };
 
 fn no_directed_up() -> Option<fn() -> bool> {
@@ -368,8 +369,9 @@ fn receiver_queue() -> (
     (
         MouseRecipient {
             root: hwnd,
+            root_pid: std::process::id(),
             child: hwnd,
-            pid: std::process::id(),
+            child_pid: std::process::id(),
         },
         finish,
         worker,

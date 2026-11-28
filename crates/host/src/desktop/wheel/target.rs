@@ -58,81 +58,104 @@ pub(super) struct ButtonMessage(u32, WPARAM, LPARAM);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct MouseRecipient {
     pub(super) root: usize,
+    pub(super) root_pid: u32,
     pub(super) child: usize,
-    pub(super) pid: u32,
+    pub(super) child_pid: u32,
 }
 
 impl MouseRecipient {
     pub(super) fn at(point: Point) -> Option<Self> {
-        let child = Target::recipient_at(point);
+        Self::from_window(Target::recipient_at(point))
+    }
+
+    fn from_window(child: HWND) -> Option<Self> {
         let root = unsafe { GetAncestor(child, GA_ROOT) };
-        let mut pid = 0;
-        if root.is_null() || unsafe { GetWindowThreadProcessId(child, &mut pid) } == 0 {
-            return None;
-        }
+        let root_pid = window_pid(root)?;
+        let child_pid = if child == root {
+            root_pid
+        } else {
+            window_pid(child)?
+        };
         Some(Self {
             root: root as usize,
+            root_pid,
             child: child as usize,
-            pid,
+            child_pid,
         })
     }
 }
 
+fn window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    (unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } != 0).then_some(pid)
+}
+
+fn permitted_process(pid: u32, ceiling: u32) -> Result<OwnedHandle, String> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(lesportal_ui::zh!("wheel.runtime.noRights").into());
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(process) };
+    if !integrity(process).is_some_and(|level| level <= ceiling) {
+        return Err(lesportal_ui::zh!("wheel.runtime.privileged").into());
+    }
+    Ok(handle)
+}
+
+fn display_protected(root: HWND) -> bool {
+    let mut affinity = 0;
+    unsafe { GetWindowDisplayAffinity(root, &mut affinity) != 0 && affinity != 0 }
+}
+
 pub(super) struct Target {
-    window: usize,
     pub pid: u32,
     pub application: String,
-    recipient: usize,
-    process: OwnedHandle,
+    receiver: MouseRecipient,
+    root_process: OwnedHandle,
+    child_process: Option<OwnedHandle>,
     ceiling: u32,
 }
 impl Target {
     pub(super) fn receiver(&self) -> MouseRecipient {
-        MouseRecipient {
-            root: self.window,
-            child: self.recipient,
-            pid: self.pid,
-        }
+        self.receiver
     }
 
     pub fn hwnd(&self) -> HWND {
-        self.window as HWND
+        self.receiver.root as HWND
     }
 
     pub fn at(p: Point, ceiling: u32, trace_id: usize) -> Result<Self, String> {
-        unsafe {
-            let recipient = Self::recipient_at(p);
-            let hwnd = GetAncestor(recipient, GA_ROOT);
-            let mut pid = 0;
-            if hwnd.is_null() || GetWindowThreadProcessId(hwnd, &mut pid) == 0 {
-                return Err(lesportal_ui::zh!("wheel.runtime.noTarget").into());
-            }
-            super::timing::mark(trace_id, "press_window_found");
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                return Err(lesportal_ui::zh!("wheel.runtime.noRights").into());
-            }
-            let handle = OwnedHandle::from_raw_handle(process);
-            if !integrity(process).is_some_and(|level| level <= ceiling) {
-                return Err(lesportal_ui::zh!("wheel.runtime.privileged").into());
-            }
-            super::timing::mark(trace_id, "press_integrity_checked");
-            let mut affinity = 0;
-            if GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 && affinity != 0 {
-                return Err(lesportal_ui::zh!("wheel.runtime.protected").into());
-            }
-            super::timing::mark(trace_id, "press_affinity_checked");
-            let application = context::process_name_from_handle(process)
-                .ok_or(lesportal_ui::zh!("wheel.runtime.unknownApp"))?;
-            Ok(Self {
-                window: hwnd as usize,
-                pid,
-                application,
-                recipient: recipient as usize,
-                process: handle,
-                ceiling,
-            })
+        let receiver = MouseRecipient::at(p).ok_or(lesportal_ui::zh!("wheel.runtime.noTarget"))?;
+        Self::pin(receiver, ceiling, trace_id)
+    }
+
+    fn pin(receiver: MouseRecipient, ceiling: u32, trace_id: usize) -> Result<Self, String> {
+        super::timing::mark(trace_id, "press_window_found");
+        let root_process = permitted_process(receiver.root_pid, ceiling)?;
+        // A hosted child can belong to another process. Pin each distinct process
+        // while this gesture can still deliver input to its original windows.
+        let child_process = (receiver.child_pid != receiver.root_pid)
+            .then(|| permitted_process(receiver.child_pid, ceiling))
+            .transpose()?;
+        super::timing::mark(trace_id, "press_integrity_checked");
+        if display_protected(receiver.root as HWND) {
+            return Err(lesportal_ui::zh!("wheel.runtime.protected").into());
         }
+        super::timing::mark(trace_id, "press_affinity_checked");
+        let application = context::process_name_from_handle(root_process.as_raw_handle())
+            .ok_or(lesportal_ui::zh!("wheel.runtime.unknownApp"))?;
+        let target = Self {
+            pid: receiver.root_pid,
+            application,
+            receiver,
+            root_process,
+            child_process,
+            ceiling,
+        };
+        if !target.same_recipient() {
+            return Err(lesportal_ui::zh!("wheel.runtime.noTarget").into());
+        }
+        Ok(target)
     }
     fn recipient_at(p: Point) -> HWND {
         unsafe {
@@ -147,21 +170,16 @@ impl Target {
         }
     }
     pub fn still_at(&self, p: Point) -> bool {
-        let recipient = Self::recipient_at(p);
-        recipient as usize == self.recipient
-            && unsafe { GetAncestor(recipient, GA_ROOT) } == self.hwnd()
+        MouseRecipient::at(p) == Some(self.receiver)
     }
     pub fn valid(&self) -> bool {
-        let mut pid = 0;
-        let mut affinity = 0;
-        unsafe {
-            IsWindow(self.hwnd()) != 0
-                && GetWindowThreadProcessId(self.hwnd(), &mut pid) != 0
-                && pid == self.pid
-                && (GetWindowDisplayAffinity(self.hwnd(), &mut affinity) == 0 || affinity == 0)
-                && integrity(self.process.as_raw_handle())
-                    .is_some_and(|level| level <= self.ceiling)
-        }
+        let permitted = |handle: &OwnedHandle| {
+            integrity(handle.as_raw_handle()).is_some_and(|level| level <= self.ceiling)
+        };
+        window_pid(self.hwnd()) == Some(self.pid)
+            && !display_protected(self.hwnd())
+            && permitted(&self.root_process)
+            && self.child_process.as_ref().is_none_or(permitted)
     }
     /// Directed messages need the receiver's activation decision before the down.
     /// An intervening foreground transition must never be undone by delayed replay.
@@ -217,18 +235,12 @@ impl Target {
     }
 
     fn same_recipient(&self) -> bool {
-        let hwnd = self.recipient as HWND;
-        let mut pid = 0;
-        unsafe {
-            GetAncestor(hwnd, GA_ROOT) == self.hwnd()
-                && GetWindowThreadProcessId(hwnd, &mut pid) != 0
-                && pid == self.pid
-        }
+        MouseRecipient::from_window(self.receiver.child as HWND) == Some(self.receiver)
     }
 
     pub(super) fn post_button(&self, msg: &ButtonMessage) -> bool {
         self.same_recipient()
-            && unsafe { PostMessageW(self.recipient as HWND, msg.0, msg.1, msg.2) != 0 }
+            && unsafe { PostMessageW(self.receiver.child as HWND, msg.0, msg.1, msg.2) != 0 }
     }
 
     /// A sub-threshold click can cross a child-window boundary. Pin both
@@ -265,8 +277,8 @@ impl Target {
             ((p.x as u16 as u32) | ((p.y as u16 as u32) << 16)) as i32 as isize
         }
         unsafe {
-            let hwnd = self.recipient as HWND;
-            if !self.same_recipient() {
+            let hwnd = self.receiver.child as HWND;
+            if !self.recipient_valid() {
                 return None;
             }
             let mut start = POINT {
@@ -397,3 +409,6 @@ pub(super) fn tray_surface(root: HWND, pid: u32) -> bool {
             .any(|name| class.iter().copied().eq(name.encode_utf16()))
     }
 }
+
+#[cfg(test)]
+mod tests;

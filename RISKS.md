@@ -66,6 +66,24 @@
 
 Win10 的现场证据由用户填写，Win11 单列待验。[操作、预期与证据清单](07_质量测试与验收/21_M4_鼠标轮盘_Win10统一验收.md)
 
+## 短右键补发与跨进程窗口（2026-11-28，待用户验收）
+
+用户反馈打开 LesPortal 后第一次短按桌面即提示「Windows 未能将短右键送达原应用」，桌面菜单没有出现。本机 Win10 22H2 的鼠标补发路径只保留 `dwExtraInfo` 的低 32 位，旧 Host 把点击编号放在高 32 位。在嵌入其他进程子窗口的应用中，旧 Host 还会把顶层窗口与子窗口的进程 ID 混用。以下验收分别覆盖这两个问题。
+
+| 用户操作 | 预期结果 |
+| --- | --- |
+| 正常启动 LesPortal，短按桌面空白处，按 Esc 关闭菜单，再连续操作数次 | 第一次和后续每次点击都只弹出一个原生菜单，无补发失败提示。 |
+| 在桌面按住右键拖过触发距离，再按 Esc | 轮盘出现一次并可取消，桌面菜单不弹出。 |
+| 从主窗口完全退出后运行 [Trace-RightClick.cmd](scripts/Trace-RightClick.cmd)，在同一个桌面位置短按两次，每次按 Esc 关闭菜单，最后完全退出 | 两次均出现菜单。`%TEMP%\LesPortal-right-click.log` 中 `click=1` 走系统直通，`click=2` 的 `physical_down`、`physical_up`、`injected_down`、`injected_up` 都在同一编号下，且无 `replay_failed`。 |
+| 在 VS x64 命令环境按下方命令运行右键回归 | 两组用例通过。补发仅归还对应点击的松开；两个进程分别创建顶层窗口和子窗口时，子窗口只收到一对按下和松开，改挂或销毁后不再收到旧点击。 |
+
+若同时积有 16 笔已被系统接收、回调仍未收齐的点击，后续短按会暂时改向原窗口投递按键消息。已有记录收齐后即可恢复原生补发。诊断日志中的 `direct_click_begin` 表示本次走了定向投递，`send_input_begin` 表示走了原生补发。
+
+```bat
+cargo test --offline --locked --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host desktop::wheel::replay::tests
+cargo test --offline --locked --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host desktop::wheel::target::tests
+```
+
 ## 桌面右键响应（2026-11-24，待实机复核）
 
 用户反馈 LesPortal 运行时，桌面及其他应用的右键菜单都要约 1 秒才出现，完全退出后恢复。该时长为体感估计，需定位等待发生在哪一步。
