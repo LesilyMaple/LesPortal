@@ -161,7 +161,30 @@ fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
         ] {
             write_frame(&mut client, &identity.frame(message)).unwrap();
         }
-        assert!(worker.join().unwrap().is_err());
+        let failure = worker.join().unwrap().unwrap_err();
+        use std::os::windows::process::ExitStatusExt;
+        let pid = process::id();
+        let message = failure.to_string();
+        assert_eq!(
+            unexpected_exit_phase(
+                &session.snapshot().phase,
+                Err(failure),
+                pid,
+                ExitStatus::from_raw(1),
+                false
+            ),
+            SessionPhase::Failed(message),
+        );
+        let unregistered = unexpected_exit_phase(
+            &SessionPhase::Handshaking { pid },
+            Err(io::Error::new(io::ErrorKind::TimedOut, "握手超时")),
+            pid,
+            ExitStatus::from_raw(1),
+            false,
+        );
+        assert!(
+            matches!(unregistered, SessionPhase::Failed(reason) if reason.contains("握手或注册失败"))
+        );
     });
     assert_eq!(
         session.execution_state("first"),

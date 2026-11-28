@@ -981,7 +981,11 @@ fn run_worker(
         package, identity, &pipe, &mut child, requests, state, stopping,
     );
     let closing = stop.load(Ordering::Acquire);
-    let registered = state.lock().unwrap().ready_for_calls();
+    let (phase_at_disconnect, can_send_stop) = {
+        let snapshot = state.lock().unwrap();
+        (snapshot.phase.clone(), snapshot.ready_for_calls())
+    };
+    let registered = matches!(phase_at_disconnect, SessionPhase::Ready { .. });
     if let Err(error) = &outcome
         && !closing
     {
@@ -994,7 +998,7 @@ fn run_worker(
             snapshot.set_phase(SessionPhase::Failed(error.to_string()));
         }
     }
-    let stop_written = if closing && registered {
+    let stop_written = if closing && can_send_stop {
         let grace = AtomicBool::new(false);
         let sent = write_frame(
             &mut pipe.until(Instant::now() + Duration::from_millis(250), &grace),
@@ -1071,32 +1075,52 @@ fn run_worker(
         ExecutionState::OutcomeUnknown
     };
     end_active(&mut snapshot, unfinished);
-    let phase = match outcome {
-        _ if explicitly_stopped => SessionPhase::Exited {
+    let phase = if closing || explicitly_stopped {
+        SessionPhase::Exited {
             pid,
             status: status.to_string(),
-        },
-        outcome if !registered && !closing => {
-            let reason = outcome
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "进程提前退出".into());
-            SessionPhase::Failed(format!("握手或注册失败 · {reason} · PID {pid} · {status}"))
         }
-        Err(error) if !closing && !crashed => SessionPhase::Failed(error.to_string()),
-        _ => SessionPhase::Exited {
-            pid,
-            status: status.to_string(),
-        },
+    } else {
+        unexpected_exit_phase(&phase_at_disconnect, outcome, pid, status, crashed)
     };
     if let SessionPhase::Failed(reason) = &phase {
+        let event = if registered {
+            "session_failed"
+        } else {
+            "session_rejected"
+        };
         host_log(format_args!(
-            "event=session_rejected runtime_id={} error={reason}",
+            "event={event} runtime_id={} error={reason}",
             identity.runtime_id
         ));
     }
     snapshot.set_phase(phase);
     Ok(())
+}
+
+fn unexpected_exit_phase(
+    phase_at_disconnect: &SessionPhase,
+    outcome: io::Result<()>,
+    pid: u32,
+    status: ExitStatus,
+    crashed: bool,
+) -> SessionPhase {
+    if !matches!(phase_at_disconnect, SessionPhase::Ready { .. }) {
+        let reason = outcome
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "进程提前退出".into());
+        return SessionPhase::Failed(format!("握手或注册失败 · {reason} · PID {pid} · {status}"));
+    }
+    if let Err(error) = outcome
+        && !crashed
+    {
+        return SessionPhase::Failed(error.to_string());
+    }
+    SessionPhase::Exited {
+        pid,
+        status: status.to_string(),
+    }
 }
 
 fn spawn_plugin(
