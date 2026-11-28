@@ -223,7 +223,9 @@ type Shared = Arc<Mutex<SessionSnapshot>>;
 
 #[derive(Default)]
 struct StopSignal {
-    preserve_after_cancel: AtomicBool,
+    // Keep a disconnected process available for review only while a user cancellation
+    // still lacks a terminal receipt. Each execution releases its own hold.
+    pending_cancellations: Mutex<std::collections::BTreeSet<String>>,
     desired_background: AtomicBool,
     public_calls: Mutex<VecDeque<PublicCall>>,
     capability_queries: Mutex<VecDeque<(String, String)>>,
@@ -383,9 +385,7 @@ impl Session {
     pub(crate) fn request_system_stop(&self) {
         self.stopping.app_draining.store(false, Ordering::Release);
         self.stopping.wait_for_exit.store(false, Ordering::Release);
-        self.stopping
-            .preserve_after_cancel
-            .store(false, Ordering::Release);
+        self.stopping.pending_cancellations.lock().unwrap().clear();
         self.request_stop();
     }
 
@@ -683,6 +683,8 @@ impl Session {
     pub(crate) fn cancel(&self, id: &str) -> Result<(), String> {
         let mut snapshot = self.state.lock().unwrap();
         let write_closed = snapshot.write_closed;
+        let can_send =
+            snapshot.ready_for_calls() && !self.stopping.requested.load(Ordering::Acquire);
         let e = snapshot
             .executions
             .iter_mut()
@@ -695,12 +697,16 @@ impl Session {
             e.state = ExecutionState::Cancelled;
         } else if write_closed {
             return Err("IPC_WRITE_CLOSED · 无法发送取消请求，仍在等待原任务回执。".into());
+        } else if !can_send {
+            return Err("ACTION_UNAVAILABLE · 会话已停止派发，无法发送取消请求。".into());
         } else if find_action(&self.actions, &e.action_id)
             .is_some_and(|a| a.cancellation == "cooperative")
         {
             self.stopping
-                .preserve_after_cancel
-                .store(true, Ordering::Release);
+                .pending_cancellations
+                .lock()
+                .unwrap()
+                .insert(id.to_owned());
             e.state = ExecutionState::CancelRequested;
         } else {
             return Err(
@@ -1121,7 +1127,7 @@ fn reap_child(
     let graceful_only = || {
         stopping.app_draining.load(Ordering::Acquire)
             || stopping.wait_for_exit.load(Ordering::Acquire)
-            || stopping.preserve_after_cancel.load(Ordering::Acquire)
+            || !stopping.pending_cancellations.lock().unwrap().is_empty()
     };
     loop {
         match wait_for_exit(child) {
@@ -1283,7 +1289,12 @@ fn serve(
     )
 }
 
-fn record_state(state: &Shared, id: &str, next: ExecutionState) -> io::Result<()> {
+fn record_state(
+    state: &Shared,
+    stopping: &StopSignal,
+    id: &str,
+    next: ExecutionState,
+) -> io::Result<()> {
     let mut snapshot = state.lock().unwrap();
     let record = snapshot
         .executions
@@ -1295,6 +1306,9 @@ fn record_state(state: &Shared, id: &str, next: ExecutionState) -> io::Result<()
         || (record.state == ExecutionState::CancelRequested && next == ExecutionState::Running)
     {
         return Ok(());
+    }
+    if !next.active() {
+        stopping.pending_cancellations.lock().unwrap().remove(id);
     }
     record.state = next;
     snapshot.revision += 1;

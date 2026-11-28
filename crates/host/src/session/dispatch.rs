@@ -170,7 +170,7 @@ fn receive(
         "event=execution_state runtime_id={} execution_id={id} state={code}",
         identity.runtime_id
     ));
-    record_state(state, &id, next)?;
+    record_state(state, stopping, &id, next)?;
     if terminal {
         pending.remove(&id);
         completed.insert(id, &identity.runtime_id);
@@ -541,6 +541,7 @@ pub(super) fn drive(
             if write_frame(&mut bytes, &identity.frame(msg)).is_err() {
                 record_state(
                     state,
+                    stopping,
                     &id,
                     ExecutionState::platform_error("INPUT_INVALID", "参数超过 IPC 帧容量"),
                 )?;
@@ -556,6 +557,7 @@ pub(super) fn drive(
             ) {
                 record_state(
                     state,
+                    stopping,
                     &id,
                     ExecutionState::platform_error("ACTION_UNAVAILABLE", "动作帧未完整写入管道"),
                 )?;

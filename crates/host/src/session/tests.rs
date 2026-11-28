@@ -62,10 +62,12 @@ fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
             .contains("CANCEL_UNSUPPORTED")
     );
     assert!(
-        !session
+        session
             .stopping
-            .preserve_after_cancel
-            .load(Ordering::Acquire)
+            .pending_cancellations
+            .lock()
+            .unwrap()
+            .is_empty()
     );
     session.state.lock().unwrap().executions[0].state = ExecutionState::Queued;
     for action in [&mut manifest.actions, &mut session.actions] {
@@ -121,10 +123,12 @@ fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
             Some(ExecutionState::Pending)
         );
         assert!(
-            !session
+            session
                 .stopping
-                .preserve_after_cancel
-                .load(Ordering::Acquire)
+                .pending_cancellations
+                .lock()
+                .unwrap()
+                .is_empty()
         );
         session.cancel("local").unwrap();
         assert_eq!(
@@ -186,4 +190,61 @@ impl Session {
             worker: None,
         }
     }
+}
+
+#[test]
+fn remote_cancel_requires_a_live_dispatcher_and_each_terminal_releases_its_own_hold() {
+    let running = |id: &str| Execution {
+        id: id.to_owned(),
+        action_id: "checkpoint".into(),
+        result: None,
+        state: ExecutionState::Running,
+    };
+    let manifest = Manifest::parse(include_bytes!(
+        "../../../../examples/process-plugin/package-runtime-a/manifest.json"
+    ))
+    .unwrap();
+    let mut session = Session::finished_for_recovery(&manifest.plugin_id, running("first"));
+    session.actions = manifest.actions;
+    // The read loop can already have failed while the still-live process is being reaped.
+    assert!(!session.snapshot().write_closed);
+    assert!(session.cancel("first").is_err());
+    assert_eq!(
+        session.execution_state("first"),
+        Some(ExecutionState::Running)
+    );
+    {
+        let mut s = session.state.lock().unwrap();
+        s.set_phase(SessionPhase::Ready { pid: process::id() });
+        s.executions.push(running("second"));
+    }
+    session.cancel("first").unwrap();
+    session.cancel("second").unwrap();
+    record_state(
+        &session.state,
+        &session.stopping,
+        "first",
+        ExecutionState::Cancelled,
+    )
+    .unwrap();
+    {
+        let held = session.stopping.pending_cancellations.lock().unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(held.contains("second"));
+    }
+    record_state(
+        &session.state,
+        &session.stopping,
+        "second",
+        ExecutionState::Succeeded(Arc::new(json!({"text":"finished before cancellation"}))),
+    )
+    .unwrap();
+    assert!(
+        session
+            .stopping
+            .pending_cancellations
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
 }
