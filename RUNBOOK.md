@@ -1,6 +1,6 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-11-21。当前发行版为 M4 Windows x64。M2、M3 原生桌面验收仍按各自的清单执行。
+> 更新于 2026-11-28。当前可领取 Windows x64 截图插件及配套 Host，历史 M4 发行记录保留下方。M2、M3 原生桌面验收仍按各自的清单执行。
 
 ## 构建后同步桌面程序
 
@@ -11,6 +11,26 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 ```
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+
+## 截图插件与配套 Host（2026-11-28）
+
+四份插件 ZIP 可分别离线安装。日常使用直接从「插件库 → 导入 ZIP」选择 0.4.0 完整版。在另一台机器上使用时，将配套空 Host 解压至可写目录后启动，再导入插件。
+
+| 发行包 | ZIP 成员 | 压缩大小 | ZIP SHA-256 |
+| --- | ---: | ---: | --- |
+| [配套空 Host](target/screenshot-releases/20261128-win-x64/LesPortal-Host-win-x64.zip) | 1 | 11.5 MiB | `c809cce2326760c5e73ea7aa456794e73b600a4bee2420148dca3a2505e8a51d` |
+| [截图与标注](target/screenshot-releases/20261128-win-x64/LesPortal-Screenshot-0.1.0-win-x64.zip) | 3 | 9.7 MiB | `5a66f304e3f1a338ac6dcbcc6a6d39c4eef50dc81ccca0f8e68f9eca6d6cada6` |
+| [累计加入离线文字和二维码识别](target/screenshot-releases/20261128-win-x64/LesPortal-Screenshot-0.2.0-win-x64.zip) | 22 | 34.8 MiB | `3dc6e6947fae4bd93c73b301cdd2c801eadd584959c95eab6d1822482c140d7d` |
+| [累计加入滚动长截图](target/screenshot-releases/20261128-win-x64/LesPortal-Screenshot-0.3.0-win-x64.zip) | 22 | 34.8 MiB | `888454afa1220768f4d6530500b0c8293c15d807d8e213e315d32cb95b2c8470` |
+| [完整版，累计加入区域录屏](target/screenshot-releases/20261128-win-x64/LesPortal-Screenshot-0.4.0-win-x64.zip) | 26 | 72.1 MiB | `aafcc10762dddb5bb2718491f80b39fc1aa9a4f245926cb75dc3e97b55ae1deb` |
+
+本次 Windows x64 全工作区已在 MSVC x64 环境以 `cargo build --workspace --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -j 6` 构建。按本页桌面同步步骤更新普通和开发入口，实际目标均对应 Host SHA-256 `67B19844879E87DF671CD7DEA60E1730D5440D2E005CDA56C96AABA35303B08E`。资源备齐后运行以下命令生成四个插件包和单独的空 Host，新一轮请选择新的目录。
+
+```bat
+python -X utf8 plugins\screenshot\package.py --with-host --output target\screenshot-releases\next-release
+```
+
+SDK 打包时校验了各期清单与动作契约。归档后逐项核对了成员、分期资源、大小、CRC、SHA-256 以及 ZIP 内的程序与 Release 产物。四版共用同一截图程序，程序 SHA-256 为 `c9f2e0e4a2e2896e5e0adb654d8f220f2c9cd4aad29127cb2252492a13a08f87`。本批未运行自动化或手动功能测试。[用户实机验收步骤](plugins/screenshot/README.md#用户实机验收) · [离线资源来源](plugins/screenshot/README.md#构建与资源来源)
 
 ## 当前工作区的隔离回归
 
