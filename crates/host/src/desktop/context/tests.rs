@@ -263,7 +263,7 @@ fn queued_menu_messages_cannot_consume_a_later_gesture_after_cancel_or_replaceme
         ..PanelRequest::pinned(None)
     };
     let post = |gesture: &mut TrayGesture, x| {
-        let sequence = gesture.queue(POINT { x, y: 0 });
+        let sequence = gesture.queue(POINT { x, y: 0 }).unwrap();
         assert_ne!(
             unsafe { PostMessageW(edit.0, OPEN_TRAY_MENU, sequence, 0) },
             0
@@ -279,6 +279,10 @@ fn queued_menu_messages_cannot_consume_a_later_gesture_after_cancel_or_replaceme
     };
 
     gesture.press(context("cancelled"));
+    gesture.cancel();
+    assert!(gesture.queue(POINT { x: 99, y: 0 }).is_none());
+    assert!(gesture.open(gesture.sequence).is_none());
+    gesture.press(context("cancelled-after-post"));
     post(&mut gesture, 1);
     gesture.cancel();
     assert!(receive(&mut gesture).is_none());
@@ -286,8 +290,9 @@ fn queued_menu_messages_cannot_consume_a_later_gesture_after_cancel_or_replaceme
     post(&mut gesture, 2);
     gesture.press(context("current"));
     post(&mut gesture, 3);
+    assert!(gesture.queue(POINT { x: 99, y: 0 }).is_none());
     assert!(receive(&mut gesture).is_none());
     let (point, request) = receive(&mut gesture).unwrap();
     assert_eq!(point.x, 3);
-    assert_eq!(request.unwrap().application.as_deref(), Some("current"));
+    assert_eq!(request.application.as_deref(), Some("current"));
 }

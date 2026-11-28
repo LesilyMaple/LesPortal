@@ -75,7 +75,7 @@ struct Registration {
 #[derive(Default)]
 struct TrayGesture {
     pressed: Option<PanelRequest>,
-    pending: Option<(POINT, Option<PanelRequest>)>,
+    pending: Option<(POINT, PanelRequest)>,
     sequence: usize,
 }
 
@@ -85,13 +85,14 @@ impl TrayGesture {
         self.pressed = Some(context);
     }
 
-    fn queue(&mut self, point: POINT) -> usize {
+    fn queue(&mut self, point: POINT) -> Option<usize> {
+        let context = self.pressed.take()?;
         self.sequence = self.sequence.wrapping_add(1);
-        self.pending = Some((point, self.pressed.take()));
-        self.sequence
+        self.pending = Some((point, context));
+        Some(self.sequence)
     }
 
-    fn open(&mut self, sequence: usize) -> Option<(POINT, Option<PanelRequest>)> {
+    fn open(&mut self, sequence: usize) -> Option<(POINT, PanelRequest)> {
         if sequence != self.sequence {
             return None;
         }
@@ -551,7 +552,9 @@ unsafe extern "system" fn window_proc(
                 unsafe { GetCursorPos(&mut pt) };
                 WINDOWS.with_borrow_mut(|map| {
                     let Some(r) = map.get_mut(&key) else { return };
-                    let sequence = r.tray.queue(pt);
+                    let Some(sequence) = r.tray.queue(pt) else {
+                        return;
+                    };
                     // Return to Explorer before entering TrackPopupMenu's modal loop.
                     if unsafe { PostMessageW(hwnd, OPEN_TRAY_MENU, sequence, 0) } == 0 {
                         r.tray.cancel();
@@ -575,7 +578,7 @@ unsafe extern "system" fn window_proc(
         });
         if let Some((point, context, open_panel, commands)) = route {
             let context = context
-                .and_then(PanelRequest::menu_opened)
+                .menu_opened()
                 .unwrap_or_else(|| PanelRequest::pinned(None));
             match track_tray_menu(hwnd, point.x, point.y) {
                 TRAY_LIBRARY => {
