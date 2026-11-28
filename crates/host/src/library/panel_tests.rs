@@ -53,6 +53,43 @@ fn set_test_risk(catalog: &Catalog, library: &mut Library, risk: &str) {
 }
 
 #[test]
+fn committed_policy_is_published_without_reloading_unrelated_preferences() {
+    let (_root, catalog, mut library) = catalog_fixture("destructive");
+    set_test_risk(&catalog, &mut library, "allow");
+    let db = catalog.connection().unwrap();
+    db.execute_batch("ALTER TABLE desktop_preferences RENAME TO offline_desktop_preferences")
+        .unwrap();
+    let policy = |change| ActivityCommand::SetPolicy {
+        plugin: PLUGIN.into(),
+        hash: "synthetic".into(),
+        source: "local".into(),
+        change,
+    };
+    library
+        .activity_command(
+            &catalog,
+            policy(crate::catalog::activity::PolicyChange::Risk("deny".into())),
+        )
+        .unwrap();
+    let pkg = &library.state.packages[0];
+    assert_eq!(library.state.activity.prefs[PLUGIN].risk_for(pkg), "deny");
+    assert_eq!(
+        catalog
+            .activity_preferences(&library.state.packages)
+            .unwrap()[PLUGIN]
+            .risk_for(pkg),
+        "deny"
+    );
+    library
+        .activity_command(
+            &catalog,
+            policy(crate::catalog::activity::PolicyChange::Retention(7)),
+        )
+        .unwrap();
+    assert_eq!(library.state.activity.prefs[PLUGIN].detail_days, 7);
+}
+
+#[test]
 fn a_replaced_package_requires_confirmation_even_with_cached_allow() {
     let (_root, catalog, mut library) = catalog_fixture("destructive");
     set_test_risk(&catalog, &mut library, "allow");

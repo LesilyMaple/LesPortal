@@ -120,13 +120,25 @@ impl ActivityRevisions {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Preferences {
     pub permit: FeedbackPermit,
     pub feedback: String,
     pub notify: bool,
     pub detail_days: i64,
     risk: RiskPolicy,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            permit: FeedbackPermit::default(),
+            feedback: "auto".into(),
+            notify: true,
+            detail_days: 0,
+            risk: RiskPolicy::Confirm,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -141,6 +153,19 @@ enum RiskPolicy {
 }
 
 impl Preferences {
+    pub(crate) fn apply_committed(&mut self, change: PolicyChange, hash: String, source: String) {
+        match change {
+            PolicyChange::Retention(days) => self.detail_days = days,
+            PolicyChange::Risk(value) => {
+                self.risk = match value.as_str() {
+                    "allow" => RiskPolicy::Allow { hash, source },
+                    "deny" => RiskPolicy::Deny,
+                    _ => RiskPolicy::Confirm,
+                };
+            }
+        }
+    }
+
     pub(crate) fn risk_for(&self, package: &super::InstalledPackage) -> &'static str {
         match &self.risk {
             RiskPolicy::Deny => "deny",

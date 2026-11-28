@@ -698,6 +698,12 @@ impl Library {
                 {
                     self.state.activity.prompt = None;
                 }
+                // The transaction is authoritative even when an unrelated settings read fails.
+                Arc::make_mut(&mut self.state.activity.prefs)
+                    .entry(plugin)
+                    .or_default()
+                    .apply_committed(change, hash, source);
+                return Ok("已更新。".into());
             }
             ActivityCommand::Dismiss(token) => {
                 self.check_prompt(&token)?;
