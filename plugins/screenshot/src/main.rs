@@ -6,6 +6,7 @@ mod ipc;
 mod live;
 mod media;
 mod native;
+mod toolbar_icons;
 mod views;
 
 fn main() {

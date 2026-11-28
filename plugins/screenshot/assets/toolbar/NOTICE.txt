@@ -1,0 +1,17 @@
+LesPortal screenshot toolbar artwork
+
+These SVGs reproduce the 17 toolbar and shape-selector geometries in LesTool's
+src/LesTool/Assets/Icons.xaml and their use in
+src/Plugins/LesTool.Plugin.Screenshot/OverlayWindow.xaml (LesTool commit eedc985).
+LesTool is copyright (c) 2026 LesTool Contributors, licensed under MIT.
+The plugin's LICENSE contains that notice and its license terms; the package
+distributes it as licenses/LesTool-MIT.txt.
+
+LesTool identifies the source artwork as Lucide. The accompanying Lucide license
+includes the ISC notice for Lucide Icons and Contributors and the MIT notice
+for Feather-derived artwork by Cole Bemis. See LICENSE-LUCIDE.txt in the source
+tree or licenses/Lucide.txt in the distributed plugin.
+
+The SVG path figures retain the source geometry. Their view boxes account for
+WPF's Uniform stretch and its 1.6-DIP round stroke at 18 DIP (14 DIP for
+Cancel). The UI supplies the color at paint time.

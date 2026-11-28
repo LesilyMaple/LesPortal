@@ -569,7 +569,7 @@ pub fn serve(rx: async_channel::Receiver<Ui>) {
         return;
     };
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(crate::toolbar_icons::ScreenshotAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
