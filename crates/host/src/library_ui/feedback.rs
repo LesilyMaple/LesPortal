@@ -240,6 +240,45 @@ fn result_body(execution: &Execution) -> String {
     }
 }
 
+fn reveal_result_file<V: 'static>(
+    path: PathBuf,
+    visibility: SessionResult,
+    cx: &mut Context<V>,
+    failed: impl FnOnce(&mut V, &'static str) + 'static,
+) {
+    // Metadata can wait on a removable drive or a mapped path. Keep it off the UI thread.
+    let lookup = cx.background_executor().spawn(async move {
+        let usable = visibility.current() && path.is_file();
+        (path, usable, visibility)
+    });
+    cx.spawn(async move |view, cx| {
+        let (path, usable, visibility) = lookup.await;
+        let _ = view.update(cx, |view, cx| {
+            if let Err(reason) = reveal_checked_file(&visibility, usable, || cx.reveal_path(&path))
+            {
+                failed(view, reason);
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+fn reveal_checked_file(
+    visibility: &SessionResult,
+    usable: bool,
+    reveal: impl FnOnce(),
+) -> Result<(), &'static str> {
+    if !visibility.current() {
+        return Err(zh!("feedback.historyExpired"));
+    }
+    if !usable {
+        return Err(zh!("feedback.missing"));
+    }
+    reveal();
+    Ok(())
+}
+
 pub(super) fn task_result(execution: &Execution, cx: &mut Context<LibraryWindow>) -> gpui_kit::Div {
     let mut row = div().flex().flex_col();
     if matches!(
@@ -251,22 +290,16 @@ pub(super) fn task_result(execution: &Execution, cx: &mut Context<LibraryWindow>
     }
     if let ExecutionState::Succeeded(value) = &execution.state
         && let Some(path) = result_file(value)
+        && let Some(visibility) = execution.result.clone()
     {
-        let visibility = execution.result.clone();
         row = row.child(
             Button::new("reveal-result")
                 .outline()
                 .label(zh!("feedback.file"))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if !visibility.as_ref().is_some_and(SessionResult::current) {
-                        view.local_error = Some(zh!("feedback.historyExpired").into());
-                        cx.notify();
-                    } else if path.is_file() {
-                        cx.reveal_path(&path);
-                    } else {
-                        view.local_error = Some(zh!("feedback.missing").into());
-                        cx.notify();
-                    }
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    reveal_result_file(path.clone(), visibility.clone(), cx, |view, reason| {
+                        view.local_error = Some(reason.into())
+                    });
                 })),
         );
     }
@@ -353,14 +386,16 @@ impl Render for ResultWindow {
                     .outline()
                     .label(zh!("feedback.file"))
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        if view.discard_expired() {
-                            cx.notify();
-                        } else if let Some(path) = view.file.as_deref().filter(|p| p.is_file()) {
-                            cx.reveal_path(path);
-                        } else {
-                            view.body = zh!("feedback.missing").into();
-                            view.file = None;
-                            cx.notify();
+                        if let (Some(path), Some(visibility)) = (&view.file, &view.visibility) {
+                            reveal_result_file(
+                                path.clone(),
+                                visibility.clone(),
+                                cx,
+                                |view, reason| {
+                                    view.body = reason.into();
+                                    view.file = None;
+                                },
+                            );
                         }
                     })),
             );
@@ -979,6 +1014,10 @@ mod tests {
         let (id, lifetime) = submit()?;
         db.execute("UPDATE task_history SET window_failed=1, detail_output='{\"text\":\"synthetic result\"}' WHERE id=?1", [&id])?;
         let mut live_window = window(lifetime);
+        let checked_file = live_window.visibility.clone().unwrap();
+        let reveals = std::cell::Cell::new(0);
+        assert!(reveal_checked_file(&checked_file, true, || reveals.set(1)).is_ok());
+        assert_eq!(reveals.get(), 1);
         assert!(!live_window.discard_expired());
         let (retry, _) = catalog.feedback_task(PLUGIN, &id, FeedbackChannel::Window)?;
         assert!(retry.saved_feedback.is_some());
@@ -987,6 +1026,12 @@ mod tests {
         assert!(history.detail.is_some() && history.detail_current());
         policy(0)?;
         policy(7)?;
+        // A successful metadata lookup completed before the policy change, but its
+        // UI callback runs afterwards. The old path must never reach Explorer.
+        assert_eq!(
+            reveal_checked_file(&checked_file, true, || panic!("expired reveal")),
+            Err(zh!("feedback.historyExpired"))
+        );
         assert_hidden(live_window);
         assert_hidden(saved_window);
         assert!(!history.detail_current());
