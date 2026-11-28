@@ -1,0 +1,369 @@
+use crate::geometry::{Area, Pt};
+use gpui_kit::Window;
+use image::RgbaImage;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    ffi::OsString,
+    mem::size_of,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::{DataExchange::*, Memory::*},
+    UI::{Controls::Dialogs::*, HiDpi::*, WindowsAndMessaging::*},
+};
+
+pub fn hwnd(w: &Window) -> HWND {
+    match HasWindowHandle::window_handle(w).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as HWND,
+        _ => null_mut(),
+    }
+}
+pub fn enable_dpi() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+pub fn cursor() -> Pt {
+    let mut p = POINT::default();
+    unsafe {
+        GetCursorPos(&mut p);
+    }
+    Pt::new(p.x, p.y)
+}
+fn area(r: RECT) -> Area {
+    Area::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+pub fn monitors() -> Vec<Area> {
+    unsafe extern "system" fn add(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> i32 {
+        unsafe {
+            (*(data as *mut Vec<Area>)).push(area(*r));
+        }
+        1
+    }
+    let mut list = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(null_mut(), null(), Some(add), (&raw mut list) as isize);
+    }
+    list
+}
+pub fn window_candidates() -> Vec<Area> {
+    unsafe extern "system" fn add(h: HWND, data: LPARAM) -> i32 {
+        unsafe {
+            if IsWindowVisible(h) == 0 || IsIconic(h) != 0 || h == GetShellWindow() {
+                return 1;
+            }
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
+            if cloaked != 0 {
+                return 1;
+            }
+            let mut r = RECT::default();
+            if DwmGetWindowAttribute(
+                h,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&raw mut r).cast(),
+                size_of::<RECT>() as u32,
+            ) < 0
+                && GetWindowRect(h, &mut r) == 0
+            {
+                return 1;
+            }
+            let a = area(r);
+            if a.w > 1 && a.h > 1 {
+                (*(data as *mut Vec<Area>)).push(a);
+            }
+        }
+        1
+    }
+    let mut list = Vec::new();
+    unsafe {
+        EnumWindows(Some(add), (&raw mut list) as isize);
+    }
+    list
+}
+pub fn popup(h: HWND, r: Area, activate: bool) {
+    unsafe {
+        let style = GetWindowLongW(h, GWL_STYLE) as u32;
+        SetWindowLongW(
+            h,
+            GWL_STYLE,
+            ((style & !(WS_CAPTION | WS_THICKFRAME)) | WS_POPUP) as i32,
+        );
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        SetWindowLongW(
+            h,
+            GWL_EXSTYLE,
+            ((ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW) as i32,
+        );
+        let preference = 1u32;
+        DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&raw const preference).cast(),
+            4,
+        );
+        SetWindowPos(
+            h,
+            HWND_TOPMOST,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | if activate { 0 } else { SWP_NOACTIVATE },
+        );
+        if activate {
+            SetForegroundWindow(h);
+        }
+    }
+}
+pub fn flush() {
+    unsafe {
+        DwmFlush();
+    }
+}
+pub fn hide(h: HWND) {
+    unsafe {
+        ShowWindow(h, SW_HIDE);
+    }
+}
+pub fn position(h: HWND, r: Area) {
+    unsafe {
+        SetWindowPos(
+            h,
+            HWND_TOPMOST,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+pub fn protect(h: HWND) {
+    unsafe {
+        SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+    }
+}
+pub fn capture_mouse(h: HWND) {
+    unsafe {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
+    }
+}
+pub fn release_mouse() {
+    unsafe {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+    }
+}
+
+// A top-down 32-bit DIB shared by the capture and annotation renderers.
+pub struct Dib {
+    pub dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u8,
+    w: u32,
+    h: u32,
+}
+impl Dib {
+    pub fn new(w: u32, h: u32) -> Result<Self, String> {
+        let len = u64::from(w) * u64::from(h) * 4;
+        if w == 0 || h == 0 || len > 512 * 1024 * 1024 {
+            return Err("图像尺寸过大或为空".into());
+        }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return Err("无法创建图像设备".into());
+            }
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() {
+                DeleteDC(dc);
+                return Err("无法分配图像".into());
+            }
+            let previous = SelectObject(dc, bitmap);
+            Ok(Self {
+                dc,
+                bitmap,
+                previous,
+                bits: bits.cast(),
+                w,
+                h,
+            })
+        }
+    }
+    pub fn load(img: &RgbaImage) -> Result<Self, String> {
+        let d = Self::new(img.width(), img.height())?;
+        let out = unsafe { std::slice::from_raw_parts_mut(d.bits, img.as_raw().len()) };
+        for (bgra, rgba) in out.chunks_exact_mut(4).zip(img.pixels()) {
+            bgra.copy_from_slice(&[rgba[2], rgba[1], rgba[0], 255])
+        }
+        Ok(d)
+    }
+    pub fn image(&self) -> RgbaImage {
+        unsafe {
+            GdiFlush();
+        }
+        let mut data =
+            unsafe { std::slice::from_raw_parts(self.bits, self.w as usize * self.h as usize * 4) }
+                .to_vec();
+        for p in data.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255
+        }
+        RgbaImage::from_raw(self.w, self.h, data).unwrap()
+    }
+}
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+pub fn capture(r: Area) -> Result<RgbaImage, String> {
+    let d = Dib::new(r.w as u32, r.h as u32)?;
+    unsafe {
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return Err("无法读取当前桌面".into());
+        }
+        let ok = BitBlt(d.dc, 0, 0, r.w, r.h, screen, r.x, r.y, SRCCOPY | CAPTUREBLT);
+        ReleaseDC(null_mut(), screen);
+        if ok == 0 {
+            return Err("无法截取该桌面区域".into());
+        }
+    }
+    Ok(d.image())
+}
+pub fn copy_image(h: HWND, img: &RgbaImage) -> Result<(), String> {
+    let (w, ht) = img.dimensions();
+    let header = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w as i32,
+        biHeight: -(ht as i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..Default::default()
+    };
+    unsafe {
+        let bytes = header.biSize as usize + img.as_raw().len();
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if handle.is_null() {
+            return Err("无法分配剪贴板图像".into());
+        }
+        let data = GlobalLock(handle).cast::<u8>();
+        if data.is_null() {
+            GlobalFree(handle);
+            return Err("无法锁定剪贴板图像".into());
+        }
+        std::ptr::copy_nonoverlapping(
+            (&raw const header).cast::<u8>(),
+            data,
+            header.biSize as usize,
+        );
+        let pixels =
+            std::slice::from_raw_parts_mut(data.add(header.biSize as usize), img.as_raw().len());
+        for (p, c) in pixels.chunks_exact_mut(4).zip(img.pixels()) {
+            p.copy_from_slice(&[c[2], c[1], c[0], 255])
+        }
+        GlobalUnlock(handle);
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(h) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        if !opened {
+            GlobalFree(handle);
+            return Err("剪贴板正被占用，请重试".into());
+        }
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(8, handle).is_null();
+        CloseClipboard();
+        if !ok {
+            GlobalFree(handle);
+            return Err("写入剪贴板失败".into());
+        }
+    }
+    Ok(())
+}
+pub fn save_dialog(owner: HWND, video: bool, long: bool) -> Result<Option<PathBuf>, String> {
+    let filters = if video {
+        "MP4 视频\0*.mp4\0\0"
+    } else if long {
+        "PNG 图片\0*.png\0\0"
+    } else {
+        "PNG 图片\0*.png\0JPEG 图片\0*.jpg;*.jpeg\0\0"
+    };
+    let filters: Vec<_> = filters.encode_utf16().collect();
+    let mut buf = vec![0u16; 32768];
+    let base = if video { "录屏" } else { "截图" };
+    for (b, c) in buf.iter_mut().zip(base.encode_utf16()) {
+        *b = c;
+    }
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: filters.as_ptr(),
+        nFilterIndex: 1,
+        lpstrFile: buf.as_mut_ptr(),
+        nMaxFile: buf.len() as u32,
+        lpstrDefExt: if video {
+            windows_sys::w!("mp4")
+        } else {
+            windows_sys::w!("png")
+        },
+        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return if unsafe { CommDlgExtendedError() } == 0 {
+            Ok(None)
+        } else {
+            Err("无法打开保存对话框".into())
+        };
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(Some(PathBuf::from(OsString::from_wide(&buf[..len]))))
+}
+pub fn save_image(img: &RgbaImage, dst: &Path) -> Result<(), String> {
+    use image::{DynamicImage, ImageFormat};
+    let parent = dst.parent().ok_or("无效的保存路径")?;
+    let jpeg = dst
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut writer = std::io::BufWriter::new(tmp.as_file_mut());
+    if jpeg {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 90)
+            .encode_image(&DynamicImage::ImageRgba8(img.clone()))
+            .map_err(|e| e.to_string())?
+    } else {
+        img.write_to(&mut writer, ImageFormat::Png)
+            .map_err(|e| e.to_string())?
+    }
+    std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
+    drop(writer);
+    tmp.persist(dst).map_err(|e| e.to_string())?;
+    Ok(())
+}
