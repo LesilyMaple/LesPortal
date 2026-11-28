@@ -172,6 +172,8 @@ pub struct Manifest {
     pub description: String,
     pub license: String,
     pub entrypoint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_files: Vec<crate::package::PackageFile>,
     target: Target,
     host_api: ApiRange,
     wire_protocol: WireRange,
@@ -325,6 +327,8 @@ impl Manifest {
         {
             return Err(at("/entrypoint", "需要包内相对 EXE 路径"));
         }
+        crate::package::validate_package_files(&self.entrypoint, &self.package_files)
+            .map_err(|e| at("/packageFiles", &e.to_string()))?;
         let host_api = Version::parse(HOST_API).expect("Host API 常量必须是 SemVer");
         self.host_api.contains(&host_api, "/hostApi")?;
         if self.wire_protocol.min_minor > self.wire_protocol.max_minor {
