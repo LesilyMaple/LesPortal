@@ -275,6 +275,98 @@ fn remote_cancel_requires_a_live_dispatcher_and_each_terminal_releases_its_own_h
 }
 
 #[test]
+fn safe_replace_holds_only_dispatched_calls_until_their_terminal_receipts() {
+    let manifest = Manifest::parse(include_bytes!(
+        "../../../../examples/process-plugin/package-runtime-a/manifest.json"
+    ))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let catalog = crate::catalog::Catalog::open(root.path()).unwrap();
+    catalog.connection().unwrap().execute(
+        "INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'hash','local')",
+        rusqlite::params![manifest.plugin_id, serde_json::to_vec(&manifest).unwrap()],
+    ).unwrap();
+    let old_call = |id: &str, state| Execution {
+        id: id.into(),
+        action_id: "checkpoint".into(),
+        result: None,
+        state,
+    };
+    let mut session = Session::finished_for_recovery(
+        &manifest.plugin_id,
+        old_call("running", ExecutionState::Running),
+    );
+    session.actions = manifest.actions;
+    let (sender, _receiver) = mpsc::sync_channel(1);
+    session.requests = sender;
+    {
+        let mut snapshot = session.state.lock().unwrap();
+        snapshot.set_phase(SessionPhase::Ready { pid: process::id() });
+        snapshot
+            .executions
+            .push(old_call("queued", ExecutionState::Queued));
+    }
+    session
+        .submit(
+            "replacement",
+            "checkpoint",
+            json!({}),
+            "safeReplace",
+            false,
+            0,
+            &Default::default(),
+            |action, input| {
+                catalog.record_submission(
+                    &mut None,
+                    &manifest.plugin_id,
+                    action,
+                    "replacement",
+                    "replacement",
+                    None,
+                    None,
+                    input,
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        session.execution_state("queued"),
+        Some(ExecutionState::Cancelled)
+    );
+    assert_eq!(
+        session.execution_state("running"),
+        Some(ExecutionState::CancelRequested)
+    );
+    assert_eq!(
+        session.execution_state("replacement"),
+        Some(ExecutionState::Queued)
+    );
+    {
+        let held = session.stopping.pending_cancellations.lock().unwrap();
+        assert!(
+            held.contains("running"),
+            "safe replacement must wait for the running call"
+        );
+        assert!(!held.contains("queued"));
+    }
+    record_state(
+        &session.state,
+        &session.stopping,
+        "running",
+        ExecutionState::Cancelled,
+    )
+    .unwrap();
+    assert!(
+        session
+            .stopping
+            .pending_cancellations
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn dispatch_checks_queued_risk_receipts_before_writing_the_invoke_frame() {
     let mut manifest = Manifest::parse(include_bytes!(
         "../../../../examples/process-plugin/package/manifest.json"

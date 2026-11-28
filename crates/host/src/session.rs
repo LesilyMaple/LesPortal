@@ -116,6 +116,19 @@ pub(crate) struct Execution {
 }
 
 impl Execution {
+    fn request_cancellation(&mut self, stopping: &StopSignal) {
+        if self.state == ExecutionState::Queued {
+            self.state = ExecutionState::Cancelled;
+        } else {
+            stopping
+                .pending_cancellations
+                .lock()
+                .unwrap()
+                .insert(self.id.clone());
+            self.state = ExecutionState::CancelRequested;
+        }
+    }
+
     pub(crate) fn result_current(&self) -> bool {
         self.result.as_ref().is_some_and(|result| result.current())
     }
@@ -717,11 +730,7 @@ impl Session {
                 .iter_mut()
                 .filter(|e| e.action_id == action_id && e.state.active())
             {
-                e.state = if e.state == ExecutionState::Queued {
-                    ExecutionState::Cancelled
-                } else {
-                    ExecutionState::CancelRequested
-                };
+                e.request_cancellation(&self.stopping);
             }
         }
         snapshot.add_execution(
@@ -766,26 +775,22 @@ impl Session {
         if !e.state.active() {
             return Err("此执行已结束，请查看最终结果。".into());
         }
-        if e.state == ExecutionState::Queued {
-            e.state = ExecutionState::Cancelled;
-        } else if write_closed {
-            return Err("IPC_WRITE_CLOSED · 无法发送取消请求，仍在等待原任务回执。".into());
-        } else if !can_send {
-            return Err("ACTION_UNAVAILABLE · 会话已停止派发，无法发送取消请求。".into());
-        } else if find_action(&self.actions, &e.action_id)
-            .is_some_and(|a| a.cancellation == "cooperative")
-        {
-            self.stopping
-                .pending_cancellations
-                .lock()
-                .unwrap()
-                .insert(id.to_owned());
-            e.state = ExecutionState::CancelRequested;
-        } else {
-            return Err(
-                "CANCEL_UNSUPPORTED · 插件未声明协作取消，可查看强停本运行实例的影响。".into(),
-            );
+        if e.state != ExecutionState::Queued {
+            if write_closed {
+                return Err("IPC_WRITE_CLOSED · 无法发送取消请求，仍在等待原任务回执。".into());
+            }
+            if !can_send {
+                return Err("ACTION_UNAVAILABLE · 会话已停止派发，无法发送取消请求。".into());
+            }
+            if !find_action(&self.actions, &e.action_id)
+                .is_some_and(|a| a.cancellation == "cooperative")
+            {
+                return Err(
+                    "CANCEL_UNSUPPORTED · 插件未声明协作取消，可查看强停本运行实例的影响。".into(),
+                );
+            }
         }
+        e.request_cancellation(&self.stopping);
         snapshot.revision += 1;
         Ok(())
     }
