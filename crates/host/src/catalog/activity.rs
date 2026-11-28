@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock, Weak,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
 };
 
@@ -19,6 +19,7 @@ pub(super) struct ActivityRevisions {
     events: std::sync::atomic::AtomicU64,
     retention_revision: std::sync::atomic::AtomicU64,
     retention: Mutex<BTreeMap<String, RetentionLimits>>,
+    result_expiry: Mutex<ResultExpiry>,
     feedback_scopes: Mutex<BTreeMap<String, Arc<RwLock<FeedbackVersions>>>>,
 }
 
@@ -230,12 +231,28 @@ pub(crate) struct TaskRow {
     pub detail: Option<String>,
 }
 
-fn before_deadline(stamp: i64) -> bool {
-    u64::try_from(stamp).is_ok_and(|deadline| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .is_ok_and(|now| now.as_secs() < deadline)
-    })
+#[derive(Default)]
+struct ResultExpiry {
+    live: BTreeMap<String, Weak<AtomicBool>>,
+    next_prune: usize,
+}
+
+impl ResultExpiry {
+    fn watch(&mut self, id: &str, expired: bool) -> Arc<AtomicBool> {
+        if let Some(flag) = self.live.get(id).and_then(Weak::upgrade) {
+            if expired {
+                flag.store(true, Ordering::Release);
+            }
+            return flag;
+        }
+        if self.live.len() >= self.next_prune {
+            self.live.retain(|_, flag| flag.strong_count() != 0);
+            self.next_prune = self.live.len().saturating_mul(2).max(256);
+        }
+        let flag = Arc::new(AtomicBool::new(expired));
+        self.live.insert(id.into(), Arc::downgrade(&flag));
+        flag
+    }
 }
 
 // Executions submitted under the same retention policy share an upper bound.
@@ -276,6 +293,7 @@ pub(crate) struct SessionResult {
     submitted: i64,
     expires: Option<i64>,
     days_limit: Arc<AtomicI64>,
+    expired: Arc<AtomicBool>,
 }
 
 impl PartialEq for SessionResult {
@@ -283,6 +301,7 @@ impl PartialEq for SessionResult {
         self.submitted == other.submitted
             && self.expires == other.expires
             && Arc::ptr_eq(&self.days_limit, &other.days_limit)
+            && Arc::ptr_eq(&self.expired, &other.expired)
     }
 }
 
@@ -297,12 +316,77 @@ impl SessionResult {
     }
 
     pub(crate) fn current(&self) -> bool {
-        self.deadline().is_none_or(before_deadline)
+        self.current_at(std::time::SystemTime::now())
+    }
+
+    fn current_at(&self, now: std::time::SystemTime) -> bool {
+        if self.deadline().is_some_and(|at| {
+            now.duration_since(std::time::UNIX_EPOCH)
+                .map_or(true, |t| i128::from(t.as_secs()) >= i128::from(at))
+        }) {
+            self.expired.store(true, Ordering::Release);
+        }
+        !self.expired.load(Ordering::Acquire)
     }
 
     pub(crate) fn expires_at(&self) -> Option<std::time::SystemTime> {
         let seconds = u64::try_from(self.deadline()?).ok()?;
         std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn natural_or_persisted_expiry_survives_a_clock_rollback() -> CatalogResult<()> {
+        let root = tempfile::tempdir()?;
+        let catalog = Catalog::open(root.path())?;
+        let db = catalog.connection()?;
+        const PLUGIN: &str = "org.lesportal.example";
+        let manifest = include_bytes!("../../../../examples/process-plugin/package/manifest.json");
+        db.execute("INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'hash','source')", params![PLUGIN, manifest.as_slice()])?;
+        catalog.set_activity_policy(PLUGIN, "hash", "source", &PolicyChange::Retention(1))?;
+        let packages = catalog.list()?;
+        let submit = |id| {
+            catalog.record_submission(
+                &mut None,
+                PLUGIN,
+                &packages[0].manifest.actions[0],
+                id,
+                id,
+                None,
+                None,
+                &json!({}),
+            )
+        };
+        let (_, timed) = submit("timed")?;
+        let (_, erased) = submit("erased")?;
+        let (_, unaffected) = submit("unaffected")?;
+        let at = timed.expires_at().unwrap();
+        let before = at - Duration::from_secs(1);
+        assert!(timed.current_at(before));
+        assert!(!timed.current_at(at));
+        assert!(!timed.current_at(before));
+        // Physical cleanup can happen before any live view observes the deadline.
+        let cached = catalog.task_rows(Some(PLUGIN))?;
+        db.execute(
+            "UPDATE task_history SET expires=unixepoch()-1 WHERE id='erased'",
+            [],
+        )?;
+        catalog.maintain_detail_expiry(&db)?;
+        assert!(!erased.current_at(UNIX_EPOCH));
+        assert!(
+            !cached
+                .iter()
+                .find(|row| row.id == "erased")
+                .unwrap()
+                .session_feedback_current()
+        );
+        assert!(unaffected.current_at(before));
+        Ok(())
     }
 }
 
@@ -320,8 +404,7 @@ impl TaskRow {
     }
 
     pub(crate) fn detail_current(&self) -> bool {
-        self.expires.is_some_and(before_deadline)
-            && self.visibility.as_ref().is_some_and(SessionResult::current)
+        self.expires.is_some() && self.visibility.as_ref().is_some_and(SessionResult::current)
     }
 }
 
@@ -574,9 +657,12 @@ impl Catalog {
         };
         tx.execute("INSERT INTO activity_preferences(plugin_id,detail_days) VALUES (?1,?2) ON CONFLICT(plugin_id) DO UPDATE SET detail_days=excluded.detail_days",params![id,days])?;
         tx.execute("UPDATE task_history SET expires=min(expires,submitted+?2*86400) WHERE plugin_id=?1 AND expires IS NOT NULL",params![id,days])?;
-        Self::expire_details(&tx)?;
         let mut retention = self.activity_revisions.retention.lock().unwrap();
+        let (_, expired) = self.expire_details(&tx)?;
         self.commit_feedback_update(id, tx, |_| {
+            for flag in expired {
+                flag.store(true, Ordering::Release);
+            }
             if let Some(limits) = retention.get_mut(id) {
                 limits.limit(days);
             }
@@ -587,15 +673,50 @@ impl Catalog {
         self.activity_revisions.changed(true, false);
         Ok(())
     }
-    fn expire_details(db: &Connection) -> rusqlite::Result<usize> {
-        db.execute("UPDATE task_history SET detail_input=NULL,detail_output=NULL,expires=NULL,detail_expired=1 WHERE expires<=unixepoch()",[])
+    fn expire_details(&self, db: &Connection) -> rusqlite::Result<(usize, Vec<Arc<AtomicBool>>)> {
+        let mut update = db.prepare("UPDATE task_history SET detail_input=NULL,detail_output=NULL,expires=NULL,detail_expired=1 WHERE expires<=unixepoch() RETURNING id")?;
+        let mut rows = update.query([])?;
+        let mut expired = Vec::new();
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if let Some(flag) = self
+                .activity_revisions
+                .result_expiry
+                .lock()
+                .unwrap()
+                .live
+                .get(&id)
+                .and_then(Weak::upgrade)
+            {
+                expired.push(flag);
+            }
+            count += 1;
+        }
+        Ok((count, expired))
     }
     pub(crate) fn reopen_tasks(&self) -> CatalogResult<()> {
         let db = self.connection()?;
         db.execute("UPDATE task_history SET status='结果待确认',code='HOST_RESTARTED',finished=unixepoch() WHERE finished IS NULL",[])?;
-        Self::expire_details(&db)?;
+        self.expire_committed(&db)?;
         self.activity_revisions.changed(true, false);
         Ok(())
+    }
+
+    fn expire_committed(&self, db: &Connection) -> rusqlite::Result<usize> {
+        // A history reader may already have queried the old rows. Order token
+        // attachment against erasure just as we do for an explicit history clear.
+        let _guard = self.activity_revisions.retention.lock().unwrap();
+        let (count, expired) = self.expire_details(db)?;
+        if count != 0 {
+            for flag in expired {
+                flag.store(true, Ordering::Release);
+            }
+            self.activity_revisions
+                .retention_revision
+                .fetch_add(1, Ordering::Release);
+        }
+        Ok(count)
     }
     pub(crate) fn record_submission(
         &self,
@@ -623,7 +744,8 @@ impl Catalog {
                 SELECT ?1,plugin_id,?3,?4,?5,'等待调度',?6,CASE WHEN ?7>0 THEN unixepoch()+?7*86400 END,?8,content_hash,source
                 FROM installations WHERE plugin_id=?2 RETURNING rowid, submitted, expires",
                 params![execution,plugin,action.action_id,root,parent,detail,days,config],
-                |row| Ok((row.get(0)?, SessionResult { submitted: row.get(1)?, expires: row.get(2)?, days_limit })),
+                |row| Ok((row.get(0)?, SessionResult { submitted: row.get(1)?, expires: row.get(2)?, days_limit,
+                    expired: self.activity_revisions.result_expiry.lock().unwrap().watch(execution, false) })),
             ).optional()?.ok_or("对应插件已移除，无法登记动作。")?;
             tx.commit()?;
             self.activity_revisions.changed(true, false);
@@ -801,7 +923,7 @@ impl Catalog {
         // Queries hide expired details immediately. Physical erasure can retry
         // after another writer without delaying the library command queue.
         db.busy_timeout(std::time::Duration::ZERO)?;
-        match Self::expire_details(db) {
+        match self.expire_committed(db) {
             Ok(count) => {
                 self.activity_revisions.changed(count != 0, false);
                 Ok(earliest()?.0)
@@ -853,8 +975,10 @@ impl Catalog {
             }
             let more = rows.len() > 200;
             rows.truncate(200);
+            let mut expiry = self.activity_revisions.result_expiry.lock().unwrap();
             for task in &mut rows {
                 task.visibility = Some(SessionResult {
+                    expired: expiry.watch(&task.id, task.detail_expired),
                     submitted: task.timestamp,
                     expires: task.expires,
                     days_limit: groups
@@ -876,6 +1000,12 @@ impl Catalog {
     ) -> CatalogResult<(TaskRow, FeedbackPermit)> {
         let scope = self.feedback_permit(plugin);
         let days_limit = self.result_days_limit(plugin);
+        let expired = self
+            .activity_revisions
+            .result_expiry
+            .lock()
+            .unwrap()
+            .watch(id, false);
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let mut task = Self::query_tasks(&tx, None, None, Some(id))?
@@ -909,7 +1039,11 @@ impl Catalog {
             }
             FeedbackChannel::Window => {}
         }
+        if task.detail_expired {
+            expired.store(true, Ordering::Release);
+        }
         task.visibility = Some(SessionResult {
+            expired,
             submitted: task.timestamp,
             expires: task.expires,
             days_limit,
