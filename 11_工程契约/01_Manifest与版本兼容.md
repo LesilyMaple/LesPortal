@@ -27,6 +27,7 @@
 | description | 字符串 | 否 | 纯文本说明，不作为代码执行或授权来源 |
 | license | 字符串 | 是 | 包声明的许可证标识，合规状态另由审核记录维护 |
 | entrypoint | 相对可执行文件路径 | 是 | Windows x64 可执行插件入口；必须在验证后的包内 |
+| packageFiles | 文件对象数组 | 否 | 附加程序、运行库、模型和许可证等随包文件。每项声明包内路径 `path`、字节数 `size`、64 位十六进制 `sha256`。省略时沿用两文件包 |
 | target | 平台/架构对象 | 是 | MVP 仅 windows/x86_64；不兼容平台拒绝启用 |
 | hostApi | minInclusive/maxExclusive 对象 | 是 | 两个明确 SemVer 边界；初版建议 >=0.1.0 且 <0.2.0 |
 | wireProtocol | major/minMinor/maxMinor 对象 | 是 | 指明可协商范围；候选 major 1、minor 0 |

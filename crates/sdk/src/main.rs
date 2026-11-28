@@ -3,7 +3,7 @@ mod simulate;
 
 use lesportal_protocol::{
     MAX_MANIFEST_BYTES, Manifest,
-    package::{MAX_EXECUTABLE_BYTES, entry_path, validate_pe},
+    package::{MAX_EXECUTABLE_BYTES, entry_path, package_path, validate_pe},
 };
 use std::{
     env,
@@ -18,7 +18,8 @@ use std::{
     process::ExitCode,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, MoveFileW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, MoveFileW,
 };
 
 const USAGE: &str = "lesportal-sdk new <action|background|window> <pluginId> <新工程目录>\nlesportal-sdk check <manifest.json>\nlesportal-sdk package <manifest.json> <编译后的 EXE> <新插件目录>\nlesportal-sdk simulate <插件目录> <公开动作 ID> <合成输入 JSON 文件> <日志父目录> [--interrupt-after-accept]";
@@ -61,6 +62,56 @@ fn executable(path: &Path) -> io::Result<File> {
     }
     validate_pe(&mut f)?;
     Ok(f)
+}
+
+fn resource_directory(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid(format!(
+            "资源目录必须是普通目录：{}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn resources(manifest: &Manifest, source: &Path, output: Option<&Path>) -> io::Result<()> {
+    if manifest.package_files.is_empty() {
+        return Ok(());
+    }
+    let _root = resource_directory(source)?;
+    for declared in &manifest.package_files {
+        let path = package_path(&declared.path)?;
+        let mut parent = source.to_owned();
+        let mut guards = Vec::new();
+        for part in path.parent().unwrap() {
+            parent.push(part);
+            guards.push(resource_directory(&parent)?);
+        }
+        let file = source_file(&source.join(&path))?;
+        if let Some(stage) = output {
+            let dest = stage.join(&path);
+            fs::create_dir_all(dest.parent().unwrap())?;
+            let mut out = File::create_new(dest)?;
+            declared.verify_copy(file, &mut out)?;
+            out.sync_all()?;
+        } else {
+            declared.verify_copy(file, io::sink())?;
+        }
+    }
+    Ok(())
+}
+
+fn resource_root(manifest: &Path) -> &Path {
+    manifest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 fn new_directory(
     destination: &Path,
@@ -114,7 +165,8 @@ fn package(manifest: &Path, exe: &Path, out: &Path) -> io::Result<()> {
         fs::create_dir_all(dest.parent().unwrap())?;
         let mut writer = File::create_new(dest)?;
         io::copy(&mut program, &mut writer)?;
-        writer.sync_all()
+        writer.sync_all()?;
+        resources(&m, resource_root(manifest), Some(stage))
     })?;
     println!(
         "正式插件目录 {} · {} v{} · 清单与公开动作契约通过 · 模拟场景未作为打包门禁执行",
@@ -140,7 +192,9 @@ fn run() -> io::Result<()> {
             scaffold::create(string(kind)?, string(id)?, Path::new(dest))
         }
         [cmd, path] if cmd == "check" => {
-            let (m, _) = checked(Path::new(path))?;
+            let path = Path::new(path);
+            let (m, _) = checked(path)?;
+            resources(&m, resource_root(path), None)?;
             println!(
                 "{} v{} · 清单及 {} 个公开动作契约通过",
                 m.plugin_id,

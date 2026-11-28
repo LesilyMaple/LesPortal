@@ -1,4 +1,4 @@
-use super::{checked, executable, invalid, limited, write};
+use super::{checked, executable, invalid, limited, resources, write};
 use lesportal_protocol::{
     FEATURES, Frame, HOST_API, MAX_FRAME_BYTES, Manifest, Message,
     package::entry_path,
@@ -68,6 +68,7 @@ pub(super) fn run(
         let mut exe = executable(&pkg.join(&entry))?;
         let copy = dir.join("program");
         write(&copy, Path::new("manifest.json"), &bytes)?;
+        resources(&manifest, pkg, Some(&copy))?;
         let run_exe = copy.join(entry);
         fs::create_dir_all(run_exe.parent().unwrap())?;
         {

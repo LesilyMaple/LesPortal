@@ -19,7 +19,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'SDK contract gate rejected the plugin.' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $temp 'plugin.zip'
-    [IO.Compression.ZipFile]::CreateFromDirectory($payload,$zip)
+    # Include the SDK's complete verified layout with UTF-8 archive member names.
+    [IO.Compression.ZipFile]::CreateFromDirectory($payload, $zip, [IO.Compression.CompressionLevel]::Optimal, $false, [Text.Encoding]::UTF8)
     [IO.File]::Move($zip,$destination)
 } finally {
     if (([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($temp)) -eq $parent) -and
