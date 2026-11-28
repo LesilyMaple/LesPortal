@@ -28,6 +28,18 @@ pub fn enable_dpi() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }
+pub fn event_point(window: &Window, location: gpui_kit::Point<gpui_kit::Pixels>) -> Pt {
+    let scale = window.scale_factor();
+    let mut point = POINT {
+        x: (f32::from(location.x) * scale).round() as i32,
+        y: (f32::from(location.y) * scale).round() as i32,
+    };
+    if unsafe { ClientToScreen(hwnd(window), &mut point) } != 0 {
+        Pt::new(point.x, point.y)
+    } else {
+        cursor()
+    }
+}
 pub fn cursor() -> Pt {
     let mut p = POINT::default();
     unsafe {
@@ -86,7 +98,10 @@ pub fn window_candidates() -> Vec<Area> {
     }
     list
 }
-pub fn popup(h: HWND, r: Area, activate: bool) {
+pub fn popup(h: HWND, r: Area, activate: bool) -> Result<(), String> {
+    if h.is_null() {
+        return Err("无法建立置顶窗口".into());
+    }
     unsafe {
         let style = GetWindowLongW(h, GWL_STYLE) as u32;
         SetWindowLongW(
@@ -107,7 +122,7 @@ pub fn popup(h: HWND, r: Area, activate: bool) {
             (&raw const preference).cast(),
             4,
         );
-        SetWindowPos(
+        let shown = SetWindowPos(
             h,
             HWND_TOPMOST,
             r.x,
@@ -116,10 +131,22 @@ pub fn popup(h: HWND, r: Area, activate: bool) {
             r.h,
             SWP_FRAMECHANGED | SWP_SHOWWINDOW | if activate { 0 } else { SWP_NOACTIVATE },
         );
+        let mut actual = RECT::default();
+        if shown == 0
+            || IsWindowVisible(h) == 0
+            || GetWindowRect(h, &mut actual) == 0
+            || area(actual) != r
+        {
+            return Err("无法在指定显示器上定位截图窗口".into());
+        }
         if activate {
             SetForegroundWindow(h);
         }
     }
+    Ok(())
+}
+pub fn foreground(h: HWND) -> bool {
+    unsafe { GetForegroundWindow() == h }
 }
 pub fn flush() {
     unsafe {
@@ -253,7 +280,7 @@ pub fn capture(r: Area) -> Result<RgbaImage, String> {
     }
     Ok(d.image())
 }
-pub fn copy_image(h: HWND, img: &RgbaImage) -> Result<(), String> {
+pub fn copy_image(h: HWND, img: &RgbaImage, ticket: &crate::ipc::Ticket) -> Result<(), String> {
     let (w, ht) = img.dimensions();
     let header = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -298,14 +325,42 @@ pub fn copy_image(h: HWND, img: &RgbaImage) -> Result<(), String> {
             GlobalFree(handle);
             return Err("剪贴板正被占用，请重试".into());
         }
-        let ok = EmptyClipboard() != 0 && !SetClipboardData(8, handle).is_null();
+        let commit = ticket.commit_if_active(|| {
+            if EmptyClipboard() != 0 && !SetClipboardData(8, handle).is_null() {
+                Ok(())
+            } else {
+                Err("写入剪贴板失败".into())
+            }
+        });
         CloseClipboard();
-        if !ok {
+        if let Err(error) = commit {
             GlobalFree(handle);
-            return Err("写入剪贴板失败".into());
+            return Err(error);
         }
     }
     Ok(())
+}
+unsafe extern "system" fn file_format_changed(
+    hwnd: HWND,
+    msg: u32,
+    _: WPARAM,
+    data: LPARAM,
+) -> usize {
+    if msg == WM_NOTIFY && data != 0 {
+        let notification = unsafe { &*(data as *const OFNOTIFYW) };
+        if notification.hdr.code == CDN_TYPECHANGE && !notification.lpOFN.is_null() {
+            let second = unsafe { (*notification.lpOFN).nFilterIndex } == 2;
+            let ext = if second {
+                windows_sys::w!("jpg")
+            } else {
+                windows_sys::w!("png")
+            };
+            unsafe {
+                SendMessageW(GetParent(hwnd), CDM_SETDEFEXT, 0, ext as isize);
+            }
+        }
+    }
+    0
 }
 pub fn save_dialog(owner: HWND, video: bool, long: bool) -> Result<Option<PathBuf>, String> {
     let filters = if video {
@@ -333,7 +388,16 @@ pub fn save_dialog(owner: HWND, video: bool, long: bool) -> Result<Option<PathBu
         } else {
             windows_sys::w!("png")
         },
-        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+        lpfnHook: if !video && !long {
+            Some(file_format_changed)
+        } else {
+            None
+        },
+        Flags: OFN_OVERWRITEPROMPT
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | OFN_EXPLORER
+            | if !video && !long { OFN_ENABLEHOOK } else { 0 },
         ..Default::default()
     };
     if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
@@ -344,10 +408,25 @@ pub fn save_dialog(owner: HWND, video: bool, long: bool) -> Result<Option<PathBu
         };
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Ok(Some(PathBuf::from(OsString::from_wide(&buf[..len]))))
+    let destination = PathBuf::from(OsString::from_wide(&buf[..len]));
+    let ext = destination
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if video && ext != "mp4" {
+        return Err("录屏文件请使用 .mp4 扩展名".into());
+    }
+    if long && ext != "png" {
+        return Err("长截图请使用 .png 扩展名".into());
+    }
+    if !video && !long && !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        return Err("图片请使用 .png、.jpg 或 .jpeg 扩展名".into());
+    }
+    Ok(Some(destination))
 }
-pub fn save_image(img: &RgbaImage, dst: &Path) -> Result<(), String> {
-    use image::{DynamicImage, ImageFormat};
+pub fn save_image(img: &RgbaImage, dst: &Path, ticket: &crate::ipc::Ticket) -> Result<(), String> {
+    use image::ImageFormat;
     let parent = dst.parent().ok_or("无效的保存路径")?;
     let jpeg = dst
         .extension()
@@ -356,7 +435,7 @@ pub fn save_image(img: &RgbaImage, dst: &Path) -> Result<(), String> {
     let mut writer = std::io::BufWriter::new(tmp.as_file_mut());
     if jpeg {
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 90)
-            .encode_image(&DynamicImage::ImageRgba8(img.clone()))
+            .encode_image(img)
             .map_err(|e| e.to_string())?
     } else {
         img.write_to(&mut writer, ImageFormat::Png)
@@ -364,6 +443,5 @@ pub fn save_image(img: &RgbaImage, dst: &Path) -> Result<(), String> {
     }
     std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
     drop(writer);
-    tmp.persist(dst).map_err(|e| e.to_string())?;
-    Ok(())
+    ticket.commit_if_active(|| tmp.persist(dst).map(|_| ()).map_err(|e| e.to_string()))
 }

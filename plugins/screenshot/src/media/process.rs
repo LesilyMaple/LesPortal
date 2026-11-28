@@ -7,8 +7,9 @@ use std::{
     },
     process::Command,
     ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -241,6 +242,19 @@ pub(super) fn run(
     limit: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
+    run_cancellable(cmd, parts, limit, timeout, None)
+}
+
+pub(super) fn run_cancellable(
+    cmd: &Command,
+    parts: &[&[u8]],
+    limit: usize,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    if cancel.is_some_and(|v| v.load(Ordering::Acquire)) {
+        return Err("识别已取消".into());
+    }
     let mut child = Child::spawn(cmd, limit).map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().expect("piped input");
     thread::scope(|s| {
@@ -250,7 +264,26 @@ pub(super) fn run(
             }
             Ok(())
         });
-        let output = child.finish(timeout)?;
+        let output = if let Some(cancel) = cancel {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    drop(child);
+                    return Err("识别已取消".into());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero()
+                    || child
+                        .done(remaining.min(Duration::from_millis(50)))
+                        .map_err(|e| e.to_string())?
+                {
+                    break;
+                }
+            }
+            child.finish(Duration::ZERO)?
+        } else {
+            child.finish(timeout)?
+        };
         input
             .join()
             .map_err(|_| "写入媒体输入失败".to_owned())?

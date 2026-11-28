@@ -3397,7 +3397,24 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.9",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lesportal-screenshot"
+version = "0.4.0"
+dependencies = [
+ "async-channel",
+ "gpui-kit",
+ "image",
+ "lesportal-protocol",
+ "lesportal-ui",
+ "raw-window-handle",
+ "serde_json",
+ "tempfile",
+ "url",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

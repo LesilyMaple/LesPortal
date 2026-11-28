@@ -9,6 +9,7 @@ use std::{
     io::{Cursor, Read},
     path::PathBuf,
     process::Command,
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -46,7 +47,7 @@ fn read_text(stream: &mut Cursor<Vec<u8>>) -> Result<String, String> {
     stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
     String::from_utf8(buf).map_err(|e| e.to_string())
 }
-fn recognize(image: &RgbaImage, ocr: bool) -> Result<Cursor<Vec<u8>>, String> {
+fn recognize(image: &RgbaImage, ocr: bool, cancel: &AtomicBool) -> Result<Cursor<Vec<u8>>, String> {
     let dir = asset_dir()?;
     let mut cmd = Command::new(dir.join(if ocr {
         "screenshot-ocr.exe"
@@ -58,16 +59,17 @@ fn recognize(image: &RgbaImage, ocr: bool) -> Result<Cursor<Vec<u8>>, String> {
     }
     let width = image.width().to_le_bytes();
     let height = image.height().to_le_bytes();
-    process::run(
+    process::run_cancellable(
         &cmd,
         &[&width, &height, image.as_raw()],
         16 * 1024 * 1024,
         Duration::from_secs(120),
+        Some(cancel),
     )
     .map(Cursor::new)
 }
-pub fn ocr(image: &RgbaImage) -> Result<Vec<OcrLine>, String> {
-    let mut r = recognize(image, true)?;
+pub fn ocr(image: &RgbaImage, cancel: &AtomicBool) -> Result<Vec<OcrLine>, String> {
+    let mut r = recognize(image, true, cancel)?;
     let count = read_u32(&mut r)?;
     if count as usize > r.get_ref().len() / 20 {
         return Err("无效 OCR 行数".into());
@@ -84,8 +86,8 @@ pub fn ocr(image: &RgbaImage) -> Result<Vec<OcrLine>, String> {
         })
         .collect()
 }
-pub fn decode_qr(image: &RgbaImage) -> Result<Option<String>, String> {
-    let mut r = recognize(image, false)?;
+pub fn decode_qr(image: &RgbaImage, cancel: &AtomicBool) -> Result<Option<String>, String> {
+    let mut r = recognize(image, false, cancel)?;
     let text = read_text(&mut r)?;
     Ok((!text.is_empty()).then_some(text))
 }

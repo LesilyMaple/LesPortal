@@ -1,0 +1,95 @@
+{
+  "manifestVersion": {
+    "major": 1,
+    "minor": 0
+  },
+  "pluginId": "org.lesportal.screenshot",
+  "name": "截图",
+  "version": "0.1.0",
+  "publisher": {
+    "name": "LesPortal"
+  },
+  "description": "冻结桌面后框选、标注、复制、另存或钉图。",
+  "license": "MIT",
+  "entrypoint": "lesportal-screenshot.exe",
+  "target": {
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "hostApi": {
+    "minInclusive": "0.1.0",
+    "maxExclusive": "0.2.0"
+  },
+  "wireProtocol": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "requiredFeatures": [
+    "actions.invoke",
+    "windows.open",
+    "runtime.control",
+    "actions.cancel",
+    "desktop.interaction",
+    "upgrade.prepare"
+  ],
+  "optionalFeatures": [],
+  "roles": [
+    "actions",
+    "windows"
+  ],
+  "runtime": {
+    "mode": "onDemand"
+  },
+  "actions": [
+    {
+      "actionId": "screenshot.region",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.region",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "required": true
+          },
+          "width": {
+            "type": "integer",
+            "required": true
+          },
+          "height": {
+            "type": "integer",
+            "required": true
+          }
+        }
+      },
+      "risk": "privileged",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "cooperative",
+      "retrySafety": "notDeclared",
+      "feedback": "task"
+    }
+  ],
+  "windows": [
+    {
+      "windowId": "capture",
+      "titleKey": "window.capture"
+    }
+  ],
+  "resources": {
+    "zh-CN": {
+      "window.capture": "截图",
+      "action.region": "截图（框选）"
+    }
+  },
+  "dependencies": [],
+  "requestedPermissions": [
+    "screen.capture"
+  ],
+  "dataSchemaVersion": 0
+}

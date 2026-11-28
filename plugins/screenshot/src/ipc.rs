@@ -1,0 +1,272 @@
+use async_channel::Sender;
+use lesportal_protocol::{
+    Frame, Manifest, Message,
+    pipe::{client_has_data, connect_client},
+    read_frame, write_frame,
+};
+use std::{
+    collections::VecDeque,
+    env,
+    io::{self, Error},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+#[derive(Clone)]
+pub struct Ticket {
+    pub id: String,
+    pub phase: u8,
+    pub cancelled: Arc<AtomicBool>,
+    pub commit_gate: Arc<std::sync::Mutex<()>>,
+    pub events: mpsc::Sender<Event>,
+}
+pub enum Event {
+    Release(String),
+    Finished(String, Result<Option<(&'static str, u32, u32)>, String>),
+}
+impl Ticket {
+    pub fn cancel(&self) {
+        let _guard = self.commit_gate.lock().unwrap_or_else(|p| p.into_inner());
+        self.cancelled.store(true, Ordering::Release);
+    }
+    pub fn commit_if_active<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = self.commit_gate.lock().unwrap_or_else(|p| p.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("截图任务已取消".into());
+        }
+        action()
+    }
+    pub fn release(&self) {
+        let _ = self.events.send(Event::Release(self.id.clone()));
+    }
+    pub fn done(&self, r: Result<Option<(&'static str, u32, u32)>, String>) {
+        let _ = self.events.send(Event::Finished(self.id.clone(), r));
+    }
+}
+pub enum Ui {
+    Start(Ticket),
+    Cancel(String),
+}
+// Only stable, content-free diagnostics may leave the plugin process.
+fn report(reason: &str) -> (&'static str, &'static str) {
+    match reason {
+        "INTERACTION_BUSY" => ("INTERACTION_BUSY", "另一项桌面交互尚未结束"),
+        "INTERACTION_DENIED" => ("INTERACTION_DENIED", "当前执行没有屏幕采集授权"),
+        "INTERACTION_NOT_READY" => ("INTERACTION_NOT_READY", "截图入口未能及时退场，请重试"),
+        "INTERACTION_CLOSED" => ("INTERACTION_CLOSED", "交互会话已关闭"),
+        "INTERACTION_UNAVAILABLE" => ("INTERACTION_UNAVAILABLE", "当前桌面不支持截图交互"),
+        "没有可用显示器" => ("DISPLAY_UNAVAILABLE", "没有可用显示器"),
+        "无法截取该桌面区域" => ("CAPTURE_FAILED", "无法读取桌面像素"),
+        "本机无法从画面排除控制条，请缩小选区以留出控制空间" => (
+            "CONTROL_SPACE_REQUIRED",
+            "本机无法从画面排除控制条，请缩小选区以留出控制空间",
+        ),
+        "选区过小，请扩大选区后重试" => {
+            ("SELECTION_TOO_SMALL", "选区过小，请扩大选区后重试")
+        }
+        "选区未覆盖可用显示器" => ("SELECTION_OFFSCREEN", "选区未覆盖可用显示器"),
+        "无法在指定显示器上定位截图窗口" => {
+            ("WINDOW_POSITION_FAILED", "无法在指定显示器上定位截图窗口")
+        }
+        "无法建立置顶窗口" => ("WINDOW_UNAVAILABLE", "无法建立截图窗口"),
+        _ => ("CAPTURE_FAILED", "截图会话未能完成，请重新发起"),
+    }
+}
+pub fn run(gui: Sender<Ui>) -> io::Result<()> {
+    let plugin = "org.lesportal.screenshot";
+    let manifest_path = env::current_exe()?
+        .parent()
+        .ok_or_else(|| Error::other("缺少插件目录"))?
+        .join("manifest.json");
+    let manifest = Manifest::parse(&std::fs::read(manifest_path)?)?;
+    let phase = match manifest.version.as_str() {
+        "0.1.0" => 1,
+        "0.2.0" => 2,
+        "0.3.0" => 3,
+        "0.4.0" => 4,
+        _ => return Err(Error::other("截图包版本不匹配")),
+    };
+    if manifest.plugin_id != plugin {
+        return Err(Error::other("插件身份不匹配"));
+    }
+    let var = |k| env::var(k).map_err(Error::other);
+    let runtime = var("LESPORTAL_RUNTIME_ID")?;
+    let generation = var("LESPORTAL_GENERATION")?.parse().map_err(Error::other)?;
+    let mut pipe = connect_client(
+        &var("LESPORTAL_PIPE_NAME")?,
+        var("LESPORTAL_HOST_PID")?.parse().map_err(Error::other)?,
+    )?;
+    let receive = |p: &mut std::fs::File| -> io::Result<Message> {
+        let f = read_frame(p)?;
+        f.validate_session(plugin, &runtime, generation)?;
+        Ok(f.message)
+    };
+    let send =
+        |p: &mut std::fs::File, m| write_frame(p, &Frame::new(plugin, &runtime, generation, m));
+    let Message::Hello { host_api, features } = receive(&mut pipe)? else {
+        return Err(Error::other("缺少握手"));
+    };
+    if !manifest.accepts_host_api(&host_api)?
+        || manifest
+            .required_features
+            .iter()
+            .any(|f| !features.contains(f))
+    {
+        return Err(Error::other("Host 版本不兼容"));
+    }
+    send(
+        &mut pipe,
+        Message::Register {
+            version: manifest.version.clone(),
+            actions: manifest.actions.clone(),
+            features: manifest.required_features.clone(),
+        },
+    )?;
+    let (events, updates) = mpsc::channel();
+    let mut live: Option<Ticket> = None;
+    let mut opened = false;
+    let mut completed = VecDeque::new();
+    loop {
+        while let Ok(e) = updates.try_recv() {
+            match e {
+                Event::Release(id) if live.as_ref().is_some_and(|t| t.id == id) => {
+                    send(&mut pipe, Message::EndInteraction { execution_id: id })?
+                }
+                Event::Finished(id, output) if live.as_ref().is_some_and(|t| t.id == id) => {
+                    let message = match output {
+                        Ok(Some((outcome, width, height))) => Message::Result {
+                            execution_id: id.clone(),
+                            output: serde_json::json!({ "outcome":outcome,"width":width,"height":height }),
+                        },
+                        Ok(None) => Message::Cancelled {
+                            execution_id: id.clone(),
+                        },
+                        Err(reason) => {
+                            let (code, message) = report(&reason);
+                            Message::Error {
+                                execution_id: id.clone(),
+                                namespace: format!("plugin:{plugin}"),
+                                code: code.into(),
+                                message: Some(message.into()),
+                            }
+                        }
+                    };
+                    send(&mut pipe, message)?;
+                    live = None;
+                    completed.push_back(id);
+                    if completed.len() > 1024 {
+                        completed.pop_front();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !client_has_data(&pipe)? {
+            thread::sleep(Duration::from_millis(12));
+            continue;
+        }
+        match receive(&mut pipe)? {
+            Message::Invoke {
+                execution_id,
+                action_id,
+                parameters,
+            } => {
+                if completed.contains(&execution_id)
+                    || live.as_ref().is_some_and(|t| t.id == execution_id)
+                {
+                    continue;
+                }
+                if action_id != "screenshot.region"
+                    || parameters.as_object().is_none_or(|o| !o.is_empty())
+                    || live.is_some()
+                {
+                    send(
+                        &mut pipe,
+                        Message::Error {
+                            execution_id,
+                            namespace: format!("plugin:{plugin}"),
+                            code: "CAPTURE_UNAVAILABLE".into(),
+                            message: Some("当前无法开始新的框选".into()),
+                        },
+                    )?;
+                    continue;
+                }
+                let ticket = Ticket {
+                    id: execution_id.clone(),
+                    phase,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    commit_gate: Default::default(),
+                    events: events.clone(),
+                };
+                send(
+                    &mut pipe,
+                    Message::Accepted {
+                        execution_id: execution_id.clone(),
+                    },
+                )?;
+                live = Some(ticket);
+                opened = false;
+                send(&mut pipe, Message::BeginInteraction { execution_id })?;
+            }
+            Message::InteractionReady {
+                execution_id,
+                error,
+            } => {
+                if let Some(t) = &live
+                    && t.id == execution_id
+                {
+                    if t.cancelled.load(Ordering::Acquire) {
+                        t.done(Ok(None));
+                    } else if let Some(error) = error {
+                        t.done(Err(error));
+                    } else if !opened {
+                        opened = true;
+                        gui.send_blocking(Ui::Start(t.clone()))
+                            .map_err(Error::other)?;
+                    }
+                }
+            }
+            Message::Cancel { execution_id } => {
+                if let Some(t) = &live
+                    && t.id == execution_id
+                {
+                    t.cancel();
+                    if opened {
+                        gui.send_blocking(Ui::Cancel(execution_id))
+                            .map_err(Error::other)?;
+                    } else {
+                        t.done(Ok(None));
+                    }
+                }
+            }
+            Message::PrepareUpgrade {
+                from_schema: 0,
+                to_schema: 0,
+            } => send(
+                &mut pipe,
+                Message::UpgradePrepared {
+                    data_schema_version: 0,
+                },
+            )?,
+            Message::ActivateUpgrade => {}
+            Message::Ping { sequence } => send(&mut pipe, Message::Pong { sequence })?,
+            Message::SetBackground { .. } => {
+                send(&mut pipe, Message::BackgroundState { enabled: false })?
+            }
+            Message::Stop => {
+                if let Some(t) = live {
+                    t.cancel();
+                }
+                return Ok(());
+            }
+            _ => return Err(Error::other("收到不支持的会话消息")),
+        }
+    }
+}
