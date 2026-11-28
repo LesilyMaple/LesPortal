@@ -394,6 +394,7 @@ pub fn save_dialog(owner: HWND, video: bool, long: bool) -> Result<Option<PathBu
             None
         },
         Flags: OFN_OVERWRITEPROMPT
+            | OFN_NOTESTFILECREATE
             | OFN_NOCHANGEDIR
             | OFN_PATHMUSTEXIST
             | OFN_EXPLORER
