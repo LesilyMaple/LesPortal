@@ -12,9 +12,22 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 截图工具栏图标补丁
+
+已安装完整版 0.4.0 时，打开「插件库 → 截图 → 选择升级 ZIP」，选择下表的 0.4.1 并确认升级。首次安装从插件库「导入 ZIP」进入。各期使用相同的动作 ID 和原有分期，17 个原版矢量图形嵌入截图程序。
+
+| 插件版本 | 压缩大小 | ZIP SHA-256 |
+| --- | ---: | --- |
+| [0.1.1](target/screenshot-releases/toolbar-0.4.1-win-x64/LesPortal-Screenshot-0.1.1-win-x64.zip) | 9.7 MiB | `7575418691a02692865833b6534ea9914dbe83f367e438fe7a79575b2d14fa79` |
+| [0.2.1](target/screenshot-releases/toolbar-0.4.1-win-x64/LesPortal-Screenshot-0.2.1-win-x64.zip) | 34.8 MiB | `aaaae7554ab592466591edb1287e8dcbbb527ac0c6b6aed100590349384da07b` |
+| [0.3.1](target/screenshot-releases/toolbar-0.4.1-win-x64/LesPortal-Screenshot-0.3.1-win-x64.zip) | 34.8 MiB | `1deee902a2a069778916e9d3b1dd4870981c9b15897cdd5e689e87274c86850d` |
+| [0.4.1](target/screenshot-releases/toolbar-0.4.1-win-x64/LesPortal-Screenshot-0.4.1-win-x64.zip) | 72.1 MiB | `09b83ed613d32b4cfcaa51bb983a29e5560051b38d61db0b706c8239a5a23091` |
+
+插件通过 Windows x64 离线 Release 构建。已核对包内 17 个 SVG 的嵌入字节、程序与各期资源的 SHA-256，截图 EXE 为 `056c246aae17e51e6b959eee1fa4741c5c5a2d4d237ab980ac2adb0150f1cdb3`。窄屏换行、混合 DPI、悬停提示及工具切换的操作与预期见[用户实机验收](plugins/screenshot/README.md#用户实机验收)。
+
 ## 截图插件与配套 Host（2026-11-28）
 
-四份插件 ZIP 可分别离线安装。日常使用直接从「插件库 → 导入 ZIP」选择 0.4.0 完整版。在另一台机器上使用时，将配套空 Host 解压至可写目录后启动，再导入插件。
+四份插件 ZIP 可分别离线安装。此表保留 0.4.0 及前三期的原始发行记录。最新工具栏见上方图标补丁。在另一台机器上使用时，将配套空 Host 解压至可写目录后启动，再导入插件。
 
 | 发行包 | ZIP 成员 | 压缩大小 | ZIP SHA-256 |
 | --- | ---: | ---: | --- |
