@@ -795,11 +795,29 @@ impl LibraryWindow {
                     .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
                 );
             }
-            if task.detail_current()
-                && let Some(detail) = &task.detail
-            {
-                row = row
-                    .child(Label::new(detail.clone()).text_size(lesportal_ui::SECONDARY_TEXT_SIZE));
+            if task.detail_current() {
+                let expanded = a.detail_id.as_deref() == Some(&task.id);
+                let selection = (!expanded).then(|| task.id.clone());
+                row = row.child(
+                    Button::new(format!("task-detail-{}", task.id))
+                        .ghost()
+                        .label(if expanded {
+                            lesportal_ui::zh!("task.collapseDetail")
+                        } else {
+                            lesportal_ui::zh!("task.showDetail")
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.send(
+                                Command::Activity(ActivityCommand::TaskDetail(selection.clone())),
+                                cx,
+                            );
+                        })),
+                );
+                if let Some(detail) = &task.detail {
+                    row = row.child(
+                        Label::new(detail.clone()).text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    );
+                }
             }
             let id = task.id.clone();
             use crate::catalog::activity::{FeedbackChannel, FeedbackStatus};

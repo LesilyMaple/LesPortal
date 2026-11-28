@@ -1022,7 +1022,9 @@ mod tests {
         let (retry, _) = catalog.feedback_task(PLUGIN, &id, FeedbackChannel::Window)?;
         assert!(retry.saved_feedback.is_some());
         let saved_window = window(retry.visibility.unwrap());
-        let history = catalog.task_rows(Some(PLUGIN))?.pop().unwrap();
+        let mut history = catalog.task_rows(Some(PLUGIN))?.pop().unwrap();
+        assert!(history.detail.is_none());
+        Catalog::load_task_detail(&db, &mut history)?;
         assert!(history.detail.is_some() && history.detail_current());
         policy(0)?;
         policy(7)?;

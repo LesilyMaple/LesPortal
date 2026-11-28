@@ -164,7 +164,28 @@ fn check_task(
         output.state,
         ExecutionState::Succeeded(json!({"text":expected}).into())
     );
+    assert!(task.detail.is_none());
+    conn.commands
+        .send(Command::Activity(ActivityCommand::TaskDetail(Some(
+            id.into(),
+        ))))
+        .unwrap();
+    let state = wait_state(conn, |s| {
+        s.activity
+            .tasks
+            .iter()
+            .any(|t| t.id == id && t.detail.is_some())
+    });
+    let task = state.activity.tasks.iter().find(|t| t.id == id).unwrap();
     assert!(task.detail.as_deref().unwrap().contains(expected));
+    assert!(
+        state
+            .activity
+            .tasks
+            .iter()
+            .filter(|t| t.id != id)
+            .all(|t| t.detail.is_none())
+    );
     println!(
         "source={source} plugin={PLUGIN} action=echo config={:?} execution={id} status={} result={expected} count={}",
         task.config,

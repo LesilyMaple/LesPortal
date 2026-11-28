@@ -97,6 +97,7 @@ impl SelectionTrigger {
 pub(crate) enum ActivityCommand {
     Filter(Option<String>),
     FailedFeedbackPage(Option<u32>),
+    TaskDetail(Option<String>),
     PrepareFeedback {
         plugin: String,
         id: String,
@@ -175,6 +176,7 @@ pub(crate) struct FeedbackItem {
 #[derive(Clone, Default)]
 pub(crate) struct ActivityState {
     pub filter: Option<String>,
+    pub detail_id: Option<String>,
     pub failed_feedback_page: Option<u32>,
     pub more_failed_feedback: bool,
     pub history_read_error: Option<String>,
@@ -470,9 +472,19 @@ impl Library {
             .and_then(|stamp| u64::try_from(stamp).ok())
             .and_then(|stamp| UNIX_EPOCH.checked_add(Duration::from_secs(stamp)));
         let revision = c.activity_revisions().0;
-        let (tasks, more) = c
+        let (mut tasks, more) = c
             .task_page(&db, a.filter.as_deref(), a.failed_feedback_page)
             .map_err(|e| e.to_string())?;
+        if let Some(id) = &a.detail_id {
+            if let Some(task) = tasks
+                .iter_mut()
+                .find(|task| task.id == *id && task.detail_current())
+            {
+                Catalog::load_task_detail(&db, task).map_err(|e| e.to_string())?;
+            } else {
+                a.detail_id = None;
+            }
+        }
         self.next_detail_expiry = next;
         a.tasks = Arc::new(tasks);
         a.more_failed_feedback = more;
@@ -639,12 +651,21 @@ impl Library {
     ) -> Result<String, String> {
         match cmd {
             ActivityCommand::Filter(plugin) => {
+                self.state.activity.detail_id = None;
+                self.loaded_tasks = HistoryRead::Empty;
                 self.state.activity.filter = plugin;
                 self.state.activity.failed_feedback_page = None;
                 return Ok("已更新。".into());
             }
             ActivityCommand::FailedFeedbackPage(page) => {
+                self.state.activity.detail_id = None;
+                self.loaded_tasks = HistoryRead::Empty;
                 self.state.activity.failed_feedback_page = page;
+                return Ok("已更新。".into());
+            }
+            ActivityCommand::TaskDetail(id) => {
+                self.state.activity.detail_id = id;
+                self.loaded_tasks = HistoryRead::Empty;
                 return Ok("已更新。".into());
             }
             ActivityCommand::PrepareFeedback {

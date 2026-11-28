@@ -946,6 +946,20 @@ impl Catalog {
         }
     }
 
+    pub(crate) fn load_task_detail(db: &Connection, task: &mut TaskRow) -> CatalogResult<()> {
+        if task.detail_current() {
+            task.detail = db
+                .query_row(
+                    "SELECT coalesce(detail_input,'') || ' → ' || coalesce(detail_output,'')
+                 FROM task_history WHERE id=?1 AND expires>unixepoch() AND detail_expired=0",
+                    [&task.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn task_rows(&self, filter: Option<&str>) -> CatalogResult<Vec<TaskRow>> {
         self.task_page(&self.connection()?, filter, None)
             .map(|(rows, _)| rows)
@@ -1075,53 +1089,50 @@ impl Catalog {
             condition.push_str(" AND (window_failed OR notification_failed OR copy_failed)");
         }
         let mut q = db.prepare(&format!("SELECT plugin_id,action_id,id,root,parent,status,code,delivery,submitted,
-            CASE WHEN ?2=0 AND expires>unixepoch() THEN coalesce(detail_input,'')||' → '||coalesce(detail_output,'') END,config_id,window_failed,notification_failed,
+            config_id,window_failed,notification_failed,
             force_runtime,force_generation,force_pid,expires,copy_failed,detail_expired FROM task_history WHERE {condition}
-            ORDER BY submitted DESC,rowid DESC LIMIT ?3 OFFSET ?4"))?;
+            ORDER BY submitted DESC,rowid DESC LIMIT ?2 OFFSET ?3"))?;
         let limit = if failed_page.is_some() { 201 } else { 200 };
         let offset = i64::from(failed_page.unwrap_or(0)) * 200;
-        Ok(
-            q.query_map(params![id.or(filter), id.is_some(), limit, offset], |r| {
-                Ok(TaskRow {
-                    plugin: r.get(0)?,
-                    action: r.get(1)?,
-                    id: r.get(2)?,
-                    root: r.get(3)?,
-                    parent: r.get(4)?,
-                    status: r.get(5)?,
-                    code: r.get(6)?,
-                    delivery: r.get(7)?,
-                    timestamp: r.get(8)?,
-                    detail: r.get(9)?,
-                    config: r.get(10)?,
-                    saved_feedback: None,
-                    visibility: None,
-                    expires: r.get(16)?,
-                    copy_status: match r.get::<_, i64>(17)? {
-                        0 => FeedbackStatus::NoFailure,
-                        2 => FeedbackStatus::UnsupportedText,
-                        _ => FeedbackStatus::Retryable,
-                    },
-                    detail_expired: r.get(18)?,
-                    window_failed: r.get(11)?,
-                    notification_failed: r.get(12)?,
-                    force_stop: match r.get::<_, Option<String>>(13)? {
-                        Some(runtime) => Some(ForceStopEvidence {
-                            runtime,
-                            generation: {
-                                let stored: i64 = r.get(14)?;
-                                u64::try_from(stored).map_err(|_| {
-                                    rusqlite::Error::IntegralValueOutOfRange(14, stored)
-                                })?
-                            },
-                            pid: r.get(15)?,
-                        }),
-                        None => None,
-                    },
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?,
-        )
+        Ok(q.query_map(params![id.or(filter), limit, offset], |r| {
+            Ok(TaskRow {
+                plugin: r.get(0)?,
+                action: r.get(1)?,
+                id: r.get(2)?,
+                root: r.get(3)?,
+                parent: r.get(4)?,
+                status: r.get(5)?,
+                code: r.get(6)?,
+                delivery: r.get(7)?,
+                timestamp: r.get(8)?,
+                detail: None,
+                config: r.get(9)?,
+                saved_feedback: None,
+                visibility: None,
+                expires: r.get(15)?,
+                copy_status: match r.get::<_, i64>(16)? {
+                    0 => FeedbackStatus::NoFailure,
+                    2 => FeedbackStatus::UnsupportedText,
+                    _ => FeedbackStatus::Retryable,
+                },
+                detail_expired: r.get(17)?,
+                window_failed: r.get(10)?,
+                notification_failed: r.get(11)?,
+                force_stop: match r.get::<_, Option<String>>(12)? {
+                    Some(runtime) => Some(ForceStopEvidence {
+                        runtime,
+                        generation: {
+                            let stored: i64 = r.get(13)?;
+                            u64::try_from(stored)
+                                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(13, stored))?
+                        },
+                        pid: r.get(14)?,
+                    }),
+                    None => None,
+                },
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
     }
     pub(crate) fn clear_history(
         &self,

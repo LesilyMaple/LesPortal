@@ -228,6 +228,9 @@ impl Catalog {
                  PRAGMA user_version=10;",
             )?;
         }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS task_history_time ON task_history(submitted)",
+        )?;
         tx.commit()?;
         Ok(this)
     }

@@ -372,6 +372,8 @@
   "wheel.cancelDrop": "取消拖放",
   "wheel.ended": "轮盘保存服务已结束。",
   "wheel.changed": "已保存布局发生变化，请放弃草稿后重新编辑。",
+  "task.showDetail": "查看详情",
+  "task.collapseDetail": "收起详情",
   "task.displayedCount": "已显示 {} 条任务（最多 200 条）",
   "task.namedConfig": "当前配置名称 · {}"
 }
