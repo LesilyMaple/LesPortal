@@ -102,6 +102,7 @@ pub(crate) struct RuntimePackage {
     pub standard_data: PathBuf,
     pub cache: PathBuf,
     pub temporary: PathBuf,
+    entry_check: Option<package_files::EntryCheck>,
     _guards: Vec<File>,
 }
 
@@ -116,6 +117,7 @@ impl RuntimePackage {
             standard_data: directory.to_owned(),
             cache: directory.to_owned(),
             temporary: directory.to_owned(),
+            entry_check: None,
             _guards: Vec::new(),
         }
     }
@@ -527,7 +529,7 @@ impl Catalog {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         upgrade::require_idle(&tx, id)?;
         if enabled {
-            self.verified_record(&tx, id, false)?;
+            self.pinned_record(&tx, id, false)?.verify_entrypoint()?;
         }
         if tx.execute(
             "UPDATE installations SET enabled = ?1 WHERE plugin_id = ?2 AND state = 'installed'",
@@ -541,19 +543,24 @@ impl Catalog {
     }
 
     pub(crate) fn runtime(&self, id: &str) -> Result<RuntimePackage, String> {
-        self.runtime_with_timeout(id, Duration::from_secs(3))
-            .map_err(|e| format!("准备插件运行环境失败：{e}"))
+        let mut package = self
+            .prepare_session(id, Duration::from_secs(3))
+            .map_err(|e| e.to_string())?;
+        package
+            .verify_entrypoint()
+            .map_err(|e| format!("准备插件运行环境失败：{e}"))?;
+        Ok(package)
     }
 
-    pub(crate) fn runtime_with_timeout(
+    pub(crate) fn prepare_session(
         &self,
         id: &str,
         timeout: Duration,
     ) -> CatalogResult<RuntimePackage> {
-        self.verified_record(&self.connection_with_timeout(timeout)?, id, true)
+        self.pinned_record(&self.connection_with_timeout(timeout)?, id, true)
     }
 
-    fn verified_record(
+    fn pinned_record(
         &self,
         db: &Connection,
         id: &str,
@@ -572,7 +579,7 @@ impl Catalog {
             return Err("插件尚未确认启用".into());
         }
         let generation = data_generation(db, id)?.ok_or("找不到插件数据代")?;
-        let mut package = package_files::verified(
+        let mut package = package_files::prepare(
             &self.packages,
             &self.plugin_data,
             &bytes,

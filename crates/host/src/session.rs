@@ -132,6 +132,7 @@ pub(crate) struct SessionSnapshot {
     pub unresolved_process_alive: bool,
     pub background: bool,
     pub health: Option<String>,
+    pub(crate) entrypoint_rejected: bool,
     write_closed: bool,
     upgrade_force: bool,
     task_force: bool,
@@ -155,6 +156,7 @@ impl SessionSnapshot {
             force_executions: Vec::new(),
             background: false,
             health: None,
+            entrypoint_rejected: false,
             write_closed: false,
             executions: Vec::new(),
         }
@@ -315,7 +317,11 @@ impl Session {
         self.stopping.probe_succeeded.load(Ordering::Acquire)
     }
 
-    fn start(package: RuntimePackage, probe_from: Option<u32>, standby: bool) -> io::Result<Self> {
+    fn start(
+        mut package: RuntimePackage,
+        probe_from: Option<u32>,
+        standby: bool,
+    ) -> io::Result<Self> {
         let instance = Instance {
             probe_from,
             standby,
@@ -333,6 +339,15 @@ impl Session {
         let worker = thread::Builder::new()
             .name("plugin-session".into())
             .spawn(move || {
+                // The guarded entrypoint stays pinned through process exit. Hash it on this
+                // session's thread before any process can start or receive an invocation.
+                if let Err(error) = package.verify_entrypoint() {
+                    let mut snapshot = worker_state.lock().unwrap();
+                    snapshot.entrypoint_rejected = true;
+                    snapshot.set_phase(SessionPhase::Failed(error.to_string()));
+                    end_active(&mut snapshot, ExecutionState::Interrupted);
+                    return Ok(());
+                }
                 let result =
                     run_worker(&package, &instance, &receiver, &worker_state, &worker_stop);
                 if let Err(error) = &result {

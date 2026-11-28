@@ -462,9 +462,8 @@ impl Library {
             if !blocked {
                 if self.start_on_enable(&id) {
                     match self.background_storage(&id, |lib| {
-                        let package =
-                            catalog.runtime_with_timeout(&id, std::time::Duration::ZERO)?;
-                        Ok(lib.start_verified(&id, package)?)
+                        let package = catalog.prepare_session(&id, std::time::Duration::ZERO)?;
+                        Ok(lib.start_session(&id, package)?)
                     }) {
                         Ok(false) => continue,
                         Err(e) => {

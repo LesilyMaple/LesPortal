@@ -243,11 +243,34 @@ pub(super) fn inspect_plugin(source: &Path) -> CatalogResult<(String, String)> {
     Ok((manifest.plugin_id, manifest.version))
 }
 
-pub(super) fn verified_program(
+pub(super) struct EntryCheck {
+    manifest_bytes: Vec<u8>,
+    expected_hash: String,
+    file: File,
+}
+
+impl EntryCheck {
+    fn verify(&mut self) -> CatalogResult<()> {
+        self.file.rewind()?;
+        if hash_and_copy(&self.manifest_bytes, &mut self.file, io::sink())? != self.expected_hash {
+            return Err("受管包入口文件的 SHA-256 已改变，拒绝启动".into());
+        }
+        Ok(())
+    }
+}
+
+struct PinnedProgram {
+    executable: PathBuf,
+    manifest: Manifest,
+    guards: Vec<File>,
+    check: EntryCheck,
+}
+
+fn pin_program(
     packages: &Path,
     expected_manifest: &[u8],
     expected_hash: &str,
-) -> CatalogResult<(PathBuf, Manifest, Vec<File>)> {
+) -> CatalogResult<PinnedProgram> {
     let directory = package_directory(packages, expected_hash)?;
     let mut guards = vec![directory_handle(packages)?, directory_handle(&directory)?];
     let manifest_file = file_handle(&directory.join("manifest.json"))?;
@@ -260,13 +283,39 @@ pub(super) fn verified_program(
     guards.extend(pin_dirs(&directory, &entry)?);
     verify_layout(&directory, &entry)?;
     let executable = directory.join(&entry);
-    let mut file = file_handle(&executable)?;
-    let hash = hash_and_copy(&bytes, &mut file, io::sink())?;
-    if hash != expected_hash {
-        return Err("受管包入口文件的 SHA-256 已改变，拒绝启动".into());
+    let file = file_handle(&executable)?;
+    guards.push(manifest_file);
+    Ok(PinnedProgram {
+        executable,
+        manifest,
+        guards,
+        check: EntryCheck {
+            manifest_bytes: bytes,
+            expected_hash: expected_hash.to_owned(),
+            file,
+        },
+    })
+}
+
+pub(super) fn verified_program(
+    packages: &Path,
+    expected_manifest: &[u8],
+    expected_hash: &str,
+) -> CatalogResult<(PathBuf, Manifest, Vec<File>)> {
+    let mut program = pin_program(packages, expected_manifest, expected_hash)?;
+    program.check.verify()?;
+    program.guards.push(program.check.file);
+    Ok((program.executable, program.manifest, program.guards))
+}
+
+impl RuntimePackage {
+    pub(crate) fn verify_entrypoint(&mut self) -> CatalogResult<()> {
+        if let Some(check) = self.entry_check.as_mut() {
+            check.verify()?;
+            self._guards.push(self.entry_check.take().unwrap().file);
+        }
+        Ok(())
     }
-    guards.extend([manifest_file, file]);
-    Ok((executable, manifest, guards))
 }
 
 pub(super) fn verified(
@@ -277,8 +326,32 @@ pub(super) fn verified(
     generation: &str,
     create_storage: bool,
 ) -> CatalogResult<RuntimePackage> {
-    let (executable, manifest, mut guards) =
-        verified_program(packages, expected_manifest, expected_hash)?;
+    let mut package = prepare(
+        packages,
+        plugin_data,
+        expected_manifest,
+        expected_hash,
+        generation,
+        create_storage,
+    )?;
+    package.verify_entrypoint()?;
+    Ok(package)
+}
+
+pub(super) fn prepare(
+    packages: &Path,
+    plugin_data: &Path,
+    expected_manifest: &[u8],
+    expected_hash: &str,
+    generation: &str,
+    create_storage: bool,
+) -> CatalogResult<RuntimePackage> {
+    let PinnedProgram {
+        executable,
+        manifest,
+        mut guards,
+        check,
+    } = pin_program(packages, expected_manifest, expected_hash)?;
     let (data, data_guards) =
         generation_directory(plugin_data, &manifest.plugin_id, generation, create_storage)?;
     guards.extend(data_guards);
@@ -300,6 +373,7 @@ pub(super) fn verified(
         standard_data,
         cache,
         temporary,
+        entry_check: Some(check),
         _guards: guards,
     })
 }

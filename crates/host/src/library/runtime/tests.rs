@@ -29,6 +29,36 @@ fn installed_fixture() -> (tempfile::TempDir, Catalog, Library, String) {
     (root, catalog, library, id.into())
 }
 
+#[test]
+fn session_worker_checks_the_pinned_image_before_spawning() {
+    let (root, catalog, mut library, plugin) = installed_fixture();
+    let pkg = &library.state.packages[0];
+    let entry = root
+        .path()
+        .join("plugins")
+        .join(&pkg.content_hash)
+        .join(&pkg.manifest.entrypoint);
+    fs::write(&entry, b"synthetic mismatched checksum").unwrap();
+
+    // Admission does not run the image hash. The session must reject the image
+    // before obtaining a process identity, including when there is no caller to wait for it.
+    library.start(&catalog, &plugin).unwrap();
+    let session = library.live.get_mut(&plugin).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !session.is_finished() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let snapshot = session.snapshot();
+    assert!(snapshot.process.is_none());
+    assert!(
+        matches!(snapshot.phase, SessionPhase::Failed(ref reason) if reason.contains("SHA-256"))
+    );
+    library.advance_runtime(&catalog);
+    assert!(library.state.runtime.blocked.contains(&plugin));
+    assert!(!library.runtime.attempts.contains_key(&plugin));
+}
+
 fn old_session(id: &str) -> Session {
     Session::finished_for_recovery(
         id,

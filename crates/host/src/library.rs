@@ -794,16 +794,18 @@ impl Library {
         if let Some(issue) = self.state.dependency_issue(id) {
             return Err(issue);
         }
-        let verified = catalog.runtime(id)?;
-        self.start_verified(id, verified).map_err(|e| e.to_string())
+        let package = catalog
+            .prepare_session(id, Duration::from_secs(3))
+            .map_err(|e| e.to_string())?;
+        self.start_session(id, package).map_err(|e| e.to_string())
     }
 
-    fn start_verified(
+    fn start_session(
         &mut self,
         id: &str,
-        verified: crate::catalog::RuntimePackage,
+        package: crate::catalog::RuntimePackage,
     ) -> io::Result<()> {
-        let session = Session::enable(verified)?;
+        let session = Session::enable(package)?;
         self.live.insert(id.to_owned(), session);
         self.state.issues.remove(id);
         Ok(())

@@ -662,6 +662,14 @@ impl Library {
         previous: Option<RecoveryRetry>,
         now: Instant,
     ) -> bool {
+        if let Some(error) = self.live[id].inspect_exit(|s| match &s.phase {
+            SessionPhase::Failed(reason) if s.entrypoint_rejected => Some(reason.clone()),
+            _ => None,
+        }) {
+            self.state.runtime.blocked.insert(id.into());
+            self.state.issues.insert(id.into(), error);
+            return true;
+        }
         let (generation, forced) =
             self.live[id].inspect_exit(|s| (s.generation, s.force_stop.is_some()));
         let pending_pause = match previous.filter(|retry| retry.generation == generation) {
@@ -720,15 +728,14 @@ impl Library {
             return Err(issue.into());
         }
         // Complete both fallible storage operations before retiring the session or spending a restart.
-        let verified =
-            self.archive_preparing(id, || catalog.runtime_with_timeout(id, Duration::ZERO))?;
+        let package = self.archive_preparing(id, || catalog.prepare_session(id, Duration::ZERO))?;
         let attempts = self.runtime.attempts.entry(id.into()).or_default();
         attempts.push_back(now);
         host_log(format_args!(
             "event=runtime_restart plugin_id={id} attempt={}",
             attempts.len()
         ));
-        self.start_verified(id, verified)?;
+        self.start_session(id, package)?;
         Ok(())
     }
 }
