@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -42,6 +42,7 @@ pub(super) enum Event {
     State(Phase, String),
     Ready(PathBuf, PathBuf, Duration),
     Error(String, Option<PathBuf>),
+    SavedWithRecovery,
     Saved,
     Closed,
 }
@@ -50,12 +51,17 @@ pub(super) struct Session {
     id: String,
     pub(super) commands: mpsc::Sender<Command>,
     cancelled: Arc<AtomicBool>,
+    commit_gate: Arc<Mutex<()>>,
+    events: async_channel::Sender<Event>,
 }
 thread_local! {static ACTIVE:RefCell<Weak<Session>>=const{RefCell::new(Weak::new())};}
 impl Session {
-    fn stop(&self) -> bool {
+    pub(super) fn stop(&self) -> bool {
+        let _commit = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
         self.cancelled.store(true, Ordering::Release);
-        self.commands.send(Command::Keep).is_ok()
+        // If the actor already exited, its terminal event is ahead of this
+        // fallback in the UI queue. A successful rename must still report Saved.
+        self.commands.send(Command::Keep).is_ok() || self.events.try_send(Event::Closed).is_ok()
     }
 }
 impl Drop for Session {
@@ -84,6 +90,7 @@ fn worker(
     cmd: mpsc::Receiver<Command>,
     events: &async_channel::Sender<Event>,
     cancelled: &AtomicBool,
+    gate: &Mutex<()>,
 ) -> Result<(), String> {
     let send = |event| events.send_blocking(event).is_ok();
     if clipped {
@@ -131,6 +138,7 @@ fn worker(
     let mut rec = media::Recording::start_cancellable(selected, &root, cancelled)?;
     let directory = rec.directory().to_owned();
     let mut phase = Phase::Recording;
+    let mut exported = false;
     let mut last = None;
     loop {
         if matches!(phase, Phase::Recording | Phase::Paused)
@@ -161,6 +169,9 @@ fn worker(
         }
         let command = match cmd.recv_timeout(Duration::from_millis(100)) {
             Ok(c) => c,
+            Err(mpsc::RecvTimeoutError::Timeout) if cancelled.load(Ordering::Acquire) => {
+                Command::Keep
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if phase == Phase::Recording {
@@ -169,45 +180,79 @@ fn worker(
                 return Ok(());
             }
         };
+        let command = if cancelled.load(Ordering::Acquire) {
+            Command::Keep
+        } else {
+            command
+        };
         let result = match command {
             Command::Pause if phase == Phase::Recording => {
                 rec.pause().map(|_| phase = Phase::Paused)
             }
             Command::Resume if phase == Phase::Paused => {
+                let _commit = gate.lock().unwrap_or_else(|e| e.into_inner());
+                if cancelled.load(Ordering::Acquire) {
+                    send(Event::Closed);
+                    return Ok(());
+                }
                 rec.resume().map(|_| phase = Phase::Recording)
             }
             Command::Stop if matches!(phase, Phase::Recording | Phase::Paused | Phase::Error) => {
-                rec.finish().map(|path| {
+                rec.finish(cancelled).map(|path| {
                     phase = Phase::Busy;
-                    let duration =
-                        super::player::movie_duration(&path).unwrap_or_else(|| rec.elapsed());
-                    send(Event::Ready(path, directory.clone(), duration));
+                    send(Event::Ready(path, directory.clone(), rec.elapsed()));
                 })
             }
             Command::Keep => {
                 if phase == Phase::Recording {
                     let _ = rec.pause();
                 }
-                send(Event::Closed);
+                send(if exported {
+                    Event::Saved
+                } else {
+                    Event::Closed
+                });
                 return Ok(());
             }
-            Command::Save(path) => match rec.save(&path) {
+            Command::Save(path) if !exported => match rec.save(&path, cancelled, gate) {
                 Ok(()) => {
-                    send(Event::Saved);
-                    return Ok(());
+                    exported = true;
+                    if rec.discard().is_ok() {
+                        send(Event::Saved);
+                        return Ok(());
+                    }
+                    // The target exists. Only offer recovery-folder and close
+                    // actions even if some source files could not be removed.
+                    send(Event::SavedWithRecovery);
+                    Ok(())
                 }
                 Err(e) => Err(e),
             },
-            Command::Discard => match rec.discard() {
-                Ok(()) => {
-                    send(Event::Closed);
-                    return Ok(());
+            Command::Discard if !exported => {
+                // Confirm discard and cancellation in the same order as save.
+                // Once accepted, cleanup owns only this recording's known files.
+                {
+                    let _commit = gate.lock().unwrap_or_else(|e| e.into_inner());
+                    if cancelled.load(Ordering::Acquire) {
+                        send(Event::Closed);
+                        return Ok(());
+                    }
                 }
-                Err(e) => Err(e),
-            },
+                match rec.discard() {
+                    Ok(()) => {
+                        send(Event::Closed);
+                        return Ok(());
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             _ => Ok(()),
         };
         if let Err(e) = result {
+            if cancelled.load(Ordering::Acquire) {
+                send(Event::Closed);
+                return Ok(());
+            }
             phase = Phase::Error;
             if !send(Event::Error(e, Some(directory.clone()))) {
                 return Ok(());
@@ -316,14 +361,17 @@ pub(super) fn open(
     cx: &mut App,
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let (events, updates) = async_channel::unbounded();
+    let cancelled = run.ticket.cancelled.clone();
+    let commit_gate = run.ticket.commit_gate.clone();
     let session = Rc::new(Session {
         id: run.ticket.id.clone(),
         commands: tx,
         cancelled: cancelled.clone(),
+        commit_gate: commit_gate.clone(),
+        events: events.clone(),
     });
     ACTIVE.with(|state| *state.borrow_mut() = Rc::downgrade(&session));
-    let (events, updates) = async_channel::unbounded();
     super::popup(area, bar, &run, cx, |w, cx| {
         let close = session.clone();
         let r = run.clone();
@@ -355,6 +403,11 @@ pub(super) fn open(
                                     v.phase = Phase::Error;
                                 }
                                 Event::Ready(path, dir, dur) => {
+                                    if v.run.ticket.cancelled.load(Ordering::Acquire) {
+                                        v.session.stop();
+                                        v.run.finish(Ok(None), cx);
+                                        return;
+                                    }
                                     v.run.clear(cx);
                                     if let Err(e) = super::player::open(
                                         path,
@@ -369,7 +422,9 @@ pub(super) fn open(
                                         v.run.finish(Err(e), cx);
                                     }
                                 }
-                                Event::Saved => v.run.complete("saved", v.area, cx),
+                                Event::Saved | Event::SavedWithRecovery => {
+                                    v.run.complete("saved", v.area, cx)
+                                }
                                 Event::Closed => v.run.finish(Ok(None), cx),
                             }
                             cx.notify();
@@ -395,7 +450,7 @@ pub(super) fn open(
     std::thread::Builder::new()
         .name("screenshot-recording".into())
         .spawn(move || {
-            if let Err(e) = worker(area, clipped, rx, &events, &cancelled) {
+            if let Err(e) = worker(area, clipped, rx, &events, &cancelled, &commit_gate) {
                 let event = if cancelled.load(Ordering::Acquire) {
                     Event::Closed
                 } else {

@@ -5,11 +5,18 @@ use super::{
 use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::MetadataExt,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -126,12 +133,16 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
         Ok(())
     }
 }
-fn probe(cmd: &Command, cancel: &AtomicBool) -> Result<(), String> {
+fn run_cancellable(cmd: &Command, cancel: &AtomicBool, timeout: Duration) -> Result<(), String> {
+    check_cancel(cancel)?;
     let mut child = Child::spawn(cmd, 0).map_err(|e| e.to_string())?;
     child.stdin.take();
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        check_cancel(cancel)?;
+        if let Err(e) = check_cancel(cancel) {
+            let _ = child.finish(Duration::ZERO);
+            return Err(e);
+        }
         if child
             .done(Duration::from_millis(50))
             .map_err(|e| e.to_string())?
@@ -154,7 +165,7 @@ fn choose_encoder(r: RecordingRegion, cancel: &AtomicBool) -> Result<(bool, Enco
             }
             let mut cmd = capture_cmd(r, dda, enc)?;
             cmd.args(["-frames:v", "1", "-f", "null", "-"]);
-            match probe(&cmd, cancel) {
+            match run_cancellable(&cmd, cancel, Duration::from_secs(4)) {
                 Ok(_) => return Ok((dda, enc)),
                 Err(e) => error = e,
             }
@@ -165,6 +176,8 @@ fn choose_encoder(r: RecordingRegion, cancel: &AtomicBool) -> Result<(bool, Enco
 
 pub struct Recording {
     dir: PathBuf,
+    _parent_guard: fs::File,
+    dir_guard: Option<fs::File>,
     region: RecordingRegion,
     dda: bool,
     encoder: Encoder,
@@ -175,6 +188,19 @@ pub struct Recording {
     next_segment: u32,
     finished: bool,
 }
+fn pin_directory(path: &Path) -> io::Result<fs::File> {
+    // Allow creation and editing of children while pinning the directory's name.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("录屏会话目录已被替换"));
+    }
+    Ok(file)
+}
 impl Recording {
     pub fn start_cancellable(
         region: RecordingRegion,
@@ -184,13 +210,17 @@ impl Recording {
         let (dda, encoder) = choose_encoder(region, cancel)?;
         check_cancel(cancel)?;
         fs::create_dir_all(session_parent).map_err(|e| e.to_string())?;
+        let parent_guard = pin_directory(session_parent).map_err(|e| e.to_string())?;
         let dir = session_parent
             .canonicalize()
             .map_err(|e| e.to_string())?
             .join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let dir_guard = pin_directory(&dir).map_err(|e| e.to_string())?;
         let mut rec = Self {
             dir,
+            _parent_guard: parent_guard,
+            dir_guard: Some(dir_guard),
             region,
             dda,
             encoder,
@@ -202,6 +232,7 @@ impl Recording {
             finished: false,
         };
         if let Err(e) = check_cancel(cancel).and_then(|_| rec.resume()) {
+            drop(rec.dir_guard.take());
             let _ = fs::remove_dir(&rec.dir);
             return Err(e);
         }
@@ -275,12 +306,14 @@ impl Recording {
         exit.map(|_| ())
             .map_err(|e| format!("{e} · 原始片段保留于 {}", self.dir.display()))
     }
-    pub fn finish(&mut self) -> Result<PathBuf, String> {
+    pub fn finish(&mut self, cancel: &AtomicBool) -> Result<PathBuf, String> {
+        check_cancel(cancel)?;
         let file = self.dir.join("recording.mp4");
         if self.finished {
             return Ok(file);
         }
         self.pause()?;
+        check_cancel(cancel)?;
         if self.segments.is_empty() {
             return Err(format!("没有可合并的视频片段 · {}", self.dir.display()));
         }
@@ -290,30 +323,53 @@ impl Recording {
             .iter()
             .map(|n| format!("file '{n}'\n"))
             .collect::<String>();
-        fs::write(&list, entries).map_err(|e| e.to_string())?;
+        let mut index = tempfile::NamedTempFile::new_in(&self.dir).map_err(|e| e.to_string())?;
+        index
+            .write_all(entries.as_bytes())
+            .map_err(|e| e.to_string())?;
+        index.persist(&list).map_err(|e| e.to_string())?;
+        let candidate = tempfile::Builder::new()
+            .prefix(".merging-")
+            .suffix(".mp4")
+            .tempfile_in(&self.dir)
+            .map_err(|e| e.to_string())?
+            .into_temp_path();
         let mut cmd = ffmpeg()?;
         cmd.args(["-nostdin", "-f", "concat", "-safe", "1", "-i"])
             .arg(&list)
             .args(["-an", "-c:v", "copy", "-movflags", "+faststart", "-y"])
-            .arg(&file);
-        process::run(&cmd, &[], 0, Duration::from_secs(600))
+            .arg(candidate.as_os_str());
+        run_cancellable(&cmd, cancel, Duration::from_secs(600))
             .map_err(|e| format!("合并失败 · {e} · 原始片段保留于 {}", self.dir.display()))?;
-        self.captured = movie_duration(&file).map_err(|e| {
+        let duration = movie_duration(&candidate).map_err(|e| {
             format!(
                 "读取视频时长失败 · {e} · 原始片段保留于 {}",
                 self.dir.display()
             )
         })?;
+        check_cancel(cancel)?;
+        candidate.persist(&file).map_err(|e| e.to_string())?;
+        self.captured = duration;
         self.finished = true;
         Ok(file)
     }
-    pub fn save(&mut self, destination: &Path) -> Result<(), String> {
-        let src = self.finish()?;
+    pub fn save(
+        &self,
+        destination: &Path,
+        cancel: &AtomicBool,
+        gate: &Mutex<()>,
+    ) -> Result<(), String> {
+        check_cancel(cancel)?;
+        if !self.finished {
+            return Err("视频尚未合并完成".into());
+        }
+        let src = self.dir.join("recording.mp4");
         let target_parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let parent = target_parent.canonicalize().map_err(|e| e.to_string())?;
+        let _destination_dir = pin_directory(&parent).map_err(|e| e.to_string())?;
         let canonical_session = self.dir.canonicalize().map_err(|e| e.to_string())?;
         if parent.ancestors().any(|p| {
             p.as_os_str()
@@ -322,20 +378,42 @@ impl Recording {
             return Err("请选择录制临时目录以外的保存位置".into());
         }
         let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| e.to_string())?;
-        let mut from = fs::File::open(src).map_err(|e| e.to_string())?;
-        io::copy(&mut from, tmp.as_file_mut()).map_err(|e| e.to_string())?;
-        drop(from);
+        let mut from = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(src)
+            .map_err(|e| e.to_string())?;
+        let metadata = from.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err("录屏文件已发生变化，请检查恢复目录".into());
+        }
+        let mut chunk = vec![0u8; 256 * 1024];
+        loop {
+            check_cancel(cancel)?;
+            let n = from.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            tmp.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
+        }
         tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-        tmp.persist(destination).map_err(|e| e.to_string())?;
-        self.cleanup()
-            .map_err(|e| format!("视频已保存，原始片段清理失败 · {e}"))
+        let _commit = gate.lock().unwrap_or_else(|e| e.into_inner());
+        check_cancel(cancel)?;
+        let filename = destination.file_name().ok_or("无效的保存文件名")?;
+        tmp.persist(parent.join(filename))
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
-    fn cleanup(&self) -> io::Result<()> {
+    fn cleanup(&mut self) -> io::Result<()> {
         // Only remove generated names in the private UUID directory. Leave any user additions intact.
         if !self.dir.try_exists()? {
             return Ok(());
         }
-        if fs::symlink_metadata(&self.dir)?.file_attributes() & 0x400 != 0 {
+        if fs::symlink_metadata(&self.dir)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::other("临时目录已被替换"));
         }
         for name in (1..=self.next_segment)
@@ -349,6 +427,7 @@ impl Recording {
                 return Err(e);
             }
         }
+        drop(self.dir_guard.take());
         match fs::remove_dir(&self.dir) {
             Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
             other => other,

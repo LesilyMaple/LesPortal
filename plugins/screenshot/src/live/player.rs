@@ -17,7 +17,7 @@ use image::RgbaImage;
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 
@@ -32,63 +32,6 @@ enum Frame {
     Error(u64, String),
 }
 const SPEEDS: [f64; 6] = [0.5, 1., 1.5, 2., 3., 4.];
-
-// MP4's movie header provides the encoded timeline, including short recordings
-// whose first frame arrives after the encoder started. Skip media data by size.
-pub(super) fn movie_duration(path: &Path) -> Option<Duration> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut end = file.metadata().ok()?.len();
-    let mut movie = false;
-    loop {
-        let at = file.stream_position().ok()?;
-        if end.checked_sub(at)? < 8 {
-            return None;
-        }
-        let mut header = [0; 8];
-        file.read_exact(&mut header).ok()?;
-        let size = match u32::from_be_bytes(header[..4].try_into().ok()?) {
-            0 => end - at,
-            1 => {
-                let mut extended = [0; 8];
-                file.read_exact(&mut extended).ok()?;
-                u64::from_be_bytes(extended)
-            }
-            v => u64::from(v),
-        };
-        let next = at.checked_add(size)?;
-        if next > end || next < file.stream_position().ok()? {
-            return None;
-        }
-        if !movie && &header[4..] == b"moov" {
-            movie = true;
-            end = next;
-            continue;
-        }
-        if movie && &header[4..] == b"mvhd" {
-            let mut h = [0; 32];
-            if next.checked_sub(file.stream_position().ok()?)? < 32 {
-                return None;
-            }
-            file.read_exact(&mut h).ok()?;
-            let (scale, ticks) = match h[0] {
-                0 => (
-                    u32::from_be_bytes(h[12..16].try_into().ok()?),
-                    u64::from(u32::from_be_bytes(h[16..20].try_into().ok()?)),
-                ),
-                1 => (
-                    u32::from_be_bytes(h[20..24].try_into().ok()?),
-                    u64::from_be_bytes(h[24..32].try_into().ok()?),
-                ),
-                _ => return None,
-            };
-            return (scale != 0 && ticks != 0)
-                .then(|| Duration::try_from_secs_f64(ticks as f64 / scale as f64).ok())
-                .flatten();
-        }
-        file.seek(SeekFrom::Start(next)).ok()?;
-    }
-}
 
 fn decode(
     path: &Path,
@@ -178,7 +121,7 @@ fn decode(
 
 struct Player {
     run: Rc<Run>,
-    _session: Rc<record::Session>,
+    session: Rc<record::Session>,
     area: Area,
     dir: PathBuf,
     decoder: mpsc::Sender<Command>,
@@ -190,6 +133,7 @@ struct Player {
     repeat: bool,
     dragging: bool,
     busy: bool,
+    saved: bool,
     image: Option<Arc<RenderImage>>,
     notice: String,
     confirm_discard: bool,
@@ -198,7 +142,11 @@ struct Player {
 }
 impl Player {
     fn seek(&mut self, at: f64, play: bool, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy
+            || self.saved
+            || self.run.ended.get()
+            || self.run.ticket.cancelled.load(Ordering::Acquire)
+        {
             return;
         }
         self.at = at.clamp(0., (self.duration - 1. / 30.).max(0.));
@@ -216,7 +164,15 @@ impl Player {
         cx.notify();
     }
     fn release(&mut self, cmd: RecordCommand, cx: &mut Context<Self>) {
-        if self.busy {
+        if matches!(cmd, RecordCommand::Keep) || self.run.ticket.cancelled.load(Ordering::Acquire) {
+            self.session.stop();
+            self.busy = true;
+            self.playing = false;
+            self.generation += 1;
+            cx.notify();
+            return;
+        }
+        if self.run.ended.get() || self.busy {
             return;
         }
         self.busy = true;
@@ -229,7 +185,14 @@ impl Player {
         cx.notify();
     }
     fn command(&mut self, label: &str, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if label == "关闭并保留"
+            || label == "完成"
+            || self.run.ticket.cancelled.load(Ordering::Acquire)
+        {
+            self.release(RecordCommand::Keep, cx);
+            return;
+        }
+        if self.run.ended.get() || self.busy || (self.saved && label != "打开恢复目录") {
             return;
         }
         match label {
@@ -251,6 +214,9 @@ impl Player {
             }
             "循环" => self.repeat = !self.repeat,
             "另存 MP4" => match native::save_dialog(native::hwnd(w), true, false) {
+                _ if self.run.ended.get() || self.run.ticket.cancelled.load(Ordering::Acquire) => {
+                    self.release(RecordCommand::Keep, cx);
+                }
                 Ok(Some(path)) => self.release(RecordCommand::Save(path), cx),
                 Ok(None) => {}
                 Err(e) => self.notice = e,
@@ -258,7 +224,6 @@ impl Player {
             "丢弃" => self.confirm_discard = true,
             "确认丢弃" => self.release(RecordCommand::Discard, cx),
             "保留" => self.confirm_discard = false,
-            "关闭并保留" => self.release(RecordCommand::Keep, cx),
             "打开恢复目录" => cx.reveal_path(&self.dir),
             _ => {}
         }
@@ -282,7 +247,9 @@ impl Render for Player {
                     .object_fit(ObjectFit::Contain),
             );
         }
-        let labels: &[&str] = if self.confirm_discard {
+        let labels: &[&str] = if self.saved {
+            &["打开恢复目录", "完成"]
+        } else if self.confirm_discard {
             &["确认丢弃", "保留"]
         } else {
             &[
@@ -463,6 +430,11 @@ pub(super) fn open(
                                 v.notice = e;
                                 v.confirm_discard = false;
                             }
+                            RecordEvent::SavedWithRecovery => {
+                                v.saved = true;
+                                v.busy = false;
+                                v.notice = "视频已保存。部分会话文件仍在恢复目录中。".into();
+                            }
                             RecordEvent::Saved => v.run.complete("saved", v.area, cx),
                             RecordEvent::Closed => v.run.finish(Ok(None), cx),
                             _ => {}
@@ -477,7 +449,7 @@ pub(super) fn open(
             .detach();
             let mut v = Player {
                 run: run.clone(),
-                _session: session,
+                session,
                 area,
                 dir,
                 decoder: commands,
@@ -489,6 +461,7 @@ pub(super) fn open(
                 repeat: false,
                 dragging: false,
                 busy: false,
+                saved: false,
                 image: None,
                 notice: String::new(),
                 confirm_discard: false,
