@@ -12,6 +12,12 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 录屏工具栏 0.4.3
+
+在「插件库 → 截图 → 选择升级 ZIP」选择 [Windows x64 完整版 0.4.3](target/screenshot-releases/recordbar-0.4.3-win-x64/LesPortal-Screenshot-0.4.3-win-x64.zip)。录制中的单行控制条沿用 LesTool 的状态点、等宽计时和两枚矢量按钮。升级包大小为 72.1 MiB，SHA-256 为 `8ecbd72501f771a29c5f06722772f1c305435a5f5adab694fb00f3ccecb7f59e`。
+
+已完成 Windows x64 离线 Release 构建与全目标类型检查。已核对 ZIP 中的程序与本次构建产物一致，19 枚工具栏图标已嵌入，录屏及识别资源与 0.4.2 一致。请在目标设备检查暂停、继续、停止和混合 DPI 下的工具栏位置。[实机验收](plugins/screenshot/README.md#用户实机验收)
+
 ## 录屏修复补丁 0.4.2
 
 在「插件库 → 截图 → 选择升级 ZIP」选择 [Windows x64 完整版 0.4.2](target/screenshot-releases/recording-0.4.2-win-x64/LesPortal-Screenshot-0.4.2-win-x64.zip)。本次升级只需更新截图插件，沿用原有 Host。升级包大小为 72.1 MiB，SHA-256 为 `ac389f88379e60c8a36518deade6c057660b9e7334ff5750e1fe0309ee1ff0c1`。
