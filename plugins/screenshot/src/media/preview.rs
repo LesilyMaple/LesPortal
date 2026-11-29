@@ -12,21 +12,23 @@ use std::{
     time::Duration,
 };
 
-pub const PREVIEW_FPS: u32 = 15;
-fn preview_cmd(path: &Path, seconds: f64, width: u32, playing: bool) -> Result<Command, String> {
+pub const PREVIEW_FPS: u32 = 30;
+fn preview_cmd(path: &Path, seconds: f64, width: u32, fps: Option<f64>) -> Result<Command, String> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err("预览时间无效".into());
     }
     let mut cmd = ffmpeg()?;
-    let w = width.clamp(16, 1920);
+    let w = width.clamp(8, 3840);
     let scale = format!("scale=w='min({w},iw)':h=-2");
-    let filter = if playing {
-        format!("fps={PREVIEW_FPS},{scale}")
+    let filter = if let Some(fps) = fps {
+        format!("fps={fps},{scale}")
     } else {
         scale
     };
     cmd.args(["-nostdin", "-protocol_whitelist", "file", "-ss"])
-        .arg(format!("{seconds:.3}"))
+        // Segment timestamps use milliseconds. Seeking just before the nominal
+        // frame avoids rounding 2/30 s beyond the frame at 0.066667 s.
+        .arg(format!("{:.6}", (seconds - 0.001).max(0.)))
         .arg("-i")
         .arg(file_url(path))
         .args(["-an", "-vf"])
@@ -34,7 +36,7 @@ fn preview_cmd(path: &Path, seconds: f64, width: u32, playing: bool) -> Result<C
     Ok(cmd)
 }
 pub fn preview_frame(path: &Path, seconds: f64, max_width: u32) -> Result<RgbaImage, String> {
-    let mut cmd = preview_cmd(path, seconds, max_width, false)?;
+    let mut cmd = preview_cmd(path, seconds, max_width, None)?;
     cmd.args([
         "-frames:v",
         "1",
@@ -55,8 +57,8 @@ pub struct PreviewStream {
     child: Option<Child>,
 }
 impl PreviewStream {
-    pub fn start(path: &Path, seconds: f64, max_width: u32) -> Result<Self, String> {
-        let mut cmd = preview_cmd(path, seconds, max_width, true)?;
+    pub fn start(path: &Path, seconds: f64, max_width: u32, fps: f64) -> Result<Self, String> {
+        let mut cmd = preview_cmd(path, seconds, max_width, Some(fps))?;
         cmd.args([
             "-c:v",
             "pam",

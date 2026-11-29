@@ -43,7 +43,9 @@ pub fn open(
     } else {
         selected
     };
-    if region.w < 32 || region.h < if recording { 32 } else { 64 } {
+    if (recording && (region.w < 8 || region.h < 8))
+        || (!recording && (region.w < 32 || region.h < 64))
+    {
         return Err("选区过小，请扩大选区后重试".into());
     }
     let monitor = if recording {
@@ -63,7 +65,7 @@ pub fn open(
         recording,
     };
     if recording {
-        record::open(&surface, selected != region, run, cx)
+        record::open(&surface, run, cx)
     } else {
         long::open(&surface, run, cx)
     }
@@ -210,14 +212,8 @@ impl Surface<'_> {
         let hwnd = handle
             .update(cx, |_, w, _| native::hwnd(w))
             .map_err(|e| e.to_string())?;
-        let (color, thickness) = if self.recording {
-            (rgb(record::RECORDING_COLOR).into(), 2)
-        } else {
-            (
-                rgb(0x43a047).into(),
-                (2. * scale(self.monitor)).round().max(1.) as i32,
-            )
-        };
+        let recording = self.recording;
+        let thickness = (2. * scale(self.monitor)).round().max(1.) as i32;
         let region = self.region;
         let monitors = self.monitors.to_vec();
         let run = run.clone();
@@ -233,7 +229,11 @@ impl Surface<'_> {
                 if capture_bar.intersect(region).is_some() && !excluded_from_capture(hwnd) {
                     return Err("本机无法从画面排除控制条，请缩小选区以留出控制空间".into());
                 }
-                frame::show(hwnd, region, &monitors, color, thickness)
+                if recording {
+                    Ok(())
+                } else {
+                    frame::show(hwnd, region, &monitors, rgb(0x43a047).into(), thickness)
+                }
             });
             if let Err(e) = placed {
                 cx.update(|cx| run.finish(Err(e), cx));

@@ -1,19 +1,15 @@
+mod toolbar;
 use super::record::{self, Command as RecordCommand, Event as RecordEvent};
 use crate::{
     editor::{Run, texture},
-    geometry::Area,
+    geometry::{Area, Pt},
     media, native,
 };
 use gpui_kit::{
-    component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
-        slider::{Slider, SliderEvent, SliderState},
-    },
+    component::slider::{SliderEvent, SliderState},
     prelude::*,
     *,
 };
-use image::RgbaImage;
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
@@ -24,10 +20,11 @@ use std::{
 enum Command {
     Play(u64, f64, f64),
     Still(u64, f64),
+    Pause,
     Release(RecordCommand),
 }
 enum Frame {
-    Image(u64, f64, RgbaImage),
+    Image(u64, f64, Arc<RenderImage>),
     End(u64),
     Error(u64, String),
 }
@@ -35,6 +32,7 @@ const SPEEDS: [f64; 6] = [0.5, 1., 1.5, 2., 3., 4.];
 
 fn decode(
     path: &Path,
+    max_width: u32,
     commands: mpsc::Receiver<Command>,
     frames: &async_channel::Sender<Frame>,
     rec: &mpsc::Sender<RecordCommand>,
@@ -44,7 +42,7 @@ fn decode(
     let mut position = 0.;
     let mut rate = 1.;
     let mut next = Instant::now();
-    let fps = f64::from(media::PREVIEW_FPS);
+    let mut fps = f64::from(media::PREVIEW_FPS);
     loop {
         let wait = if stream.is_some() {
             next.saturating_duration_since(Instant::now())
@@ -53,14 +51,17 @@ fn decode(
             Duration::from_secs(60)
         };
         match commands.recv_timeout(wait) {
+            Ok(Command::Pause) => {
+                drop(stream.take());
+            }
             Ok(Command::Release(cmd)) => {
                 drop(stream.take());
                 let _ = rec.send(cmd);
             }
             Ok(Command::Still(id, at)) => {
                 drop(stream.take());
-                let message = match media::preview_frame(path, at, 960) {
-                    Ok(image) => Frame::Image(id, at, image),
+                let message = match media::preview_frame(path, at, max_width) {
+                    Ok(image) => Frame::Image(id, at, texture(image)),
                     Err(e) => Frame::Error(id, e),
                 };
                 if frames.send_blocking(message).is_err() {
@@ -72,7 +73,10 @@ fn decode(
                 generation = id;
                 position = at;
                 rate = speed;
-                match media::PreviewStream::start(path, at, 960) {
+                // Advance media time at the chosen speed without copying up to
+                // 120 full-resolution images per second on 4× playback.
+                fps = f64::from(media::PREVIEW_FPS) / rate.max(1.);
+                match media::PreviewStream::start(path, at, max_width, fps) {
                     Ok(s) => {
                         stream = Some(s);
                         next = Instant::now();
@@ -90,13 +94,14 @@ fn decode(
                 match s.try_frame() {
                     Ok(Some(img)) => {
                         if frames
-                            .send_blocking(Frame::Image(generation, position, img))
+                            .send_blocking(Frame::Image(generation, position, texture(img)))
                             .is_err()
                         {
                             break;
                         }
                         position += 1. / fps;
-                        next = Instant::now() + Duration::from_secs_f64(1. / fps / rate);
+                        let interval = Duration::from_secs_f64(1. / fps / rate);
+                        next = (next + interval).max(Instant::now());
                     }
                     Ok(None) if s.is_finished() => {
                         drop(stream.take());
@@ -133,20 +138,15 @@ struct Player {
     repeat: bool,
     dragging: bool,
     busy: bool,
-    saved: bool,
     image: Option<Arc<RenderImage>>,
     notice: String,
-    confirm_discard: bool,
+    opened: bool,
     slider: Entity<SliderState>,
     focus: FocusHandle,
 }
 impl Player {
     fn seek(&mut self, at: f64, play: bool, cx: &mut Context<Self>) {
-        if self.busy
-            || self.saved
-            || self.run.ended.get()
-            || self.run.ticket.cancelled.load(Ordering::Acquire)
-        {
+        if self.busy || self.run.ended.get() || self.run.ticket.cancelled.load(Ordering::Acquire) {
             return;
         }
         self.at = at.clamp(0., (self.duration - 1. / 30.).max(0.));
@@ -195,19 +195,30 @@ impl Player {
         cx.notify();
     }
     fn command(&mut self, label: &str, w: &mut Window, cx: &mut Context<Self>) {
-        if label == "关闭并保留"
-            || label == "完成"
-            || self.run.ticket.cancelled.load(Ordering::Acquire)
-        {
+        if label == "关闭" || self.run.ticket.cancelled.load(Ordering::Acquire) {
             self.release(RecordCommand::Keep, cx);
             return;
         }
-        if self.run.ended.get() || self.busy || (self.saved && label != "打开恢复目录") {
+        if self.run.ended.get() || self.busy {
+            return;
+        }
+        if !self.opened && matches!(label, "播放" | "前一帧" | "后一帧" | "快退" | "快进")
+        {
             return;
         }
         match label {
+            "播放" if self.playing => {
+                self.generation += 1;
+                self.playing = false;
+                if self.decoder.send(Command::Pause).is_err() {
+                    self.notice = "视频预览解码器已停止".into();
+                    self.run
+                        .ticket
+                        .error("DECODER_HANDOFF_FAILED", &self.notice);
+                }
+            }
             "播放" => {
-                let pos = if self.at >= self.duration - 1. / 30. {
+                let pos = if self.at >= self.duration {
                     0.
                 } else {
                     self.at
@@ -216,14 +227,16 @@ impl Player {
             }
             "前一帧" => self.seek(self.at - 1. / 30., false, cx),
             "后一帧" => self.seek(self.at + 1. / 30., false, cx),
-            "后退 5 秒" => self.seek(self.at - 5., self.playing, cx),
-            "前进 5 秒" => self.seek(self.at + 5., self.playing, cx),
+            "快退" => self.seek(self.at - 5., self.playing, cx),
+            "快进" => self.seek(self.at + 5., self.playing, cx),
             "倍速" => {
                 self.speed = (self.speed + 1) % SPEEDS.len();
-                self.seek(self.at, self.playing, cx);
+                if self.opened {
+                    self.seek(self.at, true, cx);
+                }
             }
             "循环" => self.repeat = !self.repeat,
-            "另存 MP4" => {
+            "保存" => {
                 self.busy = true;
                 let owner = w.window_handle();
                 let choice = self.run.choose_path(w, native::SaveFormat::Mp4, cx);
@@ -244,119 +257,12 @@ impl Player {
                 })
                 .detach();
             }
-            "丢弃" => self.confirm_discard = true,
-            "确认丢弃" => self.release(RecordCommand::Discard, cx),
-            "保留" => self.confirm_discard = false,
-            "打开恢复目录" => cx.reveal_path(&self.dir),
+            "丢弃" => self.release(RecordCommand::Discard, cx),
             _ => {}
         }
         cx.notify();
     }
 }
-impl Render for Player {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut screen = div()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .bg(black())
-            .flex()
-            .items_center()
-            .justify_center();
-        if let Some(frame) = &self.image {
-            screen = screen.child(
-                img(frame.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
-        let labels: &[&str] = if self.saved {
-            &["打开恢复目录", "完成"]
-        } else if self.confirm_discard {
-            &["确认丢弃", "保留"]
-        } else {
-            &[
-                "播放",
-                "后退 5 秒",
-                "前进 5 秒",
-                "前一帧",
-                "后一帧",
-                "倍速",
-                "循环",
-                "另存 MP4",
-                "丢弃",
-                "打开恢复目录",
-                "关闭并保留",
-            ]
-        };
-        let mut buttons = div().flex().flex_wrap().gap_1();
-        for &label in labels {
-            let caption = match label {
-                "播放" if self.playing => "暂停".into(),
-                "倍速" => format!("{}×", SPEEDS[self.speed]),
-                "循环" if self.repeat => "关闭循环".into(),
-                _ => label.to_owned(),
-            };
-            let mut b = Button::new(label).small().label(caption);
-            if label == "另存 MP4" {
-                b = b.primary()
-            }
-            buttons =
-                buttons.child(b.on_click(cx.listener(move |v, _, w, cx| v.command(label, w, cx))));
-        }
-        let mut panel = div()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(format!(
-                        "{} / {}",
-                        record::time(Duration::from_secs_f64(self.at)),
-                        record::time(Duration::from_secs_f64(self.duration))
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Slider::new(&self.slider).accessibility_label("视频进度")),
-                    ),
-            )
-            .child(buttons);
-        if self.confirm_discard {
-            panel = panel.child("丢弃将删除本次录屏及其分段。");
-        }
-        if !self.notice.is_empty() {
-            panel = panel.child(self.notice.clone());
-        }
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
-                let label = match e.keystroke.key.as_str() {
-                    "space" => "播放",
-                    "left" => "后退 5 秒",
-                    "right" => "前进 5 秒",
-                    "," => "前一帧",
-                    "." => "后一帧",
-                    "escape" => "关闭并保留",
-                    _ => return,
-                };
-                v.command(label, w, cx);
-                cx.stop_propagation();
-            }))
-            .child(screen)
-            .child(panel)
-    }
-}
-
 pub(super) fn open(
     path: PathBuf,
     dir: PathBuf,
@@ -372,13 +278,30 @@ pub(super) fn open(
     let (frames, pictures) = async_channel::bounded(2);
     std::thread::Builder::new()
         .name("screenshot-preview-decoder".into())
-        .spawn(move || decode(&path, requests, &frames, &rec))
+        .spawn(move || decode(&path, area.w as u32, requests, &frames, &rec))
         .map_err(|e| e.to_string())?;
+    let (monitor, display_id) =
+        native::monitor_at(Pt::new(area.x + area.w / 2, area.y + area.h / 2))
+            .ok_or("无法确定录制预览的显示器")?;
+    let work = super::work_area(monitor);
+    let scale = super::scale(monitor);
+    let width = area.w.max((480. * scale).round() as i32).min(work.w);
+    let height = area.h.max((280. * scale).round() as i32).min(work.h);
+    let x = area.x.clamp(work.x, work.right() - width);
+    let y = area.y.clamp(work.y, work.bottom() - height);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(820.), px(570.)), cx)),
+        display_id: Some(display_id),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(x as f32 / scale), px(y as f32 / scale)),
+            size(px(width as f32 / scale), px(height as f32 / scale)),
+        ))),
+        window_min_size: Some(size(
+            px(480f32.min(work.w as f32 / scale)),
+            px(280f32.min(work.h as f32 / scale)),
+        )),
         ..Default::default()
     };
-    let (handle, _) = lesportal_ui::open_window("录屏预览", options, cx, |w, cx| {
+    let (handle, _) = lesportal_ui::open_window("录制预览", options, cx, |w, cx| {
         let duration = duration.as_secs_f64().max(1. / 30.);
         cx.new(|cx| {
             let focus = cx.focus_handle();
@@ -416,8 +339,9 @@ pub(super) fn open(
                             }
                             match frame {
                                 Frame::Image(id, at, img) if id == v.generation => {
+                                    v.opened = true;
                                     v.at = at.min(v.duration);
-                                    if let Some(old) = v.image.replace(texture(img)) {
+                                    if let Some(old) = v.image.replace(img) {
                                         let _ = w.drop_image(old);
                                     }
                                     if !v.dragging {
@@ -428,6 +352,11 @@ pub(super) fn open(
                                 Frame::End(id) if id == v.generation => {
                                     v.playing = false;
                                     v.at = v.duration;
+                                    if !v.dragging {
+                                        v.slider.update(cx, |s, cx| {
+                                            s.set_value(v.duration as f32, w, cx)
+                                        });
+                                    }
                                     if v.repeat {
                                         v.seek(0., true, cx);
                                     }
@@ -436,8 +365,8 @@ pub(super) fn open(
                                     v.playing = false;
                                     if !v.run.ticket.cancelled.load(Ordering::Acquire) {
                                         v.run.ticket.error("PREVIEW_DECODE_FAILED", &s);
+                                        v.run.finish(Err("录屏预览失败".into()), cx);
                                     }
-                                    v.notice = s;
                                 }
                                 _ => {}
                             }
@@ -452,20 +381,19 @@ pub(super) fn open(
             .detach();
             cx.spawn_in(w, async move |view, cx| {
                 while let Ok(event) = events.recv().await {
-                    let closed = matches!(&event, RecordEvent::Saved | RecordEvent::Closed);
+                    let closed = matches!(
+                        &event,
+                        RecordEvent::Saved | RecordEvent::SavedWithRecovery | RecordEvent::Closed
+                    );
                     let res = view.update(cx, |v: &mut Player, cx| {
                         match event {
                             RecordEvent::PreviewError(e) => {
                                 v.busy = false;
                                 v.notice = e;
-                                v.confirm_discard = false;
                             }
-                            RecordEvent::SavedWithRecovery => {
-                                v.saved = true;
-                                v.busy = false;
-                                v.notice = "视频已保存。部分会话文件仍在恢复目录中。".into();
+                            RecordEvent::SavedWithRecovery | RecordEvent::Saved => {
+                                v.run.complete("saved", v.area, cx)
                             }
-                            RecordEvent::Saved => v.run.complete("saved", v.area, cx),
                             RecordEvent::Closed => v.run.finish(Ok(None), cx),
                             _ => {}
                         }
@@ -488,13 +416,12 @@ pub(super) fn open(
                 generation: 0,
                 speed: 1,
                 playing: false,
-                repeat: false,
+                repeat: true,
                 dragging: false,
                 busy: false,
-                saved: false,
                 image: None,
                 notice: String::new(),
-                confirm_discard: false,
+                opened: false,
                 slider,
                 focus,
             };

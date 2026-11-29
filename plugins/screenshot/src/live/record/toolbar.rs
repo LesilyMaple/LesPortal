@@ -99,7 +99,7 @@ impl Controls {
     }
 
     fn status_row(&self, panel: Div, cx: &mut Context<Self>) -> Div {
-        let detailed = matches!(self.phase, Phase::Confirm | Phase::Error);
+        let detailed = self.phase == Phase::Error;
         let mut actions = div()
             .flex()
             .items_center()
@@ -107,11 +107,7 @@ impl Controls {
             .gap_1()
             .when(detailed, |row| row.flex_wrap());
         let commands: &[(&str, fn() -> Command)] = match self.phase {
-            Phase::Confirm => &[
-                ("开始倒计时", || Command::Start),
-                ("取消", || Command::Keep),
-            ],
-            Phase::Countdown | Phase::Starting => &[("取消", || Command::Keep)],
+            Phase::Preparing => &[("取消", || Command::Keep)],
             Phase::Error => &[("关闭", || Command::Keep)],
             _ => &[],
         };
@@ -120,7 +116,6 @@ impl Controls {
                 Button::new(label)
                     .small()
                     .label(label)
-                    .when(label == "开始倒计时", |b| b.primary())
                     .on_click(cx.listener(move |v, _, w, cx| v.send(command(), w, cx))),
             );
         }
@@ -203,7 +198,11 @@ impl Render for Controls {
             self.recording_row(panel, cx)
         } else {
             self.hints.borrow_mut().clear();
-            self.status_row(panel, cx)
+            if matches!(self.phase, Phase::Preparing | Phase::Error) {
+                self.status_row(panel, cx)
+            } else {
+                panel
+            }
         }
     }
 }

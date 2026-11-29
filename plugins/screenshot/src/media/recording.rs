@@ -282,14 +282,35 @@ fn pin_directory(path: &Path) -> io::Result<fs::File> {
     }
     Ok(file)
 }
+pub struct PreparedRecording {
+    region: RecordingRegion,
+    dda: bool,
+    encoder: Encoder,
+}
+
 impl Recording {
-    pub fn start_cancellable(
+    pub fn prepare(
         region: RecordingRegion,
+        cancel: &AtomicBool,
+    ) -> Result<PreparedRecording, String> {
+        let (dda, encoder) = choose_encoder(region, cancel)?;
+        Ok(PreparedRecording {
+            region,
+            dda,
+            encoder,
+        })
+    }
+    pub fn start(
+        prepared: PreparedRecording,
         session_parent: &Path,
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
-        let (dda, encoder) = choose_encoder(region, cancel)?;
         check_cancel(cancel)?;
+        let PreparedRecording {
+            region,
+            dda,
+            encoder,
+        } = prepared;
         fs::create_dir_all(session_parent).map_err(|e| format!("创建录屏恢复目录失败 · {e}"))?;
         let parent_guard =
             pin_directory(session_parent).map_err(|e| format!("打开录屏恢复目录失败 · {e}"))?;
@@ -346,6 +367,9 @@ impl Recording {
             }
         }
         display
+    }
+    pub fn has_segments(&self) -> bool {
+        !self.segments.is_empty()
     }
     pub fn elapsed(&self) -> Duration {
         self.captured

@@ -1,3 +1,4 @@
+mod countdown;
 mod toolbar;
 use crate::{editor::Run, geometry::Area, ipc::Ticket, media};
 use gpui_kit::*;
@@ -15,7 +16,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
-    Confirm,
+    Preparing,
     Countdown,
     Starting,
     Recording,
@@ -30,7 +31,7 @@ impl Phase {
     fn shows_clock(self) -> bool {
         matches!(
             self,
-            Self::Recording | Self::Pausing | Self::Paused | Self::Resuming | Self::Finalizing
+            Self::Recording | Self::Pausing | Self::Paused | Self::Resuming
         )
     }
     fn paused_border(self) -> bool {
@@ -41,7 +42,6 @@ impl Phase {
 pub(super) const RECORDING_COLOR: u32 = 0xe53935;
 const PAUSED_COLOR: u32 = 0xf9a825;
 pub(super) enum Command {
-    Start,
     Pause,
     Resume,
     Stop,
@@ -64,8 +64,9 @@ impl Failure {
     }
 }
 pub(super) enum Event {
-    State(Phase, String),
+    Countdown(Option<u8>, mpsc::Sender<()>),
     Clock(Phase, Duration),
+    Finalizing,
     Ready(PathBuf, PathBuf, Duration),
     Failed(Failure, String, Option<PathBuf>),
     PreviewError(String),
@@ -118,14 +119,33 @@ pub fn cancel(id: &str) -> bool {
     })
 }
 
-pub(super) fn time(t: Duration) -> String {
-    let s = t.as_secs();
-    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+// The click-through countdown never takes keyboard focus from the recorded app.
+fn countdown_second(commands: &mpsc::Receiver<Command>, ticket: &Ticket) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    let end = Instant::now() + Duration::from_secs(1);
+    loop {
+        if ticket.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        if unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) } < 0 {
+            ticket.cancel();
+            return false;
+        }
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        if !matches!(
+            commands.recv_timeout(remaining.min(Duration::from_millis(25))),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return false;
+        }
+    }
 }
 
 fn worker(
     area: Area,
-    clipped: bool,
     cmd: mpsc::Receiver<Command>,
     events: &async_channel::Sender<Event>,
     ticket: &Ticket,
@@ -133,56 +153,55 @@ fn worker(
     let cancelled = ticket.cancelled.as_ref();
     let gate = &ticket.commit_gate;
     let send = |event| events.send_blocking(event).is_ok();
-    if clipped && !matches!(cmd.recv(), Ok(Command::Start)) {
-        send(Event::Closed);
-        return Ok(());
-    }
-    for second in (1..=3).rev() {
-        if !send(Event::State(
-            Phase::Countdown,
-            format!("{second} 秒后开始录制 · {} × {} px", area.w, area.h),
-        )) {
-            return Ok(());
-        }
-        match cmd.recv_timeout(Duration::from_secs(1)) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            _ => {
-                send(Event::Closed);
-                return Ok(());
-            }
-        }
-    }
-    if !send(Event::State(
-        Phase::Starting,
-        "正在准备 H.264 编码器…".into(),
-    )) {
-        return Ok(());
-    }
-    if cancelled.load(Ordering::Acquire) {
-        send(Event::Closed);
-        return Ok(());
-    }
     ticket.diagnostic("info", "RECORDING_STARTING");
     let root = PathBuf::from(
         std::env::var_os("LESPORTAL_PLUGIN_DATA_DIR").ok_or("Host 没有提供插件数据目录")?,
     )
     .join("recordings");
     let selected = media::recording_region(area.x, area.y, area.w as u32, area.h as u32)?;
-    let mut rec = media::Recording::start_cancellable(selected, &root, cancelled)?;
+    let prepared = media::Recording::prepare(selected, cancelled)?;
+    // Wait for the compositor before timing each digit and before opening the first segment.
+    for second in [Some(3), Some(2), Some(1), None] {
+        let (shown, ack) = mpsc::channel();
+        if !send(Event::Countdown(second, shown)) {
+            return Ok(());
+        }
+        while !cancelled.load(Ordering::Acquire) {
+            match ack.recv_timeout(Duration::from_millis(100)) {
+                Ok(()) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+        if cancelled.load(Ordering::Acquire)
+            || (second.is_some() && !countdown_second(&cmd, ticket))
+        {
+            send(Event::Closed);
+            return Ok(());
+        }
+    }
+    let mut rec = media::Recording::start(prepared, &root, cancelled)?;
     ticket.diagnostic("info", "RECORDING_STARTED");
     let directory = rec.recovery_directory();
     let mut phase = Phase::Recording;
     let mut exported = false;
     let mut last = None;
     loop {
+        let mut ended = false;
         if matches!(phase, Phase::Recording | Phase::Paused)
             && last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(250))
         {
             if phase == Phase::Recording
                 && let Err(e) = rec.check_running()
             {
-                send(Event::Failed(Failure::Capture, e, Some(directory)));
-                return Ok(());
+                if !rec.has_segments() {
+                    send(Event::Failed(Failure::Capture, e, Some(directory)));
+                    return Ok(());
+                }
+                // A driver can exit after writing usable clusters. Try the same
+                // validated remux as an explicit Stop before declaring failure.
+                ticket.diagnostic("warn", "RECORDING_CAPTURE_ENDED");
+                ended = true;
             }
             if !send(Event::Clock(phase, rec.elapsed())) {
                 let _ = rec.pause();
@@ -190,17 +209,21 @@ fn worker(
             }
             last = Some(Instant::now());
         }
-        let command = match cmd.recv_timeout(Duration::from_millis(100)) {
-            Ok(c) => c,
-            Err(mpsc::RecvTimeoutError::Timeout) if cancelled.load(Ordering::Acquire) => {
-                Command::Keep
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if phase == Phase::Recording {
-                    let _ = rec.pause();
+        let command = if ended {
+            Command::Stop
+        } else {
+            match cmd.recv_timeout(Duration::from_millis(100)) {
+                Ok(c) => c,
+                Err(mpsc::RecvTimeoutError::Timeout) if cancelled.load(Ordering::Acquire) => {
+                    Command::Keep
                 }
-                return Ok(());
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if phase == Phase::Recording {
+                        let _ = rec.pause();
+                    }
+                    return Ok(());
+                }
             }
         };
         let command = if cancelled.load(Ordering::Acquire) {
@@ -226,6 +249,9 @@ fn worker(
                 rec.resume().map(|_| phase = Phase::Recording)
             }
             Command::Stop if matches!(phase, Phase::Recording | Phase::Paused) => {
+                if ended {
+                    send(Event::Finalizing);
+                }
                 ticket.diagnostic("info", "RECORDING_FINALIZING");
                 rec.finish(cancelled).map(|path| {
                     phase = Phase::Finalizing;
@@ -317,13 +343,14 @@ struct Controls {
     focus: FocusHandle,
     bounds: BarBounds,
     current_bounds: Area,
+    countdown: Option<countdown::Countdown>,
     hints: Rc<RefCell<toolbar::ToolbarHints>>,
 }
 
 struct BarBounds {
     surface: super::Surface<'static>,
     compact: Area,
-    confirm: Area,
+    hidden: Area,
     error: Area,
     digit_width: f32,
     colon_width: f32,
@@ -334,7 +361,7 @@ impl BarBounds {
         let font = metrics.resolve_font(&font("Consolas").bold());
         Self {
             compact: surface.bounds(352., 40.),
-            confirm: surface.bounds(408., 88.),
+            hidden: surface.bounds(1., 1.),
             error: surface.bounds(436., 132.),
             digit_width: f32::from(metrics.layout_width(font, px(14.), '0')),
             colon_width: f32::from(metrics.layout_width(font, px(14.), ':')),
@@ -350,7 +377,7 @@ impl BarBounds {
     }
     fn for_phase(&self, phase: Phase, clock: &str) -> Area {
         match phase {
-            Phase::Confirm => self.confirm,
+            Phase::Countdown | Phase::Starting | Phase::Finalizing | Phase::Closing => self.hidden,
             Phase::Error => self.error,
             phase if phase.shows_clock() => self.surface.bounds(self.clock_width(clock), 38.),
             _ => self.compact,
@@ -404,7 +431,8 @@ impl Controls {
 
     fn apply_phase(&mut self, next: Phase, window: &Window, cx: &mut Context<Self>) {
         self.fit(next, window, cx);
-        if next == Phase::Error {
+        if matches!(next, Phase::Error | Phase::Finalizing) {
+            self.countdown.take();
             super::frame::hide(crate::native::hwnd(window));
         } else if next != Phase::Finalizing && self.phase.paused_border() != next.paused_border() {
             let color = if next.paused_border() {
@@ -419,16 +447,16 @@ impl Controls {
 
     fn send(&mut self, cmd: Command, window: &Window, cx: &mut Context<Self>) {
         let next = match (&cmd, self.phase) {
-            (Command::Start, Phase::Confirm) => Phase::Countdown,
             (Command::Pause, Phase::Recording) => Phase::Pausing,
             (Command::Resume, Phase::Paused) => Phase::Resuming,
             (
                 Command::Stop,
                 Phase::Recording | Phase::Pausing | Phase::Paused | Phase::Resuming,
             ) => Phase::Finalizing,
-            (Command::Keep, Phase::Confirm | Phase::Countdown | Phase::Starting | Phase::Error) => {
-                Phase::Closing
-            }
+            (
+                Command::Keep,
+                Phase::Preparing | Phase::Countdown | Phase::Starting | Phase::Error,
+            ) => Phase::Closing,
             _ => return,
         };
         if self.phase == Phase::Error && matches!(cmd, Command::Keep) {
@@ -448,34 +476,14 @@ impl Controls {
             return;
         }
         self.phase = next;
-        if next == Phase::Countdown {
-            self.notice = format!("3 秒后开始录制 · {} × {} px", self.area.w, self.area.h);
-        }
         cx.notify();
     }
 }
-pub(super) fn open(
-    surface: &super::Surface<'_>,
-    clipped: bool,
-    run: Rc<Run>,
-    cx: &mut App,
-) -> Result<(), String> {
+pub(super) fn open(surface: &super::Surface<'_>, run: Rc<Run>, cx: &mut App) -> Result<(), String> {
     let area = surface.region;
     let bounds = BarBounds::new(surface, cx);
-    let (phase, notice) = if clipped {
-        (
-            Phase::Confirm,
-            format!(
-                "按单屏偶数尺寸裁切后，实际录制 {} × {} px。",
-                area.w, area.h
-            ),
-        )
-    } else {
-        (
-            Phase::Countdown,
-            format!("3 秒后开始录制 · {} × {} px", area.w, area.h),
-        )
-    };
+    let phase = Phase::Preparing;
+    let notice = String::from("正在准备录屏编码器…");
     let clock = String::from("00:00");
     let bar = bounds.for_phase(phase, &clock);
     let (tx, rx) = mpsc::channel();
@@ -490,126 +498,180 @@ pub(super) fn open(
         failure: Cell::new(None),
     });
     ACTIVE.with(|state| *state.borrow_mut() = Rc::downgrade(&session));
-    let ready = surface.popup(bar, bounds.compact, &run, cx, |w, cx| {
-        let close = session.clone();
-        let r = run.clone();
-        w.on_window_should_close(cx, move |_, cx| {
-            close.close_controls(&r, cx);
-            false
-        });
-        let focus = cx.focus_handle();
-        w.focus(&focus, cx);
-        cx.new(|cx| {
-            cx.spawn_in(w, async move |view, cx| {
-                while let Ok(event) = updates.recv().await {
-                    let mut leave = matches!(&event, Event::Closed | Event::Saved);
-                    let update = cx.update(|w, app| {
-                        view.update(app, |v: &mut Controls, cx| {
-                            if v.run.ended.get() {
-                                return;
-                            }
-                            match event {
-                                Event::State(s, text) => {
-                                    if v.phase == Phase::Closing {
-                                        return;
-                                    }
-                                    if s != v.phase {
-                                        v.apply_phase(s, w, cx);
-                                    }
-                                    v.notice = text;
+    let ready = surface.popup(
+        bar,
+        bounds.for_phase(Phase::Recording, &clock),
+        &run,
+        cx,
+        |w, cx| {
+            let close = session.clone();
+            let r = run.clone();
+            w.on_window_should_close(cx, move |_, cx| {
+                close.close_controls(&r, cx);
+                false
+            });
+            let focus = cx.focus_handle();
+            w.focus(&focus, cx);
+            cx.new(|cx| {
+                cx.spawn_in(w, async move |view, cx| {
+                    while let Ok(event) = updates.recv().await {
+                        let mut leave = matches!(&event, Event::Closed | Event::Saved);
+                        let update = cx.update(|w, app| {
+                            view.update(app, |v: &mut Controls, cx| {
+                                if v.run.ended.get() {
+                                    return;
                                 }
-                                Event::Clock(s, elapsed) => {
-                                    // A pulse sent just before a click must not re-enable its button.
-                                    match (v.phase, s) {
-                                        (Phase::Pausing, Phase::Recording)
-                                        | (Phase::Resuming, Phase::Paused)
-                                        | (Phase::Finalizing | Phase::Closing, _) => return,
-                                        _ => {}
+                                match event {
+                                    Event::Countdown(second, shown) => {
+                                        if v.phase == Phase::Closing
+                                            || v.run.ticket.cancelled.load(Ordering::Acquire)
+                                        {
+                                            v.run.finish(Ok(None), cx);
+                                            return;
+                                        }
+                                        let hwnd = crate::native::hwnd(w);
+                                        let display = &v.bounds.surface;
+                                        let result = if let Some(second) = second {
+                                            (|| -> Result<(), String> {
+                                                if v.countdown.is_none() {
+                                                    let scale = super::scale(display.monitor);
+                                                    super::frame::show(
+                                                        hwnd,
+                                                        v.area,
+                                                        &display.monitors,
+                                                        rgb(RECORDING_COLOR).into(),
+                                                        (2. * scale).round().max(1.) as i32,
+                                                    )?;
+                                                    v.countdown = Some(countdown::Countdown::new(
+                                                        hwnd, v.area, scale,
+                                                    )?);
+                                                }
+                                                v.countdown.as_ref().unwrap().show(second)
+                                            })()
+                                        } else {
+                                            v.countdown.take();
+                                            Ok(())
+                                        };
+                                        if let Err(e) = result {
+                                            let (stage, code) = Failure::Start.labels();
+                                            v.run.ticket.error(code, &e);
+                                            v.session.failure.set(Some(stage));
+                                            v.apply_phase(Phase::Error, w, cx);
+                                            v.notice = format!("{stage} · {e}");
+                                        } else {
+                                            v.apply_phase(
+                                                if second.is_some() {
+                                                    Phase::Countdown
+                                                } else {
+                                                    Phase::Starting
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                            crate::native::flush();
+                                            let _ = shown.send(());
+                                        }
                                     }
-                                    let seconds = elapsed.as_secs();
-                                    let clock = if seconds < 3600 {
-                                        format!("{:02}:{:02}", seconds / 60, seconds % 60)
-                                    } else {
-                                        format!(
-                                            "{}:{:02}:{:02}",
-                                            seconds / 3600,
-                                            seconds / 60 % 60,
-                                            seconds % 60
-                                        )
-                                    };
-                                    let width_changed = v.clock.len() != clock.len();
-                                    v.clock = clock;
-                                    if v.phase != s || width_changed {
-                                        v.apply_phase(s, w, cx);
+                                    Event::Finalizing => {
+                                        if v.phase != Phase::Closing {
+                                            v.apply_phase(Phase::Finalizing, w, cx);
+                                        }
                                     }
-                                }
-                                Event::Failed(failure, e, dir) => {
-                                    if v.run.ticket.cancelled.load(Ordering::Acquire) {
-                                        v.run.finish(Ok(None), cx);
-                                        return;
+                                    Event::Clock(s, elapsed) => {
+                                        // A pulse sent just before a click must not re-enable its button.
+                                        match (v.phase, s) {
+                                            (Phase::Pausing, Phase::Recording)
+                                            | (Phase::Resuming, Phase::Paused)
+                                            | (Phase::Finalizing | Phase::Closing, _) => return,
+                                            _ => {}
+                                        }
+                                        let seconds = elapsed.as_secs();
+                                        let clock = if seconds < 3600 {
+                                            format!("{:02}:{:02}", seconds / 60, seconds % 60)
+                                        } else {
+                                            format!(
+                                                "{}:{:02}:{:02}",
+                                                seconds / 3600,
+                                                seconds / 60 % 60,
+                                                seconds % 60
+                                            )
+                                        };
+                                        let width_changed = v.clock.len() != clock.len();
+                                        v.clock = clock;
+                                        if v.phase != s || width_changed {
+                                            v.apply_phase(s, w, cx);
+                                        }
                                     }
-                                    let (stage, code) = failure.labels();
-                                    v.run.ticket.error(code, &e);
-                                    v.session.failure.set(Some(stage));
-                                    v.apply_phase(Phase::Error, w, cx);
-                                    v.notice = format!("{stage} · {e}");
-                                    v.directory = dir;
-                                }
-                                Event::PreviewError(_) => {}
-                                Event::Ready(path, dir, dur) => {
-                                    if v.run.ticket.cancelled.load(Ordering::Acquire) {
-                                        v.session.stop();
-                                        v.run.finish(Ok(None), cx);
-                                        return;
-                                    }
-                                    if let Err(e) = super::player::open(
-                                        path,
-                                        dir.clone(),
-                                        dur,
-                                        v.area,
-                                        v.session.clone(),
-                                        updates.clone(),
-                                        v.run.clone(),
-                                        cx,
-                                    ) {
-                                        v.run.ticket.error("RECORDING_PREVIEW_FAILED", &e);
-                                        v.session.failure.set(Some("录屏预览失败"));
+                                    Event::Failed(failure, e, dir) => {
+                                        if v.run.ticket.cancelled.load(Ordering::Acquire) {
+                                            v.run.finish(Ok(None), cx);
+                                            return;
+                                        }
+                                        let (stage, code) = failure.labels();
+                                        v.run.ticket.error(code, &e);
+                                        v.session.failure.set(Some(stage));
                                         v.apply_phase(Phase::Error, w, cx);
-                                        v.notice = format!("已生成录屏 MP4，无法打开预览 · {e}");
-                                        v.directory = Some(dir);
-                                    } else {
-                                        leave = true;
+                                        v.notice = format!("{stage} · {e}");
+                                        v.directory = dir;
                                     }
+                                    Event::PreviewError(_) => {}
+                                    Event::Ready(path, dir, dur) => {
+                                        if v.run.ticket.cancelled.load(Ordering::Acquire) {
+                                            v.session.stop();
+                                            v.run.finish(Ok(None), cx);
+                                            return;
+                                        }
+                                        if let Err(e) = super::player::open(
+                                            path,
+                                            dir.clone(),
+                                            dur,
+                                            v.area,
+                                            v.session.clone(),
+                                            updates.clone(),
+                                            v.run.clone(),
+                                            cx,
+                                        ) {
+                                            v.run.ticket.error("RECORDING_PREVIEW_FAILED", &e);
+                                            v.session.failure.set(Some("录屏预览失败"));
+                                            v.apply_phase(Phase::Error, w, cx);
+                                            v.notice =
+                                                format!("已生成录屏 MP4，无法打开预览 · {e}");
+                                            v.directory = Some(dir);
+                                        } else {
+                                            leave = true;
+                                        }
+                                    }
+                                    Event::Saved | Event::SavedWithRecovery => {
+                                        v.run.complete("saved", v.area, cx)
+                                    }
+                                    Event::Closed => v.run.finish(Ok(None), cx),
                                 }
-                                Event::Saved | Event::SavedWithRecovery => {
-                                    v.run.complete("saved", v.area, cx)
-                                }
-                                Event::Closed => v.run.finish(Ok(None), cx),
-                            }
-                            cx.notify();
-                        })
-                    });
-                    if leave || !matches!(update, Ok(Ok(()))) {
-                        break;
+                                cx.notify();
+                            })
+                        });
+                        if leave || !matches!(update, Ok(Ok(()))) {
+                            break;
+                        }
                     }
+                })
+                .detach();
+                Controls {
+                    run: run.clone(),
+                    area,
+                    session,
+                    phase,
+                    notice,
+                    bounds,
+                    current_bounds: bar,
+                    countdown: None,
+                    hints: Default::default(),
+                    clock,
+                    focus,
+                    directory: None,
                 }
             })
-            .detach();
-            Controls {
-                run: run.clone(),
-                area,
-                session,
-                phase,
-                notice,
-                bounds,
-                current_bounds: bar,
-                hints: Default::default(),
-                clock,
-                focus,
-                directory: None,
-            }
-        })
-    })?;
+        },
+    )?;
     std::thread::Builder::new()
         .name("screenshot-recording".into())
         .spawn(move || {
@@ -626,7 +688,7 @@ pub(super) fn open(
                     }
                 }
             }
-            if let Err(e) = worker(area, clipped, rx, &events, &ticket) {
+            if let Err(e) = worker(area, rx, &events, &ticket) {
                 let event = if cancelled.load(Ordering::Acquire) {
                     Event::Closed
                 } else {
