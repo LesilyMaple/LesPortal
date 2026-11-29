@@ -6,7 +6,7 @@ use std::{
     cell::RefCell,
     ffi::OsString,
     mem::size_of,
-    os::windows::ffi::OsStringExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
@@ -73,6 +73,21 @@ pub fn monitors() -> Vec<Area> {
     }
     list
 }
+pub fn monitor_at(p: Pt) -> Option<(Area, gpui_kit::DisplayId)> {
+    let handle = unsafe { MonitorFromPoint(POINT { x: p.x, y: p.y }, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(handle, &mut info) } == 0 {
+        return None;
+    }
+    // GPUI's Windows display IDs are the HMONITOR values.
+    Some((
+        area(info.rcMonitor),
+        gpui_kit::DisplayId::new(handle as usize as u64),
+    ))
+}
 pub fn window_candidates() -> Vec<Area> {
     unsafe extern "system" fn add(h: HWND, data: LPARAM) -> i32 {
         unsafe {
@@ -112,6 +127,15 @@ pub fn popup(h: HWND, r: Area, activate: bool) -> Result<(), String> {
     if h.is_null() {
         return Err("无法建立置顶窗口".into());
     }
+    let dpi = unsafe { GetDpiForWindow(h) };
+    let placed = place_popup(h, r, activate);
+    if placed.is_err() && unsafe { GetDpiForWindow(h) } != dpi {
+        // WM_DPICHANGED can apply its suggested rect inside the first SetWindowPos.
+        return place_popup(h, r, activate);
+    }
+    placed
+}
+fn place_popup(h: HWND, r: Area, activate: bool) -> Result<(), String> {
     unsafe {
         let style = GetWindowLongW(h, GWL_STYLE) as u32;
         SetWindowLongW(
@@ -485,6 +509,26 @@ fn show_save_dialog(
     picked
 }
 
+fn longshot_directory() -> Option<Vec<u16>> {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath};
+    let mut folder = null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, 0, null_mut(), &mut folder) };
+    if folder.is_null() {
+        return None;
+    }
+    let path = (hr >= 0).then(|| unsafe {
+        let mut len = 0;
+        while *folder.add(len) != 0 {
+            len += 1;
+        }
+        PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(folder, len)))
+    });
+    unsafe { windows_sys::Win32::System::Com::CoTaskMemFree(folder.cast()) };
+    let path = path?.join("LesPortal");
+    std::fs::create_dir_all(&path).ok()?;
+    Some(path.as_os_str().encode_wide().chain(Some(0)).collect())
+}
+
 fn choose_path(owner: HWND, format: SaveFormat) -> SaveChoice {
     let video = format == SaveFormat::Mp4;
     let long = format == SaveFormat::LongPng;
@@ -496,14 +540,32 @@ fn choose_path(owner: HWND, format: SaveFormat) -> SaveChoice {
         "PNG 图片\0*.png\0JPEG 图片\0*.jpg;*.jpeg\0\0"
     };
     let filters: Vec<_> = filters.encode_utf16().collect();
+    let directory = if long { longshot_directory() } else { None };
     let mut buf = vec![0u16; 32768];
-    let base = if video { "录屏" } else { "截图" };
+    let base = if long {
+        let mut now = SYSTEMTIME::default();
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+        format!(
+            "longshot-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+        )
+    } else if video {
+        "录屏".to_owned()
+    } else {
+        "截图".to_owned()
+    };
     for (b, c) in buf.iter_mut().zip(base.encode_utf16()) {
         *b = c;
     }
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
+        lpstrTitle: if long {
+            windows_sys::w!("保存长截图")
+        } else {
+            null()
+        },
+        lpstrInitialDir: directory.as_ref().map_or(null(), |path| path.as_ptr()),
         lpstrFilter: filters.as_ptr(),
         nFilterIndex: 1,
         lpstrFile: buf.as_mut_ptr(),

@@ -20,7 +20,7 @@ use windows_sys::Win32::{
         Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
     },
     UI::{
-        HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::*,
     },
 };
@@ -285,13 +285,7 @@ fn bar_active(run: &Run, handle: AnyWindowHandle, cx: &mut App) -> bool {
 }
 
 fn place_bar(hwnd: windows_sys::Win32::Foundation::HWND, bar: Area) -> Result<(), String> {
-    let old_dpi = unsafe { GetDpiForWindow(hwnd) };
-    let placed = native::popup(hwnd, bar, false);
-    if placed.is_err() && unsafe { GetDpiForWindow(hwnd) } != old_dpi {
-        // WM_DPICHANGED can apply its suggested rect inside the first SetWindowPos.
-        return native::popup(hwnd, bar, false);
-    }
-    placed
+    native::popup(hwnd, bar, false)
 }
 
 fn cloak(hwnd: windows_sys::Win32::Foundation::HWND, enabled: bool) -> bool {

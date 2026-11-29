@@ -1,19 +1,24 @@
 use crate::{
     editor::{Run, texture},
     geometry::{Area, Pt},
-    media, native,
+    live, media, native,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariants},
+        scroll::{ScrollableElement, ScrollbarAxis},
     },
     *,
 };
 use image::RgbaImage;
 use lesportal_ui::ScrollContainer;
-use std::{rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, atomic::Ordering},
+};
 
 struct Pin {
     tiles: Vec<(Area, Arc<RenderImage>)>,
@@ -22,6 +27,20 @@ struct Pin {
     zoom: f32,
     drag: Option<(Pt, Area)>,
     focus: FocusHandle,
+}
+impl Pin {
+    fn reposition(&self, w: &Window, cx: &mut Context<Self>) {
+        let rect = self.rect;
+        let handle = w.window_handle();
+        cx.spawn(async move |view, cx| {
+            if matches!(view.read_with(cx, |v, _| v.rect == rect), Ok(true))
+                && let Ok(hwnd) = handle.update(cx, |_, w, _| native::hwnd(w))
+            {
+                native::position(hwnd, rect);
+            }
+        })
+        .detach();
+    }
 }
 impl Render for Pin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -44,11 +63,11 @@ impl Render for Pin {
                     w.focus(&v.focus, c);
                 }),
             )
-            .on_mouse_move(cx.listener(|v, _, w, _| {
+            .on_mouse_move(cx.listener(|v, _, w, c| {
                 if let Some((a, b)) = v.drag {
                     let p = native::cursor();
                     v.rect = Area::new(b.x + p.x - a.x, b.y + p.y - a.y, b.w, b.h);
-                    native::position(native::hwnd(w), v.rect);
+                    v.reposition(w, c);
                 }
             }))
             .on_mouse_up(
@@ -66,7 +85,7 @@ impl Render for Pin {
                     }
                 }),
             )
-            .on_scroll(cx.listener(|v, e: &ScrollEvent, w, _| {
+            .on_scroll(cx.listener(|v, e: &ScrollEvent, w, c| {
                 let dy = f32::from(e.delta.pixel_delta(px(16.)).y);
                 if dy == 0. {
                     return;
@@ -81,7 +100,7 @@ impl Render for Pin {
                     ((v.base.h as f32 * z) as i32).max(1),
                 );
                 v.zoom = z;
-                native::position(native::hwnd(w), v.rect);
+                v.reposition(w, c);
             }))
             .relative()
             .children(self.tiles.iter().map(|(r, im)| {
@@ -95,57 +114,105 @@ impl Render for Pin {
             }))
     }
 }
-pub fn pin(img: RgbaImage, rect: Area, cx: &mut App) -> Result<(), String> {
-    pin_at_zoom(img, rect, 1., cx)
+pub fn pin(
+    img: RgbaImage,
+    rect: Area,
+    run: Rc<Run>,
+    owner: AnyWindowHandle,
+    cx: &App,
+) -> Task<Result<(), String>> {
+    pin_at_zoom(image_tiles(&img), rect, 1., run, owner, "pinned", cx)
 }
-fn pin_at_zoom(img: RgbaImage, base: Area, zoom: f32, cx: &mut App) -> Result<(), String> {
-    let rect = Area::new(
-        base.x,
-        base.y,
-        (base.w as f32 * zoom).round().max(1.) as i32,
-        (base.h as f32 * zoom).round().max(1.) as i32,
-    );
+fn image_tiles(img: &RgbaImage) -> Vec<(Area, Arc<RenderImage>)> {
     let mut tiles = Vec::new();
     for y in (0..img.height()).step_by(2048) {
         for x in (0..img.width()).step_by(2048) {
             let w = (img.width() - x).min(2048);
             let h = (img.height() - y).min(2048);
-            let tile = image::imageops::crop_imm(&img, x, y, w, h).to_image();
+            let tile = image::imageops::crop_imm(img, x, y, w, h).to_image();
             tiles.push((
                 Area::new(x as i32, y as i32, w as i32, h as i32),
                 texture(tile),
             ));
         }
     }
-
+    tiles
+}
+fn pin_at_zoom(
+    tiles: Vec<(Area, Arc<RenderImage>)>,
+    base: Area,
+    zoom: f32,
+    run: Rc<Run>,
+    owner: AnyWindowHandle,
+    outcome: &'static str,
+    cx: &App,
+) -> Task<Result<(), String>> {
+    let rect = Area::new(
+        base.x,
+        base.y,
+        (base.w as f32 * zoom).round().max(1.) as i32,
+        (base.h as f32 * zoom).round().max(1.) as i32,
+    );
     let opt = WindowOptions {
+        display_id: native::monitor_at(Pt::new(base.x, base.y)).map(|(_, id)| id),
         show: false,
+        focus: false,
         titlebar: None,
         is_minimizable: false,
         is_resizable: false,
         ..Default::default()
     };
-    let (h, _) = gpui_kit::open_window(opt, cx, |w, c| {
-        let f = c.focus_handle();
-        w.focus(&f, c);
-        c.new(|_| Pin {
-            tiles,
-            rect,
-            base,
-            zoom,
-            drag: None,
-            focus: f,
-        })
-    })
-    .map_err(|e| e.to_string())?;
-    h.update(cx, |_, w, _| {
-        let opened = native::popup(native::hwnd(w), rect, true);
-        if opened.is_err() {
-            w.remove_window();
+    cx.spawn(async move |cx| {
+        if !run.active(owner) {
+            return Ok(());
         }
-        opened
+        let (handle, hwnd) = cx.update(|cx| -> Result<_, String> {
+            let hwnd = Cell::new(std::ptr::null_mut());
+            let (handle, _) = gpui_kit::open_window(opt, cx, |w, c| {
+                hwnd.set(native::hwnd(w));
+                let focus = c.focus_handle();
+                w.focus(&focus, c);
+                c.new(|_| Pin {
+                    tiles,
+                    rect,
+                    base,
+                    zoom,
+                    drag: None,
+                    focus,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+            run.views.borrow_mut().push(handle);
+            Ok((handle, hwnd.get()))
+        })?;
+        // SetWindowPos and activation send window messages synchronously.
+        let opened = if run.active(owner) {
+            native::popup(hwnd, rect, true)
+        } else {
+            Err("截图任务已取消".into())
+        };
+        let result = opened.and_then(|()| {
+            handle
+                .update(cx, |_, w, cx| w.bounds_changed(cx))
+                .map_err(|e| e.to_string())?;
+            cx.update(|cx| {
+                run.ticket.commit_if_active(|| {
+                    if !run.active(owner) {
+                        return Err("截图任务已取消".into());
+                    }
+                    // A successfully pinned window outlives its originating capture.
+                    run.views.borrow_mut().retain(|pending| *pending != handle);
+                    run.complete(outcome, base, cx);
+                    Ok(())
+                })
+            })
+        });
+        if result.is_err() {
+            run.views.borrow_mut().retain(|pending| *pending != handle);
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        }
+        result
     })
-    .map_err(|e| e.to_string())?
 }
 pub enum Recognition {
     Lines(Vec<media::OcrLine>),
@@ -332,67 +399,133 @@ pub fn recognition(raw: RgbaImage, data: Recognition, cx: &mut App) -> Result<()
 
 struct LongView {
     image: Arc<RgbaImage>,
-    display: Vec<(Arc<RenderImage>, u32)>,
+    tiles: Vec<(Area, Arc<RenderImage>)>,
     run: Rc<Run>,
-    anchor: Area,
+    result: Area,
+    copied: Rc<Cell<bool>>,
+    scroll: Entity<ScrollHandle>,
+    focus: FocusHandle,
     error: String,
-    saving: bool,
+    busy: bool,
 }
+fn dismiss_long(run: &Run, copied: bool, result: Area, cx: &mut App) {
+    if copied
+        && run
+            .ticket
+            .commit_if_active(|| {
+                run.complete("long-copied", result, cx);
+                Ok(())
+            })
+            .is_ok()
+    {
+        return;
+    }
+    run.finish(Ok(None), cx);
+}
+
 impl Render for LongView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let r = Area::new(
-            self.anchor.x,
-            self.anchor.y,
-            self.image.width() as i32,
-            self.image.height() as i32,
-        );
+        let r = self.result;
         let mut bar = div()
             .flex()
+            .flex_shrink_0()
+            .flex_wrap()
+            .justify_center()
             .items_center()
-            .gap_1()
-            .p_2()
-            .child(format!("{} × {} px", r.w, r.h));
-        for label in ["复制", "另存 PNG", "钉图", "丢弃"] {
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(6.))
+            .bg(rgb(0x2A2A36))
+            .child(
+                div()
+                    .mr(px(8.))
+                    .text_size(px(12.))
+                    .text_color(rgb(0xAAAAAA))
+                    .child(format!("{} × {}", r.w, r.h)),
+            );
+        let (hover, pressed) = if cx.theme().mode.is_dark() {
+            (rgb(0x60687D), rgb(0x707A8F))
+        } else {
+            (rgb(0xC4D1D8), rgb(0xA8B6C0))
+        };
+        let style = ButtonCustomVariant::new(cx)
+            .foreground(white())
+            .hover(hover.into())
+            .active(pressed.into());
+        for label in ["复制", "保存", "钉图", "丢弃"] {
+            let background = match label {
+                "保存" => rgb(0x2E9E5B),
+                "丢弃" => rgb(0x353544),
+                _ => rgb(0x3A3A4A),
+            };
             bar = bar.child(
                 Button::new(label)
                     .small()
-                    .label(label)
-                    .disabled(self.saving && label != "丢弃")
+                    .custom(style)
+                    .w(px(56.))
+                    .h(px(32.))
+                    .px_0()
+                    .rounded(px(6.))
+                    .bg(background)
+                    .cursor_pointer()
+                    .label(if label == "复制" && self.copied.get() {
+                        "已复制"
+                    } else {
+                        label
+                    })
+                    .disabled(self.busy && label != "丢弃")
                     .on_click(cx.listener(move |v, _, w, c| {
                         if v.run.ended.get()
-                            || (v.saving && label != "丢弃")
-                            || v.run
-                                .ticket
-                                .cancelled
-                                .load(std::sync::atomic::Ordering::Acquire)
+                            || (v.busy && label != "丢弃")
+                            || v.run.ticket.cancelled.load(Ordering::Acquire)
                         {
                             return;
                         }
+                        v.error.clear();
                         let out = (|| -> Result<(), String> {
                             match label {
                                 "复制" => {
                                     native::copy_image(native::hwnd(w), &v.image, &v.run.ticket)?;
-                                    v.run.complete("long-copied", r, c);
+                                    v.copied.set(true);
+                                    c.notify();
                                 }
-                                "另存 PNG" => {
-                                    v.saving = true;
-                                    let image = v.image.clone();
+                                "保存" | "钉图" => {
+                                    v.busy = true;
                                     let owner = w.window_handle();
-                                    let task = v.run.save_image(
-                                        w,
-                                        native::SaveFormat::LongPng,
-                                        r,
-                                        c,
-                                        move || Ok(image),
-                                    );
+                                    let task = if label == "钉图" {
+                                        let height = native::monitor_at(Pt::new(r.x, r.y))
+                                            .map_or(1200, |(m, _)| live::work_area(m).h);
+                                        let zoom = (height as f32 * 0.8 / r.h as f32).min(1.);
+                                        pin_at_zoom(
+                                            v.tiles.clone(),
+                                            r,
+                                            zoom,
+                                            v.run.clone(),
+                                            owner,
+                                            "long-pinned",
+                                            c,
+                                        )
+                                    } else {
+                                        let image = v.image.clone();
+                                        v.run.save_image(
+                                            w,
+                                            native::SaveFormat::LongPng,
+                                            r,
+                                            c,
+                                            move || Ok(image),
+                                        )
+                                    };
                                     c.spawn(async move |view, cx| {
                                         let result = task.await;
                                         let _ = view.update(cx, |v, c| {
                                             if !v.run.active(owner) {
                                                 return;
                                             }
-                                            v.saving = false;
+                                            v.busy = false;
                                             if let Err(e) = result {
+                                                if label == "钉图" {
+                                                    v.run.ticket.error("LONG_PIN_FAILED", &e);
+                                                }
                                                 v.error = e;
                                             }
                                             c.notify();
@@ -401,30 +534,13 @@ impl Render for LongView {
                                     .detach();
                                     c.notify();
                                 }
-                                "钉图" => {
-                                    let height = native::monitors()
-                                        .into_iter()
-                                        .find(|m| m.has(Pt::new(r.x, r.y)))
-                                        .map_or(1200, |m| m.h);
-                                    let zoom = (height as f32 * 0.8 / r.h as f32).min(1.);
-                                    let image = v.image.as_ref().clone();
-                                    v.run
-                                        .ticket
-                                        .commit_if_active(|| pin_at_zoom(image, r, zoom, c))?;
-                                    v.run.complete("long-pinned", r, c);
-                                }
-                                _ => v.run.finish(Ok(None), c),
+                                _ => dismiss_long(&v.run, v.copied.get(), r, c),
                             }
                             Ok(())
                         })();
                         if let Err(e) = out {
-                            if !v
-                                .run
-                                .ticket
-                                .cancelled
-                                .load(std::sync::atomic::Ordering::Acquire)
-                            {
-                                v.run.ticket.error("LONG_ACTION_FAILED", &e);
+                            if !v.run.ticket.cancelled.load(Ordering::Acquire) {
+                                v.run.ticket.error("LONG_COPY_FAILED", &e);
                             }
                             v.error = e;
                             c.notify();
@@ -432,30 +548,74 @@ impl Render for LongView {
                     })),
             );
         }
-        let width = f32::from(w.viewport_size().width).min(r.w as f32).max(1.);
-        let mut list = div()
-            .id("long-preview")
-            .flex_1()
-            .min_h_0()
+        let scale = w.scale_factor();
+        let canvas = div()
+            .relative()
+            .flex_shrink_0()
+            .w(px(r.w as f32 / scale))
+            .h(px(r.h as f32 / scale))
+            .children(self.tiles.iter().map(|(tile, image)| {
+                img(image.clone())
+                    .absolute()
+                    .left(px(tile.x as f32 / scale))
+                    .top(px(tile.y as f32 / scale))
+                    .w(px(tile.w as f32 / scale))
+                    .h(px(tile.h as f32 / scale))
+                    .object_fit(ObjectFit::Fill)
+            }));
+        let padded = div()
             .flex()
-            .flex_col()
-            .items_center();
-        for (tex, rows) in &self.display {
-            list = list.child(
-                img(tex.clone())
-                    .flex_shrink_0()
-                    .w(px(width))
-                    .h(px(width * (*rows as f32) / (r.w as f32)))
-                    .object_fit(ObjectFit::Fill),
-            );
-        }
+            .flex_shrink_0()
+            .min_w_full()
+            .min_h_full()
+            .w(px(r.w as f32 / scale + 16.))
+            .h(px(r.h as f32 / scale + 16.))
+            .items_center()
+            .justify_center()
+            .child(canvas);
+        let handle = self.scroll.read(cx);
+        let viewport = div()
+            .id("long-image-viewport")
+            .size_full()
+            .overflow_scroll()
+            .track_scroll(handle)
+            .child(padded);
+        let viewport =
+            ScrollContainer::tracked("long-image-y", Axis::Vertical, &self.scroll, viewport);
+        let viewport =
+            ScrollContainer::tracked("long-image-x", Axis::Horizontal, &self.scroll, viewport);
         div()
             .flex()
             .flex_col()
             .size_full()
+            .bg(rgb(0x14141C))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, c| {
+                if e.keystroke.key == "escape" {
+                    dismiss_long(&v.run, v.copied.get(), v.result, c);
+                    c.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(viewport)
+                    .scrollbar(handle, ScrollbarAxis::Both),
+            )
+            .when(!self.error.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px_2()
+                        .bg(rgb(0x2A2A36))
+                        .text_color(white())
+                        .child(self.error.clone()),
+                )
+            })
             .child(bar)
-            .when(!self.error.is_empty(), |d| d.child(self.error.clone()))
-            .child(ScrollContainer::vertical(list))
     }
 }
 pub fn long_preview(
@@ -464,32 +624,62 @@ pub fn long_preview(
     run: Rc<Run>,
     cx: &mut App,
 ) -> Result<(), String> {
-    let mut display = Vec::new();
-    for start in (0..image.height()).step_by(1024) {
-        let n = (image.height() - start).min(1024);
-        let part = image::imageops::crop_imm(&image, 0, start, image.width(), n).to_image();
-        display.push((texture(part), n));
-    }
+    let result = Area::new(
+        anchor.x,
+        anchor.y,
+        image.width() as i32,
+        image.height() as i32,
+    );
+    let (monitor, display_id) =
+        native::monitor_at(Pt::new(anchor.x, anchor.y)).ok_or("无法确定长图预览的显示器")?;
+    let work = live::work_area(monitor);
+    let scale = live::scale(monitor);
+    let width = ((anchor.w as f32 / scale + 40.).clamp(420., 900.) * scale)
+        .round()
+        .clamp(1., work.w as f32) as i32;
+    let height = ((work.h as f32 / scale * 0.7).clamp(420., 760.) * scale)
+        .round()
+        .clamp(1., work.h as f32) as i32;
+    let x = anchor.x.clamp(work.x, work.right() - width);
+    let y = anchor.y.clamp(work.y, work.bottom() - height);
+    let bounds = Bounds::new(
+        point(px(x as f32 / scale), px(y as f32 / scale)),
+        size(px(width as f32 / scale), px(height as f32 / scale)),
+    );
+    let tiles = image_tiles(&image);
     let (win, _) = lesportal_ui::open_window(
         "长截图预览",
         WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(720.), px(600.)), cx)),
+            display_id: Some(display_id),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(
+                px(360f32.min(work.w as f32 / scale)),
+                px(280f32.min(work.h as f32 / scale)),
+            )),
             ..Default::default()
         },
         cx,
         |w, c| {
-            let r = run.clone();
+            let close_run = run.clone();
+            let copied = Rc::new(Cell::new(false));
+            let close_copied = copied.clone();
             w.on_window_should_close(c, move |_, c| {
-                r.finish(Ok(None), c);
+                dismiss_long(&close_run, close_copied.get(), result, c);
                 false
             });
+            let focus = c.focus_handle();
+            w.focus(&focus, c);
+            let scroll = c.new(|_| ScrollHandle::new());
             c.new(|_| LongView {
                 image: Arc::new(image),
-                display,
-                anchor,
+                tiles,
+                result,
+                copied,
+                focus,
+                scroll,
                 run: run.clone(),
                 error: String::new(),
-                saving: false,
+                busy: false,
             })
         },
     )

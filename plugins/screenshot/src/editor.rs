@@ -437,17 +437,21 @@ impl Overlay {
                     native::copy_image(h, &m.final_image()?, &run.ticket)?;
                     run.complete("copied", r, cx);
                 }
-                "另存" => {
-                    m.busy = true;
-                    let frame = m.frame.clone();
-                    let bounds = m.bounds;
-                    let marks = m.marks.clone();
-                    let draft = m.draft.clone();
-                    let task = run.save_image(w, native::SaveFormat::Image, r, cx, move || {
-                        selection_image(&frame, r, bounds, &marks, draft.as_ref()).map(Arc::new)
-                    });
-                    let model = self.model.clone();
+                "另存" | "钉图" => {
                     let owner = w.window_handle();
+                    let task = if id == "钉图" {
+                        views::pin(m.final_image()?, r, run.clone(), owner, cx)
+                    } else {
+                        let frame = m.frame.clone();
+                        let bounds = m.bounds;
+                        let marks = m.marks.clone();
+                        let draft = m.draft.clone();
+                        run.save_image(w, native::SaveFormat::Image, r, cx, move || {
+                            selection_image(&frame, r, bounds, &marks, draft.as_ref()).map(Arc::new)
+                        })
+                    };
+                    m.busy = true;
+                    let model = self.model.clone();
                     cx.spawn(async move |_, cx| {
                         let result = task.await;
                         if !run.active(owner) {
@@ -457,17 +461,15 @@ impl Overlay {
                             let mut m = model.borrow_mut();
                             m.busy = false;
                             if let Err(e) = result {
+                                if id == "钉图" {
+                                    run.ticket.error("PIN_FAILED", &e);
+                                }
                                 m.notice = e;
                             }
                             cx.refresh_windows();
                         });
                     })
                     .detach();
-                }
-                "钉图" => {
-                    let pixels = m.final_image()?;
-                    run.ticket.commit_if_active(|| views::pin(pixels, r, cx))?;
-                    run.complete("pinned", r, cx);
                 }
                 "撤销" | "重做" => m.undo(id == "重做"),
                 "取消" => run.finish(Ok(None), cx),
@@ -509,7 +511,10 @@ impl Overlay {
                     .detach();
                 }
                 "长截图" | "录屏" => {
-                    if r.w < 32 || r.h < 32 {
+                    if id == "长截图" && (r.w < 32 || r.h < 64) {
+                        return Err("长截图请选取至少 32 × 64 像素的区域".into());
+                    }
+                    if id == "录屏" && (r.w < 32 || r.h < 32) {
                         return Err("请选取至少 32 × 32 像素的区域".into());
                     }
                     run.clear(cx);
