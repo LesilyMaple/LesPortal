@@ -347,6 +347,10 @@ pub(super) fn open(
     let (commands, requests) = mpsc::channel();
     let rec = session.commands.clone();
     let (frames, pictures) = async_channel::bounded(2);
+    std::thread::Builder::new()
+        .name("screenshot-preview-decoder".into())
+        .spawn(move || decode(&path, requests, &frames, &rec))
+        .map_err(|e| e.to_string())?;
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(size(px(820.), px(570.)), cx)),
         ..Default::default()
@@ -425,7 +429,7 @@ pub(super) fn open(
                     let closed = matches!(&event, RecordEvent::Saved | RecordEvent::Closed);
                     let res = view.update(cx, |v: &mut Player, cx| {
                         match event {
-                            RecordEvent::Error(e, _) => {
+                            RecordEvent::PreviewError(e) => {
                                 v.busy = false;
                                 v.notice = e;
                                 v.confirm_discard = false;
@@ -473,10 +477,8 @@ pub(super) fn open(
         })
     })
     .map_err(|e| e.to_string())?;
+    // Retain the control window for an actionable error if preview creation fails.
+    run.clear(cx);
     run.views.borrow_mut().push(handle);
-    std::thread::Builder::new()
-        .name("screenshot-preview-decoder".into())
-        .spawn(move || decode(&path, requests, &frames, &rec))
-        .map_err(|e| e.to_string())?;
     Ok(())
 }

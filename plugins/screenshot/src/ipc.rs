@@ -64,6 +64,16 @@ fn report(reason: &str) -> (&'static str, &'static str) {
         "INTERACTION_UNAVAILABLE" => ("INTERACTION_UNAVAILABLE", "当前桌面不支持截图交互"),
         "没有可用显示器" => ("DISPLAY_UNAVAILABLE", "没有可用显示器"),
         "无法截取该桌面区域" => ("CAPTURE_FAILED", "无法读取桌面像素"),
+        "录屏准备失败" => ("RECORDING_START_FAILED", "录屏准备失败，详情见录屏提示"),
+        "录屏采集失败" => ("RECORDING_CAPTURE_FAILED", "录屏采集失败，会话文件已保留"),
+        "录屏预览失败" => (
+            "RECORDING_PREVIEW_FAILED",
+            "录屏 MP4 已保留，未能打开预览窗口",
+        ),
+        "录屏收尾失败" => (
+            "RECORDING_FINALIZE_FAILED",
+            "录屏未能生成预览，会话文件已保留",
+        ),
         "本机无法从画面排除控制条，请缩小选区以留出控制空间" => (
             "CONTROL_SPACE_REQUIRED",
             "本机无法从画面排除控制条，请缩小选区以留出控制空间",

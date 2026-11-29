@@ -17,9 +17,7 @@ fn colorref(color: Hsla) -> u32 {
     u32::from_le_bytes([color.r, color.g, color.b, 0.].map(|v| (v * 255.).round() as u8))
 }
 
-/// Repaint only this bar's native edge strips when recording pauses or resumes.
-pub(super) fn set_color(owner: HWND, color: Hsla) {
-    let brush = colorref(color);
+fn for_each_edge(owner: HWND, mut visit: impl FnMut(HWND)) {
     unsafe {
         let mut edge = null_mut();
         loop {
@@ -28,11 +26,25 @@ pub(super) fn set_color(owner: HWND, color: Hsla) {
                 break;
             }
             if GetWindow(edge, GW_OWNER) == owner {
-                SetWindowLongPtrW(edge, GWLP_USERDATA, brush as isize);
-                InvalidateRect(edge, null_mut(), 0);
+                visit(edge);
             }
         }
     }
+}
+
+pub(super) fn set_color(owner: HWND, color: Hsla) {
+    let brush = colorref(color);
+    for_each_edge(owner, |edge| unsafe {
+        SetWindowLongPtrW(edge, GWLP_USERDATA, brush as isize);
+        InvalidateRect(edge, null_mut(), 0);
+    });
+}
+
+/// The recorder has stopped. Keep its error window, with the outline hidden.
+pub(super) fn hide(owner: HWND) {
+    for_each_edge(owner, |edge| unsafe {
+        ShowWindow(edge, SW_HIDE);
+    });
 }
 
 unsafe extern "system" fn edge_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {

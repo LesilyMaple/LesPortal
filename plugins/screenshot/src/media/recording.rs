@@ -3,10 +3,11 @@ use super::{
     process::{self, Child},
 };
 use std::{
+    ffi::OsString,
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     process::Command,
     sync::{
         Mutex,
@@ -106,6 +107,82 @@ pub(super) fn ffmpeg() -> Result<Command, String> {
     let mut cmd = Command::new(asset_dir()?.join("ffmpeg.exe"));
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostats"]);
     Ok(cmd)
+}
+
+// FFmpeg's file protocol strips this prefix and opens the remaining native path
+// verbatim. In particular, this is not a percent-encoded file:// URL.
+pub(super) fn file_url(path: &Path) -> OsString {
+    let mut url = OsString::from("file:");
+    url.push(path);
+    url
+}
+
+fn concat_entry(path: &Path) -> io::Result<String> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("视频路径无法表示为 UTF-8"))?;
+    if name.contains(['\r', '\n']) {
+        return Err(io::Error::other("视频路径含换行符"));
+    }
+    // av_get_token preserves backslashes inside quotes. An apostrophe is
+    // represented by ending the quote, escaping it, then reopening the quote.
+    Ok(format!("file 'file:{}'\n", name.replace('\'', "'\\''")))
+}
+
+fn concat_index(dir: &Path, segments: &[String]) -> io::Result<fs::File> {
+    let list = dir.join("segments.ffconcat");
+    let mut entries = String::from("ffconcat version 1.0\n");
+    for segment in segments {
+        entries.push_str(&concat_entry(&dir.join(segment))?);
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(entries.as_bytes())?;
+    drop(temp.persist(&list)?);
+    // The absolute file directives require -safe 0. Pin and verify the exact
+    // bytes before FFmpeg opens the index, so another writer cannot add inputs.
+    let mut guard = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&list)?;
+    let metadata = guard.metadata()?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.len() != entries.len() as u64
+    {
+        return Err(io::Error::other("录屏分段清单发生变化"));
+    }
+    let mut verified = Vec::with_capacity(entries.len());
+    guard.read_to_end(&mut verified)?;
+    if verified != entries.as_bytes() {
+        return Err(io::Error::other("录屏分段清单发生变化"));
+    }
+    Ok(guard)
+}
+
+fn add_recording_input(
+    cmd: &mut Command,
+    dir: &Path,
+    segments: &[String],
+) -> Result<Option<fs::File>, String> {
+    cmd.args(["-nostdin", "-protocol_whitelist", "file"]);
+    match segments {
+        [] => Err("没有可合并的视频片段".into()),
+        [segment] => {
+            // A single MKV only needs a container change.
+            cmd.arg("-i").arg(file_url(&dir.join(segment)));
+            Ok(None)
+        }
+        _ => {
+            // The '?' in a Windows verbatim path truncates the concat demuxer's
+            // base URL for relative entries. Use only our explicit file: URLs.
+            let guard =
+                concat_index(dir, segments).map_err(|e| format!("准备录屏分段清单失败 · {e}"))?;
+            cmd.args(["-f", "concat", "-safe", "0", "-i"])
+                .arg(file_url(&dir.join("segments.ffconcat")));
+            Ok(Some(guard))
+        }
+    }
 }
 fn capture_cmd(r: RecordingRegion, dda: bool, enc: Encoder) -> Result<Command, String> {
     let mut cmd = ffmpeg()?;
@@ -249,8 +326,28 @@ impl Recording {
         }
         Ok(rec)
     }
-    pub fn directory(&self) -> &Path {
-        &self.dir
+    pub fn recovery_directory(&self) -> PathBuf {
+        // Explorer accepts drive/UNC display names. File I/O keeps the verbatim
+        // canonical path, including when an individual segment exceeds MAX_PATH.
+        let mut components = self.dir.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return self.dir.clone();
+        };
+        let mut display = match prefix.kind() {
+            Prefix::VerbatimDisk(letter) => PathBuf::from(format!("{}:\\", char::from(letter))),
+            Prefix::VerbatimUNC(server, share) => {
+                let mut server_name = OsString::from(r"\\");
+                server_name.push(server);
+                PathBuf::from(server_name).join(share)
+            }
+            _ => return self.dir.clone(),
+        };
+        for component in components {
+            if let Component::Normal(name) = component {
+                display.push(name);
+            }
+        }
+        display
     }
     pub fn elapsed(&self) -> Duration {
         self.captured
@@ -270,7 +367,7 @@ impl Recording {
             .unwrap_or(false);
         if exited {
             self.pause()?;
-            return Err(format!("采集已提前结束，片段保留于 {}", self.dir.display()));
+            return Err("采集进程提前退出".into());
         }
         Ok(())
     }
@@ -285,8 +382,16 @@ impl Recording {
         let name = format!("segment-{:06}.mkv", self.next_segment);
         let mut cmd = capture_cmd(self.region, self.dda, self.encoder)?;
         // Matroska keeps completed clusters recoverable if Windows interrupts the process before the trailer.
-        cmd.args(["-n", "-g", "60", "-cluster_time_limit", "1000"])
-            .arg(self.dir.join(&name));
+        cmd.args([
+            "-n",
+            "-g",
+            "60",
+            "-cluster_time_limit",
+            "1000",
+            "-f",
+            "matroska",
+        ])
+        .arg(file_url(&self.dir.join(&name)));
         self.child = Some(Child::spawn(&cmd, 0).map_err(|e| format!("无法启动录制 · {e}"))?);
         self.segment_started = Some(Instant::now());
         Ok(())
@@ -305,13 +410,12 @@ impl Recording {
         let exit = child.finish(Duration::from_secs(8));
         if !fs::metadata(self.dir.join(&name)).is_ok_and(|m| m.len() > 0) {
             let error = exit.err().unwrap_or_else(|| "没有生成有效视频片段".into());
-            return Err(format!("{error} · {}", self.dir.display()));
+            return Err(format!("结束录屏分段失败 · {error}"));
         }
-        // A stopped encoder may still have written valid Matroska clusters. Keep
-        // its file in the explicit retry-merge list alongside completed segments.
+        // A stopped encoder may still have written recoverable Matroska clusters.
         self.segments.push(name);
         exit.map(|_| ())
-            .map_err(|e| format!("{e} · 原始片段保留于 {}", self.dir.display()))
+            .map_err(|e| format!("结束录屏分段失败 · {e}"))
     }
     pub fn finish(&mut self, cancel: &AtomicBool) -> Result<PathBuf, String> {
         check_cancel(cancel)?;
@@ -321,41 +425,34 @@ impl Recording {
         }
         self.pause()?;
         check_cancel(cancel)?;
-        if self.segments.is_empty() {
-            return Err(format!("没有可合并的视频片段 · {}", self.dir.display()));
-        }
-        let list = self.dir.join("segments.ffconcat");
-        let entries = self
-            .segments
-            .iter()
-            .map(|n| format!("file '{n}'\n"))
-            .collect::<String>();
-        let mut index = tempfile::NamedTempFile::new_in(&self.dir).map_err(|e| e.to_string())?;
-        index
-            .write_all(entries.as_bytes())
-            .map_err(|e| e.to_string())?;
-        index.persist(&list).map_err(|e| e.to_string())?;
+        let mut cmd = ffmpeg()?;
+        let _index_guard = add_recording_input(&mut cmd, &self.dir, &self.segments)?;
         let candidate = tempfile::Builder::new()
             .prefix(".merging-")
             .suffix(".mp4")
             .tempfile_in(&self.dir)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("创建录屏 MP4 临时文件失败 · {e}"))?
             .into_temp_path();
-        let mut cmd = ffmpeg()?;
-        cmd.args(["-nostdin", "-f", "concat", "-safe", "1", "-i"])
-            .arg(&list)
-            .args(["-an", "-c:v", "copy", "-movflags", "+faststart", "-y"])
-            .arg(candidate.as_os_str());
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-c:v",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            "-y",
+        ])
+        .arg(file_url(&candidate));
         run_cancellable(&cmd, cancel, Duration::from_secs(600))
-            .map_err(|e| format!("合并失败 · {e} · 原始片段保留于 {}", self.dir.display()))?;
-        let duration = movie_duration(&candidate).map_err(|e| {
-            format!(
-                "读取视频时长失败 · {e} · 原始片段保留于 {}",
-                self.dir.display()
-            )
-        })?;
+            .map_err(|e| format!("封装录屏 MP4 失败 · {e}"))?;
+        let duration = movie_duration(&candidate).map_err(|e| format!("读取视频时长失败 · {e}"))?;
         check_cancel(cancel)?;
-        candidate.persist(&file).map_err(|e| e.to_string())?;
+        candidate
+            .persist(&file)
+            .map_err(|e| format!("写入录屏 MP4 失败 · {e}"))?;
         self.captured = duration;
         self.finished = true;
         Ok(file)
@@ -513,4 +610,76 @@ fn movie_duration(path: &Path) -> io::Result<Duration> {
         file.seek(SeekFrom::Start(next))?;
     }
     Err(io::Error::other("未找到 MP4 视频时长"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_segment_input_bypasses_concat() {
+        let dir = Path::new(r"\\?\D:\录屏 #1\some folder");
+        let mut cmd = Command::new("ffmpeg.exe");
+        let segment = "segment-000001.mkv";
+        assert!(
+            add_recording_input(&mut cmd, dir, &[segment.into()])
+                .unwrap()
+                .is_none()
+        );
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[0], "-nostdin");
+        assert_eq!(args[1], "-protocol_whitelist");
+        assert_eq!(args[2], "file");
+        assert_eq!(args[3], "-i");
+        assert_eq!(
+            args[4],
+            r"file:\\?\D:\录屏 #1\some folder\segment-000001.mkv"
+        );
+    }
+
+    #[test]
+    fn concat_preserves_verbatim_unc_paths_and_quotes() {
+        let segment = Path::new(r"\\?\UNC\server\share\甲's #1\segment-000002.mkv");
+        let entry = concat_entry(segment).unwrap();
+        assert_eq!(
+            entry.trim_end(),
+            r"file 'file:\\?\UNC\server\share\甲'\''s #1\segment-000002.mkv'"
+        );
+        assert!(concat_entry(Path::new("broken\npath")).is_err());
+    }
+
+    #[test]
+    fn multiple_segments_use_a_pinned_local_file_index_in_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let segments = ["segment-000001.mkv".into(), "segment-000002.mkv".into()];
+        let mut cmd = Command::new("ffmpeg.exe");
+        let guard = add_recording_input(&mut cmd, &dir, &segments)
+            .unwrap()
+            .unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args[1..8],
+            [
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i"
+            ]
+        );
+        let list = dir.join("segments.ffconcat");
+        assert_eq!(args[8], file_url(&list).as_os_str());
+        assert!(fs::OpenOptions::new().write(true).open(&list).is_err());
+        let expected = format!(
+            "ffconcat version 1.0\n{}{}",
+            concat_entry(&dir.join(&segments[0])).unwrap(),
+            concat_entry(&dir.join(&segments[1])).unwrap()
+        );
+        assert_eq!(fs::read_to_string(&list).unwrap(), expected);
+        drop(guard);
+    }
 }

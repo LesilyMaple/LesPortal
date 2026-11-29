@@ -1,6 +1,6 @@
 use super::{
     process::{self, Child},
-    recording::ffmpeg,
+    recording::{ffmpeg, file_url},
 };
 use image::RgbaImage;
 use std::{
@@ -25,10 +25,10 @@ fn preview_cmd(path: &Path, seconds: f64, width: u32, playing: bool) -> Result<C
     } else {
         scale
     };
-    cmd.args(["-nostdin", "-ss"])
+    cmd.args(["-nostdin", "-protocol_whitelist", "file", "-ss"])
         .arg(format!("{seconds:.3}"))
         .arg("-i")
-        .arg(path)
+        .arg(file_url(path))
         .args(["-an", "-vf"])
         .arg(filter);
     Ok(cmd)

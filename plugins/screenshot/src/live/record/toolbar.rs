@@ -7,6 +7,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
+        link::Link,
     },
     prelude::*,
 };
@@ -111,10 +112,6 @@ impl Controls {
                 ("取消", || Command::Keep),
             ],
             Phase::Countdown | Phase::Starting => &[("取消", || Command::Keep)],
-            Phase::Error if self.directory.is_some() => &[
-                ("重试合并", || Command::Stop),
-                ("关闭并保留分段", || Command::Keep),
-            ],
             Phase::Error => &[("关闭", || Command::Keep)],
             _ => &[],
         };
@@ -127,17 +124,22 @@ impl Controls {
                     .on_click(cx.listener(move |v, _, w, cx| v.send(command(), w, cx))),
             );
         }
-        if self.phase == Phase::Error
-            && let Some(directory) = self.directory.clone()
-        {
-            actions = actions.child(
-                Button::new("rec-folder")
-                    .small()
-                    .label("打开恢复目录")
-                    .on_click(move |_, _, cx| cx.reveal_path(&directory)),
+        let notice = div()
+            .min_w_0()
+            .text_sm()
+            .child(self.notice.clone())
+            .when_some(
+                self.directory
+                    .clone()
+                    .filter(|_| self.phase == Phase::Error),
+                |this, directory| {
+                    this.child(
+                        Link::new("rec-folder")
+                            .child(format!("恢复目录　{}", directory.display()))
+                            .on_click(move |_, _, cx| cx.reveal_path(&directory)),
+                    )
+                },
             );
-        }
-        let notice = div().min_w_0().text_sm().child(self.notice.clone());
         let panel = panel
             .px_2()
             .py_1()

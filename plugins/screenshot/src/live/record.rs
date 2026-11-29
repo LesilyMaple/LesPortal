@@ -2,7 +2,7 @@ mod toolbar;
 use crate::{editor::Run, geometry::Area, media};
 use gpui_kit::*;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::{Rc, Weak},
     sync::{
@@ -53,7 +53,8 @@ pub(super) enum Event {
     State(Phase, String),
     Clock(Phase, Duration),
     Ready(PathBuf, PathBuf, Duration),
-    Error(String, Option<PathBuf>),
+    Failed(&'static str, String, Option<PathBuf>),
+    PreviewError(String),
     SavedWithRecovery,
     Saved,
     Closed,
@@ -65,9 +66,21 @@ pub(super) struct Session {
     cancelled: Arc<AtomicBool>,
     commit_gate: Arc<Mutex<()>>,
     events: async_channel::Sender<Event>,
+    failure: Cell<Option<&'static str>>,
 }
 thread_local! {static ACTIVE:RefCell<Weak<Session>>=const{RefCell::new(Weak::new())};}
 impl Session {
+    // Only a local dismissal acknowledges the error shown in this window.
+    // Host cancellation still interrupts the session through stop().
+    fn close_controls(&self, run: &Run, cx: &mut App) {
+        if let Some(stage) = self.failure.get()
+            && !self.cancelled.load(Ordering::Acquire)
+        {
+            run.finish(Err(stage.to_owned()), cx);
+        } else if !self.stop() {
+            run.finish(Ok(None), cx);
+        }
+    }
     pub(super) fn stop(&self) -> bool {
         let _commit = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
         self.cancelled.store(true, Ordering::Release);
@@ -134,10 +147,9 @@ fn worker(
         std::env::var_os("LESPORTAL_PLUGIN_DATA_DIR").ok_or("Host 没有提供插件数据目录")?,
     )
     .join("recordings");
-    std::fs::create_dir_all(&root).map_err(|_| "无法创建录屏恢复目录")?;
     let selected = media::recording_region(area.x, area.y, area.w as u32, area.h as u32)?;
     let mut rec = media::Recording::start_cancellable(selected, &root, cancelled)?;
-    let directory = rec.directory().to_owned();
+    let directory = rec.recovery_directory();
     let mut phase = Phase::Recording;
     let mut exported = false;
     let mut last = None;
@@ -148,11 +160,8 @@ fn worker(
             if phase == Phase::Recording
                 && let Err(e) = rec.check_running()
             {
-                phase = Phase::Error;
-                if !send(Event::Error(e, Some(directory.clone()))) {
-                    return Ok(());
-                }
-                continue;
+                send(Event::Failed("录屏采集失败", e, Some(directory)));
+                return Ok(());
             }
             if !send(Event::Clock(phase, rec.elapsed())) {
                 let _ = rec.pause();
@@ -178,6 +187,11 @@ fn worker(
         } else {
             command
         };
+        let failure_stage = match &command {
+            Command::Save(_) | Command::Discard => None,
+            Command::Stop => Some("录屏收尾失败"),
+            _ => Some("录屏采集失败"),
+        };
         let result = match command {
             Command::Pause if phase == Phase::Recording => {
                 rec.pause().map(|_| phase = Phase::Paused)
@@ -190,7 +204,7 @@ fn worker(
                 }
                 rec.resume().map(|_| phase = Phase::Recording)
             }
-            Command::Stop if matches!(phase, Phase::Recording | Phase::Paused | Phase::Error) => {
+            Command::Stop if matches!(phase, Phase::Recording | Phase::Paused) => {
                 rec.finish(cancelled).map(|path| {
                     phase = Phase::Finalizing;
                     send(Event::Ready(path, directory.clone(), rec.elapsed()));
@@ -246,8 +260,11 @@ fn worker(
                 send(Event::Closed);
                 return Ok(());
             }
-            phase = Phase::Error;
-            if !send(Event::Error(e, Some(directory.clone()))) {
+            if let Some(stage) = failure_stage {
+                send(Event::Failed(stage, e, Some(directory)));
+                return Ok(());
+            }
+            if !send(Event::PreviewError(e)) {
                 return Ok(());
             }
         }
@@ -352,7 +369,9 @@ impl Controls {
 
     fn apply_phase(&mut self, next: Phase, window: &Window, cx: &mut Context<Self>) {
         self.fit(next, window, cx);
-        if next != Phase::Finalizing && self.phase.paused_border() != next.paused_border() {
+        if next == Phase::Error {
+            super::frame::hide(crate::native::hwnd(window));
+        } else if next != Phase::Finalizing && self.phase.paused_border() != next.paused_border() {
             let color = if next.paused_border() {
                 PAUSED_COLOR
             } else {
@@ -370,14 +389,17 @@ impl Controls {
             (Command::Resume, Phase::Paused) => Phase::Resuming,
             (
                 Command::Stop,
-                Phase::Recording | Phase::Pausing | Phase::Paused | Phase::Resuming | Phase::Error,
+                Phase::Recording | Phase::Pausing | Phase::Paused | Phase::Resuming,
             ) => Phase::Finalizing,
             (Command::Keep, Phase::Confirm | Phase::Countdown | Phase::Starting | Phase::Error) => {
                 Phase::Closing
             }
             _ => return,
         };
-        let previous = self.phase;
+        if self.phase == Phase::Error && matches!(cmd, Command::Keep) {
+            self.session.close_controls(&self.run, cx);
+            return;
+        }
         if next != Phase::Closing {
             self.apply_phase(next, window, cx);
         }
@@ -387,11 +409,7 @@ impl Controls {
             self.session.commands.send(cmd).is_ok()
         };
         if !sent {
-            if previous == Phase::Error && self.directory.is_none() {
-                self.run.finish(Err(self.notice.clone()), cx);
-            } else {
-                self.run.finish(Ok(None), cx);
-            }
+            self.run.finish(Ok(None), cx);
             return;
         }
         self.phase = next;
@@ -435,15 +453,14 @@ pub(super) fn open(
         cancelled: cancelled.clone(),
         commit_gate: commit_gate.clone(),
         events: events.clone(),
+        failure: Cell::new(None),
     });
     ACTIVE.with(|state| *state.borrow_mut() = Rc::downgrade(&session));
     let ready = surface.popup(bar, bounds.compact, &run, cx, |w, cx| {
         let close = session.clone();
         let r = run.clone();
         w.on_window_should_close(cx, move |_, cx| {
-            if !close.stop() {
-                r.finish(Ok(None), cx);
-            }
+            close.close_controls(&r, cx);
             false
         });
         let focus = cx.focus_handle();
@@ -451,7 +468,7 @@ pub(super) fn open(
         cx.new(|cx| {
             cx.spawn_in(w, async move |view, cx| {
                 while let Ok(event) = updates.recv().await {
-                    let leave = matches!(&event, Event::Closed | Event::Ready(..) | Event::Saved);
+                    let mut leave = matches!(&event, Event::Closed | Event::Saved);
                     let update = cx.update(|w, app| {
                         view.update(app, |v: &mut Controls, cx| {
                             if v.run.ended.get() {
@@ -492,21 +509,26 @@ pub(super) fn open(
                                         v.apply_phase(s, w, cx);
                                     }
                                 }
-                                Event::Error(e, dir) => {
+                                Event::Failed(stage, e, dir) => {
+                                    if v.run.ticket.cancelled.load(Ordering::Acquire) {
+                                        v.run.finish(Ok(None), cx);
+                                        return;
+                                    }
+                                    v.session.failure.set(Some(stage));
                                     v.apply_phase(Phase::Error, w, cx);
-                                    v.notice = e;
+                                    v.notice = format!("{stage} · {e}");
                                     v.directory = dir;
                                 }
+                                Event::PreviewError(_) => {}
                                 Event::Ready(path, dir, dur) => {
                                     if v.run.ticket.cancelled.load(Ordering::Acquire) {
                                         v.session.stop();
                                         v.run.finish(Ok(None), cx);
                                         return;
                                     }
-                                    v.run.clear(cx);
                                     if let Err(e) = super::player::open(
                                         path,
-                                        dir,
+                                        dir.clone(),
                                         dur,
                                         v.area,
                                         v.session.clone(),
@@ -514,7 +536,12 @@ pub(super) fn open(
                                         v.run.clone(),
                                         cx,
                                     ) {
-                                        v.run.finish(Err(e), cx);
+                                        v.session.failure.set(Some("录屏预览失败"));
+                                        v.apply_phase(Phase::Error, w, cx);
+                                        v.notice = format!("已生成录屏 MP4，无法打开预览 · {e}");
+                                        v.directory = Some(dir);
+                                    } else {
+                                        leave = true;
                                     }
                                 }
                                 Event::Saved | Event::SavedWithRecovery => {
@@ -565,7 +592,7 @@ pub(super) fn open(
                 let event = if cancelled.load(Ordering::Acquire) {
                     Event::Closed
                 } else {
-                    Event::Error(e, None)
+                    Event::Failed("录屏准备失败", e, None)
                 };
                 let _ = events.send_blocking(event);
             }
