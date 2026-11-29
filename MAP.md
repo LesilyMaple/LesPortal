@@ -95,6 +95,7 @@
 - [插件打包发布与兼容](05_平台能力与插件/05_插件打包发布与兼容.md)
 - [官方预装插件规格](05_平台能力与插件/06_官方预装插件规格.md)
 - [独立截图插件 · 离线包、操作与实机验收](plugins/screenshot/README.md)
+- [截图插件与 LesTool 的逐项对照](plugins/screenshot/README.md#与-lestool-的逐项对照)
 
 ## 数据隐私与安全
 

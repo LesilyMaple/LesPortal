@@ -12,6 +12,21 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 截图插件 0.4.7
+
+在「插件库 → 截图 → 选择升级 ZIP」选对应功能的包。完整版含录屏、长截图、OCR 和二维码。原有动作、快捷键和授权策略继续有效，可信且已启用的插件默认直接执行。
+
+| Windows x64 发行包 | 受管资源 | ZIP 的 SHA-256 |
+| --- | ---: | --- |
+| [基础截图 0.1.7](target/screenshot-releases/parity-0.4.7-win-x64/LesPortal-Screenshot-0.1.7-win-x64.zip) | 3 | `deaf0b9025fabced93b63467016c314b34ccbba454a48032d4af37e786706ee3` |
+| [离线识别 0.2.7](target/screenshot-releases/parity-0.4.7-win-x64/LesPortal-Screenshot-0.2.7-win-x64.zip) | 22 | `0e5705ff3e52a998cb3ba37a45bde3d43278c48747cfb3b0c260a6e71710c5c3` |
+| [滚动长截图 0.3.7](target/screenshot-releases/parity-0.4.7-win-x64/LesPortal-Screenshot-0.3.7-win-x64.zip) | 22 | `6b16d3d4fe60524f4005962d50bf93fdfdb2876a577c6df63bbe2184ed1c7065` |
+| [完整版（含录屏） 0.4.7](target/screenshot-releases/parity-0.4.7-win-x64/LesPortal-Screenshot-0.4.7-win-x64.zip) | 26 | `e185a0510a262d51a320972bf6e6b12a9a5d1564ced6ed8098dcc3bed53bd11c` |
+
+本次已完成 Windows x64 插件 Release 全目标类型检查和离线构建。四个 ZIP 的程序均与最终构建逐字节一致，19 份原版 SVG 已嵌入。已按阶段逐项核对资源长度和 SHA-256，并核对录屏工具、OCR 模型及更新过的二维码解码器的来源。本次只构建截图插件，沿用现有 Host。
+
+实机可优先核对贴底框选时工具栏的位置、中文输入法落点、OCR 文本行高亮、反色小二维码和录屏预览的保存或丢弃。自动化测试和桌面验收由用户执行。[逐项对照](plugins/screenshot/README.md#与-lestool-的逐项对照) · [步骤与预期结果](plugins/screenshot/README.md#用户实机验收)
+
 ## 长截图 0.4.6
 
 本机已启用截图完整版 0.4.5，在「插件库 → 截图 → 选择升级 ZIP」选择 [Windows x64 完整版 0.4.6](target/screenshot-releases/longshot-0.4.6-win-x64/LesPortal-Screenshot-0.4.6-win-x64.zip)。使用第三期功能的设备也可选择[长截图版 0.3.6](target/screenshot-releases/longshot-0.4.6-win-x64/LesPortal-Screenshot-0.3.6-win-x64.zip)。两个包沿用原 Host、插件 ID、动作和权限。
