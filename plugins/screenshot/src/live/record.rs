@@ -93,20 +93,9 @@ fn worker(
     gate: &Mutex<()>,
 ) -> Result<(), String> {
     let send = |event| events.send_blocking(event).is_ok();
-    if clipped {
-        if !send(Event::State(
-            Phase::Confirm,
-            format!(
-                "录屏使用相交面积最大的显示器，实际录制 {} × {} px。",
-                area.w, area.h
-            ),
-        )) {
-            return Ok(());
-        }
-        if !matches!(cmd.recv(), Ok(Command::Start)) {
-            send(Event::Closed);
-            return Ok(());
-        }
+    if clipped && !matches!(cmd.recv(), Ok(Command::Start)) {
+        send(Event::Closed);
+        return Ok(());
     }
     for second in (1..=3).rev() {
         if !send(Event::State(
@@ -269,9 +258,50 @@ struct Controls {
     notice: String,
     directory: Option<PathBuf>,
     focus: FocusHandle,
+    bounds: BarBounds,
+    current_bounds: Area,
+}
+
+#[derive(Clone, Copy)]
+struct BarBounds {
+    compact: Area,
+    confirm: Area,
+    error: Area,
+}
+impl BarBounds {
+    fn for_phase(self, phase: Phase) -> Area {
+        match phase {
+            Phase::Confirm => self.confirm,
+            Phase::Error => self.error,
+            _ => self.compact,
+        }
+    }
 }
 impl Controls {
-    fn send(&mut self, cmd: Command, cx: &mut Context<Self>) {
+    fn fit(&mut self, phase: Phase, window: &Window) -> Result<(), String> {
+        let hwnd = crate::native::hwnd(window);
+        let mut bounds = self.bounds.for_phase(phase);
+        // An encoder failure can leave a recoverable segment open. On systems
+        // without capture exclusion keep its recovery controls outside the frame.
+        if phase == Phase::Error
+            && bounds.intersect(self.area).is_some()
+            && !super::excluded_from_capture(hwnd)
+        {
+            bounds = self.bounds.compact;
+        }
+        if bounds != self.current_bounds {
+            crate::native::popup(hwnd, bounds, false)?;
+            self.current_bounds = bounds;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, cmd: Command, window: &Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.fit(Phase::Busy, window) {
+            self.session.stop();
+            self.run.finish(Err(error), cx);
+            return;
+        }
         let sent = if matches!(cmd, Command::Keep) {
             self.session.stop()
         } else {
@@ -292,7 +322,13 @@ impl Controls {
 }
 impl Render for Controls {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut row = div().flex().flex_wrap().gap_2();
+        let detailed = matches!(self.phase, Phase::Confirm | Phase::Error);
+        let mut row = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap_1()
+            .when(detailed, |r| r.flex_wrap());
         let commands: &[(&str, fn() -> Command)] = match self.phase {
             Phase::Confirm => &[
                 ("开始倒计时", || Command::Start),
@@ -319,7 +355,8 @@ impl Render for Controls {
             if label == "停止并预览" || label == "开始倒计时" {
                 button = button.primary();
             }
-            row = row.child(button.on_click(cx.listener(move |v, _, _, cx| v.send(command(), cx))));
+            row = row
+                .child(button.on_click(cx.listener(move |v, _, w, cx| v.send(command(), w, cx))));
         }
         if let Some(directory) = self.directory.clone() {
             row = row.child(
@@ -329,37 +366,86 @@ impl Render for Controls {
                     .on_click(move |_, _, cx| cx.reveal_path(&directory)),
             );
         }
-        div()
+        let notice = div().min_w_0().text_sm().child(self.notice.clone());
+        let panel = div()
             .size_full()
-            .p_3()
             .flex()
-            .flex_col()
-            .justify_center()
+            .px_2()
+            .py_1()
             .gap_2()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_color(cx.theme().popover_foreground)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
                     let cmd = if matches!(v.phase, Phase::Recording | Phase::Paused) {
                         Command::Stop
                     } else {
                         Command::Keep
                     };
-                    v.send(cmd, cx);
+                    v.send(cmd, w, cx);
                 }
-            }))
-            .child(self.notice.clone())
-            .child(row)
+            }));
+        if detailed && self.current_bounds == self.bounds.compact {
+            panel.child(lesportal_ui::ScrollContainer::vertical(
+                div()
+                    .id("record-status-compact-detail")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(notice)
+                    .child(row),
+            ))
+        } else if detailed {
+            panel
+                .flex_col()
+                .child(lesportal_ui::ScrollContainer::vertical(
+                    div()
+                        .id("record-status-detail")
+                        .min_h_0()
+                        .flex_1()
+                        .child(notice),
+                ))
+                .child(row)
+        } else {
+            panel
+                .items_center()
+                .justify_between()
+                .child(notice)
+                .child(row)
+        }
     }
 }
 pub(super) fn open(
-    area: Area,
-    bar: Area,
+    surface: &super::Surface<'_>,
     clipped: bool,
     run: Rc<Run>,
     cx: &mut App,
 ) -> Result<(), String> {
+    let area = surface.region;
+    let bounds = BarBounds {
+        compact: surface.bounds(352., 40.),
+        confirm: surface.bounds(408., 88.),
+        error: surface.bounds(436., 132.),
+    };
+    let (phase, notice) = if clipped {
+        (
+            Phase::Confirm,
+            format!(
+                "按单屏偶数尺寸裁切后，实际录制 {} × {} px。",
+                area.w, area.h
+            ),
+        )
+    } else {
+        (
+            Phase::Countdown,
+            format!("3 秒后开始录制 · {} × {} px", area.w, area.h),
+        )
+    };
+    let bar = bounds.for_phase(phase);
     let (tx, rx) = mpsc::channel();
     let (events, updates) = async_channel::unbounded();
     let cancelled = run.ticket.cancelled.clone();
@@ -372,7 +458,7 @@ pub(super) fn open(
         events: events.clone(),
     });
     ACTIVE.with(|state| *state.borrow_mut() = Rc::downgrade(&session));
-    super::popup(area, bar, &run, cx, |w, cx| {
+    let ready = surface.popup(bar, bounds.compact, &run, cx, |w, cx| {
         let close = session.clone();
         let r = run.clone();
         w.on_window_should_close(cx, move |_, cx| {
@@ -387,17 +473,27 @@ pub(super) fn open(
             cx.spawn_in(w, async move |view, cx| {
                 while let Ok(event) = updates.recv().await {
                     let leave = matches!(&event, Event::Closed | Event::Ready(..) | Event::Saved);
-                    let update = cx.update(|_, app| {
+                    let update = cx.update(|w, app| {
                         view.update(app, |v: &mut Controls, cx| {
                             if v.run.ended.get() {
                                 return;
                             }
                             match event {
                                 Event::State(s, text) => {
+                                    if let Err(error) = v.fit(s, w) {
+                                        v.session.stop();
+                                        v.run.finish(Err(error), cx);
+                                        return;
+                                    }
                                     v.phase = s;
                                     v.notice = text;
                                 }
                                 Event::Error(e, dir) => {
+                                    if let Err(error) = v.fit(Phase::Error, w) {
+                                        v.session.stop();
+                                        v.run.finish(Err(error), cx);
+                                        return;
+                                    }
                                     v.notice = e;
                                     v.directory = dir;
                                     v.phase = Phase::Error;
@@ -440,8 +536,10 @@ pub(super) fn open(
                 run: run.clone(),
                 area,
                 session,
-                phase: Phase::Starting,
-                notice: "准备录屏…".into(),
+                phase,
+                notice,
+                bounds,
+                current_bounds: bar,
                 focus,
                 directory: None,
             }
@@ -450,6 +548,18 @@ pub(super) fn open(
     std::thread::Builder::new()
         .name("screenshot-recording".into())
         .spawn(move || {
+            loop {
+                match ready.recv_timeout(Duration::from_millis(100)) {
+                    Ok(()) if !cancelled.load(Ordering::Acquire) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !cancelled.load(Ordering::Acquire) => {
+                        continue;
+                    }
+                    _ => {
+                        let _ = events.send_blocking(Event::Closed);
+                        return;
+                    }
+                }
+            }
             if let Err(e) = worker(area, clipped, rx, &events, &cancelled, &commit_gate) {
                 let event = if cancelled.load(Ordering::Acquire) {
                     Event::Closed

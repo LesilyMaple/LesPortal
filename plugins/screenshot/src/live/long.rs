@@ -189,10 +189,12 @@ impl Render for Controls {
             )
     }
 }
-pub(super) fn open(area: Area, bar: Area, run: Rc<Run>, cx: &mut App) -> Result<(), String> {
+pub(super) fn open(surface: &super::Surface<'_>, run: Rc<Run>, cx: &mut App) -> Result<(), String> {
+    let area = surface.region;
+    let bar = surface.bounds(436., 164.);
     let (tx, rx) = mpsc::channel();
     let (events, updates) = async_channel::unbounded();
-    super::popup(area, bar, &run, cx, |w, cx| {
+    let ready = surface.popup(bar, bar, &run, cx, |w, cx| {
         let close = run.clone();
         w.on_window_should_close(cx, move |_, cx| {
             close.finish(Ok(None), cx);
@@ -251,6 +253,9 @@ pub(super) fn open(area: Area, bar: Area, run: Rc<Run>, cx: &mut App) -> Result<
     std::thread::Builder::new()
         .name("screenshot-long-capture".into())
         .spawn(move || {
+            if ready.recv().is_err() {
+                return;
+            }
             if let Err(e) = capture(area, rx, &events) {
                 let _ = events.send_blocking(Event::Error(e));
             }
