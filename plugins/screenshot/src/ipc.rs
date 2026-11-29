@@ -26,24 +26,31 @@ pub struct Ticket {
 }
 pub enum Event {
     Release(String),
-    Diagnostic(String, &'static str, String),
+    Diagnostic {
+        id: String,
+        level: &'static str,
+        code: &'static str,
+        cause: Option<String>,
+    },
     Finished(String, Result<Option<(&'static str, u32, u32)>, String>),
 }
 impl Ticket {
     pub fn diagnostic(&self, level: &'static str, code: &'static str) {
-        crate::diagnostics::stage(&self.id, code);
-        let _ = self
-            .events
-            .send(Event::Diagnostic(self.id.clone(), level, code.into()));
+        self.record(level, code, None);
     }
 
     pub fn error(&self, code: &'static str, reason: &str) {
-        self.diagnostic("error", code);
-        if let Some(detail) = system_detail(reason) {
-            let _ = self
-                .events
-                .send(Event::Diagnostic(self.id.clone(), "error", detail));
-        }
+        self.record("error", code, system_detail(reason));
+    }
+
+    fn record(&self, level: &'static str, code: &'static str, cause: Option<String>) {
+        crate::diagnostics::stage(&self.id, code);
+        let _ = self.events.send(Event::Diagnostic {
+            id: self.id.clone(),
+            level,
+            code,
+            cause,
+        });
     }
 
     pub fn cancel(&self) {
@@ -226,22 +233,36 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
     )?;
     let (events, updates) = mpsc::channel();
     let mut live: Option<Ticket> = None;
+    let mut reported_error = None;
+    let log =
+        |pipe: &mut std::fs::File, id: &str, level: &str, code: &str, cause: Option<String>| {
+            for category in std::iter::once(code).chain(cause.as_deref()) {
+                send(
+                    pipe,
+                    Message::Diagnostic {
+                        level: level.into(),
+                        code: category.into(),
+                        execution_id: Some(id.into()),
+                    },
+                )?;
+            }
+            Ok::<(), io::Error>(())
+        };
     let mut opened = false;
     let mut completed = VecDeque::new();
     loop {
         while let Ok(e) = updates.try_recv() {
             match e {
-                Event::Diagnostic(id, level, code)
-                    if diagnostics && live.as_ref().is_some_and(|t| t.id == id) =>
-                {
-                    send(
-                        &mut pipe,
-                        Message::Diagnostic {
-                            level: level.into(),
-                            code,
-                            execution_id: Some(id),
-                        },
-                    )?
+                Event::Diagnostic {
+                    id,
+                    level,
+                    code,
+                    cause,
+                } if diagnostics && live.as_ref().is_some_and(|t| t.id == id) => {
+                    log(&mut pipe, &id, level, code, cause)?;
+                    if level == "error" {
+                        reported_error = Some(code);
+                    }
                 }
                 Event::Release(id) if live.as_ref().is_some_and(|t| t.id == id) => {
                     send(&mut pipe, Message::EndInteraction { execution_id: id })?
@@ -257,15 +278,8 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                         },
                         Err(reason) => {
                             let (code, message) = report(&reason);
-                            if diagnostics && let Some(detail) = system_detail(&reason) {
-                                send(
-                                    &mut pipe,
-                                    Message::Diagnostic {
-                                        level: "error".into(),
-                                        code: detail,
-                                        execution_id: Some(id.clone()),
-                                    },
-                                )?;
+                            if diagnostics && reported_error != Some(code) {
+                                log(&mut pipe, &id, "error", code, system_detail(&reason))?;
                             }
                             Message::Error {
                                 execution_id: id.clone(),
@@ -278,6 +292,7 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                     send(&mut pipe, message)?;
                     crate::diagnostics::end();
                     live = None;
+                    reported_error = None;
                     completed.push_back(id);
                     if completed.len() > 1024 {
                         completed.pop_front();
