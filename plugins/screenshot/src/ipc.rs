@@ -26,9 +26,26 @@ pub struct Ticket {
 }
 pub enum Event {
     Release(String),
+    Diagnostic(String, &'static str, String),
     Finished(String, Result<Option<(&'static str, u32, u32)>, String>),
 }
 impl Ticket {
+    pub fn diagnostic(&self, level: &'static str, code: &'static str) {
+        crate::diagnostics::stage(&self.id, code);
+        let _ = self
+            .events
+            .send(Event::Diagnostic(self.id.clone(), level, code.into()));
+    }
+
+    pub fn error(&self, code: &'static str, reason: &str) {
+        self.diagnostic("error", code);
+        if let Some(detail) = system_detail(reason) {
+            let _ = self
+                .events
+                .send(Event::Diagnostic(self.id.clone(), "error", detail));
+        }
+    }
+
     pub fn cancel(&self) {
         let _guard = self.commit_gate.lock().unwrap_or_else(|p| p.into_inner());
         self.cancelled.store(true, Ordering::Release);
@@ -53,6 +70,57 @@ impl Ticket {
 pub enum Ui {
     Start(Ticket),
     Cancel(String),
+}
+// Existing UI errors are localized strings. Only the numeric system/tool
+// code is safe to include in a Host diagnostic alongside the operation.
+fn system_detail(reason: &str) -> Option<String> {
+    for (marker, category) in [
+        ("CommDlgExtendedError 0x", "COMMDLG"),
+        ("HRESULT 0x", "HRESULT"),
+    ] {
+        if let Some((_, tail)) = reason.split_once(marker) {
+            let number = tail.split(|c: char| !c.is_ascii_hexdigit()).next()?;
+            if let Ok(code) = u32::from_str_radix(number, 16) {
+                return Some(format!("{category}_{code:08X}"));
+            }
+        }
+    }
+    if let Some((_, tail)) = reason.rsplit_once("(os error ")
+        && let Some((number, _)) = tail.split_once(')')
+        && let Ok(code) = number.parse::<i32>()
+    {
+        return Some(format!("WIN32_{:08X}", code as u32));
+    }
+    if let Some((_, tail)) = reason.split_once("媒体工具退出 ")
+        && let Some(code) = tail
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+    {
+        return Some(format!("MEDIA_EXIT_{code:08X}"));
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostics_extract_only_numeric_causes() {
+    for (message, expected) in [
+        (
+            "选择文件失败 (CommDlgExtendedError 0x3003)",
+            Some("COMMDLG_00003003"),
+        ),
+        ("初始化失败 · HRESULT 0x80070005", Some("HRESULT_80070005")),
+        ("写入失败 (os error 32)", Some("WIN32_00000020")),
+        (
+            "媒体工具退出 17 · private path",
+            Some("MEDIA_EXIT_00000011"),
+        ),
+        ("some private path or user text", None),
+        ("写入失败 (os error private)", None),
+    ] {
+        assert_eq!(system_detail(message).as_deref(), expected);
+    }
 }
 // Only stable, content-free diagnostics may leave the plugin process.
 fn report(reason: &str) -> (&'static str, &'static str) {
@@ -139,12 +207,21 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
     {
         return Err(Error::other("Host 版本不兼容"));
     }
+    let mut registered = manifest.required_features.clone();
+    let diagnostics = features.iter().any(|s| s == "diagnostics.events")
+        && manifest
+            .optional_features
+            .iter()
+            .any(|s| s == "diagnostics.events");
+    if diagnostics {
+        registered.push("diagnostics.events".into());
+    }
     send(
         &mut pipe,
         Message::Register {
             version: manifest.version.clone(),
             actions: manifest.actions.clone(),
-            features: manifest.required_features.clone(),
+            features: registered,
         },
     )?;
     let (events, updates) = mpsc::channel();
@@ -154,6 +231,18 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
     loop {
         while let Ok(e) = updates.try_recv() {
             match e {
+                Event::Diagnostic(id, level, code)
+                    if diagnostics && live.as_ref().is_some_and(|t| t.id == id) =>
+                {
+                    send(
+                        &mut pipe,
+                        Message::Diagnostic {
+                            level: level.into(),
+                            code,
+                            execution_id: Some(id),
+                        },
+                    )?
+                }
                 Event::Release(id) if live.as_ref().is_some_and(|t| t.id == id) => {
                     send(&mut pipe, Message::EndInteraction { execution_id: id })?
                 }
@@ -168,6 +257,16 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                         },
                         Err(reason) => {
                             let (code, message) = report(&reason);
+                            if diagnostics && let Some(detail) = system_detail(&reason) {
+                                send(
+                                    &mut pipe,
+                                    Message::Diagnostic {
+                                        level: "error".into(),
+                                        code: detail,
+                                        execution_id: Some(id.clone()),
+                                    },
+                                )?;
+                            }
                             Message::Error {
                                 execution_id: id.clone(),
                                 namespace: format!("plugin:{plugin}"),
@@ -177,6 +276,7 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                         }
                     };
                     send(&mut pipe, message)?;
+                    crate::diagnostics::end();
                     live = None;
                     completed.push_back(id);
                     if completed.len() > 1024 {
@@ -223,6 +323,7 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                     commit_gate: Default::default(),
                     events: events.clone(),
                 };
+                crate::diagnostics::begin(&ticket.id);
                 send(
                     &mut pipe,
                     Message::Accepted {

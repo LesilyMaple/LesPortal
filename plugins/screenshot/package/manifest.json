@@ -33,7 +33,7 @@
     "desktop.interaction",
     "upgrade.prepare"
   ],
-  "optionalFeatures": [],
+  "optionalFeatures": ["diagnostics.events"],
   "roles": [
     "actions",
     "windows"
