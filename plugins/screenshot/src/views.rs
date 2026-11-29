@@ -24,11 +24,26 @@ struct Pin {
     tiles: Vec<(Area, Arc<RenderImage>)>,
     rect: Area,
     base: Area,
-    zoom: f32,
-    drag: Option<(Pt, Area)>,
+    origin: (f64, f64),
+    zoom: f64,
+    minimum_zoom: f64,
+    drag: Option<(Pt, (f64, f64))>,
     focus: FocusHandle,
 }
 impl Pin {
+    fn update_rect(&mut self) {
+        self.rect = Area::new(
+            self.origin.0.round_ties_even() as i32,
+            self.origin.1.round_ties_even() as i32,
+            (f64::from(self.base.w) * self.zoom)
+                .round_ties_even()
+                .max(1.) as i32,
+            (f64::from(self.base.h) * self.zoom)
+                .round_ties_even()
+                .max(1.) as i32,
+        );
+    }
+
     fn reposition(&self, w: &Window, cx: &mut Context<Self>) {
         let rect = self.rect;
         let handle = w.window_handle();
@@ -44,12 +59,16 @@ impl Pin {
 }
 impl Render for Pin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scale = self.zoom / w.scale_factor();
+        let width = self.rect.w as f32 / w.scale_factor();
+        let height = self.rect.h as f32 / w.scale_factor();
+        let scale_x = (width - 2.).max(0.) / self.base.w as f32;
+        let scale_y = (height - 2.).max(0.) / self.base.h as f32;
         div()
             .id("pinned-image")
             .size_full()
+            .bg(black())
+            .overflow_hidden()
             .track_focus(&self.focus)
-            .cursor(CursorStyle::OpenHand)
             .on_key_down(cx.listener(|_, e: &KeyDownEvent, w, _| {
                 if e.keystroke.key == "escape" {
                     w.remove_window();
@@ -59,14 +78,18 @@ impl Render for Pin {
                 MouseButton::Left,
                 cx.listener(|v, _, w, c| {
                     native::capture_mouse(native::hwnd(w));
-                    v.drag = Some((native::cursor(), v.rect));
+                    v.drag = Some((native::cursor(), v.origin));
                     w.focus(&v.focus, c);
                 }),
             )
             .on_mouse_move(cx.listener(|v, _, w, c| {
-                if let Some((a, b)) = v.drag {
+                if let Some((start, origin)) = v.drag {
                     let p = native::cursor();
-                    v.rect = Area::new(b.x + p.x - a.x, b.y + p.y - a.y, b.w, b.h);
+                    v.origin = (
+                        origin.0 + f64::from(p.x - start.x),
+                        origin.1 + f64::from(p.y - start.y),
+                    );
+                    v.update_rect();
                     v.reposition(w, c);
                 }
             }))
@@ -90,28 +113,35 @@ impl Render for Pin {
                 if dy == 0. {
                     return;
                 }
-                let z = (v.zoom * if dy > 0. { 1.1 } else { 1. / 1.1 }).clamp(0.001, 4.);
+                let z = (v.zoom * if dy > 0. { 1.2 } else { 1. / 1.2 }).clamp(v.minimum_zoom, 5.);
+                if (z - v.zoom).abs() < f64::EPSILON {
+                    return;
+                }
                 let p = native::cursor();
                 let ratio = z / v.zoom;
-                v.rect = Area::new(
-                    p.x - ((p.x - v.rect.x) as f32 * ratio).round() as i32,
-                    p.y - ((p.y - v.rect.y) as f32 * ratio).round() as i32,
-                    ((v.base.w as f32 * z) as i32).max(1),
-                    ((v.base.h as f32 * z) as i32).max(1),
-                );
+                let (x, y) = (f64::from(p.x), f64::from(p.y));
+                v.origin = (x - (x - v.origin.0) * ratio, y - (y - v.origin.1) * ratio);
                 v.zoom = z;
+                v.update_rect();
                 v.reposition(w, c);
             }))
             .relative()
             .children(self.tiles.iter().map(|(r, im)| {
                 img(im.clone())
                     .absolute()
-                    .left(px(r.x as f32 * scale))
-                    .top(px(r.y as f32 * scale))
-                    .w(px(r.w as f32 * scale))
-                    .h(px(r.h as f32 * scale))
+                    .left(px(1. + r.x as f32 * scale_x))
+                    .top(px(1. + r.y as f32 * scale_y))
+                    .w(px(r.w as f32 * scale_x))
+                    .h(px(r.h as f32 * scale_y))
                     .object_fit(ObjectFit::Fill)
             }))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF88)),
+            )
     }
 }
 pub fn pin(
@@ -176,7 +206,9 @@ fn pin_at_zoom(
                     tiles,
                     rect,
                     base,
-                    zoom,
+                    origin: (f64::from(base.x), f64::from(base.y)),
+                    zoom: f64::from(zoom),
+                    minimum_zoom: f64::from(zoom).min(0.2),
                     drag: None,
                     focus,
                 })
@@ -187,7 +219,7 @@ fn pin_at_zoom(
         })?;
         // SetWindowPos and activation send window messages synchronously.
         let opened = if run.active(owner) {
-            native::popup(hwnd, rect, true)
+            native::popup(hwnd, rect, false)
         } else {
             Err("截图任务已取消".into())
         };

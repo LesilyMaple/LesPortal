@@ -194,15 +194,24 @@ pub fn hide(h: HWND) {
 }
 pub fn position(h: HWND, r: Area) {
     unsafe {
-        SetWindowPos(
-            h,
-            HWND_TOPMOST,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        let before = GetDpiForWindow(h);
+        let move_to = || {
+            SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+        if move_to() != 0 && GetDpiForWindow(h) != before {
+            let mut actual = RECT::default();
+            if GetWindowRect(h, &mut actual) != 0 && area(actual) != r {
+                move_to();
+            }
+        }
     }
 }
 pub fn protect(h: HWND) {
