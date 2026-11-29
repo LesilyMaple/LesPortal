@@ -4,7 +4,7 @@ mod recording;
 
 use image::RgbaImage;
 pub use preview::{PREVIEW_FPS, PreviewStream, preview_frame};
-pub use recording::{Recording, recording_region};
+pub use recording::{Recording, RecordingDisplay};
 use std::{
     io::{Cursor, Read},
     path::PathBuf,

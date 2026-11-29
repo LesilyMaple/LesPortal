@@ -217,6 +217,7 @@ struct Model {
     bounds: Area,
     frame: Arc<RgbaImage>,
     monitors: Vec<Area>,
+    recording_displays: Vec<crate::media::RecordingDisplay>,
     overlays: Vec<HWND>,
     hover_checked: Option<Instant>,
     pointer: Pt,
@@ -642,6 +643,7 @@ impl Overlay {
                     }
                     run.clear(cx);
                     let monitors = m.monitors.clone();
+                    let displays = m.recording_displays.clone();
                     cx.defer(move |cx| {
                         if !run.ended.get() {
                             native::flush();
@@ -650,7 +652,8 @@ impl Overlay {
                                 run.finish(Ok(None), cx);
                                 return;
                             }
-                            if let Err(e) = live::open(id, r, &monitors, run.clone(), cx) {
+                            if let Err(e) = live::open(id, r, &monitors, &displays, run.clone(), cx)
+                            {
                                 run.finish(Err(e), cx);
                             }
                         }
@@ -780,6 +783,15 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
         .copied()
         .reduce(Area::union)
         .ok_or("没有可用显示器")?;
+    let recording_displays = if run.ticket.phase >= 4 {
+        monitors
+            .iter()
+            .copied()
+            .filter_map(crate::media::RecordingDisplay::snapshot)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let frame = native::capture(bounds)?;
     let p = native::cursor();
     let current = monitors
@@ -792,6 +804,7 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
         bounds,
         frame: Arc::new(frame),
         monitors: monitors.clone(),
+        recording_displays,
         overlays: Vec::new(),
         hover_checked: None,
         pointer: p,

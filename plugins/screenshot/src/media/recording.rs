@@ -1,8 +1,11 @@
+mod display;
 use super::{
     asset_dir,
     process::{self, Child},
 };
+use crate::geometry::Area;
 use crate::ipc::Ticket;
+pub use display::RecordingDisplay;
 use std::{
     ffi::OsString,
     fs,
@@ -29,21 +32,26 @@ pub struct RecordingRegion {
     absolute_y: i32,
 }
 
-pub fn recording_region(
-    left: i32,
-    top: i32,
-    width: u32,
-    height: u32,
-) -> Result<RecordingRegion, String> {
+fn recording_region(area: Area, display: &RecordingDisplay) -> Result<RecordingRegion, String> {
+    const CHANGED: &str = "录屏显示器或桌面布局已变化，请重新框选";
+    if area.w < 8
+        || area.h < 8
+        || area.w % 2 != 0
+        || area.h % 2 != 0
+        || display.bounds.intersect(area) != Some(area)
+    {
+        return Err("录制区域无效，请重新框选".into());
+    }
+    if RecordingDisplay::snapshot(display.bounds).as_ref() != Some(display) {
+        return Err(CHANGED.into());
+    }
     let cmd = Command::new(asset_dir()?.join("screenshot-displays.exe"));
     let output = process::run(&cmd, &[], 65536, Duration::from_secs(5))
         .map_err(|e| format!("枚举录屏显示器失败 · {e}"))?;
     let display_list =
         String::from_utf8(output).map_err(|e| format!("读取录屏显示器列表失败 · {e}"))?;
-    let mut largest = 0;
-    let mut region = None;
     for row in display_list.lines() {
-        let values: Vec<i64> = row
+        let values: Vec<i32> = row
             .split_whitespace()
             .map(str::parse)
             .collect::<Result<_, _>>()
@@ -51,25 +59,24 @@ pub fn recording_region(
         let [index, x1, y1, x2, y2] = values.as_slice() else {
             return Err("显示器输出无效".into());
         };
-        let x = (*x1).max(i64::from(left));
-        let y = (*y1).max(i64::from(top));
-        let w = (*x2).min(i64::from(left) + i64::from(width)) - x;
-        let h = (*y2).min(i64::from(top) + i64::from(height)) - y;
-        if w < 2 || h < 2 || w * h <= largest {
+        let original = display.bounds;
+        if (*x1, *y1, *x2, *y2) != (original.x, original.y, original.right(), original.bottom()) {
             continue;
         }
-        largest = w * h;
-        region = Some(RecordingRegion {
+        if RecordingDisplay::snapshot(original).as_ref() != Some(display) {
+            return Err(CHANGED.into());
+        }
+        return Ok(RecordingRegion {
             monitor_index: u32::try_from(*index).unwrap_or(u32::MAX),
-            offset_x: (x - x1) as u32,
-            offset_y: (y - y1) as u32,
-            width: w as u32 & !1,
-            height: h as u32 & !1,
-            absolute_x: x as i32,
-            absolute_y: y as i32,
+            offset_x: area.x.abs_diff(*x1),
+            offset_y: area.y.abs_diff(*y1),
+            width: area.w as u32,
+            height: area.h as u32,
+            absolute_x: area.x,
+            absolute_y: area.y,
         });
     }
-    region.ok_or_else(|| "选区在可录制屏幕外，或裁切后小于 2×2 像素".into())
+    Err(CHANGED.into())
 }
 
 #[derive(Clone, Copy)]
@@ -259,7 +266,8 @@ pub struct Recording {
     dir: PathBuf,
     _parent_guard: fs::File,
     dir_guard: Option<fs::File>,
-    region: RecordingRegion,
+    area: Area,
+    display: RecordingDisplay,
     dda: bool,
     encoder: Encoder,
     segments: Vec<String>,
@@ -283,19 +291,23 @@ fn pin_directory(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 pub struct PreparedRecording {
-    region: RecordingRegion,
+    area: Area,
+    display: RecordingDisplay,
     dda: bool,
     encoder: Encoder,
 }
 
 impl Recording {
     pub fn prepare(
-        region: RecordingRegion,
+        area: Area,
+        display: RecordingDisplay,
         cancel: &AtomicBool,
     ) -> Result<PreparedRecording, String> {
+        let region = recording_region(area, &display)?;
         let (dda, encoder) = choose_encoder(region, cancel)?;
         Ok(PreparedRecording {
-            region,
+            area,
+            display,
             dda,
             encoder,
         })
@@ -303,11 +315,13 @@ impl Recording {
     pub fn start(
         prepared: PreparedRecording,
         session_parent: &Path,
-        cancel: &AtomicBool,
+        ticket: &Ticket,
     ) -> Result<Self, String> {
+        let cancel = ticket.cancelled.as_ref();
         check_cancel(cancel)?;
         let PreparedRecording {
-            region,
+            area,
+            display,
             dda,
             encoder,
         } = prepared;
@@ -324,7 +338,8 @@ impl Recording {
             dir,
             _parent_guard: parent_guard,
             dir_guard: Some(dir_guard),
-            region,
+            area,
+            display,
             dda,
             encoder,
             segments: Vec::new(),
@@ -334,7 +349,7 @@ impl Recording {
             next_segment: 0,
             finished: false,
         };
-        if let Err(e) = check_cancel(cancel).and_then(|_| rec.resume()) {
+        if let Err(e) = rec.resume(ticket) {
             drop(rec.dir_guard.take());
             let _ = fs::remove_dir(&rec.dir);
             return Err(e);
@@ -393,16 +408,21 @@ impl Recording {
         }
         Ok(())
     }
-    pub fn resume(&mut self) -> Result<(), String> {
+    pub fn resume(&mut self, ticket: &Ticket) -> Result<(), String> {
         if self.finished {
             return Err("录屏已经结束".into());
         }
         if self.child.is_some() {
             return Ok(());
         }
+        check_cancel(&ticket.cancelled)?;
+        let region = recording_region(self.area, &self.display)?;
+        if self.dda && region.monitor_index == u32::MAX {
+            return Err("录屏显示器的采集设备已变化，请重新框选".into());
+        }
         self.next_segment += 1;
         let name = format!("segment-{:06}.mkv", self.next_segment);
-        let mut cmd = capture_cmd(self.region, self.dda, self.encoder)?;
+        let mut cmd = capture_cmd(region, self.dda, self.encoder)?;
         // Matroska keeps completed clusters recoverable if Windows interrupts the process before the trailer.
         cmd.args([
             "-n",
@@ -414,7 +434,9 @@ impl Recording {
             "matroska",
         ])
         .arg(file_url(&self.dir.join(&name)));
-        self.child = Some(Child::spawn(&cmd, 0).map_err(|e| format!("无法启动录制 · {e}"))?);
+        self.child = Some(ticket.commit_if_active(|| {
+            Child::spawn(&cmd, 0).map_err(|e| format!("无法启动录制 · {e}"))
+        })?);
         self.segment_started = Some(Instant::now());
         Ok(())
     }

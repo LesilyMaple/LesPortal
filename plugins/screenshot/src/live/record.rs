@@ -146,6 +146,7 @@ fn countdown_second(commands: &mpsc::Receiver<Command>, ticket: &Ticket) -> bool
 
 fn worker(
     area: Area,
+    display: Option<media::RecordingDisplay>,
     cmd: mpsc::Receiver<Command>,
     events: &async_channel::Sender<Event>,
     ticket: &Ticket,
@@ -158,8 +159,8 @@ fn worker(
         std::env::var_os("LESPORTAL_PLUGIN_DATA_DIR").ok_or("Host 没有提供插件数据目录")?,
     )
     .join("recordings");
-    let selected = media::recording_region(area.x, area.y, area.w as u32, area.h as u32)?;
-    let prepared = media::Recording::prepare(selected, cancelled)?;
+    let display = display.ok_or("无法确认录屏显示器，请检查显示器连接后重新框选")?;
+    let prepared = media::Recording::prepare(area, display, cancelled)?;
     // Wait for the compositor before timing each digit and before opening the first segment.
     for second in [Some(3), Some(2), Some(1), None] {
         let (shown, ack) = mpsc::channel();
@@ -180,7 +181,7 @@ fn worker(
             return Ok(());
         }
     }
-    let mut rec = media::Recording::start(prepared, &root, cancelled)?;
+    let mut rec = media::Recording::start(prepared, &root, ticket)?;
     ticket.diagnostic("info", "RECORDING_STARTED");
     let directory = rec.recovery_directory();
     let mut phase = Phase::Recording;
@@ -241,12 +242,7 @@ fn worker(
                 rec.pause().map(|_| phase = Phase::Paused)
             }
             Command::Resume if phase == Phase::Paused => {
-                let _commit = gate.lock().unwrap_or_else(|e| e.into_inner());
-                if cancelled.load(Ordering::Acquire) {
-                    send(Event::Closed);
-                    return Ok(());
-                }
-                rec.resume().map(|_| phase = Phase::Recording)
+                rec.resume(ticket).map(|_| phase = Phase::Recording)
             }
             Command::Stop if matches!(phase, Phase::Recording | Phase::Paused) => {
                 if ended {
@@ -479,7 +475,12 @@ impl Controls {
         cx.notify();
     }
 }
-pub(super) fn open(surface: &super::Surface<'_>, run: Rc<Run>, cx: &mut App) -> Result<(), String> {
+pub(super) fn open(
+    surface: &super::Surface<'_>,
+    display: Option<media::RecordingDisplay>,
+    run: Rc<Run>,
+    cx: &mut App,
+) -> Result<(), String> {
     let area = surface.region;
     let bounds = BarBounds::new(surface, cx);
     let phase = Phase::Preparing;
@@ -688,7 +689,7 @@ pub(super) fn open(surface: &super::Surface<'_>, run: Rc<Run>, cx: &mut App) -> 
                     }
                 }
             }
-            if let Err(e) = worker(area, rx, &events, &ticket) {
+            if let Err(e) = worker(area, display, rx, &events, &ticket) {
                 let event = if cancelled.load(Ordering::Acquire) {
                     Event::Closed
                 } else {

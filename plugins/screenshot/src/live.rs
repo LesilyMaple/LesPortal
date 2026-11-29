@@ -29,6 +29,7 @@ pub fn open(
     id: &'static str,
     selected: Area,
     monitors: &[Area],
+    displays: &[crate::media::RecordingDisplay],
     run: Rc<Run>,
     cx: &mut App,
 ) -> Result<(), String> {
@@ -65,7 +66,8 @@ pub fn open(
         recording,
     };
     if recording {
-        record::open(&surface, run, cx)
+        let display = displays.iter().find(|d| d.bounds == monitor).cloned();
+        record::open(&surface, display, run, cx)
     } else {
         long::open(&surface, run, cx)
     }
