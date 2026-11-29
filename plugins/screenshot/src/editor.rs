@@ -20,7 +20,9 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
 };
+use windows_sys::Win32::Foundation::HWND;
 
 pub struct Run {
     pub ticket: Ticket,
@@ -185,13 +187,12 @@ fn selection_image(
     selected: Area,
     desktop: Area,
     marks: &[Mark],
-    draft: Option<&Mark>,
 ) -> Result<RgbaImage, String> {
     let base = crop(frame, selected, desktop);
-    if marks.is_empty() && draft.is_none() {
+    if marks.is_empty() {
         Ok(base)
     } else {
-        annotation::render(&base, marks, draft)
+        annotation::render_at(&base, marks, None, Pt::default())
     }
 }
 
@@ -199,19 +200,25 @@ fn selection_image(
 enum Gesture {
     New(Pt),
     Move(Pt, Area),
-    Resize(i32, i32, Area),
+    Resize(i32, i32, Area, Pt),
     Draw,
 }
 struct AnnotationPreview {
     revision: u64,
     patch: Option<(Area, RgbaImage)>,
 }
+struct InlineText {
+    editor: Entity<InputState>,
+    monitor: Area,
+    mark: Mark,
+}
 struct Model {
     run: Rc<Run>,
     bounds: Area,
     frame: Arc<RgbaImage>,
     monitors: Vec<Area>,
-    windows: Vec<Area>,
+    overlays: Vec<HWND>,
+    hover_checked: Option<Instant>,
     pointer: Pt,
     selected: Option<Area>,
     hover: Option<Area>,
@@ -223,13 +230,17 @@ struct Model {
     redo: Vec<Mark>,
     draft: Option<Mark>,
     number: u32,
-    thickness: i32,
-    text: String,
+    thickness: f32,
+    typing: Option<InlineText>,
+    mosaic_updated: Option<Instant>,
     color: usize,
     notice: String,
     revision: u64,
     preview: Option<AnnotationPreview>,
     busy: bool,
+    recognizing: Option<Rc<()>>,
+    preview_error: Option<String>,
+    drawing_engine: Option<Arc<annotation::Engine>>,
 }
 impl Model {
     fn toolbar_screen(&self, selection: Area) -> Option<Area> {
@@ -243,21 +254,41 @@ impl Model {
         })
     }
     fn target(&self, p: Pt) -> Option<Area> {
-        self.windows
-            .iter()
-            .find(|r| r.has(p))
+        native::window_at(p, &self.overlays)
             .and_then(|r| r.intersect(self.bounds))
             .or_else(|| self.monitors.iter().copied().find(|r| r.has(p)))
     }
+    fn shows_loupe(&self) -> bool {
+        self.selected.is_none() || matches!(self.gesture, Some(Gesture::New(_)))
+    }
+    fn handle_at(&self, p: Pt, scale: f32) -> Option<(i32, i32)> {
+        let reach = (6. * scale).round() as i32;
+        self.selected?
+            .handles()
+            .into_iter()
+            .find(|(h, _, _)| (h.x - p.x).abs() <= reach && (h.y - p.y).abs() <= reach)
+            .map(|(_, x, y)| (x, y))
+    }
+    fn commit_text(&mut self, cx: &App) {
+        if let Some(mut typing) = self.typing.take() {
+            typing.mark.text = typing.editor.read(cx).value().to_string();
+            if typing.mark.keep() {
+                self.marks.push(typing.mark);
+                self.redo.clear();
+                self.revision += 1;
+            }
+        }
+    }
+    fn discard_draft(&mut self) {
+        if self.draft.take().is_some() {
+            self.gesture = None;
+            self.revision += 1;
+            native::release_mouse();
+        }
+    }
     fn final_image(&self) -> Result<RgbaImage, String> {
         let r = self.selected.ok_or("请先框选")?;
-        selection_image(
-            &self.frame,
-            r,
-            self.bounds,
-            &self.marks,
-            self.draft.as_ref(),
-        )
+        selection_image(&self.frame, r, self.bounds, &self.marks)
     }
     fn annotation_preview(&mut self) -> Option<&(Area, RgbaImage)> {
         if self
@@ -273,13 +304,20 @@ impl Model {
                 )?;
                 let bounds = Area::new(r.x + local.x, r.y + local.y, local.w, local.h);
                 let base = crop(&self.frame, bounds, self.bounds);
-                let pixels = annotation::render_at(
-                    &base,
-                    &self.marks,
-                    self.draft.as_ref(),
-                    Pt::new(local.x, local.y),
-                )
-                .ok()?;
+                let pixels = match self.render_patch(&base, Pt::new(local.x, local.y)) {
+                    Ok(pixels) => {
+                        self.preview_error = None;
+                        pixels
+                    }
+                    Err(e) => {
+                        if self.preview_error.as_ref() != Some(&e) {
+                            self.run.ticket.error("ANNOTATION_PREVIEW_FAILED", &e);
+                            self.notice = e.clone();
+                            self.preview_error = Some(e);
+                        }
+                        return None;
+                    }
+                };
                 Some((bounds, pixels))
             });
             self.preview = Some(AnnotationPreview {
@@ -289,7 +327,13 @@ impl Model {
         }
         self.preview.as_ref()?.patch.as_ref()
     }
-    fn down(&mut self, p: Pt, text: String, scale: f32) {
+    fn render_patch(&mut self, base: &RgbaImage, origin: Pt) -> Result<RgbaImage, String> {
+        if self.drawing_engine.is_none() {
+            self.drawing_engine = Some(annotation::engine()?);
+        }
+        annotation::render_at(base, &self.marks, self.draft.as_ref(), origin)
+    }
+    fn down(&mut self, p: Pt, scale: f32) {
         if self.busy {
             return;
         }
@@ -297,11 +341,8 @@ impl Model {
         self.notice.clear();
         if let Some(r) = self.selected {
             if self.tool == Tool::Select {
-                if let Some((_, x, y)) = r.handles().into_iter().find(|(q, _, _)| {
-                    (q.x - p.x).abs() <= ((5. * scale) as i32)
-                        && (q.y - p.y).abs() <= ((5. * scale) as i32)
-                }) {
-                    self.gesture = Some(Gesture::Resize(x, y, r));
+                if let Some((x, y)) = self.handle_at(p, scale) {
+                    self.gesture = Some(Gesture::Resize(x, y, r, p));
                     return;
                 }
                 if r.has(p) {
@@ -310,24 +351,17 @@ impl Model {
                 }
             } else if r.has(p) {
                 let pt = p.relative(r);
-                let text = match self.tool {
-                    Tool::Text if text.trim().is_empty() => {
-                        self.notice = "在工具栏输入文字，再点击选区放置".into();
-                        return;
-                    }
-                    Tool::Badge => {
-                        self.number += 1;
-                        self.number.to_string()
-                    }
-                    _ => text,
-                };
-                self.draft = Some(Mark {
-                    tool: self.tool,
-                    points: vec![pt, pt],
-                    thickness: self.thickness,
-                    color: COLORS[self.color],
-                    text,
-                });
+                let mut mark = Mark::new(self.tool, pt, COLORS[self.color], self.thickness);
+                if self.tool == Tool::Badge {
+                    self.number += 1;
+                    mark.text = self.number.to_string();
+                    self.marks.push(mark);
+                    self.redo.clear();
+                    self.revision += 1;
+                    return;
+                }
+                self.draft = Some(mark);
+                self.mosaic_updated = None;
                 self.gesture = Some(Gesture::Draw);
                 self.revision += 1;
                 return;
@@ -342,7 +376,6 @@ impl Model {
         self.marks.clear();
         self.redo.clear();
         self.tool = Tool::Select;
-        self.number = 0;
         self.revision += 1;
     }
     fn motion(&mut self, p: Pt) {
@@ -350,48 +383,90 @@ impl Model {
             return;
         }
         self.pointer = self.bounds.clamp(p);
-        let p = self.pointer;
+        let p = Pt::new(
+            p.x.clamp(self.bounds.x, self.bounds.right()),
+            p.y.clamp(self.bounds.y, self.bounds.bottom()),
+        );
         match self.gesture {
             Some(Gesture::New(a)) => {
-                if (p.x - a.x).abs().max((p.y - a.y).abs()) >= 3 {
-                    self.selected = Some(Area::between(a, p));
-                }
+                self.selected = Some(Area::from_edges(a, p));
             }
             Some(Gesture::Move(a, r)) => {
                 self.selected = Some(r.moved(p.x - a.x, p.y - a.y, self.bounds));
                 self.revision += 1;
             }
-            Some(Gesture::Resize(hx, hy, r)) => {
-                self.selected = Some(r.resize(p, hx, hy));
+            Some(Gesture::Resize(hx, hy, r, anchor)) => {
+                let x = if hx > 0 { r.right() } else { r.x };
+                let y = if hy > 0 { r.bottom() } else { r.y };
+                let edge = Pt::new(
+                    (x + p.x - anchor.x).clamp(self.bounds.x, self.bounds.right()),
+                    (y + p.y - anchor.y).clamp(self.bounds.y, self.bounds.bottom()),
+                );
+                self.selected = Some(r.resize(edge, hx, hy));
                 self.revision += 1;
             }
             Some(Gesture::Draw) => {
                 if let (Some(r), Some(mark)) = (self.selected, &mut self.draft) {
-                    let q = r.clamp(p).relative(r);
+                    let q = if mark.tool == Tool::Mosaic {
+                        r.clamp(p)
+                    } else {
+                        p
+                    }
+                    .relative(r);
                     if matches!(mark.tool, Tool::Text | Tool::Badge)
                         || mark.points.last() == Some(&q)
                     {
                         return;
                     }
                     if mark.tool == Tool::Pen {
+                        let last = *mark.points.last().unwrap();
+                        if (last.x - q.x).abs() + (last.y - q.y).abs() < 2 {
+                            return;
+                        }
                         mark.points.push(q);
                     } else {
                         *mark.points.last_mut().unwrap() = q;
                     }
+                    if mark.tool == Tool::Mosaic
+                        && self
+                            .mosaic_updated
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(40))
+                    {
+                        mark.update_mosaic(&self.frame, r, self.bounds);
+                        self.mosaic_updated = Some(Instant::now());
+                    }
                     self.revision += 1;
                 }
             }
-            None if self.selected.is_none() => self.hover = self.target(p),
+            None if self.selected.is_none()
+                && self
+                    .hover_checked
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(12)) =>
+            {
+                self.hover = self.target(p);
+                self.hover_checked = Some(Instant::now());
+            }
             _ => {}
         }
     }
     fn up(&mut self, p: Pt) {
         self.motion(p);
         if let Some(gesture) = self.gesture.take() {
-            if matches!(gesture, Gesture::New(_)) && self.selected.is_none() {
-                self.selected = self.hover;
+            if matches!(gesture, Gesture::New(_)) {
+                self.selected = self
+                    .selected
+                    .filter(|r| r.w >= 3 && r.h >= 3)
+                    .or_else(|| self.hover.filter(|r| r.w >= 3 && r.h >= 3));
+                if self.selected.is_some() {
+                    self.hover = None;
+                }
             }
-            if let Some(mark) = self.draft.take() {
+            if let Some(mut mark) = self.draft.take().filter(Mark::keep) {
+                if mark.tool == Tool::Mosaic
+                    && let Some(r) = self.selected
+                {
+                    mark.update_mosaic(&self.frame, r, self.bounds);
+                }
                 self.marks.push(mark);
                 self.redo.clear();
             }
@@ -428,7 +503,19 @@ impl Overlay {
         {
             return;
         }
+        if id == "取消" {
+            m.run.finish(Ok(None), cx);
+            return;
+        }
+        m.commit_text(cx);
+        m.discard_draft();
+        if m.gesture.is_some() {
+            return;
+        }
         let Some(r) = m.selected else { return };
+        if !matches!(id, "文字识别" | "二维码" | "撤销" | "重做") {
+            m.recognizing = None;
+        }
         let run = m.run.clone();
         let h = native::hwnd(w);
         let result = (|| -> Result<(), String> {
@@ -445,9 +532,8 @@ impl Overlay {
                         let frame = m.frame.clone();
                         let bounds = m.bounds;
                         let marks = m.marks.clone();
-                        let draft = m.draft.clone();
                         run.save_image(w, native::SaveFormat::Image, r, cx, move || {
-                            selection_image(&frame, r, bounds, &marks, draft.as_ref()).map(Arc::new)
+                            selection_image(&frame, r, bounds, &marks).map(Arc::new)
                         })
                     };
                     m.busy = true;
@@ -472,7 +558,6 @@ impl Overlay {
                     .detach();
                 }
                 "撤销" | "重做" => m.undo(id == "重做"),
-                "取消" => run.finish(Ok(None), cx),
                 "文字识别" | "二维码" => {
                     m.busy = true;
                     m.notice = if id == "二维码" {
@@ -514,8 +599,8 @@ impl Overlay {
                     if id == "长截图" && (r.w < 32 || r.h < 64) {
                         return Err("长截图请选取至少 32 × 64 像素的区域".into());
                     }
-                    if id == "录屏" && (r.w < 32 || r.h < 32) {
-                        return Err("请选取至少 32 × 32 像素的区域".into());
+                    if id == "录屏" && (r.w < 8 || r.h < 8) {
+                        return Err("录屏请选取至少 8 × 8 像素的区域".into());
                     }
                     run.clear(cx);
                     let monitors = m.monitors.clone();
@@ -547,19 +632,26 @@ impl Overlay {
     }
     fn key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
         let key = k.key.as_str();
-        if self.input.read(cx).has_selection_focus(w, cx) {
-            if key == "escape" || key == "enter" {
+        if self.model.borrow().typing.is_some() && self.input.read(cx).has_selection_focus(w, cx) {
+            if key == "escape" {
+                self.model.borrow_mut().typing = None;
                 w.focus(&self.focus, cx);
                 cx.stop_propagation();
+                cx.refresh_windows();
             }
+            // The Kit editor owns IME composition and emits PressEnter once the text is accepted.
             return;
         }
         if key == "escape" {
             let mut model = self.model.borrow_mut();
-            if model.draft.take().is_some() {
-                model.gesture = None;
-                model.revision += 1;
-                native::release_mouse();
+            if model.typing.take().is_some() {
+                w.focus(&self.focus, cx);
+                cx.refresh_windows();
+            } else if model.draft.is_some() {
+                model.discard_draft();
+                cx.refresh_windows();
+            } else if model.palette_open {
+                model.palette_open = false;
                 cx.refresh_windows();
             } else if !model.busy && model.tool != Tool::Select {
                 model.tool = Tool::Select;
@@ -581,20 +673,38 @@ impl Overlay {
         }
         if k.modifiers.control {
             match key {
-                "z" => m.undo(k.modifiers.shift),
-                "y" => m.undo(true),
-                "c" if m.selected.is_none() => {
+                "z" if m.tool != Tool::Select => {
+                    m.discard_draft();
+                    m.undo(k.modifiers.shift);
+                }
+                "y" if m.tool != Tool::Select => {
+                    m.discard_draft();
+                    m.undo(true);
+                }
+                "c" if m.shows_loupe()
+                    && !k.modifiers.shift
+                    && !k.modifiers.alt
+                    && !k.modifiers.platform =>
+                {
                     let p = m.bounds.clamp(m.pointer).relative(m.bounds);
                     let c = m.frame.get_pixel(p.x as u32, p.y as u32);
-                    cx.write_to_clipboard(ClipboardItem::new_string(format!(
-                        "#{:02X}{:02X}{:02X}",
-                        c[0], c[1], c[2]
-                    )));
+                    let color = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                    if let Err(e) = m
+                        .run
+                        .ticket
+                        .commit_if_active(|| native::copy_text(w, &color))
+                    {
+                        if !m.run.ticket.cancelled.load(Ordering::Acquire) {
+                            m.run.ticket.error("COLOR_COPY_FAILED", &e);
+                            m.notice = e;
+                        }
+                    }
                 }
                 _ => return,
             }
         } else if let Some(r) = m.selected
             && m.tool == Tool::Select
+            && m.gesture.is_none()
         {
             let step: i32 = 1;
             let (dx, dy) = match key {
@@ -644,7 +754,8 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
         bounds,
         frame: Arc::new(frame),
         monitors: monitors.clone(),
-        windows: native::window_candidates(),
+        overlays: Vec::new(),
+        hover_checked: None,
         pointer: p,
         selected: None,
         hover: None,
@@ -657,21 +768,26 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
         draft: None,
         number: 0,
         color: 0,
-        thickness: 4,
-        text: String::new(),
+        thickness: 4.,
+        typing: None,
+        mosaic_updated: None,
         notice: String::new(),
         revision: 0,
         preview: None,
         busy: false,
+        recognizing: None,
+        preview_error: None,
+        drawing_engine: None,
     }));
     model.borrow_mut().motion(p);
     let weight = cx.new(|_| {
         SliderState::new()
             .min(2.)
             .max(10.)
-            .step(1.)
+            .step(0.)
             .default_value(4.)
     });
+    let mut popups = Vec::new();
     for monitor in monitors {
         let m = model.clone();
         let weight = weight.clone();
@@ -686,7 +802,7 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
         };
         let (handle, _) = gpui_kit::open_window(options, cx, |w, cx| {
             let focus = cx.focus_handle();
-            let input = cx.new(|c| InputState::new(w, c).placeholder("输入文字，然后点击选区放置"));
+            let input = cx.new(|c| InputState::new(w, c));
             let close = run.clone();
             w.on_window_should_close(cx, move |_, cx| {
                 close.finish(Ok(None), cx);
@@ -697,9 +813,18 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
                 c.subscribe_in(
                     &input,
                     w,
-                    |v: &mut Overlay, editor, event: &InputEvent, _, c| {
-                        if matches!(event, InputEvent::Change) {
-                            v.model.borrow_mut().text = editor.read(c).value().to_string();
+                    |v: &mut Overlay, editor, event: &InputEvent, w, c| {
+                        if v.model
+                            .borrow()
+                            .typing
+                            .as_ref()
+                            .is_some_and(|t| &t.editor == editor)
+                        {
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                v.model.borrow_mut().commit_text(c);
+                                w.focus(&v.focus, c);
+                            }
+                            c.refresh_windows();
                         }
                     },
                 )
@@ -719,12 +844,28 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
         run.views.borrow_mut().push(handle);
-        handle
-            .update(cx, |_, w, _| {
-                native::popup(native::hwnd(w), monitor, monitor == current)
-            })
-            .map_err(|e| e.to_string())??;
+        let hwnd = handle
+            .update(cx, |_, w, _| native::hwnd(w))
+            .map_err(|e| e.to_string())?;
+        model.borrow_mut().overlays.push(hwnd);
+        popups.push((hwnd, monitor));
     }
+    // Win32 positioning can immediately dispatch WM_SIZE and WM_DPICHANGED.
+    // Register every exclusion first, then reveal without holding a GPUI update borrow.
+    popups.sort_by_key(|(_, screen)| *screen == current);
+    cx.spawn(async move |cx| {
+        for (hwnd, monitor) in popups {
+            if run.ended.get() || run.ticket.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(e) = native::popup(hwnd, monitor, monitor == current) {
+                cx.update(|cx| run.finish(Err(e), cx));
+                return;
+            }
+        }
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
     Ok(())
 }
 pub fn serve(rx: async_channel::Receiver<Ui>) {

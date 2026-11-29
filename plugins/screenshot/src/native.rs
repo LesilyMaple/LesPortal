@@ -22,6 +22,7 @@ use windows_sys::Win32::{
         Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         DataExchange::*,
         Memory::*,
+        Ole::{CF_DIB, CF_UNICODETEXT},
         Threading::GetCurrentThreadId,
     },
     UI::{Controls::Dialogs::*, HiDpi::*, WindowsAndMessaging::*},
@@ -88,40 +89,57 @@ pub fn monitor_at(p: Pt) -> Option<(Area, gpui_kit::DisplayId)> {
         gpui_kit::DisplayId::new(handle as usize as u64),
     ))
 }
-pub fn window_candidates() -> Vec<Area> {
-    unsafe extern "system" fn add(h: HWND, data: LPARAM) -> i32 {
+pub fn window_at(point: Pt, overlays: &[HWND]) -> Option<Area> {
+    struct Hit<'a> {
+        point: Pt,
+        overlays: &'a [HWND],
+        found: Option<Area>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
         unsafe {
-            if IsWindowVisible(h) == 0 || IsIconic(h) != 0 || h == GetShellWindow() {
+            let hit = &mut *(data as *mut Hit<'_>);
+            if hit.overlays.contains(&hwnd) || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
                 return 1;
             }
             let mut cloaked = 0u32;
-            DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
             if cloaked != 0 {
                 return 1;
             }
-            let mut r = RECT::default();
+            let mut class = [0u8; 64];
+            let length = GetClassNameA(hwnd, class.as_mut_ptr(), class.len() as i32);
+            if matches!(&class[..length as usize], b"Progman" | b"WorkerW") {
+                return 1;
+            }
+
+            let mut rect = RECT::default();
             if DwmGetWindowAttribute(
-                h,
+                hwnd,
                 DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                (&raw mut r).cast(),
+                (&raw mut rect).cast(),
                 size_of::<RECT>() as u32,
             ) < 0
-                && GetWindowRect(h, &mut r) == 0
+                && GetWindowRect(hwnd, &mut rect) == 0
             {
                 return 1;
             }
-            let a = area(r);
-            if a.w > 1 && a.h > 1 {
-                (*(data as *mut Vec<Area>)).push(a);
+            let bounds = area(rect);
+            if bounds.w >= 4 && bounds.h >= 4 && bounds.has(hit.point) {
+                hit.found = Some(bounds);
+                return 0;
             }
         }
         1
     }
-    let mut list = Vec::new();
+    let mut hit = Hit {
+        point,
+        overlays,
+        found: None,
+    };
     unsafe {
-        EnumWindows(Some(add), (&raw mut list) as isize);
+        EnumWindows(Some(visit), (&raw mut hit) as LPARAM);
     }
-    list
+    hit.found
 }
 pub fn popup(h: HWND, r: Area, activate: bool) -> Result<(), String> {
     if h.is_null() {
@@ -356,33 +374,85 @@ pub fn copy_image(h: HWND, img: &RgbaImage, ticket: &crate::ipc::Ticket) -> Resu
             p.copy_from_slice(&[c[2], c[1], c[0], 255])
         }
         GlobalUnlock(handle);
-        let mut opened = false;
-        for _ in 0..5 {
-            if OpenClipboard(h) != 0 {
-                opened = true;
-                break;
+        publish_clipboard(h, handle, CF_DIB, Some(ticket))
+    }
+}
+
+pub fn copy_text(window: &Window, text: &str) -> Result<(), String> {
+    if text.contains('\0') {
+        return Err("文字包含无法写入剪贴板的空字符".into());
+    }
+    let wide: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(wide.as_slice()));
+        if memory.is_null() {
+            return Err(format!(
+                "无法分配剪贴板文字 · {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let data = GlobalLock(memory).cast::<u16>();
+        if data.is_null() {
+            let e = std::io::Error::last_os_error();
+            GlobalFree(memory);
+            return Err(format!("无法锁定剪贴板文字 · {e}"));
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), data, wide.len());
+        GlobalUnlock(memory);
+        publish_clipboard(hwnd(window), memory, CF_UNICODETEXT, None)
+    }
+}
+
+// SetClipboardData takes ownership of the allocation only on success.
+fn publish_clipboard(
+    owner: HWND,
+    memory: HGLOBAL,
+    format: u16,
+    ticket: Option<&crate::ipc::Ticket>,
+) -> Result<(), String> {
+    let open = || unsafe {
+        if owner.is_null() {
+            return Err("无法取得剪贴板所属窗口".into());
+        }
+        let mut attempts = 0;
+        while OpenClipboard(owner) == 0 {
+            attempts += 1;
+            if attempts >= 5 {
+                return Err(format!(
+                    "剪贴板正被占用，请重试 · {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             std::thread::sleep(Duration::from_millis(12));
         }
-        if !opened {
-            GlobalFree(handle);
-            return Err("剪贴板正被占用，请重试".into());
-        }
-        let commit = ticket.commit_if_active(|| {
-            if EmptyClipboard() != 0 && !SetClipboardData(8, handle).is_null() {
+        Ok(())
+    };
+    let result = open().and_then(|()| unsafe {
+        let write = || {
+            if EmptyClipboard() != 0 && !SetClipboardData(format.into(), memory).is_null() {
                 Ok(())
             } else {
-                Err("写入剪贴板失败".into())
+                Err(format!(
+                    "写入剪贴板失败 · {}",
+                    std::io::Error::last_os_error()
+                ))
             }
-        });
+        };
+        let result = match ticket {
+            Some(ticket) => ticket.commit_if_active(write),
+            None => write(),
+        };
         CloseClipboard();
-        if let Err(error) = commit {
-            GlobalFree(handle);
-            return Err(error);
+        result
+    });
+    if result.is_err() {
+        unsafe {
+            GlobalFree(memory);
         }
     }
-    Ok(())
+    result
 }
+
 unsafe extern "system" fn file_format_changed(
     hwnd: HWND,
     msg: u32,

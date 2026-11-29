@@ -3,6 +3,26 @@ pub struct Pt {
     pub x: i32,
     pub y: i32,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_uses_edge_distances_on_a_negative_origin_monitor() {
+        let area = Area::from_edges(Pt::new(-181, 24), Pt::new(-200, 16));
+        assert_eq!(area, Area::new(-200, 16, 19, 8));
+        assert_eq!(area.handles()[4].0, Pt::new(-181, 24));
+        assert_eq!(
+            area.resize(Pt::new(-150, 40), -1, -1),
+            Area::new(-184, 21, 3, 3)
+        );
+        assert_eq!(
+            area.resize(Pt::new(-240, 10), 1, 1),
+            Area::new(-200, 16, 3, 3)
+        );
+    }
+}
 impl Pt {
     pub fn new(x: i32, y: i32) -> Self {
         Self { x, y }
@@ -28,6 +48,14 @@ impl Area {
             a.y.min(b.y),
             (a.x - b.x).abs() + 1,
             (a.y - b.y).abs() + 1,
+        )
+    }
+    pub fn from_edges(a: Pt, b: Pt) -> Self {
+        Self::new(
+            a.x.min(b.x),
+            a.y.min(b.y),
+            (a.x - b.x).abs(),
+            (a.y - b.y).abs(),
         )
     }
     pub fn right(self) -> i32 {
@@ -72,9 +100,9 @@ impl Area {
     }
     pub fn handles(self) -> [(Pt, i32, i32); 8] {
         let l = self.x;
-        let r = self.right() - 1;
+        let r = self.right();
         let t = self.y;
-        let b = self.bottom() - 1;
+        let b = self.bottom();
         let x = (l + r) / 2;
         let y = (t + b) / 2;
         [
@@ -90,17 +118,17 @@ impl Area {
     }
     pub fn resize(self, p: Pt, hx: i32, hy: i32) -> Self {
         let mut a = Pt::new(self.x, self.y);
-        let mut b = Pt::new(self.right() - 1, self.bottom() - 1);
+        let mut b = Pt::new(self.right(), self.bottom());
         match hx {
-            -1 => a.x = p.x,
-            1 => b.x = p.x,
+            -1 => a.x = p.x.min(b.x - 3),
+            1 => b.x = p.x.max(a.x + 3),
             _ => {}
         };
         match hy {
-            -1 => a.y = p.y,
-            1 => b.y = p.y,
+            -1 => a.y = p.y.min(b.y - 3),
+            1 => b.y = p.y.max(a.y + 3),
             _ => {}
         };
-        Self::between(a, b)
+        Self::from_edges(a, b)
     }
 }

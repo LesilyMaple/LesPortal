@@ -1,10 +1,20 @@
 use super::*;
 use crate::toolbar_icons::ToolbarIcon;
-use gpui_kit::component::{Disableable, Selectable};
+use gpui_kit::component::{Disableable, Selectable, button::ButtonCustomVariant};
 
-fn button(id: &'static str, tip: &'static str) -> Button {
+fn button(id: &'static str, tip: &'static str, cx: &App) -> Button {
+    let (ink, hover, active) = if cx.theme().mode.is_dark() {
+        (rgb(0xffffff), rgba(0xffffff1f), rgba(0xffffff33))
+    } else {
+        (rgb(0x303345), rgba(0x18192914), rgba(0x1819291f))
+    };
     Button::new(id)
-        .ghost()
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(ink.into())
+                .hover(hover.into())
+                .active(active.into()),
+        )
         .small()
         .w(px(38.))
         .h(px(28.))
@@ -15,6 +25,11 @@ fn button(id: &'static str, tip: &'static str) -> Button {
 }
 
 fn panel(cx: &App) -> Div {
+    let (fill, ink) = if cx.theme().mode.is_dark() {
+        (rgba(0x181929e6), rgb(0xffffff))
+    } else {
+        (rgba(0xe1eaefe6), rgb(0x303345))
+    };
     div()
         .occlude()
         .flex()
@@ -25,11 +40,8 @@ fn panel(cx: &App) -> Div {
         .px(px(6.))
         .py(px(4.))
         .rounded(px(6.))
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().popover)
-        .text_color(cx.theme().popover_foreground)
-        .shadow_sm()
+        .bg(fill)
+        .text_color(ink)
 }
 
 fn divider(margin: f32, cx: &App) -> Div {
@@ -37,7 +49,11 @@ fn divider(margin: f32, cx: &App) -> Div {
         .w(px(1.))
         .h(px(20.))
         .mx(px(margin))
-        .bg(cx.theme().border)
+        .bg(if cx.theme().mode.is_dark() {
+            rgba(if margin >= 6. { 0xffffff4d } else { 0xffffff33 })
+        } else {
+            rgba(if margin >= 6. { 0x1819294d } else { 0x18192933 })
+        })
 }
 
 fn swatch(color: u32, cx: &App) -> Div {
@@ -58,7 +74,7 @@ impl Overlay {
         active: bool,
         cx: &mut Context<Self>,
     ) -> Button {
-        button(id, hint)
+        button(id, hint, cx)
             .child(icon.icon())
             .selected(active)
             .toggled(active)
@@ -87,7 +103,7 @@ impl Overlay {
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> Button {
-        let mut b = button(command, hint);
+        let mut b = button(command, hint, cx);
         if let Some(icon) = icon {
             let glyph = match command {
                 "取消" => icon.icon().text_color(cx.theme().danger),
@@ -161,7 +177,15 @@ impl Overlay {
                 ("二维码", "识别二维码", None, 2),
             ] {
                 if m.run.ticket.phase >= phase {
-                    tools = tools.child(Self::command_button(command, hint, icon, m.busy, cx));
+                    tools = tools.child(Self::command_button(
+                        command,
+                        hint,
+                        icon,
+                        m.busy
+                            || (m.recognizing.is_some()
+                                && matches!(command, "文字识别" | "二维码")),
+                        cx,
+                    ));
                 }
             }
         }
@@ -188,8 +212,15 @@ impl Overlay {
             .items_start()
             .gap(px(3.))
             .max_w(available)
+            .capture_any_mouse_down(cx.listener(|v, _: &MouseDownEvent, w, cx| {
+                if v.model.borrow().typing.is_some() {
+                    v.model.borrow_mut().commit_text(cx);
+                    w.focus(&v.focus, cx);
+                    cx.refresh_windows();
+                }
+            }))
             .child(tools);
-        if m.tool != Tool::Select {
+        if !matches!(m.tool, Tool::Select | Tool::Mosaic) {
             let mut settings = panel(cx);
             if shape {
                 for (tool, icon) in [(Tool::Rect, I::Square), (Tool::Ellipse, I::Circle)] {
@@ -207,43 +238,46 @@ impl Overlay {
             settings = settings
                 .child(div().text_xs().mx(px(4.)).child("粗细"))
                 .child(
-                    div()
-                        .w(px(96.))
-                        .child(Slider::new(&self.weight).accessibility_label("标注粗细")),
+                    div().w(px(96.)).child(
+                        Slider::new(&self.weight)
+                            .disabled(m.busy)
+                            .accessibility_label("标注粗细"),
+                    ),
                 )
                 .child(
                     div()
                         .text_xs()
                         .mx(px(4.))
-                        .child(format!("{} px", self.weight.read(cx).value().end().round())),
+                        .font_family("Consolas")
+                        .child(format!("{}", self.weight.read(cx).value().end().round())),
                 );
-            if m.tool != Tool::Mosaic {
-                settings = settings.child(divider(3., cx)).child(
-                    button("palette", "选择标注颜色")
-                        .child(swatch(COLORS[m.color], cx))
-                        .selected(m.palette_open)
-                        .toggled(m.palette_open)
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            let mut m = v.model.borrow_mut();
-                            m.palette_open = !m.palette_open;
-                            w.focus(&v.focus, cx);
-                            cx.refresh_windows();
-                        })),
-                );
-            }
+            settings = settings.child(divider(3., cx)).child(
+                button("palette", "选择标注颜色", cx)
+                    .disabled(m.busy)
+                    .child(swatch(COLORS[m.color], cx))
+                    .selected(m.palette_open)
+                    .toggled(m.palette_open)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        let mut m = v.model.borrow_mut();
+                        m.palette_open = !m.palette_open;
+                        w.focus(&v.focus, cx);
+                        cx.refresh_windows();
+                    })),
+            );
             stack = stack.child(settings);
-            if m.palette_open && m.tool != Tool::Mosaic {
+            if m.palette_open {
                 let mut palette = panel(cx);
                 for (i, name) in [
                     (0, "红色"),
                     (1, "黄色"),
                     (2, "绿色"),
                     (3, "蓝色"),
-                    (5, "黑色"),
-                    (4, "白色"),
+                    (4, "黑色"),
+                    (5, "白色"),
                 ] {
                     palette = palette.child(
-                        button(name, name)
+                        button(name, name, cx)
+                            .disabled(m.busy)
                             .child(swatch(COLORS[i], cx))
                             .selected(i == m.color)
                             .toggled(i == m.color)
@@ -256,11 +290,6 @@ impl Overlay {
                 }
                 stack = stack.child(palette);
             }
-        }
-        if m.tool == Tool::Text {
-            stack = stack.child(panel(cx).w(px(280.).min(available)).child(
-                lesportal_ui::Input::new(&self.input).aria_label("输入标注文字，再点击选区放置"),
-            ));
         }
         if !m.notice.is_empty() {
             stack = stack.child(panel(cx).text_sm().child(m.notice.clone()));
