@@ -92,6 +92,13 @@ fn system_detail(reason: &str) -> Option<String> {
             }
         }
     }
+    if let Some(code) = reason
+        .strip_prefix("绘制标注失败（GDI+ ")
+        .and_then(|s| s.strip_suffix('）'))
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        return Some(format!("GDIPLUS_{code:08X}"));
+    }
     if let Some((_, tail)) = reason.rsplit_once("(os error ")
         && let Some((number, _)) = tail.split_once(')')
         && let Ok(code) = number.parse::<i32>()
@@ -123,6 +130,8 @@ fn diagnostics_extract_only_numeric_causes() {
             "媒体工具退出 17 · private path",
             Some("MEDIA_EXIT_00000011"),
         ),
+        ("绘制标注失败（GDI+ 3）", Some("GDIPLUS_00000003")),
+        ("绘制标注失败（GDI+ private）", None),
         ("some private path or user text", None),
         ("写入失败 (os error private)", None),
     ] {
