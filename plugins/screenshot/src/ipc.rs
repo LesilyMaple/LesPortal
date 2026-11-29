@@ -264,9 +264,10 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                     level,
                     code,
                     cause,
-                } if diagnostics && live.as_ref().is_some_and(|t| t.id == id) => {
+                } if diagnostics => {
+                    // Result windows retain their host-issued ticket after the capture completes.
                     log(&mut pipe, &id, level, code, cause)?;
-                    if level == "error" {
+                    if level == "error" && live.as_ref().is_some_and(|ticket| ticket.id == id) {
                         reported_error = Some(code);
                     }
                 }

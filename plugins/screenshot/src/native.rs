@@ -1,3 +1,6 @@
+mod size_limit;
+pub use size_limit::limit_window_height;
+
 use crate::geometry::{Area, Pt};
 use gpui_kit::Window;
 use image::RgbaImage;
@@ -453,6 +456,29 @@ fn publish_clipboard(
     result
 }
 
+pub fn open_http_url(url: &url::Url) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return Err("只能打开 HTTP 或 HTTPS 链接".into());
+    }
+    let url: Vec<_> = url.as_str().encode_utf16().chain(Some(0)).collect();
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            null_mut(),
+            windows_sys::w!("open"),
+            url.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        return Err(format!(
+            "无法打开链接 · {}",
+            std::io::Error::from_raw_os_error(result as i32)
+        ));
+    }
+    Ok(())
+}
 unsafe extern "system" fn file_format_changed(
     hwnd: HWND,
     msg: u32,

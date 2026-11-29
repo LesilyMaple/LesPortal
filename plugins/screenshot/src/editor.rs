@@ -559,7 +559,12 @@ impl Overlay {
                 }
                 "撤销" | "重做" => m.undo(id == "重做"),
                 "文字识别" | "二维码" => {
-                    m.busy = true;
+                    if m.recognizing.is_some() {
+                        return Ok(());
+                    }
+                    let recognition = Rc::new(());
+                    m.recognizing = Some(recognition.clone());
+                    let owner = w.window_handle();
                     m.notice = if id == "二维码" {
                         "正在识别二维码…"
                     } else {
@@ -576,18 +581,51 @@ impl Overlay {
                     cx.spawn(async move |_, cx| {
                         let (raw, result) = task.await;
                         cx.update(|cx| {
-                            if run.ended.get() || run.ticket.cancelled.load(Ordering::Acquire) {
+                            if !run.active(owner) {
                                 return;
                             }
                             let mut m = shared.borrow_mut();
-                            m.busy = false;
-                            match result.and_then(|result| views::recognition(raw, result, cx)) {
-                                Ok(()) => {
-                                    run.complete(if id == "二维码" { "qr" } else { "ocr" }, r, cx)
+                            if !m
+                                .recognizing
+                                .as_ref()
+                                .is_some_and(|active| Rc::ptr_eq(active, &recognition))
+                            {
+                                return;
+                            }
+                            m.recognizing = None;
+                            if m.selected != Some(r) || m.gesture.is_some() || m.typing.is_some() {
+                                m.notice.clear();
+                                cx.refresh_windows();
+                                return;
+                            }
+                            drop(m);
+                            match result.and_then(|data| {
+                                data.map(|data| {
+                                    views::recognition(raw, data, r, run.ticket.clone(), cx)
+                                })
+                                .transpose()
+                            }) {
+                                Ok(Some(handle)) => {
+                                    let committed = run.ticket.commit_if_active(|| {
+                                        run.complete(
+                                            if id == "二维码" { "qr" } else { "ocr" },
+                                            r,
+                                            cx,
+                                        );
+                                        Ok(())
+                                    });
+                                    if committed.is_err() {
+                                        let _ = handle.update(cx, |_, w, _| w.remove_window());
+                                        run.finish(Ok(None), cx);
+                                    }
+                                }
+                                Ok(None) => {
+                                    shared.borrow_mut().notice =
+                                        "未识别到二维码，可调整选区后重试".into()
                                 }
                                 Err(why) => {
                                     run.ticket.error("RECOGNITION_FAILED", &why);
-                                    m.notice = why;
+                                    shared.borrow_mut().notice = why;
                                 }
                             }
                             cx.refresh_windows();
