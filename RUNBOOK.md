@@ -12,6 +12,14 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 长截图 0.4.6
+
+本机已启用截图完整版 0.4.5，在「插件库 → 截图 → 选择升级 ZIP」选择 [Windows x64 完整版 0.4.6](target/screenshot-releases/longshot-0.4.6-win-x64/LesPortal-Screenshot-0.4.6-win-x64.zip)。使用第三期功能的设备也可选择[长截图版 0.3.6](target/screenshot-releases/longshot-0.4.6-win-x64/LesPortal-Screenshot-0.3.6-win-x64.zip)。两个包沿用原 Host、插件 ID、动作和权限。
+
+采集按 LesTool 原版的顺序进行。先取首帧，再显示绿色选区边框和「已捕获高度、完成、取消」单行控制条。滚动停稳后比对已有长图尾部，重复帧不追加，内容跳跃可回滚接续。完成后在选区所在屏幕按原始像素预览。复制后可继续另存 PNG 或钉图。默认保存位置为系统「图片」下的 `LesPortal`，长图钉图初始高度最多占工作区八成。
+
+Windows x64 截图插件已通过 Release 全目标类型检查和离线构建。已核对两个 ZIP 内的程序与本次产物一致，按清单逐项核对了受管文件的长度和 SHA-256。0.4.6 ZIP 的 SHA-256 为 `75cd328cce2cf0f93f384ef75d33c076900679987d27b6582a24596a2748e7d3`，0.3.6 ZIP 为 `cdd5f393eb87ef7651eedf99f4c3629b1fd7eb84fb5408306cb1f17054cf54ea`。滚动接缝、双轴预览和混合 DPI 下的窗口仍待用户实机验收。[操作与预期结果](plugins/screenshot/README.md#用户实机验收)
+
 ## 截图保存修复 0.4.5
 
 从托盘退出 LesPortal，再从桌面「LesPortal」启动新版 Host，在「插件库 → 截图 → 选择升级 ZIP」安装 [Windows x64 截图完整版 0.4.5](target/screenshot-releases/save-0.4.5-win-x64/LesPortal-Screenshot-0.4.5-win-x64.zip)。其他机器可领取[配套 Host](target/screenshot-releases/save-0.4.5-win-x64/LesPortal-Host-win-x64.zip)。
