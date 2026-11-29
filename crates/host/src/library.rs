@@ -862,9 +862,9 @@ impl Library {
         self.state.favorites = Arc::new(catalog.favorites().map_err(|e| e.to_string())?);
         self.state.wheel = Arc::new(catalog.wheel_layout().map_err(|e| e.to_string())?);
         self.state.usage = Arc::new(catalog.usage().map_err(|e| e.to_string())?);
+        self.state.activity.load_preferences(catalog, &packages)?;
         self.state.packages = packages;
         self.state.retained = retained;
-        self.read_activity(catalog)?;
         Ok(())
     }
 

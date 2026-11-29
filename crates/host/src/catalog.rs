@@ -166,7 +166,7 @@ impl Catalog {
                 );
                 PRAGMA user_version = 1;",
             )?,
-            1..=10 => {}
+            1..=11 => {}
             other => return Err(format!("不支持的平台数据库版本 {other}").into()),
         }
         if schema < 2 {
@@ -222,13 +222,8 @@ impl Catalog {
                  PRAGMA user_version=9;",
             )?;
         }
-        if schema < 10 {
-            tx.execute_batch(
-                "ALTER TABLE activity_preferences ADD COLUMN risk_hash TEXT;
-                 ALTER TABLE activity_preferences ADD COLUMN risk_source TEXT;
-                 UPDATE activity_preferences SET risk='confirm' WHERE risk='allow';
-                 PRAGMA user_version=10;",
-            )?;
+        if schema < 11 {
+            activity::migrate_risk_defaults(&tx)?;
         }
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS task_history_time ON task_history(submitted)",

@@ -208,7 +208,7 @@
   "task.quitWait": "等待任务完成并退出",
   "task.retry": "重试原结果投递",
   "task.risk": "确认执行高风险动作",
-  "task.riskDefault": "每次确认",
+  "task.riskConfirm": "每次确认",
   "task.saveFile": "将结果写入文件…",
   "theme.dark": "深色",
   "theme.glass": "启用轻磨砂",

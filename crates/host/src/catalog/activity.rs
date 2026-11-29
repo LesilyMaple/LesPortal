@@ -127,7 +127,7 @@ pub(crate) struct Preferences {
     pub feedback: String,
     pub notify: bool,
     pub detail_days: i64,
-    risk: RiskPolicy,
+    pub risk: RiskPolicy,
 }
 
 impl Default for Preferences {
@@ -137,51 +137,40 @@ impl Default for Preferences {
             feedback: "auto".into(),
             notify: true,
             detail_days: 0,
-            risk: RiskPolicy::Confirm,
+            risk: RiskPolicy::default(),
         }
     }
 }
 
-#[derive(Clone, Debug, Default)]
-enum RiskPolicy {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RiskPolicy {
     #[default]
+    Allow,
     Confirm,
     Deny,
-    Allow {
-        hash: String,
-        source: String,
-    },
+}
+
+impl RiskPolicy {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Confirm => "confirm",
+            Self::Deny => "deny",
+        }
+    }
 }
 
 impl Preferences {
-    pub(crate) fn apply_committed(&mut self, change: PolicyChange, hash: String, source: String) {
+    pub(crate) fn apply_committed(&mut self, change: PolicyChange) {
         match change {
             PolicyChange::Retention(days) => self.detail_days = days,
-            PolicyChange::Risk(value) => {
-                self.risk = match value.as_str() {
-                    "allow" => RiskPolicy::Allow { hash, source },
-                    "deny" => RiskPolicy::Deny,
-                    _ => RiskPolicy::Confirm,
-                };
-            }
-        }
-    }
-
-    pub(crate) fn risk_for(&self, package: &super::InstalledPackage) -> &'static str {
-        match &self.risk {
-            RiskPolicy::Deny => "deny",
-            RiskPolicy::Allow { hash, source }
-                if hash == &package.content_hash && source == &package.source =>
-            {
-                "allow"
-            }
-            _ => "confirm",
+            PolicyChange::Risk(value) => self.risk = value,
         }
     }
 }
 
 pub(crate) enum PolicyChange {
-    Risk(String),
+    Risk(RiskPolicy),
     Retention(i64),
 }
 
@@ -470,6 +459,27 @@ pub(super) fn migrate(db: &Connection) -> CatalogResult<()> {
     Ok(())
 }
 
+pub(super) fn migrate_risk_defaults(db: &Connection) -> CatalogResult<()> {
+    // Older rows used the same 'confirm' for a manual choice and for unrelated
+    // feedback edits. Preserve those rows. With no row the plugin uses the default.
+    db.execute_batch(
+        "CREATE TABLE activity_preferences_v11(
+            plugin_id TEXT PRIMARY KEY NOT NULL REFERENCES installations(plugin_id) ON DELETE CASCADE,
+            detail_days INTEGER NOT NULL DEFAULT 0 CHECK(detail_days BETWEEN 0 AND 30),
+            risk_override TEXT CHECK(risk_override IN ('confirm','deny')),
+            feedback TEXT NOT NULL DEFAULT 'auto', notify INTEGER NOT NULL DEFAULT 1,
+            feedback_hash TEXT, feedback_source TEXT);
+         INSERT INTO activity_preferences_v11
+            (plugin_id,detail_days,risk_override,feedback,notify,feedback_hash,feedback_source)
+            SELECT plugin_id,detail_days,NULLIF(risk,'allow'),feedback,notify,feedback_hash,feedback_source
+            FROM activity_preferences;
+         DROP TABLE activity_preferences;
+         ALTER TABLE activity_preferences_v11 RENAME TO activity_preferences;
+         PRAGMA user_version=11;",
+    )?;
+    Ok(())
+}
+
 fn redact(value: &Value) -> Value {
     match value {
         Value::Object(obj) => Value::Object(
@@ -581,10 +591,7 @@ impl Catalog {
             })
             .collect();
         let db = self.connection()?;
-        let mut stmt = db.prepare("SELECT i.plugin_id,coalesce(p.detail_days,0),
-            CASE WHEN p.risk='deny' THEN 'deny'
-                 WHEN p.risk='allow' AND i.state='installed' AND p.risk_hash=i.content_hash AND p.risk_source=i.source THEN 'allow'
-                 ELSE 'confirm' END,
+        let mut stmt = db.prepare("SELECT i.plugin_id,coalesce(p.detail_days,0),p.risk_override,
             CASE WHEN p.feedback != 'copy' OR (p.feedback_hash = i.content_hash AND p.feedback_source = i.source) THEN p.feedback ELSE 'auto' END,
             coalesce(p.notify,1),i.state,i.content_hash,i.source
             FROM installations i LEFT JOIN activity_preferences p USING(plugin_id)")?;
@@ -602,10 +609,10 @@ impl Catalog {
                     })
                     .map(|(_, permit)| permit)
                     .unwrap_or_default();
-                let risk = match r.get::<_, String>(2)?.as_str() {
-                    "allow" => RiskPolicy::Allow { hash, source },
-                    "deny" => RiskPolicy::Deny,
-                    _ => RiskPolicy::Confirm,
+                let risk = match r.get::<_, Option<String>>(2)?.as_deref() {
+                    None => RiskPolicy::Allow,
+                    Some("deny") => RiskPolicy::Deny,
+                    Some(_) => RiskPolicy::Confirm,
                 };
                 Ok((
                     id,
@@ -649,12 +656,11 @@ impl Catalog {
             return Err("插件安装已改变，请在当前版本的设置页重新选择。".into());
         }
         let days = match change {
-            PolicyChange::Risk(risk) if matches!(risk.as_str(), "confirm" | "allow" | "deny") => {
-                let allow = risk == "allow";
+            PolicyChange::Risk(risk) => {
                 tx.execute(
-                    "INSERT INTO activity_preferences(plugin_id,risk,risk_hash,risk_source) VALUES (?1,?2,?3,?4)
-                     ON CONFLICT(plugin_id) DO UPDATE SET risk=excluded.risk,risk_hash=excluded.risk_hash,risk_source=excluded.risk_source",
-                    params![id, risk, allow.then_some(hash), allow.then_some(source)],
+                    "INSERT INTO activity_preferences(plugin_id,risk_override) VALUES (?1,?2)
+                     ON CONFLICT(plugin_id) DO UPDATE SET risk_override=excluded.risk_override",
+                    params![id, (*risk != RiskPolicy::Allow).then_some(risk.as_str())],
                 )?;
                 commit_risk(tx)?;
                 return Ok(());

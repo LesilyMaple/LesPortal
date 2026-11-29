@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::activity::PolicyChange;
+use crate::catalog::activity::{PolicyChange, RiskPolicy};
 use crate::library::{ActivityCommand, RuntimeCommand};
 
 impl LibraryWindow {
@@ -369,12 +369,12 @@ impl LibraryWindow {
         let id = &p.manifest.plugin_id;
         let prefs = self.state.activity.prefs.get(id);
         let days = prefs.map_or(0, |p| p.detail_days);
-        let risk = prefs.map_or("confirm", |policy| policy.risk_for(p));
+        let risk = prefs.map(|policy| policy.risk).unwrap_or_default();
         let mut policy = div().flex().flex_wrap().gap_2();
         for (i, (key, label)) in [
-            ("confirm", lesportal_ui::zh!("task.riskDefault")),
-            ("allow", lesportal_ui::zh!("host.task.allow")),
-            ("deny", lesportal_ui::zh!("host.task.deny")),
+            (RiskPolicy::Allow, lesportal_ui::zh!("host.task.allow")),
+            (RiskPolicy::Confirm, lesportal_ui::zh!("task.riskConfirm")),
+            (RiskPolicy::Deny, lesportal_ui::zh!("host.task.deny")),
         ]
         .into_iter()
         .enumerate()
@@ -394,7 +394,7 @@ impl LibraryWindow {
                                 plugin: plugin.clone(),
                                 hash: hash.clone(),
                                 source: source.clone(),
-                                change: PolicyChange::Risk(key.into()),
+                                change: PolicyChange::Risk(key),
                             }),
                             cx,
                         )

@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::activity::{PolicyChange, RiskPolicy};
 use rusqlite::params;
 use serde_json::{Value, json};
 
@@ -39,14 +40,14 @@ impl SelectionPermit {
     }
 }
 
-fn set_test_risk(catalog: &Catalog, library: &mut Library, risk: &str) {
+fn set_test_risk(catalog: &Catalog, library: &mut Library, risk: RiskPolicy) {
     let package = &library.state.packages[0];
     catalog
         .set_activity_policy(
             PLUGIN,
             &package.content_hash,
             &package.source,
-            &crate::catalog::activity::PolicyChange::Risk(risk.into()),
+            &PolicyChange::Risk(risk),
         )
         .unwrap();
     library.read_activity(catalog).unwrap();
@@ -118,7 +119,7 @@ fn cold_manager_and_panel_drafts_require_the_installation_seen_by_the_editor() {
 #[test]
 fn committed_policy_is_published_without_reloading_unrelated_preferences() {
     let (_root, catalog, mut library) = catalog_fixture("destructive");
-    set_test_risk(&catalog, &mut library, "allow");
+    set_test_risk(&catalog, &mut library, RiskPolicy::Allow);
     let db = catalog.connection().unwrap();
     db.execute_batch("ALTER TABLE desktop_preferences RENAME TO offline_desktop_preferences")
         .unwrap();
@@ -129,43 +130,34 @@ fn committed_policy_is_published_without_reloading_unrelated_preferences() {
         change,
     };
     library
-        .activity_command(
-            &catalog,
-            policy(crate::catalog::activity::PolicyChange::Risk("deny".into())),
-        )
+        .activity_command(&catalog, policy(PolicyChange::Risk(RiskPolicy::Deny)))
         .unwrap();
-    let pkg = &library.state.packages[0];
-    assert_eq!(library.state.activity.prefs[PLUGIN].risk_for(pkg), "deny");
+    assert_eq!(library.state.activity.prefs[PLUGIN].risk, RiskPolicy::Deny);
     assert_eq!(
         catalog
             .activity_preferences(&library.state.packages)
             .unwrap()[PLUGIN]
-            .risk_for(pkg),
-        "deny"
+            .risk,
+        RiskPolicy::Deny
     );
     library
-        .activity_command(
-            &catalog,
-            policy(crate::catalog::activity::PolicyChange::Retention(7)),
-        )
+        .activity_command(&catalog, policy(PolicyChange::Retention(7)))
         .unwrap();
     assert_eq!(library.state.activity.prefs[PLUGIN].detail_days, 7);
 }
 
 #[test]
-fn a_replaced_package_requires_confirmation_even_with_cached_allow() {
+fn trusted_package_with_default_policy_reaches_runtime_admission_without_a_prompt() {
     let (_root, catalog, mut library) = catalog_fixture("destructive");
-    set_test_risk(&catalog, &mut library, "allow");
-    library.state.packages[0].source = "different source".into();
-    let receipt = library
-        .request_target(
-            &catalog,
-            TargetId::action(PLUGIN, "echo"),
-            json!({"text":"synthetic", "delayMs":0}),
-            true,
-        )
-        .unwrap();
-    assert!(matches!(receipt, PanelReceipt::Confirmation(_)));
+    library.state.runtime.blocked.insert(PLUGIN.into());
+    let receipt = library.request_target(
+        &catalog,
+        TargetId::action(PLUGIN, "echo"),
+        json!({"text":"synthetic", "delayMs":0}),
+        true,
+    );
+    assert!(matches!(receipt, Err(error) if error.starts_with("ACTION_UNAVAILABLE")));
+    assert!(library.state.activity.prompt.is_none());
 }
 
 #[test]
@@ -418,7 +410,7 @@ fn selection_preflight_rechecks_denial_binding_and_installation() {
     permits.revalidate(&library.state);
     assert!(permit.ready_now());
     permits.suspend();
-    set_test_risk(&catalog, &mut library, "deny");
+    set_test_risk(&catalog, &mut library, RiskPolicy::Deny);
     permits.revalidate(&library.state);
     assert!(!permit.ready_now());
     for trigger in [&hotkey, &wheel] {
@@ -440,7 +432,7 @@ fn selection_preflight_rechecks_denial_binding_and_installation() {
             .unwrap_err(),
         activity::RISK_DENIED
     );
-    set_test_risk(&catalog, &mut library, "allow");
+    set_test_risk(&catalog, &mut library, RiskPolicy::Allow);
     permits.revalidate(&library.state);
     assert!(!permit.ready_now());
     Arc::make_mut(&mut library.state.activity.bindings).clear();
@@ -474,7 +466,7 @@ fn panel_selection_stops_when_its_last_eligible_consumer_is_denied() {
         .unwrap();
     action.risk = "destructive".into();
     permits.suspend();
-    set_test_risk(&catalog, &mut library, "deny");
+    set_test_risk(&catalog, &mut library, RiskPolicy::Deny);
     permits.revalidate(&library.state);
     assert!(!permit.ready_now());
     assert!(!library.state.panel_context_fields().selection);
@@ -484,7 +476,7 @@ fn panel_selection_stops_when_its_last_eligible_consumer_is_denied() {
             .unwrap()
             .is_none()
     );
-    set_test_risk(&catalog, &mut library, "allow");
+    set_test_risk(&catalog, &mut library, RiskPolicy::Allow);
     assert!(
         permits
             .issue(&library.state, trigger)
@@ -519,6 +511,7 @@ fn queued_hotkey_rejects_replacement_with_compatible_action_version() {
 #[test]
 fn m3_panel_changed_target_and_revoked_grant_cannot_be_submitted() {
     let (_root, c, mut lib) = catalog_fixture("destructive");
+    set_test_risk(&c, &mut lib, RiskPolicy::Confirm);
     let entry = lib
         .state
         .panel_entries()

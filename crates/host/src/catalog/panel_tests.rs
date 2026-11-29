@@ -1,3 +1,4 @@
+use super::activity::RiskPolicy;
 use super::*;
 use serde_json::json;
 
@@ -51,10 +52,10 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
     assert!(first.present(|access| access.copy && access.notification) == Ok(true));
     catalog.set_feedback_notify(PLUGIN, false)?;
     catalog.set_feedback_notify(PLUGIN, true)?;
-    policy(PolicyChange::Risk("deny".into()))?;
+    policy(PolicyChange::Risk(RiskPolicy::Deny))?;
     policy(PolicyChange::Retention(1))?;
     assert!(first.present(|access| access.copy && !access.notification) == Ok(true));
-    policy(PolicyChange::Risk("confirm".into()))?;
+    policy(PolicyChange::Risk(RiskPolicy::Confirm))?;
     policy(PolicyChange::Retention(0))?;
     catalog.set_feedback_mode(PLUGIN, "example-hash", "local", "task")?;
     assert!(first.present(|access| access.copy) == Ok(false));
@@ -164,15 +165,15 @@ fn stale_settings_cannot_cross_installations_or_overwrite_other_policies() -> Ca
         params![PLUGIN, MANIFEST],
     )?;
     let set = |change| catalog.set_activity_policy(PLUGIN, "hash1", "local", &change);
-    set(Risk("deny".into()))?;
+    set(Risk(RiskPolicy::Deny))?;
     set(Retention(7))?;
     let packages = catalog.list()?;
     assert_eq!(
-        catalog.activity_preferences(&packages)?[PLUGIN].risk_for(&packages[0]),
-        "deny"
+        catalog.activity_preferences(&packages)?[PLUGIN].risk,
+        RiskPolicy::Deny
     );
     set(Retention(0))?;
-    set(Risk("confirm".into()))?;
+    set(Risk(RiskPolicy::Confirm))?;
     assert_eq!(
         catalog.activity_preferences(&packages)?[PLUGIN].detail_days,
         0
@@ -181,17 +182,21 @@ fn stale_settings_cannot_cross_installations_or_overwrite_other_policies() -> Ca
         "UPDATE installations SET content_hash='hash2' WHERE plugin_id=?1",
         [PLUGIN],
     )?;
-    assert!(set(Risk("allow".into())).is_err());
+    assert!(set(Risk(RiskPolicy::Allow)).is_err());
     assert!(set(Retention(30)).is_err());
     let prefs = catalog.activity_preferences(&catalog.list()?)?;
-    assert_eq!(prefs[PLUGIN].risk_for(&catalog.list()?[0]), "confirm");
+    assert_eq!(prefs[PLUGIN].risk, RiskPolicy::Confirm);
     assert_eq!(prefs[PLUGIN].detail_days, 0);
     Ok(())
 }
 
 #[test]
-fn v9_risk_migration_keeps_denial_and_retention_and_resets_unproven_allow() -> CatalogResult<()> {
-    for (old, expected) in [("allow", "confirm"), ("deny", "deny")] {
+fn v10_risk_migration_keeps_restrictions_and_defaults_allow_after_upgrade() -> CatalogResult<()> {
+    for (old, expected) in [
+        ("allow", RiskPolicy::Allow),
+        ("confirm", RiskPolicy::Confirm),
+        ("deny", RiskPolicy::Deny),
+    ] {
         let root = tempfile::tempdir()?;
         {
             let catalog = Catalog::open(root.path())?;
@@ -200,15 +205,18 @@ fn v9_risk_migration_keeps_denial_and_retention_and_resets_unproven_allow() -> C
                 "INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'old','local')",
                 params![PLUGIN, MANIFEST],
             )?;
-            db.execute(
-                "INSERT INTO activity_preferences(plugin_id,risk,detail_days) VALUES(?1,?2,7)",
-                params![PLUGIN, old],
-            )?;
-            // Recreate the v9 table shape. That version never recorded who granted allow.
             db.execute_batch(
-                "ALTER TABLE activity_preferences DROP COLUMN risk_hash;
-                              ALTER TABLE activity_preferences DROP COLUMN risk_source;
-                              PRAGMA user_version=9;",
+                "ALTER TABLE activity_preferences DROP COLUMN risk_override;
+                 ALTER TABLE activity_preferences ADD COLUMN risk TEXT NOT NULL DEFAULT 'confirm';
+                 ALTER TABLE activity_preferences ADD COLUMN risk_hash TEXT;
+                 ALTER TABLE activity_preferences ADD COLUMN risk_source TEXT;
+                 PRAGMA user_version=10;",
+            )?;
+            db.execute(
+                "INSERT INTO activity_preferences(plugin_id,risk,detail_days,risk_hash,risk_source)
+                    VALUES(?1,?2,7,CASE WHEN ?2='allow' THEN 'superseded' END,
+                                   CASE WHEN ?2='allow' THEN 'old source' END)",
+                params![PLUGIN, old],
             )?;
         }
         // Open once for migration and a second time with the migrated database.
@@ -216,58 +224,67 @@ fn v9_risk_migration_keeps_denial_and_retention_and_resets_unproven_allow() -> C
             let catalog = Catalog::open(root.path())?;
             let packages = catalog.list()?;
             let prefs = catalog.activity_preferences(&packages)?;
-            assert_eq!(prefs[PLUGIN].risk_for(&packages[0]), expected);
+            assert_eq!(prefs[PLUGIN].risk, expected);
             assert_eq!(prefs[PLUGIN].detail_days, 7);
             let version: i64 = catalog
                 .connection()?
                 .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 10);
+            assert_eq!(version, 11);
         }
     }
     Ok(())
 }
 
 #[test]
-fn high_risk_allow_is_bound_to_content_and_source_across_replacements() -> CatalogResult<()> {
+fn calls_default_to_allow_and_keep_explicit_choices_across_replacements() -> CatalogResult<()> {
     use super::activity::PolicyChange::Risk;
     let root = tempfile::tempdir()?;
     let catalog = Catalog::open(root.path())?;
     let db = catalog.connection()?;
     db.execute("INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'hash1','local')", params![PLUGIN,MANIFEST])?;
-    let policy = |p: &InstalledPackage, risk: &str| {
-        catalog.set_activity_policy(PLUGIN, &p.content_hash, &p.source, &Risk(risk.into()))
+    let policy = |p: &InstalledPackage, risk: RiskPolicy| {
+        catalog.set_activity_policy(PLUGIN, &p.content_hash, &p.source, &Risk(risk))
     };
     let mut previous = catalog.list()?;
-    policy(&previous[0], "allow")?;
-    for (hash, source) in [("hash2", "local"), ("hash2", "external")] {
-        let cached = catalog.activity_preferences(&previous)?;
-        assert_eq!(cached[PLUGIN].risk_for(&previous[0]), "allow");
+    assert_eq!(
+        catalog.activity_preferences(&previous)?[PLUGIN].risk,
+        RiskPolicy::Allow
+    );
+    catalog.set_feedback_notify(PLUGIN, false)?;
+    assert_eq!(
+        catalog.activity_preferences(&previous)?[PLUGIN].risk,
+        RiskPolicy::Allow
+    );
+    for (hash, source, selected) in [
+        ("hash2", "local", RiskPolicy::Confirm),
+        ("hash2", "external", RiskPolicy::Deny),
+    ] {
+        policy(&previous[0], selected)?;
         db.execute(
             "UPDATE installations SET content_hash=?1,source=?2 WHERE plugin_id=?3",
             params![hash, source, PLUGIN],
         )?;
         let current = catalog.list()?;
-        assert_eq!(cached[PLUGIN].risk_for(&current[0]), "confirm");
         assert_eq!(
-            catalog.activity_preferences(&current)?[PLUGIN].risk_for(&current[0]),
-            "confirm"
+            catalog.activity_preferences(&current)?[PLUGIN].risk,
+            selected
         );
-        assert!(policy(&previous[0], "allow").is_err());
-        policy(&current[0], "allow")?;
+        assert!(policy(&previous[0], RiskPolicy::Allow).is_err());
+        policy(&current[0], RiskPolicy::Allow)?;
         previous = current;
     }
     drop(db);
     drop(catalog);
     let reopened = Catalog::open(root.path())?;
     assert_eq!(
-        reopened.activity_preferences(&previous)?[PLUGIN].risk_for(&previous[0]),
-        "allow"
+        reopened.activity_preferences(&previous)?[PLUGIN].risk,
+        RiskPolicy::Allow
     );
     reopened.set_activity_policy(
         PLUGIN,
         &previous[0].content_hash,
         &previous[0].source,
-        &Risk("deny".into()),
+        &Risk(RiskPolicy::Deny),
     )?;
     reopened.connection()?.execute(
         "UPDATE installations SET source='other' WHERE plugin_id=?1",
@@ -275,8 +292,8 @@ fn high_risk_allow_is_bound_to_content_and_source_across_replacements() -> Catal
     )?;
     let current = reopened.list()?;
     assert_eq!(
-        reopened.activity_preferences(&current)?[PLUGIN].risk_for(&current[0]),
-        "deny"
+        reopened.activity_preferences(&current)?[PLUGIN].risk,
+        RiskPolicy::Deny
     );
     Ok(())
 }

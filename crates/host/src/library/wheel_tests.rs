@@ -8,6 +8,7 @@ const APP: &str = "notepad.exe";
 
 #[test]
 fn m4_wheel_rejects_synthetic_high_risk_write_before_dispatch() {
+    use crate::catalog::activity::{PolicyChange, RiskPolicy};
     let root = tempfile::tempdir().unwrap();
     let c = Catalog::open(root.path()).unwrap();
     let mut manifest: Value = serde_json::from_slice(include_bytes!(
@@ -32,6 +33,13 @@ fn m4_wheel_rejects_synthetic_high_risk_write_before_dispatch() {
     c.connection().unwrap().execute(
         "INSERT INTO installations(plugin_id,manifest,content_hash,source,enabled) VALUES(?1,?2,'synthetic-m4','fixture',1)",
         rusqlite::params![plugin,serde_json::to_vec(&manifest).unwrap()]).unwrap();
+    c.set_activity_policy(
+        plugin,
+        "synthetic-m4",
+        "fixture",
+        &PolicyChange::Risk(RiskPolicy::Confirm),
+    )
+    .unwrap();
     let mut lib = Library::default();
     lib.refresh(&c).unwrap();
     let entry = lib

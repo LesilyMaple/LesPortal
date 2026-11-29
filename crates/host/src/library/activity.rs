@@ -197,6 +197,25 @@ pub(crate) struct ActivityState {
     pub exit_history_decision: bool,
 }
 impl ActivityState {
+    pub(super) fn load_preferences(
+        &mut self,
+        catalog: &Catalog,
+        packages: &[InstalledPackage],
+    ) -> Result<(), String> {
+        let desktop = crate::desktop::load_preferences(
+            &catalog.connection().map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let prefs = catalog
+            .activity_preferences(packages)
+            .map_err(|error| error.to_string())?;
+        let bindings = catalog.bindings().map_err(|error| error.to_string())?;
+        self.desktop = desktop;
+        self.prefs = Arc::new(prefs);
+        self.set_bindings(bindings);
+        Ok(())
+    }
+
     pub(super) fn risk_policy(
         &self,
         package: &InstalledPackage,
@@ -205,7 +224,9 @@ impl ActivityState {
         if matches!(action.risk.as_str(), "privileged" | "destructive") {
             self.prefs
                 .get(&package.manifest.plugin_id)
-                .map_or("confirm", |p| p.risk_for(package))
+                .map(|p| p.risk)
+                .unwrap_or_default()
+                .as_str()
         } else {
             "allow"
         }
@@ -373,17 +394,9 @@ impl Library {
     }
 
     pub(super) fn read_activity(&mut self, c: &Catalog) -> Result<(), String> {
-        self.state.activity.desktop =
-            crate::desktop::load_preferences(&c.connection().map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        self.state.activity.prefs = Arc::new(
-            c.activity_preferences(&self.state.packages)
-                .map_err(|e| e.to_string())?,
-        );
         self.state
             .activity
-            .set_bindings(c.bindings().map_err(|e| e.to_string())?);
-        Ok(())
+            .load_preferences(c, &self.state.packages)
     }
     pub(super) fn history_wakeup_in(&self) -> Option<Duration> {
         [
@@ -722,7 +735,7 @@ impl Library {
                     if let (PolicyChange::Risk(risk), Some(session)) =
                         (&change, self.live.get(&plugin))
                     {
-                        session.commit_risk_change(risk, || tx.commit())
+                        session.commit_risk_change(risk.as_str(), || tx.commit())
                     } else {
                         tx.commit()
                     }
@@ -742,7 +755,7 @@ impl Library {
                 Arc::make_mut(&mut self.state.activity.prefs)
                     .entry(plugin)
                     .or_default()
-                    .apply_committed(change, hash, source);
+                    .apply_committed(change);
                 return Ok("已更新。".into());
             }
             ActivityCommand::Dismiss(token) => {

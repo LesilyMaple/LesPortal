@@ -154,7 +154,7 @@
   "host.runtime.stoppedConfirmed": "已确认原运行实例被强制停止。",
   "host.runtime.sync": "重新同步任务状态",
   "host.runtime.unknown": "状态待核实",
-  "host.task.allow": "允许",
+  "host.task.allow": "使用默认（直接执行）",
   "host.task.clearConfirmation": "确认清除已结束的任务、待投递结果和历史详情",
   "host.task.configurationId": "配置 ID · {config}",
   "host.task.deliverDirectory": "授权将本次结果写入所选目录",
