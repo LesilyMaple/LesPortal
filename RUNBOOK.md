@@ -1,6 +1,6 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-11-28。当前可领取 Windows x64 截图插件及配套 Host，历史 M4 发行记录保留下方。M2、M3 原生桌面验收仍按各自的清单执行。
+> 更新于 2026-11-29。当前可领取 Windows x64 截图插件及配套 Host，历史 M4 发行记录保留下方。M2、M3 原生桌面验收仍按各自的清单执行。
 
 ## 构建后同步桌面程序
 
@@ -11,6 +11,12 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 ```
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+
+## 录屏修复补丁 0.4.2
+
+在「插件库 → 截图 → 选择升级 ZIP」选择 [Windows x64 完整版 0.4.2](target/screenshot-releases/recording-0.4.2-win-x64/LesPortal-Screenshot-0.4.2-win-x64.zip)。本次升级只需更新截图插件，沿用原有 Host。升级包大小为 72.1 MiB，SHA-256 为 `ac389f88379e60c8a36518deade6c057660b9e7334ff5750e1fe0309ee1ff0c1`。
+
+截图插件通过 Windows x64 离线 Release 构建和全目标类型检查。ZIP 中的截图程序与本次编译产物一致。清单所列 26 项受管资源均通过大小和 SHA-256 核对，内容与 0.4.1 相同。首次显示、倒计时和实际录制留待用户在目标设备验收。[录屏操作与实机验收](plugins/screenshot/README.md#用户实机验收)
 
 ## 截图工具栏图标补丁
 
