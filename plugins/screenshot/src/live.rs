@@ -16,7 +16,7 @@ use windows_sys::Win32::{
         Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
     },
     UI::{
-        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::*,
     },
 };
@@ -190,63 +190,102 @@ impl Surface<'_> {
             is_minimizable: false,
             ..Default::default()
         };
-        let (handle, _) = gpui_kit::open_window(options, cx, build).map_err(|e| e.to_string())?;
-        run.views.borrow_mut().push(handle);
-        handle
-            .update(cx, |_, window, cx| {
-                let hwnd = native::hwnd(window);
-                if self.recording {
-                    gpui_kit::base::Root::update(window, cx, |root, _, cx| {
+        let handle: AnyWindowHandle = cx
+            .open_window(options, |window, cx| {
+                let view = build(window, cx);
+                cx.new(|cx| {
+                    let mut root = gpui_kit::base::Root::new(view, window, cx);
+                    if self.recording {
                         root.style().background = Some(transparent_black().into());
-                        cx.notify();
-                    });
-                }
-                // A hidden HWND does not receive WM_PAINT. Keep it visible to GPUI's
-                // scheduler but invisible to the compositor until the first frame lands.
-                let cloaked = cloak(hwnd, true);
-                native::popup(hwnd, bar, false)?;
+                    }
+                    root
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .into();
+        run.views.borrow_mut().push(handle);
+        let hwnd = handle
+            .update(cx, |_, w, _| native::hwnd(w))
+            .map_err(|e| e.to_string())?;
+        let color = if self.recording {
+            rgb(record::RECORDING_COLOR).into()
+        } else {
+            cx.theme().success
+        };
+        let region = self.region;
+        let monitors = self.monitors.to_vec();
+        let run = run.clone();
+        // SetWindowPos delivers WM_SIZE, WM_MOVE and potentially WM_DPICHANGED
+        // synchronously. GPUI must be free to update the viewport and swap chain.
+        cx.spawn(async move |cx| {
+            if !cx.update(|cx| bar_active(&run, handle, cx)) {
+                return;
+            }
+            let cloaked = cloak(hwnd, true);
+            let placed = place_bar(hwnd, bar).and_then(|()| {
                 native::protect(hwnd);
-                if capture_bar.intersect(self.region).is_some() && !excluded_from_capture(hwnd) {
-                    return Err("本机无法从画面排除控制条，请缩小选区以留出控制空间".to_owned());
+                if capture_bar.intersect(region).is_some() && !excluded_from_capture(hwnd) {
+                    return Err("本机无法从画面排除控制条，请缩小选区以留出控制空间".into());
                 }
-                let color = if self.recording {
-                    rgb(record::RECORDING_COLOR).into()
-                } else {
-                    cx.theme().success
-                };
-                frame::show(hwnd, self.region, &self.monitors, color)?;
-                let run = Rc::downgrade(run);
-                window.on_next_frame(move |w, _| {
-                    // Callbacks precede presentation. The next callback runs after
-                    // this frame has drawn the bar at the target's physical size/DPI.
+                frame::show(hwnd, region, &monitors, color)
+            });
+            if let Err(e) = placed {
+                cx.update(|cx| run.finish(Err(e), cx));
+                return;
+            }
+            let _ = handle.update(cx, |_, w, cx| {
+                w.bounds_changed(cx);
+                w.on_next_frame(move |w, _| {
+                    // Frame callbacks precede painting. Prime at the new DPI, reveal,
+                    // and present again while exposed before starting the countdown.
                     w.refresh();
                     w.on_next_frame(move |w, cx| {
-                        let Some(run) = run.upgrade() else { return };
-                        if run.ended.get() || !run.views.borrow().contains(&handle) {
-                            return;
-                        }
-                        if run
-                            .ticket
-                            .cancelled
-                            .load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            run.finish(Ok(None), cx);
+                        if !bar_active(&run, handle, cx) {
                             return;
                         }
                         if cloaked && !cloak(native::hwnd(w), false) {
                             run.finish(Err("无法显示采集控制条".into()), cx);
                             return;
                         }
-                        native::flush();
-                        let _ = presented.send(());
+                        w.refresh();
+                        w.on_next_frame(move |_, cx| {
+                            if bar_active(&run, handle, cx) {
+                                native::flush();
+                                let _ = presented.send(());
+                            }
+                        });
                     });
                 });
-                window.refresh();
-                Ok(())
-            })
-            .map_err(|e| e.to_string())??;
+            });
+        })
+        .detach();
         Ok(ready)
     }
+}
+
+fn bar_active(run: &Run, handle: AnyWindowHandle, cx: &mut App) -> bool {
+    if run.ended.get() || !run.views.borrow().contains(&handle) {
+        return false;
+    }
+    if run
+        .ticket
+        .cancelled
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        run.finish(Ok(None), cx);
+        return false;
+    }
+    true
+}
+
+fn place_bar(hwnd: windows_sys::Win32::Foundation::HWND, bar: Area) -> Result<(), String> {
+    let old_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let placed = native::popup(hwnd, bar, false);
+    if placed.is_err() && unsafe { GetDpiForWindow(hwnd) } != old_dpi {
+        // WM_DPICHANGED can apply its suggested rect inside the first SetWindowPos.
+        return native::popup(hwnd, bar, false);
+    }
+    placed
 }
 
 fn cloak(hwnd: windows_sys::Win32::Foundation::HWND, enabled: bool) -> bool {

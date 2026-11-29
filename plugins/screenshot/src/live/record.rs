@@ -265,6 +265,7 @@ struct Controls {
     focus: FocusHandle,
     bounds: BarBounds,
     current_bounds: Area,
+    hints: Rc<RefCell<toolbar::ToolbarHints>>,
 }
 
 struct BarBounds {
@@ -305,7 +306,7 @@ impl BarBounds {
     }
 }
 impl Controls {
-    fn fit(&mut self, phase: Phase, window: &Window) -> Result<(), String> {
+    fn fit(&mut self, phase: Phase, window: &Window, cx: &mut Context<Self>) {
         let hwnd = crate::native::hwnd(window);
         let mut bounds = self.bounds.for_phase(phase, &self.clock);
         // An encoder failure can leave a recoverable segment open. On systems
@@ -323,15 +324,34 @@ impl Controls {
                 bounds.h = bounds.h.min((38. * scale).round() as i32);
             }
         }
-        if bounds != self.current_bounds {
-            crate::native::popup(hwnd, bounds, false)?;
-            self.current_bounds = bounds;
+        if bounds == self.current_bounds {
+            return;
         }
-        Ok(())
+        self.current_bounds = bounds;
+        let handle = window.window_handle();
+        let run = self.run.clone();
+        cx.spawn(async move |view, cx| {
+            if !matches!(
+                view.read_with(cx, |v, _| v.current_bounds == bounds),
+                Ok(true)
+            ) || !cx.update(|cx| super::bar_active(&run, handle, cx))
+            {
+                return;
+            }
+            if let Err(e) = super::place_bar(hwnd, bounds) {
+                let _ = view.update(cx, |v, cx| {
+                    v.session.stop();
+                    v.run.finish(Err(e), cx);
+                });
+                return;
+            }
+            let _ = handle.update(cx, |_, w, cx| w.bounds_changed(cx));
+        })
+        .detach();
     }
 
-    fn phase(&mut self, next: Phase, window: &Window) -> Result<(), String> {
-        self.fit(next, window)?;
+    fn apply_phase(&mut self, next: Phase, window: &Window, cx: &mut Context<Self>) {
+        self.fit(next, window, cx);
         if next != Phase::Finalizing && self.phase.paused_border() != next.paused_border() {
             let color = if next.paused_border() {
                 PAUSED_COLOR
@@ -341,16 +361,6 @@ impl Controls {
             super::frame::set_color(crate::native::hwnd(window), rgb(color).into());
         }
         self.phase = next;
-        Ok(())
-    }
-
-    fn apply_phase(&mut self, phase: Phase, window: &Window, cx: &mut Context<Self>) -> bool {
-        if let Err(e) = self.phase(phase, window) {
-            self.session.stop();
-            self.run.finish(Err(e), cx);
-            return false;
-        }
-        true
     }
 
     fn send(&mut self, cmd: Command, window: &Window, cx: &mut Context<Self>) {
@@ -368,8 +378,8 @@ impl Controls {
             _ => return,
         };
         let previous = self.phase;
-        if next != Phase::Closing && !self.apply_phase(next, window, cx) {
-            return;
+        if next != Phase::Closing {
+            self.apply_phase(next, window, cx);
         }
         let sent = if matches!(cmd, Command::Keep) {
             self.session.stop()
@@ -452,8 +462,8 @@ pub(super) fn open(
                                     if v.phase == Phase::Closing {
                                         return;
                                     }
-                                    if s != v.phase && !v.apply_phase(s, w, cx) {
-                                        return;
+                                    if s != v.phase {
+                                        v.apply_phase(s, w, cx);
                                     }
                                     v.notice = text;
                                 }
@@ -478,14 +488,12 @@ pub(super) fn open(
                                     };
                                     let width_changed = v.clock.len() != clock.len();
                                     v.clock = clock;
-                                    if (v.phase != s || width_changed) && !v.apply_phase(s, w, cx) {
-                                        return;
+                                    if v.phase != s || width_changed {
+                                        v.apply_phase(s, w, cx);
                                     }
                                 }
                                 Event::Error(e, dir) => {
-                                    if !v.apply_phase(Phase::Error, w, cx) {
-                                        return;
-                                    }
+                                    v.apply_phase(Phase::Error, w, cx);
                                     v.notice = e;
                                     v.directory = dir;
                                 }
@@ -531,6 +539,7 @@ pub(super) fn open(
                 notice,
                 bounds,
                 current_bounds: bar,
+                hints: Default::default(),
                 clock,
                 focus,
                 directory: None,

@@ -1,3 +1,6 @@
+mod hints;
+pub(super) use hints::ToolbarHints;
+
 use super::*;
 use crate::toolbar_icons::ToolbarIcon;
 use gpui_kit::{
@@ -30,7 +33,6 @@ impl Controls {
                     .rounded(px(4.))
                     .disabled(!enabled)
                     .accessibility_label(tip)
-                    .tooltip(tip)
                     .child(icon.icon().text_color(foreground))
             };
         let paused = matches!(self.phase, Phase::Paused | Phase::Resuming);
@@ -44,7 +46,16 @@ impl Controls {
             self.phase,
             Phase::Recording | Phase::Pausing | Phase::Paused | Phase::Resuming
         );
+        let hints = self.hints.clone();
         panel
+            .on_children_prepainted(move |children, w, _| {
+                if let [_, _, pause, stop] = children.as_slice() {
+                    hints
+                        .borrow_mut()
+                        .set(w, *pause, *stop, paused, can_pause, can_stop);
+                }
+            })
+            .flex_row()
             .items_center()
             .px(px(10.))
             .py(px(5.))
@@ -189,6 +200,7 @@ impl Render for Controls {
         if self.phase.shows_clock() {
             self.recording_row(panel, cx)
         } else {
+            self.hints.borrow_mut().clear();
             self.status_row(panel, cx)
         }
     }
