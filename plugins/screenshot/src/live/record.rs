@@ -1,12 +1,6 @@
+mod toolbar;
 use crate::{editor::Run, geometry::Area, media};
-use gpui_kit::{
-    component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
-    },
-    prelude::*,
-    *,
-};
+use gpui_kit::*;
 use std::{
     cell::RefCell,
     path::PathBuf,
@@ -25,10 +19,27 @@ pub(super) enum Phase {
     Countdown,
     Starting,
     Recording,
+    Pausing,
     Paused,
-    Busy,
+    Resuming,
+    Finalizing,
+    Closing,
     Error,
 }
+impl Phase {
+    fn shows_clock(self) -> bool {
+        matches!(
+            self,
+            Self::Recording | Self::Pausing | Self::Paused | Self::Resuming | Self::Finalizing
+        )
+    }
+    fn paused_border(self) -> bool {
+        matches!(self, Self::Pausing | Self::Paused | Self::Resuming)
+    }
+}
+
+pub(super) const RECORDING_COLOR: u32 = 0xe53935;
+const PAUSED_COLOR: u32 = 0xf9a825;
 pub(super) enum Command {
     Start,
     Pause,
@@ -40,6 +51,7 @@ pub(super) enum Command {
 }
 pub(super) enum Event {
     State(Phase, String),
+    Clock(Phase, Duration),
     Ready(PathBuf, PathBuf, Duration),
     Error(String, Option<PathBuf>),
     SavedWithRecovery,
@@ -142,15 +154,7 @@ fn worker(
                 }
                 continue;
             }
-            let title = if phase == Phase::Paused {
-                "已暂停"
-            } else {
-                "正在录制"
-            };
-            if !send(Event::State(
-                phase,
-                format!("{title} · {}", time(rec.elapsed())),
-            )) {
+            if !send(Event::Clock(phase, rec.elapsed())) {
                 let _ = rec.pause();
                 return Ok(());
             }
@@ -188,7 +192,7 @@ fn worker(
             }
             Command::Stop if matches!(phase, Phase::Recording | Phase::Paused | Phase::Error) => {
                 rec.finish(cancelled).map(|path| {
-                    phase = Phase::Busy;
+                    phase = Phase::Finalizing;
                     send(Event::Ready(path, directory.clone(), rec.elapsed()));
                 })
             }
@@ -256,23 +260,46 @@ struct Controls {
     session: Rc<Session>,
     phase: Phase,
     notice: String,
+    clock: String,
     directory: Option<PathBuf>,
     focus: FocusHandle,
     bounds: BarBounds,
     current_bounds: Area,
 }
 
-#[derive(Clone, Copy)]
 struct BarBounds {
+    surface: super::Surface<'static>,
     compact: Area,
     confirm: Area,
     error: Area,
+    digit_width: f32,
+    colon_width: f32,
 }
 impl BarBounds {
-    fn for_phase(self, phase: Phase) -> Area {
+    fn new(surface: &super::Surface<'_>, cx: &App) -> Self {
+        let metrics = cx.text_system();
+        let font = metrics.resolve_font(&font("Consolas").bold());
+        Self {
+            compact: surface.bounds(352., 40.),
+            confirm: surface.bounds(408., 88.),
+            error: surface.bounds(436., 132.),
+            digit_width: f32::from(metrics.layout_width(font, px(14.), '0')),
+            colon_width: f32::from(metrics.layout_width(font, px(14.), ':')),
+            surface: surface.owned(),
+        }
+    }
+    fn clock_width(&self, clock: &str) -> f32 {
+        let colons = clock.bytes().filter(|ch| *ch == b':').count();
+        let text =
+            self.digit_width * (clock.len() - colons) as f32 + self.colon_width * colons as f32;
+        // 10 + dot(10) + 8 + time + 14 + pause(32) + 6 + stop(32) + 10.
+        122. + text.ceil()
+    }
+    fn for_phase(&self, phase: Phase, clock: &str) -> Area {
         match phase {
             Phase::Confirm => self.confirm,
             Phase::Error => self.error,
+            phase if phase.shows_clock() => self.surface.bounds(self.clock_width(clock), 38.),
             _ => self.compact,
         }
     }
@@ -280,14 +307,21 @@ impl BarBounds {
 impl Controls {
     fn fit(&mut self, phase: Phase, window: &Window) -> Result<(), String> {
         let hwnd = crate::native::hwnd(window);
-        let mut bounds = self.bounds.for_phase(phase);
+        let mut bounds = self.bounds.for_phase(phase, &self.clock);
         // An encoder failure can leave a recoverable segment open. On systems
         // without capture exclusion keep its recovery controls outside the frame.
-        if phase == Phase::Error
+        if (phase == Phase::Error || phase.shows_clock())
             && bounds.intersect(self.area).is_some()
             && !super::excluded_from_capture(hwnd)
         {
             bounds = self.bounds.compact;
+            if phase.shows_clock() {
+                let scale = super::scale(bounds);
+                bounds.w = bounds
+                    .w
+                    .min((self.bounds.clock_width(&self.clock) * scale).ceil() as i32);
+                bounds.h = bounds.h.min((38. * scale).round() as i32);
+            }
         }
         if bounds != self.current_bounds {
             crate::native::popup(hwnd, bounds, false)?;
@@ -296,10 +330,45 @@ impl Controls {
         Ok(())
     }
 
-    fn send(&mut self, cmd: Command, window: &Window, cx: &mut Context<Self>) {
-        if let Err(error) = self.fit(Phase::Busy, window) {
+    fn phase(&mut self, next: Phase, window: &Window) -> Result<(), String> {
+        self.fit(next, window)?;
+        if next != Phase::Finalizing && self.phase.paused_border() != next.paused_border() {
+            let color = if next.paused_border() {
+                PAUSED_COLOR
+            } else {
+                RECORDING_COLOR
+            };
+            super::frame::set_color(crate::native::hwnd(window), rgb(color).into());
+        }
+        self.phase = next;
+        Ok(())
+    }
+
+    fn apply_phase(&mut self, phase: Phase, window: &Window, cx: &mut Context<Self>) -> bool {
+        if let Err(e) = self.phase(phase, window) {
             self.session.stop();
-            self.run.finish(Err(error), cx);
+            self.run.finish(Err(e), cx);
+            return false;
+        }
+        true
+    }
+
+    fn send(&mut self, cmd: Command, window: &Window, cx: &mut Context<Self>) {
+        let next = match (&cmd, self.phase) {
+            (Command::Start, Phase::Confirm) => Phase::Countdown,
+            (Command::Pause, Phase::Recording) => Phase::Pausing,
+            (Command::Resume, Phase::Paused) => Phase::Resuming,
+            (
+                Command::Stop,
+                Phase::Recording | Phase::Pausing | Phase::Paused | Phase::Resuming | Phase::Error,
+            ) => Phase::Finalizing,
+            (Command::Keep, Phase::Confirm | Phase::Countdown | Phase::Starting | Phase::Error) => {
+                Phase::Closing
+            }
+            _ => return,
+        };
+        let previous = self.phase;
+        if next != Phase::Closing && !self.apply_phase(next, window, cx) {
             return;
         }
         let sent = if matches!(cmd, Command::Keep) {
@@ -308,115 +377,18 @@ impl Controls {
             self.session.commands.send(cmd).is_ok()
         };
         if !sent {
-            if self.phase == Phase::Error && self.directory.is_none() {
+            if previous == Phase::Error && self.directory.is_none() {
                 self.run.finish(Err(self.notice.clone()), cx);
             } else {
                 self.run.finish(Ok(None), cx);
             }
             return;
         }
-        self.phase = Phase::Busy;
-        self.notice = "正在处理…".into();
+        self.phase = next;
+        if next == Phase::Countdown {
+            self.notice = format!("3 秒后开始录制 · {} × {} px", self.area.w, self.area.h);
+        }
         cx.notify();
-    }
-}
-impl Render for Controls {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let detailed = matches!(self.phase, Phase::Confirm | Phase::Error);
-        let mut row = div()
-            .flex()
-            .items_center()
-            .flex_none()
-            .gap_1()
-            .when(detailed, |r| r.flex_wrap());
-        let commands: &[(&str, fn() -> Command)] = match self.phase {
-            Phase::Confirm => &[
-                ("开始倒计时", || Command::Start),
-                ("取消", || Command::Keep),
-            ],
-            Phase::Countdown | Phase::Starting => &[("取消", || Command::Keep)],
-            Phase::Recording => &[
-                ("暂停", || Command::Pause),
-                ("停止并预览", || Command::Stop),
-            ],
-            Phase::Paused => &[
-                ("继续", || Command::Resume),
-                ("停止并预览", || Command::Stop),
-            ],
-            Phase::Error if self.directory.is_some() => &[
-                ("重试合并", || Command::Stop),
-                ("关闭并保留分段", || Command::Keep),
-            ],
-            Phase::Error => &[("关闭", || Command::Keep)],
-            Phase::Busy => &[],
-        };
-        for &(label, command) in commands {
-            let mut button = Button::new(label).small().label(label);
-            if label == "停止并预览" || label == "开始倒计时" {
-                button = button.primary();
-            }
-            row = row
-                .child(button.on_click(cx.listener(move |v, _, w, cx| v.send(command(), w, cx))));
-        }
-        if let Some(directory) = self.directory.clone() {
-            row = row.child(
-                Button::new("rec-folder")
-                    .small()
-                    .label("打开恢复目录")
-                    .on_click(move |_, _, cx| cx.reveal_path(&directory)),
-            );
-        }
-        let notice = div().min_w_0().text_sm().child(self.notice.clone());
-        let panel = div()
-            .size_full()
-            .flex()
-            .px_2()
-            .py_1()
-            .gap_2()
-            .bg(cx.theme().popover)
-            .border_1()
-            .border_color(cx.theme().border)
-            .text_color(cx.theme().popover_foreground)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "escape" {
-                    let cmd = if matches!(v.phase, Phase::Recording | Phase::Paused) {
-                        Command::Stop
-                    } else {
-                        Command::Keep
-                    };
-                    v.send(cmd, w, cx);
-                }
-            }));
-        if detailed && self.current_bounds == self.bounds.compact {
-            panel.child(lesportal_ui::ScrollContainer::vertical(
-                div()
-                    .id("record-status-compact-detail")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(notice)
-                    .child(row),
-            ))
-        } else if detailed {
-            panel
-                .flex_col()
-                .child(lesportal_ui::ScrollContainer::vertical(
-                    div()
-                        .id("record-status-detail")
-                        .min_h_0()
-                        .flex_1()
-                        .child(notice),
-                ))
-                .child(row)
-        } else {
-            panel
-                .items_center()
-                .justify_between()
-                .child(notice)
-                .child(row)
-        }
     }
 }
 pub(super) fn open(
@@ -426,11 +398,7 @@ pub(super) fn open(
     cx: &mut App,
 ) -> Result<(), String> {
     let area = surface.region;
-    let bounds = BarBounds {
-        compact: surface.bounds(352., 40.),
-        confirm: surface.bounds(408., 88.),
-        error: surface.bounds(436., 132.),
-    };
+    let bounds = BarBounds::new(surface, cx);
     let (phase, notice) = if clipped {
         (
             Phase::Confirm,
@@ -445,7 +413,8 @@ pub(super) fn open(
             format!("3 秒后开始录制 · {} × {} px", area.w, area.h),
         )
     };
-    let bar = bounds.for_phase(phase);
+    let clock = String::from("00:00");
+    let bar = bounds.for_phase(phase, &clock);
     let (tx, rx) = mpsc::channel();
     let (events, updates) = async_channel::unbounded();
     let cancelled = run.ticket.cancelled.clone();
@@ -480,23 +449,45 @@ pub(super) fn open(
                             }
                             match event {
                                 Event::State(s, text) => {
-                                    if let Err(error) = v.fit(s, w) {
-                                        v.session.stop();
-                                        v.run.finish(Err(error), cx);
+                                    if v.phase == Phase::Closing {
                                         return;
                                     }
-                                    v.phase = s;
+                                    if s != v.phase && !v.apply_phase(s, w, cx) {
+                                        return;
+                                    }
                                     v.notice = text;
                                 }
+                                Event::Clock(s, elapsed) => {
+                                    // A pulse sent just before a click must not re-enable its button.
+                                    match (v.phase, s) {
+                                        (Phase::Pausing, Phase::Recording)
+                                        | (Phase::Resuming, Phase::Paused)
+                                        | (Phase::Finalizing | Phase::Closing, _) => return,
+                                        _ => {}
+                                    }
+                                    let seconds = elapsed.as_secs();
+                                    let clock = if seconds < 3600 {
+                                        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+                                    } else {
+                                        format!(
+                                            "{}:{:02}:{:02}",
+                                            seconds / 3600,
+                                            seconds / 60 % 60,
+                                            seconds % 60
+                                        )
+                                    };
+                                    let width_changed = v.clock.len() != clock.len();
+                                    v.clock = clock;
+                                    if (v.phase != s || width_changed) && !v.apply_phase(s, w, cx) {
+                                        return;
+                                    }
+                                }
                                 Event::Error(e, dir) => {
-                                    if let Err(error) = v.fit(Phase::Error, w) {
-                                        v.session.stop();
-                                        v.run.finish(Err(error), cx);
+                                    if !v.apply_phase(Phase::Error, w, cx) {
                                         return;
                                     }
                                     v.notice = e;
                                     v.directory = dir;
-                                    v.phase = Phase::Error;
                                 }
                                 Event::Ready(path, dir, dur) => {
                                     if v.run.ticket.cancelled.load(Ordering::Acquire) {
@@ -540,6 +531,7 @@ pub(super) fn open(
                 notice,
                 bounds,
                 current_bounds: bar,
+                clock,
                 focus,
                 directory: None,
             }

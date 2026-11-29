@@ -8,12 +8,12 @@ pub use record::cancel;
 
 use crate::{editor::Run, geometry::Area, native};
 use gpui_kit::{component::ActiveTheme, *};
-use std::{rc::Rc, sync::mpsc};
+use std::{borrow::Cow, rc::Rc, sync::mpsc};
 use windows_sys::Win32::{
     Foundation::POINT,
     Graphics::{
         Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
-        Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
+        Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
     },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -45,7 +45,7 @@ pub fn open(
     let surface = Surface {
         region,
         monitor,
-        monitors,
+        monitors: Cow::Borrowed(monitors),
         recording,
     };
     if recording {
@@ -58,7 +58,7 @@ pub fn open(
 pub(super) struct Surface<'a> {
     region: Area,
     monitor: Area,
-    monitors: &'a [Area],
+    monitors: Cow<'a, [Area]>,
     recording: bool,
 }
 
@@ -79,33 +79,84 @@ fn scale(m: Area) -> f32 {
     x as f32 / 96.
 }
 
+fn work_area(m: Area) -> Area {
+    let monitor = unsafe {
+        MonitorFromPoint(
+            POINT {
+                x: m.x + m.w / 2,
+                y: m.y + m.h / 2,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+        let r = info.rcWork;
+        if let Some(work) =
+            m.intersect(Area::new(r.left, r.top, r.right - r.left, r.bottom - r.top))
+        {
+            return work;
+        }
+    }
+    m
+}
+
 impl Surface<'_> {
+    fn owned(&self) -> Surface<'static> {
+        Surface {
+            region: self.region,
+            monitor: self.monitor,
+            monitors: Cow::Owned(self.monitors.to_vec()),
+            recording: self.recording,
+        }
+    }
+
     fn bounds(&self, width: f32, height: f32) -> Area {
-        let (r, main, screens) = (self.region, self.monitor, self.monitors);
+        let (r, main, screens) = (self.region, self.monitor, self.monitors.as_ref());
         let mut fallback = main;
         for m in std::iter::once(main).chain(screens.iter().copied().filter(|m| *m != main)) {
             let s = scale(m);
+            let work = if self.recording { work_area(m) } else { m };
+            let gap = if self.recording {
+                (8. * s).round() as i32
+            } else {
+                6
+            };
             let (w, h) = (
-                ((width * s).round() as i32).min(m.w),
-                ((height * s).round() as i32).min(m.h),
+                ((if self.recording {
+                    (width * s).ceil()
+                } else {
+                    (width * s).round()
+                }) as i32)
+                    .min(work.w),
+                ((height * s).round() as i32).min(work.h),
             );
             let clamp = |x: i32, y: i32| {
                 Area::new(
-                    x.clamp(m.x, m.right() - w),
-                    y.clamp(m.y, m.bottom() - h),
+                    x.clamp(work.x, work.right() - w),
+                    y.clamp(work.y, work.bottom() - h),
                     w,
                     h,
                 )
             };
-            let preferred = clamp(r.x, r.bottom() + 6);
+            let below = clamp(r.x, r.bottom() + gap);
+            let above = clamp(r.x, r.y - h - gap);
+            let preferred = if self.recording && r.bottom() + gap + h > work.bottom() {
+                above
+            } else {
+                below
+            };
             if m == main {
                 fallback = preferred;
             }
             for a in [
                 preferred,
-                clamp(r.x, r.y - h - 6),
-                clamp(r.right() + 6, r.y),
-                clamp(r.x - w - 6, r.y),
+                if preferred == below { above } else { below },
+                clamp(r.right() + gap, r.y),
+                clamp(r.x - w - gap, r.y),
             ] {
                 if a.intersect(r).is_none() {
                     return a;
@@ -144,6 +195,12 @@ impl Surface<'_> {
         handle
             .update(cx, |_, window, cx| {
                 let hwnd = native::hwnd(window);
+                if self.recording {
+                    gpui_kit::base::Root::update(window, cx, |root, _, cx| {
+                        root.style().background = Some(transparent_black().into());
+                        cx.notify();
+                    });
+                }
                 // A hidden HWND does not receive WM_PAINT. Keep it visible to GPUI's
                 // scheduler but invisible to the compositor until the first frame lands.
                 let cloaked = cloak(hwnd, true);
@@ -153,11 +210,11 @@ impl Surface<'_> {
                     return Err("本机无法从画面排除控制条，请缩小选区以留出控制空间".to_owned());
                 }
                 let color = if self.recording {
-                    cx.theme().danger
+                    rgb(record::RECORDING_COLOR).into()
                 } else {
                     cx.theme().success
                 };
-                frame::show(hwnd, self.region, self.monitors, color)?;
+                frame::show(hwnd, self.region, &self.monitors, color)?;
                 let run = Rc::downgrade(run);
                 window.on_next_frame(move |w, _| {
                     // Callbacks precede presentation. The next callback runs after

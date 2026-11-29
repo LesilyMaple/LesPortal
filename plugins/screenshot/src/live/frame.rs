@@ -12,6 +12,29 @@ use windows_sys::Win32::{
 
 const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("LesPortal.Screenshot.CaptureEdge");
 
+fn colorref(color: Hsla) -> u32 {
+    let color = color.to_rgb();
+    u32::from_le_bytes([color.r, color.g, color.b, 0.].map(|v| (v * 255.).round() as u8))
+}
+
+/// Repaint only this bar's native edge strips when recording pauses or resumes.
+pub(super) fn set_color(owner: HWND, color: Hsla) {
+    let brush = colorref(color);
+    unsafe {
+        let mut edge = null_mut();
+        loop {
+            edge = FindWindowExW(null_mut(), edge, CLASS, null_mut());
+            if edge.is_null() {
+                break;
+            }
+            if GetWindow(edge, GW_OWNER) == owner {
+                SetWindowLongPtrW(edge, GWLP_USERDATA, brush as isize);
+                InvalidateRect(edge, null_mut(), 0);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn edge_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
@@ -47,9 +70,7 @@ pub(super) fn show(
     }) {
         return Err("无法创建采集边框".into());
     }
-    let color = color.to_rgb();
-    let brush =
-        u32::from_le_bytes([color.r, color.g, color.b, 0.].map(|v| (v * 255.).round() as u8));
+    let brush = colorref(color);
     let n = 2;
     let edges = [
         Area::new(region.x - n, region.y - n, region.w + 2 * n, n),
