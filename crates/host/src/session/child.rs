@@ -21,6 +21,8 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Threading::*},
 };
 
+pub(super) const CLEANUP_EXIT_CODE: u32 = 1;
+
 // Assign the process at creation. A Host crash between spawn and the first
 // SQLite identity update must not leave a running writer in a data generation.
 pub(super) struct Child {
@@ -54,7 +56,7 @@ impl Child {
     }
 
     pub(super) fn kill(&self) -> io::Result<()> {
-        check(unsafe { TerminateProcess(self.process.as_raw_handle(), 1) })
+        check(unsafe { TerminateProcess(self.process.as_raw_handle(), CLEANUP_EXIT_CODE) })
     }
 
     pub(super) fn spawn(exe: &Path, overrides: &[(&str, &OsStr)]) -> io::Result<Self> {

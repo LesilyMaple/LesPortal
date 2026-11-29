@@ -3,6 +3,29 @@ use lesportal_protocol::pipe::{client_has_data, connect_client};
 use serde_json::json;
 
 #[test]
+fn process_exit_diagnostic_preserves_the_windows_code_and_verified_stop_cause() {
+    use std::os::windows::process::ExitStatusExt;
+
+    for (raw, requested, cleanup, explicit, category, level) in [
+        (0, false, false, false, "PLUGIN_EXITED_0x00000000", "info"),
+        (0, true, false, false, "PLUGIN_STOPPED_0x00000000", "info"),
+        (1, false, false, false, "PLUGIN_EXIT_ERROR_0x00000001", "error"),
+        (1, true, true, false, "PLUGIN_HOST_TERMINATED_0x00000001", "warn"),
+        (0xC0000409, false, false, false, "PLUGIN_EXIT_ERROR_0xC0000409", "error"),
+        (0xC0000409, true, true, false, "PLUGIN_STOP_ERROR_0xC0000409", "error"),
+        (0x4C500001, true, false, true, "PLUGIN_FORCE_STOPPED_0x4C500001", "warn"),
+    ] {
+        let exit = ExitContext {
+            stop_requested: requested,
+            cleanup_terminated: cleanup,
+        }
+        .diagnostic(ExitStatus::from_raw(raw), explicit)
+        .unwrap();
+        assert_eq!((exit.category.as_str(), exit.level), (category, level));
+    }
+}
+
+#[test]
 fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
     let dir = tempfile::tempdir().unwrap();
     let mut manifest = Manifest::parse(include_bytes!(

@@ -237,6 +237,45 @@ impl SessionSnapshot {
 
 type Shared = Arc<Mutex<SessionSnapshot>>;
 
+pub(crate) struct ProcessExitDiagnostic {
+    pub category: String,
+    pub level: &'static str,
+}
+
+#[derive(Default)]
+struct ExitContext {
+    stop_requested: bool,
+    cleanup_terminated: bool,
+}
+
+impl ExitContext {
+    fn diagnostic(
+        &self,
+        status: ExitStatus,
+        explicitly_stopped: bool,
+    ) -> Option<ProcessExitDiagnostic> {
+        // Windows supplies a DWORD, including exception codes with the high bit set.
+        let code = status.code()? as u32;
+        let (category, level) = if explicitly_stopped {
+            ("PLUGIN_FORCE_STOPPED", "warn")
+        } else if self.cleanup_terminated && code == child::CLEANUP_EXIT_CODE {
+            ("PLUGIN_HOST_TERMINATED", "warn")
+        } else if self.stop_requested && code == 0 {
+            ("PLUGIN_STOPPED", "info")
+        } else if self.stop_requested {
+            ("PLUGIN_STOP_ERROR", "error")
+        } else if code == 0 {
+            ("PLUGIN_EXITED", "info")
+        } else {
+            ("PLUGIN_EXIT_ERROR", "error")
+        };
+        Some(ProcessExitDiagnostic {
+            category: format!("{category}_0x{code:08X}"),
+            level,
+        })
+    }
+}
+
 #[derive(Default)]
 struct StopSignal {
     // Keep a disconnected process available for review only while a user cancellation
@@ -247,13 +286,14 @@ struct StopSignal {
     public_calls: Mutex<VecDeque<PublicCall>>,
     capability_queries: Mutex<VecDeque<(String, String)>>,
     diagnostics: Mutex<VecDeque<(String, String, Option<String>)>>,
+    process_exit: Mutex<Option<ProcessExitDiagnostic>>,
     public_replies: Mutex<VecDeque<Message>>,
     probe_succeeded: AtomicBool,
     published: AtomicBool,
     requested: AtomicBool,
     wait_for_exit: AtomicBool,
     app_draining: AtomicBool,
-    unreaped: Mutex<Option<Child>>,
+    unreaped: Mutex<Option<(Child, ExitContext)>>,
     force_process: Mutex<Option<ForceProcess>>,
 }
 
@@ -826,6 +866,9 @@ impl Session {
         let count = queue.len().min(limit);
         queue.drain(..count).collect()
     }
+    pub(crate) fn take_process_exit(&self) -> Option<ProcessExitDiagnostic> {
+        self.stopping.process_exit.lock().unwrap().take()
+    }
     pub(crate) fn reply_public(&self, reply: Message) {
         self.stopping
             .public_replies
@@ -834,7 +877,7 @@ impl Session {
             .push_back(reply);
     }
 
-    pub(crate) fn shutdown(mut self) -> io::Result<()> {
+    pub(crate) fn shutdown(&mut self) -> io::Result<()> {
         self.finish()
     }
 
@@ -874,16 +917,19 @@ impl Session {
 
     fn observe_unreaped_exit(&self) -> io::Result<Option<u32>> {
         let mut unreaped = self.stopping.unreaped.lock().unwrap();
-        if let Some(child) = unreaped.as_mut() {
+        if let Some((child, context)) = unreaped.as_mut() {
             let Some(status) = child.try_wait()? else {
                 return Ok(Some(child.id()));
             };
             let pid = child.id();
             let mut snapshot = self.state.lock().unwrap();
             self.poll_force_stop(&mut snapshot);
-            if snapshot.force_stop == Some(ForceStopState::Stopped) {
+            let explicitly_stopped = snapshot.force_stop == Some(ForceStopState::Stopped);
+            if explicitly_stopped {
                 end_active(&mut snapshot, ExecutionState::ForceStopped);
             }
+            *self.stopping.process_exit.lock().unwrap() =
+                context.diagnostic(status, explicitly_stopped);
             host_log(format_args!(
                 "event=session_exited runtime_id={} plugin_pid={pid} status={status}",
                 snapshot.runtime_id
@@ -1037,14 +1083,19 @@ fn run_worker(
     if !stop_written {
         drop(connection.take());
     }
-    let (status, forced) = match reap_child(&mut child, stopping, state) {
+    let mut exit_context = ExitContext {
+        stop_requested: stop_written || (closing && observed_exit.is_none()),
+        cleanup_terminated: false,
+    };
+    let status = match reap_child(&mut child, stopping, state, &mut exit_context) {
         Ok(exit) => exit,
         Err(error) => {
             // 保留真实句柄。即使回收失败，重试卸载也须取得同一进程的退出证据。
-            *stopping.unreaped.lock().unwrap() = Some(child);
+            *stopping.unreaped.lock().unwrap() = Some((child, exit_context));
             return Err(error);
         }
     };
+    let forced = exit_context.cleanup_terminated;
     drop(connection);
     if identity.probe_from.is_some() && registered && stop_written && status.success() && !forced {
         stopping.probe_succeeded.store(true, Ordering::Release);
@@ -1076,6 +1127,7 @@ fn run_worker(
     } else {
         false
     };
+    *stopping.process_exit.lock().unwrap() = exit_context.diagnostic(status, explicitly_stopped);
     let unfinished = if explicitly_stopped {
         ExecutionState::ForceStopped
     } else if crashed {
@@ -1229,7 +1281,8 @@ fn reap_child(
     child: &mut Child,
     stopping: &StopSignal,
     state: &Shared,
-) -> io::Result<(ExitStatus, bool)> {
+    context: &mut ExitContext,
+) -> io::Result<ExitStatus> {
     let graceful_only = || {
         stopping.app_draining.load(Ordering::Acquire)
             || stopping.wait_for_exit.load(Ordering::Acquire)
@@ -1237,7 +1290,7 @@ fn reap_child(
     };
     loop {
         match wait_for_exit(child) {
-            Ok(Some(status)) => return Ok((status, false)),
+            Ok(Some(status)) => return Ok(status),
             Err(error) if graceful_only() => return Err(error),
             _ => {}
         }
@@ -1254,16 +1307,15 @@ fn reap_child(
         child.id()
     ));
     if let Err(error) = child.kill() {
-        return child.try_wait()?.map(|status| (status, false)).ok_or(error);
+        return child.try_wait()?.ok_or(error);
     }
-    wait_for_exit(child)?
-        .map(|status| (status, true))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("FORCE_STOP_FAILED · 无法确认插件 PID {} 已退出", child.id()),
-            )
-        })
+    context.cleanup_terminated = true;
+    wait_for_exit(child)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("FORCE_STOP_FAILED · 无法确认插件 PID {} 已退出", child.id()),
+        )
+    })
 }
 
 fn invalid(detail: &'static str) -> io::Error {

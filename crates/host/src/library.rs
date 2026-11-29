@@ -398,13 +398,15 @@ impl Library {
                         .is_none_or(|old| old.phase != snapshot.phase)
                     {
                         let category = match &snapshot.phase {
-                            SessionPhase::Starting => "PLUGIN_STARTING",
-                            SessionPhase::Handshaking { .. } => "PLUGIN_CONNECTING",
-                            SessionPhase::Ready { .. } => "PLUGIN_READY",
-                            SessionPhase::Exited { .. } => "PLUGIN_EXITED",
-                            SessionPhase::Failed(_) => "PLUGIN_FAILED",
+                            SessionPhase::Starting => Some("PLUGIN_STARTING"),
+                            SessionPhase::Handshaking { .. } => Some("PLUGIN_CONNECTING"),
+                            SessionPhase::Ready { .. } => Some("PLUGIN_READY"),
+                            SessionPhase::Failed(_) => Some("PLUGIN_FAILED"),
+                            SessionPhase::Exited { .. } => None,
                         };
-                        self.diagnostics.host(id, category);
+                        if let Some(category) = category {
+                            self.diagnostics.host(id, category);
+                        }
                     }
                     if let Some(record) = self.state.force_uninstalls.get_mut(id) {
                         record.observe(&snapshot);

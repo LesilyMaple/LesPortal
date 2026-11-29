@@ -465,12 +465,13 @@ impl Library {
 
     pub(super) fn close_upgrade_workers(&mut self) {
         // 最后一道 SQLite 提交须有确定结果，随后重开按同一操作日志恢复。
-        for flow in self.upgrades.values_mut() {
+        for (id, flow) in &mut self.upgrades {
             if let Some(job) = flow.job.take() {
                 let _ = job.finish();
             }
-            if let Some(candidate) = flow.candidate.take() {
+            if let Some(mut candidate) = flow.candidate.take() {
                 let _ = candidate.shutdown();
+                self.diagnostics.collect_process_exit(id, &candidate);
             }
         }
     }
@@ -698,6 +699,7 @@ impl Library {
             session
                 .shutdown_with_snapshot()
                 .map_err(|e| e.to_string())?;
+            self.diagnostics.collect_process_exit(id, session);
             if flow.formal || !flow.probe_stop_sent || !session.probe_succeeded() {
                 return Err(format!(
                     "候选在成功完成验证前结束，最后状态：{:?}",
@@ -795,6 +797,7 @@ impl Library {
                 .shutdown_with_snapshot()
                 .or_else(|_| candidate.shutdown_with_snapshot())
                 .map_err(|e| e.to_string())?;
+            self.diagnostics.collect_process_exit(id, candidate);
             flow.candidate.take();
         }
         if !flow.cancel
@@ -868,6 +871,7 @@ impl Library {
             candidate
                 .shutdown_with_snapshot()
                 .map_err(|e| e.to_string())?;
+            self.diagnostics.collect_process_exit(id, candidate);
             flow.candidate.take();
         }
         if enabled && !cold {

@@ -415,6 +415,7 @@ pub(crate) struct Binding {
 }
 pub(crate) enum DiagnosticEvent {
     Host(&'static str),
+    ProcessExit(crate::session::ProcessExitDiagnostic),
     Plugin {
         level: String,
         code: String,
@@ -1210,7 +1211,13 @@ impl Catalog {
                 AND (?5 IS NULL OR EXISTS(SELECT 1 FROM task_history WHERE plugin_id=?1 AND id=?5))")?;
             for (id, event) in events {
                 let (code, origin, level, execution) = match event {
+                    DiagnosticEvent::Host("PLUGIN_FAILED") => {
+                        ("PLUGIN_FAILED", "host", "error", None)
+                    }
                     DiagnosticEvent::Host(code) => (*code, "host", "info", None),
+                    DiagnosticEvent::ProcessExit(exit) => {
+                        (exit.category.as_str(), "host", exit.level, None)
+                    }
                     DiagnosticEvent::Plugin {
                         code,
                         level,
