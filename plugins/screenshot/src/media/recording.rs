@@ -2,6 +2,7 @@ use super::{
     asset_dir,
     process::{self, Child},
 };
+use crate::ipc::Ticket;
 use std::{
     ffi::OsString,
     fs,
@@ -9,10 +10,7 @@ use std::{
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf, Prefix},
     process::Command,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -457,60 +455,85 @@ impl Recording {
         self.finished = true;
         Ok(file)
     }
-    pub fn save(
-        &self,
-        destination: &Path,
-        cancel: &AtomicBool,
-        gate: &Mutex<()>,
-    ) -> Result<(), String> {
+    pub fn save(&self, destination: &Path, ticket: &Ticket) -> Result<(), String> {
+        let cancel = ticket.cancelled.as_ref();
         check_cancel(cancel)?;
+        let failed = |code, reason: String| {
+            if !cancel.load(Ordering::Acquire) {
+                ticket.error(code, &reason);
+            }
+            reason
+        };
+        let io_failure = |code| move |e: io::Error| failed(code, e.to_string());
         if !self.finished {
-            return Err("视频尚未合并完成".into());
+            return Err(failed("MP4_SOURCE_UNFINISHED", "视频尚未合并完成".into()));
         }
         let src = self.dir.join("recording.mp4");
         let target_parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let parent = target_parent.canonicalize().map_err(|e| e.to_string())?;
-        let _destination_dir = pin_directory(&parent).map_err(|e| e.to_string())?;
-        let canonical_session = self.dir.canonicalize().map_err(|e| e.to_string())?;
+        let filename = destination
+            .file_name()
+            .ok_or_else(|| failed("MP4_TARGET_NAME_INVALID", "无效的保存文件名".into()))?;
+        let parent = target_parent
+            .canonicalize()
+            .map_err(io_failure("MP4_TARGET_DIR_FAILED"))?;
+        let _destination_dir =
+            pin_directory(&parent).map_err(io_failure("MP4_TARGET_DIR_PIN_FAILED"))?;
+        let canonical_session = self
+            .dir
+            .canonicalize()
+            .map_err(io_failure("MP4_RECOVERY_DIR_FAILED"))?;
         if parent.ancestors().any(|p| {
             p.as_os_str()
                 .eq_ignore_ascii_case(canonical_session.as_os_str())
         }) {
-            return Err("请选择录制临时目录以外的保存位置".into());
+            return Err(failed(
+                "MP4_TARGET_IN_RECOVERY",
+                "请选择录制临时目录以外的保存位置".into(),
+            ));
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| e.to_string())?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&parent)
+            .map_err(io_failure("MP4_TEMP_CREATE_FAILED"))?;
         let mut from = fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(src)
-            .map_err(|e| e.to_string())?;
-        let metadata = from.metadata().map_err(|e| e.to_string())?;
+            .map_err(io_failure("MP4_SOURCE_OPEN_FAILED"))?;
+        let metadata = from
+            .metadata()
+            .map_err(io_failure("MP4_SOURCE_METADATA_FAILED"))?;
         if !metadata.is_file()
             || metadata.len() == 0
             || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         {
-            return Err("录屏文件已发生变化，请检查恢复目录".into());
+            return Err(failed(
+                "MP4_SOURCE_INVALID",
+                "录屏文件已发生变化，请检查恢复目录".into(),
+            ));
         }
         let mut chunk = vec![0u8; 256 * 1024];
         loop {
             check_cancel(cancel)?;
-            let n = from.read(&mut chunk).map_err(|e| e.to_string())?;
+            let n = from
+                .read(&mut chunk)
+                .map_err(io_failure("MP4_COPY_READ_FAILED"))?;
             if n == 0 {
                 break;
             }
-            tmp.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
+            tmp.write_all(&chunk[..n])
+                .map_err(io_failure("MP4_COPY_WRITE_FAILED"))?;
         }
-        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-        let _commit = gate.lock().unwrap_or_else(|e| e.into_inner());
-        check_cancel(cancel)?;
-        let filename = destination.file_name().ok_or("无效的保存文件名")?;
-        tmp.persist(parent.join(filename))
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        tmp.as_file()
+            .sync_all()
+            .map_err(io_failure("MP4_FLUSH_FAILED"))?;
+        ticket.commit_if_active(|| {
+            tmp.persist(parent.join(filename))
+                .map(|_| ())
+                .map_err(|e| io_failure("MP4_REPLACE_FAILED")(e.error))
+        })
     }
     fn cleanup(&mut self) -> io::Result<()> {
         // Only remove generated names in the private UUID directory. Leave any user additions intact.

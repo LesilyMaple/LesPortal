@@ -1,5 +1,5 @@
 mod toolbar;
-use crate::{editor::Run, geometry::Area, media};
+use crate::{editor::Run, geometry::Area, ipc::Ticket, media};
 use gpui_kit::*;
 use std::{
     cell::{Cell, RefCell},
@@ -49,11 +49,25 @@ pub(super) enum Command {
     Save(PathBuf),
     Discard,
 }
+pub(super) enum Failure {
+    Start,
+    Capture,
+    Finalize,
+}
+impl Failure {
+    fn labels(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Start => ("录屏准备失败", "RECORDING_START_FAILED"),
+            Self::Capture => ("录屏采集失败", "RECORDING_CAPTURE_FAILED"),
+            Self::Finalize => ("录屏收尾失败", "RECORDING_FINALIZE_FAILED"),
+        }
+    }
+}
 pub(super) enum Event {
     State(Phase, String),
     Clock(Phase, Duration),
     Ready(PathBuf, PathBuf, Duration),
-    Failed(&'static str, String, Option<PathBuf>),
+    Failed(Failure, String, Option<PathBuf>),
     PreviewError(String),
     SavedWithRecovery,
     Saved,
@@ -114,9 +128,10 @@ fn worker(
     clipped: bool,
     cmd: mpsc::Receiver<Command>,
     events: &async_channel::Sender<Event>,
-    cancelled: &AtomicBool,
-    gate: &Mutex<()>,
+    ticket: &Ticket,
 ) -> Result<(), String> {
+    let cancelled = ticket.cancelled.as_ref();
+    let gate = &ticket.commit_gate;
     let send = |event| events.send_blocking(event).is_ok();
     if clipped && !matches!(cmd.recv(), Ok(Command::Start)) {
         send(Event::Closed);
@@ -143,12 +158,18 @@ fn worker(
     )) {
         return Ok(());
     }
+    if cancelled.load(Ordering::Acquire) {
+        send(Event::Closed);
+        return Ok(());
+    }
+    ticket.diagnostic("info", "RECORDING_STARTING");
     let root = PathBuf::from(
         std::env::var_os("LESPORTAL_PLUGIN_DATA_DIR").ok_or("Host 没有提供插件数据目录")?,
     )
     .join("recordings");
     let selected = media::recording_region(area.x, area.y, area.w as u32, area.h as u32)?;
     let mut rec = media::Recording::start_cancellable(selected, &root, cancelled)?;
+    ticket.diagnostic("info", "RECORDING_STARTED");
     let directory = rec.recovery_directory();
     let mut phase = Phase::Recording;
     let mut exported = false;
@@ -160,7 +181,7 @@ fn worker(
             if phase == Phase::Recording
                 && let Err(e) = rec.check_running()
             {
-                send(Event::Failed("录屏采集失败", e, Some(directory)));
+                send(Event::Failed(Failure::Capture, e, Some(directory)));
                 return Ok(());
             }
             if !send(Event::Clock(phase, rec.elapsed())) {
@@ -189,8 +210,8 @@ fn worker(
         };
         let failure_stage = match &command {
             Command::Save(_) | Command::Discard => None,
-            Command::Stop => Some("录屏收尾失败"),
-            _ => Some("录屏采集失败"),
+            Command::Stop => Some(Failure::Finalize),
+            _ => Some(Failure::Capture),
         };
         let result = match command {
             Command::Pause if phase == Phase::Recording => {
@@ -205,8 +226,10 @@ fn worker(
                 rec.resume().map(|_| phase = Phase::Recording)
             }
             Command::Stop if matches!(phase, Phase::Recording | Phase::Paused) => {
+                ticket.diagnostic("info", "RECORDING_FINALIZING");
                 rec.finish(cancelled).map(|path| {
                     phase = Phase::Finalizing;
+                    ticket.diagnostic("info", "RECORDING_MP4_READY");
                     send(Event::Ready(path, directory.clone(), rec.elapsed()));
                 })
             }
@@ -221,20 +244,27 @@ fn worker(
                 });
                 return Ok(());
             }
-            Command::Save(path) if !exported => match rec.save(&path, cancelled, gate) {
-                Ok(()) => {
+            Command::Save(path) if !exported => {
+                ticket.diagnostic("info", "MP4_EXPORT_STARTED");
+                if let Err(e) = rec.save(&path, ticket) {
+                    Err(e)
+                } else {
                     exported = true;
-                    if rec.discard().is_ok() {
-                        send(Event::Saved);
-                        return Ok(());
+                    ticket.diagnostic("info", "MP4_EXPORT_SAVED");
+                    match rec.discard() {
+                        Ok(()) => {
+                            send(Event::Saved);
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            // Saving succeeded even if some recovery files remain.
+                            ticket.error("MP4_CLEANUP_FAILED", &e);
+                            send(Event::SavedWithRecovery);
+                            Ok(())
+                        }
                     }
-                    // The target exists. Only offer recovery-folder and close
-                    // actions even if some source files could not be removed.
-                    send(Event::SavedWithRecovery);
-                    Ok(())
                 }
-                Err(e) => Err(e),
-            },
+            }
             Command::Discard if !exported => {
                 // Confirm discard and cancellation in the same order as save.
                 // Once accepted, cleanup owns only this recording's known files.
@@ -250,7 +280,12 @@ fn worker(
                         send(Event::Closed);
                         return Ok(());
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        if !cancelled.load(Ordering::Acquire) {
+                            ticket.error("MP4_CLEANUP_FAILED", &e);
+                        }
+                        Err(e)
+                    }
                 }
             }
             _ => Ok(()),
@@ -445,13 +480,12 @@ pub(super) fn open(
     let bar = bounds.for_phase(phase, &clock);
     let (tx, rx) = mpsc::channel();
     let (events, updates) = async_channel::unbounded();
-    let cancelled = run.ticket.cancelled.clone();
-    let commit_gate = run.ticket.commit_gate.clone();
+    let ticket = run.ticket.clone();
     let session = Rc::new(Session {
         id: run.ticket.id.clone(),
         commands: tx,
-        cancelled: cancelled.clone(),
-        commit_gate: commit_gate.clone(),
+        cancelled: ticket.cancelled.clone(),
+        commit_gate: ticket.commit_gate.clone(),
         events: events.clone(),
         failure: Cell::new(None),
     });
@@ -509,11 +543,13 @@ pub(super) fn open(
                                         v.apply_phase(s, w, cx);
                                     }
                                 }
-                                Event::Failed(stage, e, dir) => {
+                                Event::Failed(failure, e, dir) => {
                                     if v.run.ticket.cancelled.load(Ordering::Acquire) {
                                         v.run.finish(Ok(None), cx);
                                         return;
                                     }
+                                    let (stage, code) = failure.labels();
+                                    v.run.ticket.error(code, &e);
                                     v.session.failure.set(Some(stage));
                                     v.apply_phase(Phase::Error, w, cx);
                                     v.notice = format!("{stage} · {e}");
@@ -536,6 +572,7 @@ pub(super) fn open(
                                         v.run.clone(),
                                         cx,
                                     ) {
+                                        v.run.ticket.error("RECORDING_PREVIEW_FAILED", &e);
                                         v.session.failure.set(Some("录屏预览失败"));
                                         v.apply_phase(Phase::Error, w, cx);
                                         v.notice = format!("已生成录屏 MP4，无法打开预览 · {e}");
@@ -576,6 +613,7 @@ pub(super) fn open(
     std::thread::Builder::new()
         .name("screenshot-recording".into())
         .spawn(move || {
+            let cancelled = ticket.cancelled.as_ref();
             loop {
                 match ready.recv_timeout(Duration::from_millis(100)) {
                     Ok(()) if !cancelled.load(Ordering::Acquire) => break,
@@ -588,11 +626,11 @@ pub(super) fn open(
                     }
                 }
             }
-            if let Err(e) = worker(area, clipped, rx, &events, &cancelled, &commit_gate) {
+            if let Err(e) = worker(area, clipped, rx, &events, &ticket) {
                 let event = if cancelled.load(Ordering::Acquire) {
                     Event::Closed
                 } else {
-                    Event::Failed("录屏准备失败", e, None)
+                    Event::Failed(Failure::Start, e, None)
                 };
                 let _ = events.send_blocking(event);
             }

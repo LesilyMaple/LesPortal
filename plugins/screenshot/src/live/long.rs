@@ -24,6 +24,7 @@ enum Command {
 }
 enum Event {
     Status(String, Option<RgbaImage>),
+    StitchError(String),
     Image(RgbaImage),
     Error(String),
 }
@@ -102,7 +103,9 @@ fn capture(
                         }
                     }
                     Err(e) => {
-                        status(e, None);
+                        if events.send_blocking(Event::StitchError(e)).is_err() {
+                            return Ok(());
+                        }
                     }
                 }
                 settle = None;
@@ -204,6 +207,7 @@ pub(super) fn open(surface: &super::Surface<'_>, run: Rc<Run>, cx: &mut App) -> 
         w.focus(&focus, cx);
         cx.new(|cx| {
             cx.spawn_in(w, async move |view, cx| {
+                let mut last_stitch_error = None;
                 while let Ok(event) = updates.recv().await {
                     let done = matches!(&event, Event::Image(_) | Event::Error(_));
                     let update = cx.update(|w, app| {
@@ -215,10 +219,21 @@ pub(super) fn open(surface: &super::Surface<'_>, run: Rc<Run>, cx: &mut App) -> 
                                 Event::Status(s, thumb) => {
                                     v.notice = s;
                                     if let Some(t) = thumb {
+                                        last_stitch_error = None;
                                         if let Some(old) = v.thumb.replace(texture(t)) {
                                             let _ = w.drop_image(old);
                                         }
                                     }
+                                }
+                                Event::StitchError(e) => {
+                                    if v.run.ticket.cancelled.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    if last_stitch_error.as_ref() != Some(&e) {
+                                        v.run.ticket.error("LONG_STITCH_FAILED", &e);
+                                        last_stitch_error = Some(e.clone());
+                                    }
+                                    v.notice = e;
                                 }
                                 Event::Error(e) => v.run.finish(Err(e), cx),
                                 Event::Image(i) => {
