@@ -37,8 +37,10 @@ pub fn recording_region(
     height: u32,
 ) -> Result<RecordingRegion, String> {
     let cmd = Command::new(asset_dir()?.join("screenshot-displays.exe"));
-    let output = process::run(&cmd, &[], 65536, Duration::from_secs(5))?;
-    let display_list = String::from_utf8(output).map_err(|e| e.to_string())?;
+    let output = process::run(&cmd, &[], 65536, Duration::from_secs(5))
+        .map_err(|e| format!("枚举录屏显示器失败 · {e}"))?;
+    let display_list =
+        String::from_utf8(output).map_err(|e| format!("读取录屏显示器列表失败 · {e}"))?;
     let mut largest = 0;
     let mut region = None;
     for row in display_list.lines() {
@@ -167,10 +169,14 @@ fn choose_encoder(r: RecordingRegion, cancel: &AtomicBool) -> Result<(bool, Enco
             cmd.args(["-frames:v", "1", "-f", "null", "-"]);
             match run_cancellable(&cmd, cancel, Duration::from_secs(4)) {
                 Ok(_) => return Ok((dda, enc)),
-                Err(e) => error = e,
+                Err(e) => {
+                    let source = if dda { "ddagrab" } else { "gdigrab" };
+                    error = format!("{source} / {} · {e}", enc.name);
+                }
             }
         }
     }
+    check_cancel(cancel)?;
     Err(format!("屏幕采集或 H.264 编码不可用 · {error}"))
 }
 
@@ -209,14 +215,15 @@ impl Recording {
     ) -> Result<Self, String> {
         let (dda, encoder) = choose_encoder(region, cancel)?;
         check_cancel(cancel)?;
-        fs::create_dir_all(session_parent).map_err(|e| e.to_string())?;
-        let parent_guard = pin_directory(session_parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(session_parent).map_err(|e| format!("创建录屏恢复目录失败 · {e}"))?;
+        let parent_guard =
+            pin_directory(session_parent).map_err(|e| format!("打开录屏恢复目录失败 · {e}"))?;
         let dir = session_parent
             .canonicalize()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("定位录屏恢复目录失败 · {e}"))?
             .join(uuid::Uuid::new_v4().to_string());
-        fs::create_dir(&dir).map_err(|e| e.to_string())?;
-        let dir_guard = pin_directory(&dir).map_err(|e| e.to_string())?;
+        fs::create_dir(&dir).map_err(|e| format!("创建本次录屏目录失败 · {e}"))?;
+        let dir_guard = pin_directory(&dir).map_err(|e| format!("打开本次录屏目录失败 · {e}"))?;
         let mut rec = Self {
             dir,
             _parent_guard: parent_guard,

@@ -1,9 +1,10 @@
 use std::{
     ffi::OsStr,
     io::{self, PipeReader, PipeWriter, Read, Write},
+    marker::PhantomData,
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     process::Command,
     ptr::{null, null_mut},
@@ -24,32 +25,49 @@ pub(super) struct Child {
     errors: JoinHandle<io::Result<Vec<u8>>>,
 }
 
-fn check(ok: i32) -> io::Result<()> {
+fn last_error(operation: &str) -> io::Error {
+    let error = io::Error::last_os_error();
+    io::Error::new(error.kind(), format!("{operation} · {error}"))
+}
+
+fn check(operation: &str, ok: i32) -> io::Result<()> {
     if ok == 0 {
-        Err(io::Error::last_os_error())
+        Err(last_error(operation))
     } else {
         Ok(())
     }
 }
 
-struct Attributes(Vec<usize>);
-impl Attributes {
+// Windows keeps pointers to the supplied values until DeleteProcThreadAttributeList.
+// Borrow both the arrays and the live handles they describe for that entire time.
+struct Attributes<'a> {
+    storage: Vec<usize>,
+    values: PhantomData<&'a [BorrowedHandle<'a>]>,
+}
+impl<'a> Attributes<'a> {
     fn new() -> io::Result<Self> {
         let mut size = 0;
         unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
         if size == 0 {
-            return Err(io::Error::last_os_error());
+            return Err(last_error("InitializeProcThreadAttributeList"));
         }
         let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
-        check(unsafe {
+        check("InitializeProcThreadAttributeList", unsafe {
             InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 2, 0, &mut size)
         })?;
-        Ok(Self(buf))
+        Ok(Self {
+            storage: buf,
+            values: PhantomData,
+        })
     }
-    fn set(&mut self, key: u32, vals: &[HANDLE]) -> io::Result<()> {
-        check(unsafe {
+    fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+    fn set(&mut self, key: u32, vals: &'a [BorrowedHandle<'a>]) -> io::Result<()> {
+        // BorrowedHandle has the same layout as HANDLE.
+        check("UpdateProcThreadAttribute", unsafe {
             UpdateProcThreadAttribute(
-                self.0.as_mut_ptr().cast(),
+                self.ptr(),
                 0,
                 key as usize,
                 vals.as_ptr().cast(),
@@ -60,9 +78,9 @@ impl Attributes {
         })
     }
 }
-impl Drop for Attributes {
+impl Drop for Attributes<'_> {
     fn drop(&mut self) {
-        unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) }
+        unsafe { DeleteProcThreadAttributeList(self.ptr()) }
     }
 }
 
@@ -90,7 +108,7 @@ fn quote(out: &mut Vec<u16>, text: &OsStr) -> io::Result<()> {
 fn inheritable(raw: HANDLE) -> io::Result<OwnedHandle> {
     let current = unsafe { GetCurrentProcess() };
     let mut dup = null_mut();
-    check(unsafe {
+    check("DuplicateHandle", unsafe {
         DuplicateHandle(current, raw, current, &mut dup, 0, 1, DUPLICATE_SAME_ACCESS)
     })?;
     Ok(unsafe { OwnedHandle::from_raw_handle(dup) })
@@ -130,12 +148,12 @@ impl Child {
         args.push(0);
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(last_error("CreateJobObjectW"));
         }
         let job = unsafe { OwnedHandle::from_raw_handle(job) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        check(unsafe {
+        check("SetInformationJobObject", unsafe {
             SetInformationJobObject(
                 job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
@@ -151,9 +169,10 @@ impl Child {
             inheritable(output.as_raw_handle())?,
             inheritable(errors.as_raw_handle())?,
         ];
-        let handles = inherited.each_ref().map(|h| h.as_raw_handle());
+        let jobs = [job.as_handle()];
+        let handles = inherited.each_ref().map(|h| h.as_handle());
         let mut attrs = Attributes::new()?;
-        attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &[job.as_raw_handle()])?;
+        attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
         attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of_val(&startup) as u32;
@@ -162,15 +181,15 @@ impl Child {
             startup.StartupInfo.hStdInput,
             startup.StartupInfo.hStdOutput,
             startup.StartupInfo.hStdError,
-        ] = handles;
-        startup.lpAttributeList = attrs.0.as_mut_ptr().cast();
+        ] = handles.map(|h| h.as_raw_handle());
+        startup.lpAttributeList = attrs.ptr();
         let mut info = PROCESS_INFORMATION::default();
         // Set cwd to the selected binary's verified asset directory to avoid searching a user document directory.
         let cwd = std::path::Path::new(cmd.get_program())
             .parent()
             .ok_or_else(|| io::Error::other("缺少工具目录"))?;
         let cwd: Vec<u16> = cwd.as_os_str().encode_wide().chain(Some(0)).collect();
-        check(unsafe {
+        check("CreateProcessW", unsafe {
             CreateProcessW(
                 path.as_ptr(),
                 args.as_mut_ptr(),
@@ -184,6 +203,7 @@ impl Child {
                 &mut info,
             )
         })?;
+        drop(attrs);
         let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
         drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
         Ok(Self {
@@ -203,7 +223,7 @@ impl Child {
         } {
             WAIT_OBJECT_0 => Ok(true),
             WAIT_TIMEOUT => Ok(false),
-            _ => Err(io::Error::last_os_error()),
+            _ => Err(last_error("WaitForSingleObject")),
         }
     }
     pub fn finish(mut self, wait: Duration) -> Result<Vec<u8>, String> {
@@ -214,8 +234,10 @@ impl Child {
             unsafe { WaitForSingleObject(self.process.as_raw_handle(), 5000) };
         }
         let mut code = 0;
-        check(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })
-            .map_err(|e| e.to_string())?;
+        check("GetExitCodeProcess", unsafe {
+            GetExitCodeProcess(self.process.as_raw_handle(), &mut code)
+        })
+        .map_err(|e| e.to_string())?;
         let collect = |h: JoinHandle<io::Result<Vec<u8>>>| {
             h.join()
                 .map_err(|_| "媒体管道中断".to_string())?
@@ -290,4 +312,35 @@ pub(super) fn run_cancellable(
             .map_err(|e| e.to_string())?;
         Ok(output)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_child_joins_its_job_and_exchanges_pipe_data() {
+        let system_root = std::env::var_os("SystemRoot").expect("Windows system root");
+        let exe = std::path::Path::new(&system_root).join(r"System32\sort.exe");
+        let mut child = Child::spawn(&Command::new(exe), 1024).unwrap();
+        let mut assigned = 0;
+        check("IsProcessInJob", unsafe {
+            IsProcessInJob(
+                child.process.as_raw_handle(),
+                child.job.as_raw_handle(),
+                &mut assigned,
+            )
+        })
+        .unwrap();
+        assert_ne!(assigned, 0);
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"2\r\n1\r\n")
+            .unwrap();
+        let output = child.finish(Duration::from_secs(5)).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.lines().collect::<Vec<_>>(), ["1", "2"]);
+    }
 }
