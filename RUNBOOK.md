@@ -12,6 +12,14 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 截图与录屏 0.4.4
+
+本机请从托盘退出运行中的 LesPortal，再从桌面「LesPortal」启动新版 Host。在「插件库 → 截图 → 选择升级 ZIP」安装 [截图完整版 0.4.4](target/screenshot-releases/capture-0.4.4-win-x64/LesPortal-Screenshot-0.4.4-win-x64.zip)。其他机器可领取[配套 Host](target/screenshot-releases/capture-0.4.4-win-x64/LesPortal-Host-win-x64.zip)。
+
+已信任、启用的插件从命令面板、轮盘或快捷键调用时，默认直接执行。原先保存的「每次确认」和「拒绝」继续生效，可在插件设置中选择「使用默认（直接执行）」。录屏控制条在完成定位和可见绘制后才启动倒计时。单段录制停止后直接封装 MP4，多段按顺序拼接。封装成功会打开预览，失败提示提供原因和已有会话目录。
+
+Windows x64 Release 构建及 Host、截图插件全目标类型检查通过。已核对 ZIP 内程序、清单内 26 项受管资源和 19 枚嵌入图标。插件 ZIP 的 SHA-256 为 `3acc83ff5f89cfc531f66a3f14a993e6570cb54c97c45d4781a1945fd3573d8f`，Host ZIP 为 `d4e28d32073c9a6f850a80e071634c05d6e34e6689770f32ff1990a88322f2b5`。桌面「LesPortal」和「LesPortal 开发模式」的实际目标已同步，Host 程序 SHA-256 均为 `6AE6E8A04A50F763B99013FCE1534653DCFF2E25928A39AA6F3B6D2092B03E6D`。首帧、混合 DPI、停止后预览及快捷入口仍待用户实机确认。[实机验收](plugins/screenshot/README.md#用户实机验收)
+
 ## 录屏工具栏 0.4.3
 
 在「插件库 → 截图 → 选择升级 ZIP」选择 [Windows x64 完整版 0.4.3](target/screenshot-releases/recordbar-0.4.3-win-x64/LesPortal-Screenshot-0.4.3-win-x64.zip)。录制中的单行控制条沿用 LesTool 的状态点、等宽计时和两枚矢量按钮。升级包大小为 72.1 MiB，SHA-256 为 `8ecbd72501f771a29c5f06722772f1c305435a5f5adab694fb00f3ccecb7f59e`。
