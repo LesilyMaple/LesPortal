@@ -125,7 +125,7 @@ impl Overlay {
         selection: Bounds<Pixels>,
         available: Pixels,
         cx: &mut Context<Self>,
-    ) -> Anchored {
+    ) -> Canvas<AnyElement> {
         use ToolbarIcon as I;
         let shape = matches!(m.tool, Tool::Rect | Tool::Ellipse);
         let mut tools = panel(cx).child(
@@ -295,11 +295,20 @@ impl Overlay {
             stack = stack.child(panel(cx).text_sm().child(m.notice.clone()));
         }
 
-        anchored()
-            .anchor(Anchor::TopRight)
-            .attach(selection, Anchor::BottomRight)
-            .offset(point(px(0.), px(8.)))
-            .snap_to_window_with_margin(px(4.))
-            .child(stack)
+        super::overlay::placed(stack.into_any_element(), move |bar, viewport| {
+            let margin = px(4.);
+            let gap = px(8.);
+            let left = (selection.right() - bar.width)
+                .clamp(margin, (viewport.width - bar.width - margin).max(margin));
+            let below = selection.bottom() + gap;
+            let top = if below + bar.height <= viewport.height {
+                below
+            } else {
+                // LesTool always switches above a blocked lower side, even
+                // when that also needs to overlap the selection at the top.
+                (selection.top() - gap - bar.height).max(margin)
+            };
+            point(left, top)
+        })
     }
 }

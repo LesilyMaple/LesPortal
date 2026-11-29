@@ -1,6 +1,25 @@
 //! Per-monitor selection surface. Coordinates are converted to DIPs only at paint time.
 use super::*;
 
+// These overlays need the height of the complete, wrapped content in the current
+// frame. Prepaint at the final origin so button hitboxes and pixels move together.
+pub(super) fn placed(
+    mut content: AnyElement,
+    origin: impl FnOnce(Size<Pixels>, Size<Pixels>) -> Point<Pixels> + 'static,
+) -> Canvas<AnyElement> {
+    canvas(
+        move |_, window, cx| {
+            let natural = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+            let measured = content.layout_as_root(natural, window, cx);
+            let _ = content.prepaint_at(origin(measured, window.viewport_size()), window, cx);
+            content
+        },
+        |_, mut content, window, cx| content.paint(window, cx),
+    )
+    .absolute()
+    .inset_0()
+}
+
 fn block(x: f32, y: f32, w: f32, h: f32) -> Div {
     div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h))
 }
@@ -102,26 +121,25 @@ impl Render for Overlay {
                         .border_color(rgb(if hovering { 0xff9800 } else { 0x3b9eff })),
                 );
                 if (hovering && screen.has(m.pointer)) || show_toolbar_here {
-                    let label_x = l.clamp(4., (screen_w - 112.).max(4.));
-                    let label_y = if t >= 25. {
-                        t - 24.
-                    } else {
-                        (b + 4.).min((screen_h - 22.).max(0.))
-                    };
-                    view = view.child(
-                        div()
-                            .absolute()
-                            .left(px(label_x))
-                            .top(px(label_y))
-                            .px(px(6.))
-                            .py(px(3.))
-                            .rounded(px(2.))
-                            .font_family("Consolas")
-                            .text_size(px(12.))
-                            .bg(rgba(0x101010e6))
-                            .text_color(white())
-                            .child(format!("{} × {}", r.w, r.h)),
-                    );
+                    let label = div()
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(2.))
+                        .font_family("Consolas")
+                        .text_size(px(12.))
+                        .bg(rgba(0x101010e6))
+                        .text_color(white())
+                        .child(format!("{} × {}", r.w, r.h));
+                    view = view.child(placed(label.into_any_element(), move |tip, viewport| {
+                        let x = px(l).clamp(px(0.), (viewport.width - tip.width).max(px(0.)));
+                        let above = px(t) - px(4.) - tip.height;
+                        let y = if above >= px(0.) {
+                            above
+                        } else {
+                            (px(b) + px(4.)).min((viewport.height - tip.height).max(px(0.)))
+                        };
+                        point(x, y)
+                    }));
                 }
                 if m.selected.is_some()
                     && m.tool == Tool::Select
@@ -170,13 +188,6 @@ impl Render for Overlay {
                 MouseButton::Left,
                 cx.listener(|v, e: &MouseDownEvent, w, c| {
                     let p = native::event_point(w, e.position);
-                    if e.click_count == 2
-                        && v.model.borrow().selected.is_some_and(|r| r.has(p))
-                        && v.model.borrow().tool == Tool::Select
-                    {
-                        v.cmd("确认", w, c);
-                        return;
-                    }
                     let thickness = v.weight.read(c).value().end();
                     {
                         let mut m = v.model.borrow_mut();
@@ -236,19 +247,10 @@ impl Render for Overlay {
                         c.refresh_windows();
                     }
                 }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|v, _, _, c| v.model.borrow().run.finish(Ok(None), c)),
             );
         view = view.child(area_hit);
         if m.shows_loupe() && screen.has(m.pointer) {
-            if m.gesture.is_none() || !m.notice.is_empty() {
-                let hint = if native::foreground(native::hwnd(w)) {
-                    "拖动框选 · 单击选择窗口 · Ctrl+C 复制色值 · Esc 取消"
-                } else {
-                    "点击或拖动此屏开始框选，随后可使用键盘"
-                };
+            if !m.notice.is_empty() {
                 view = view.child(
                     div()
                         .absolute()
@@ -260,11 +262,7 @@ impl Render for Overlay {
                         .bg(cx.theme().background)
                         .text_color(cx.theme().foreground)
                         .text_sm()
-                        .child(if m.notice.is_empty() {
-                            hint.to_string()
-                        } else {
-                            m.notice.clone()
-                        }),
+                        .child(m.notice.clone()),
                 );
             }
             let p = m.bounds.clamp(m.pointer).relative(m.bounds);
@@ -299,56 +297,53 @@ impl Render for Overlay {
                 "#{:02X}{:02X}{:02X}  {},{},{}",
                 color[0], color[1], color[2], color[0], color[1], color[2]
             );
-            let text_width = label.len() as f32 * 7.;
-            let width = (text_width + 34.).max(89.);
-            let flip = |p: f32, size: f32, limit: f32| {
-                if p + 18. + size <= limit {
-                    p + 18.
-                } else {
-                    (p - size - 18.).max(0.)
-                }
-            };
-            let (x, y) = (
-                flip(dx(m.pointer.x), width, screen_w),
-                flip(dy(m.pointer.y), 116., screen_h),
-            );
-            view = view.child(
-                div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .p_1()
-                    .rounded(px(4.))
-                    .bg(rgba(0x101010e6))
-                    .text_color(white())
-                    .flex()
-                    .flex_col()
-                    .child(
-                        img(self.loupe.as_ref().unwrap().1.clone())
-                            .w(px(81.))
-                            .h(px(81.)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .px(px(4.))
-                            .py(px(2.))
-                            .rounded(px(2.))
-                            .bg(rgba(0x00000033))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().size(px(12.)).bg(rgb((u32::from(color[0]) << 16)
-                                | (u32::from(color[1]) << 8)
-                                | u32::from(color[2]))))
-                            .child(
-                                div()
-                                    .font_family("Consolas")
-                                    .text_size(px(11.))
-                                    .child(label),
-                            ),
-                    ),
-            );
+            let pointer = point(px(dx(m.pointer.x)), px(dy(m.pointer.y)));
+            let loupe = div()
+                .p(px(4.))
+                .rounded(px(4.))
+                .bg(rgba(0x101010e6))
+                .text_color(white())
+                .flex()
+                .flex_col()
+                .child(
+                    img(self.loupe.as_ref().unwrap().1.clone())
+                        .w(px(81.))
+                        .h(px(81.)),
+                )
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(2.))
+                        .bg(rgba(0x00000033))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().size(px(12.)).bg(rgb((u32::from(color[0]) << 16)
+                            | (u32::from(color[1]) << 8)
+                            | u32::from(color[2]))))
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(11.))
+                                .child(label),
+                        ),
+                );
+            view = view.child(placed(loupe.into_any_element(), move |body, viewport| {
+                let flip = |p: Pixels, extent: Pixels, limit: Pixels| {
+                    let after = p + px(18.);
+                    if after + extent <= limit {
+                        after
+                    } else {
+                        (p - px(18.) - extent).max(px(0.))
+                    }
+                };
+                point(
+                    flip(pointer.x, body.width, viewport.width),
+                    flip(pointer.y, body.height, viewport.height),
+                )
+            }));
         }
         if let (Some(typing), Some(r)) = (&m.typing, m.selected)
             && typing.monitor == screen
@@ -388,7 +383,8 @@ impl Render for Overlay {
                 point(px(dx(visible.x)), px(dy(visible.y))),
                 point(px(dx(visible.right())), px(dy(visible.bottom()))),
             );
-            view = view.child(self.toolbar(&m, selection, px((screen_w - 8.).max(1.)), cx));
+            let available = (w.viewport_size().width - px(8.)).max(px(1.));
+            view = view.child(self.toolbar(&m, selection, available, cx));
         }
         view
     }

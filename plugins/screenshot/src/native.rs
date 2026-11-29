@@ -200,9 +200,6 @@ fn place_popup(h: HWND, r: Area, activate: bool) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn foreground(h: HWND) -> bool {
-    unsafe { GetForegroundWindow() == h }
-}
 pub fn flush() {
     unsafe {
         DwmFlush();
