@@ -135,7 +135,8 @@ def main():
     for name in ("screenshot-ocr", "screenshot-qr", "screenshot-displays"):
         group = "recording" if name == "screenshot-displays" else "recognition"
         lic = "MIT AND Apache-2.0" if name == "screenshot-qr" else "MIT"
-        install(name + ".exe", binaries / (name + ".exe"), group, "0.4.0", "LesPortal/plugins/screenshot/tools/vision", lic)
+        install(name + ".exe", binaries / (name + ".exe"), group,
+                "0.4.7" if name == "screenshot-qr" else "0.4.0", "LesPortal/plugins/screenshot/tools/vision", lic)
     install("licenses/zxing-cpp.txt", zxing / "LICENSE", "recognition", "3.0.2", ZX_URL + "/tree/" + ZX_COMMIT, "Apache-2.0")
     for name in ("onnxruntime.dll", "onnxruntime_providers_shared.dll"):
         install(name, ort / "runtimes/win-x64/native" / name, "recognition", "1.29.0", ORT_URL, "MIT")
