@@ -47,6 +47,8 @@ toolbar_icons! {
     Check => "check",
     Square => "square",
     Circle => "circle",
+    Pause => "pause",
+    Stop => "stop",
 }
 
 impl ToolbarIcon {

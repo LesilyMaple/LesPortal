@@ -1,8 +1,10 @@
 LesPortal screenshot toolbar artwork
 
-These SVGs reproduce the 17 toolbar and shape-selector geometries in LesTool's
-src/LesTool/Assets/Icons.xaml and their use in
-src/Plugins/LesTool.Plugin.Screenshot/OverlayWindow.xaml (LesTool commit eedc985).
+These SVGs reproduce 19 geometries from LesTool's src/LesTool/Assets/Icons.xaml
+(commit eedc985). The screenshot toolbar and shape selector use 17 of them in
+src/Plugins/LesTool.Plugin.Screenshot/OverlayWindow.xaml. The recording toolbar
+uses IconPause (pause.svg) and IconStop (stop.svg) in
+src/Plugins/LesTool.Plugin.Screenshot/RecordBarWindow.xaml.
 LesTool is copyright (c) 2026 LesTool Contributors, licensed under MIT.
 The plugin's LICENSE contains that notice and its license terms; the package
 distributes it as licenses/LesTool-MIT.txt.
