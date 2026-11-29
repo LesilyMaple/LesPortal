@@ -42,7 +42,7 @@ fn recording_region(area: Area, display: &RecordingDisplay) -> Result<RecordingR
     {
         return Err("录制区域无效，请重新框选".into());
     }
-    if RecordingDisplay::snapshot(display.bounds).as_ref() != Some(display) {
+    if !display.is_current() {
         return Err(CHANGED.into());
     }
     let cmd = Command::new(asset_dir()?.join("screenshot-displays.exe"));
@@ -63,7 +63,7 @@ fn recording_region(area: Area, display: &RecordingDisplay) -> Result<RecordingR
         if (*x1, *y1, *x2, *y2) != (original.x, original.y, original.right(), original.bottom()) {
             continue;
         }
-        if RecordingDisplay::snapshot(original).as_ref() != Some(display) {
+        if !display.is_current() {
             return Err(CHANGED.into());
         }
         return Ok(RecordingRegion {
