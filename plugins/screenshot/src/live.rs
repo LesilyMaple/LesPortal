@@ -6,8 +6,12 @@ mod scroll;
 
 pub use record::cancel;
 
-use crate::{editor::Run, geometry::Area, native};
-use gpui_kit::{component::ActiveTheme, *};
+use crate::{
+    editor::Run,
+    geometry::{Area, Pt},
+    native,
+};
+use gpui_kit::*;
 use std::{borrow::Cow, rc::Rc, sync::mpsc};
 use windows_sys::Win32::{
     Foundation::POINT,
@@ -42,6 +46,16 @@ pub fn open(
     if region.w < 32 || region.h < if recording { 32 } else { 64 } {
         return Err("选区过小，请扩大选区后重试".into());
     }
+    let monitor = if recording {
+        monitor
+    } else {
+        let center = Pt::new(region.x + region.w / 2, region.y + region.h / 2);
+        monitors
+            .iter()
+            .copied()
+            .find(|m| m.has(center))
+            .unwrap_or(monitor)
+    };
     let surface = Surface {
         region,
         monitor,
@@ -62,7 +76,7 @@ pub(super) struct Surface<'a> {
     recording: bool,
 }
 
-fn scale(m: Area) -> f32 {
+pub(crate) fn scale(m: Area) -> f32 {
     let monitor = unsafe {
         MonitorFromPoint(
             POINT {
@@ -79,7 +93,7 @@ fn scale(m: Area) -> f32 {
     x as f32 / 96.
 }
 
-fn work_area(m: Area) -> Area {
+pub(crate) fn work_area(m: Area) -> Area {
     let monitor = unsafe {
         MonitorFromPoint(
             POINT {
@@ -119,19 +133,10 @@ impl Surface<'_> {
         let mut fallback = main;
         for m in std::iter::once(main).chain(screens.iter().copied().filter(|m| *m != main)) {
             let s = scale(m);
-            let work = if self.recording { work_area(m) } else { m };
-            let gap = if self.recording {
-                (8. * s).round() as i32
-            } else {
-                6
-            };
+            let work = work_area(m);
+            let gap = (8. * s).round() as i32;
             let (w, h) = (
-                ((if self.recording {
-                    (width * s).ceil()
-                } else {
-                    (width * s).round()
-                }) as i32)
-                    .min(work.w),
+                ((width * s).ceil() as i32).min(work.w),
                 ((height * s).round() as i32).min(work.h),
             );
             let clamp = |x: i32, y: i32| {
@@ -144,7 +149,7 @@ impl Surface<'_> {
             };
             let below = clamp(r.x, r.bottom() + gap);
             let above = clamp(r.x, r.y - h - gap);
-            let preferred = if self.recording && r.bottom() + gap + h > work.bottom() {
+            let preferred = if r.bottom() + gap + h > work.bottom() {
                 above
             } else {
                 below
@@ -195,9 +200,7 @@ impl Surface<'_> {
                 let view = build(window, cx);
                 cx.new(|cx| {
                     let mut root = gpui_kit::base::Root::new(view, window, cx);
-                    if self.recording {
-                        root.style().background = Some(transparent_black().into());
-                    }
+                    root.style().background = Some(transparent_black().into());
                     root
                 })
             })
@@ -207,10 +210,13 @@ impl Surface<'_> {
         let hwnd = handle
             .update(cx, |_, w, _| native::hwnd(w))
             .map_err(|e| e.to_string())?;
-        let color = if self.recording {
-            rgb(record::RECORDING_COLOR).into()
+        let (color, thickness) = if self.recording {
+            (rgb(record::RECORDING_COLOR).into(), 2)
         } else {
-            cx.theme().success
+            (
+                rgb(0x43a047).into(),
+                (2. * scale(self.monitor)).round().max(1.) as i32,
+            )
         };
         let region = self.region;
         let monitors = self.monitors.to_vec();
@@ -227,7 +233,7 @@ impl Surface<'_> {
                 if capture_bar.intersect(region).is_some() && !excluded_from_capture(hwnd) {
                     return Err("本机无法从画面排除控制条，请缩小选区以留出控制空间".into());
                 }
-                frame::show(hwnd, region, &monitors, color)
+                frame::show(hwnd, region, &monitors, color, thickness)
             });
             if let Err(e) = placed {
                 cx.update(|cx| run.finish(Err(e), cx));

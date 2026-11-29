@@ -139,6 +139,12 @@ fn report(reason: &str) -> (&'static str, &'static str) {
         "INTERACTION_UNAVAILABLE" => ("INTERACTION_UNAVAILABLE", "当前桌面不支持截图交互"),
         "没有可用显示器" => ("DISPLAY_UNAVAILABLE", "没有可用显示器"),
         "无法截取该桌面区域" => ("CAPTURE_FAILED", "无法读取桌面像素"),
+        "LONG_FIRST_FRAME_FAILED" => ("LONG_FIRST_FRAME_FAILED", "未能读取长截图的第一帧"),
+        "LONG_CAPTURE_FAILED" => ("LONG_CAPTURE_FAILED", "长截图采集失败，详情见插件运行日志"),
+        "LONG_PREVIEW_FAILED" => (
+            "LONG_PREVIEW_FAILED",
+            "未能打开长截图预览，详情见插件运行日志",
+        ),
         "录屏准备失败" => ("RECORDING_START_FAILED", "录屏准备失败，详情见录屏提示"),
         "录屏采集失败" => ("RECORDING_CAPTURE_FAILED", "录屏采集失败，会话文件已保留"),
         "录屏预览失败" => (

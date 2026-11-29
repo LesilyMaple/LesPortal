@@ -1,13 +1,10 @@
 use crate::geometry::{Area, Pt};
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use std::{
     cell::RefCell,
+    cmp::Reverse,
     ptr::{null, null_mut},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     thread,
 };
 use windows_sys::Win32::{
@@ -16,16 +13,17 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-thread_local! {static OBSERVER:RefCell<Option<(Area,Arc<AtomicU64>)>>=const{RefCell::new(None)};}
+thread_local! {static OBSERVER:RefCell<Option<(Area,mpsc::SyncSender<()>)>>=const{RefCell::new(None)};}
 
 unsafe extern "system" fn wheel(code: i32, msg: WPARAM, event: LPARAM) -> LRESULT {
     if code >= 0 && msg == WM_MOUSEWHEEL as usize {
         let p = unsafe { (*(event as *const MSLLHOOKSTRUCT)).pt };
         OBSERVER.with(|slot| {
-            if let Some((region, epoch)) = &*slot.borrow()
+            if let Some((region, wake)) = &*slot.borrow()
                 && region.has(Pt::new(p.x, p.y))
             {
-                epoch.fetch_add(1, Ordering::Release);
+                // Coalesce wheel pulses without ever waiting inside the hook.
+                let _ = wake.try_send(());
             }
         });
     }
@@ -34,24 +32,24 @@ unsafe extern "system" fn wheel(code: i32, msg: WPARAM, event: LPARAM) -> LRESUL
 }
 
 pub struct Observer {
-    pub epoch: Arc<AtomicU64>,
+    pub wheels: mpsc::Receiver<()>,
     tid: u32,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Observer {
     pub fn start(region: Area) -> Result<Self, String> {
-        let epoch = Arc::new(AtomicU64::new(0));
-        let serial = epoch.clone();
+        let (wake, wheels) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("screenshot-scroll-observer".into())
             .spawn(move || unsafe {
-                OBSERVER.with(|slot| *slot.borrow_mut() = Some((region, serial)));
+                OBSERVER.with(|slot| *slot.borrow_mut() = Some((region, wake)));
                 let mut message = MSG::default();
                 PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
                 let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(wheel), GetModuleHandleW(null()), 0);
                 if hook.is_null() {
-                    let _ = tx.send(Err("无法监听选区内的滚动".to_owned()));
+                    let cause = std::io::Error::last_os_error();
+                    let _ = tx.send(Err(format!("无法监听选区内的滚动 · {cause}")));
                     return;
                 }
                 if tx.send(Ok(GetCurrentThreadId())).is_ok() {
@@ -64,7 +62,7 @@ impl Observer {
             .map_err(|e| e.to_string())?;
         let tid = rx.recv().map_err(|e| e.to_string())??;
         Ok(Self {
-            epoch,
+            wheels,
             tid,
             worker: Some(worker),
         })
@@ -82,110 +80,326 @@ impl Drop for Observer {
 }
 
 pub enum Progress {
-    Added,
+    Extend(Join),
     Duplicate,
     Gap,
 }
+
+pub struct Join {
+    keep_bytes: usize,
+    frame_start: usize,
+}
+
+const MAX_BYTES: usize = 512 * 1024 * 1024;
+const TEMPLATE_ROWS: usize = 96;
+const MIN_TEMPLATE_ROWS: usize = 24;
+const FALLBACK_SHIFT: usize = 16;
+const MAX_MEAN_DIFF: u64 = 9;
+const PROFILE_BINS: usize = 16;
+const FULL_CANDIDATES: usize = 12;
+
+// Rank candidate rows using the entire width, then evaluate the best positions
+// with LesTool's RGB SAD sampled every other row and column. This bounds the
+// expensive full-width comparisons independently of the viewport height.
+struct RowProfile {
+    mean: [[u8; 3]; PROFILE_BINS],
+    fingerprint: u64,
+}
+impl RowProfile {
+    fn new(row: &[u8]) -> Self {
+        let width = row.len() / 4;
+        let samples = width.div_ceil(2);
+        let mut mean = [[0; 3]; PROFILE_BINS];
+        let mut fingerprint: u64 = 0xcbf29ce484222325;
+        for (bin, color) in mean.iter_mut().enumerate() {
+            let start = bin * samples / PROFILE_BINS;
+            let end = (bin + 1) * samples / PROFILE_BINS;
+            let mut sum = [0usize; 3];
+            for x in start..end {
+                let pixel = &row[x * 8..x * 8 + 3];
+                for c in 0..3 {
+                    sum[c] += usize::from(pixel[c]);
+                }
+                let rgb = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]);
+                fingerprint = (fingerprint ^ u64::from(rgb)).wrapping_mul(0x100000001b3);
+            }
+            for c in 0..3 {
+                color[c] = (sum[c] / (end - start).max(1)) as u8;
+            }
+        }
+        Self { mean, fingerprint }
+    }
+
+    fn difference(&self, other: &Self) -> u32 {
+        self.mean
+            .iter()
+            .zip(&other.mean)
+            .map(|(a, b)| {
+                u32::from(a[0].abs_diff(b[0]))
+                    + u32::from(a[1].abs_diff(b[1]))
+                    + u32::from(a[2].abs_diff(b[2]))
+            })
+            .sum()
+    }
+}
+
+fn sampled_sad(a: &[u8], b: &[u8], stride: usize, limit: u64) -> Option<u64> {
+    let mut total = 0u64;
+    for (left, right) in a
+        .chunks_exact(stride)
+        .zip(b.chunks_exact(stride))
+        .step_by(2)
+    {
+        for (p, q) in left.chunks_exact(4).zip(right.chunks_exact(4)).step_by(2) {
+            total += u64::from(p[0].abs_diff(q[0]))
+                + u64::from(p[1].abs_diff(q[1]))
+                + u64::from(p[2].abs_diff(q[2]));
+        }
+        if total > limit {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+// A shifted template ends above the true join. Subtract its distance to the
+// join before appending, otherwise each fallback would duplicate those rows.
+fn match_tail(
+    accumulated: &[u8],
+    frame: &[u8],
+    profile: &[RowProfile],
+    stride: usize,
+    skip: usize,
+) -> Option<usize> {
+    let available = profile.len().checked_sub(skip)?;
+    let rows = TEMPLATE_ROWS
+        .min((profile.len() / 2).max(MIN_TEMPLATE_ROWS))
+        .min(available);
+    if rows < MIN_TEMPLATE_ROWS {
+        return None;
+    }
+    let end = accumulated.len().checked_sub(skip * stride)?;
+    let pattern = &accumulated[end.checked_sub(rows * stride)?..end];
+    let template: Vec<_> = pattern
+        .chunks_exact(stride)
+        .step_by(2)
+        .map(RowProfile::new)
+        .collect();
+    let last = available - rows;
+    let mut candidates: Vec<_> = (0..=last)
+        .map(|k| {
+            let mut score = 0;
+            let mut different = 0;
+            for (a, b) in template.iter().zip(profile[k..k + rows].iter().step_by(2)) {
+                if a.fingerprint != b.fingerprint {
+                    different += 1;
+                    score += a.difference(b);
+                }
+            }
+            (score, different, Reverse(k))
+        })
+        .collect();
+    if candidates.len() > FULL_CANDIDATES {
+        candidates.select_nth_unstable(FULL_CANDIDATES);
+        candidates.truncate(FULL_CANDIDATES);
+    }
+    candidates.sort_unstable();
+
+    let count = rows.div_ceil(2) as u64 * (stride / 4).div_ceil(2) as u64 * 3;
+    let mut limit = MAX_MEAN_DIFF * count;
+    let mut best = None;
+    let mut ambiguous = false;
+    for (_, different, Reverse(k)) in candidates {
+        if limit == 0 && different > 0 {
+            continue;
+        }
+        let Some(sad) = sampled_sad(
+            pattern,
+            &frame[k * stride..(k + rows) * stride],
+            stride,
+            limit,
+        ) else {
+            continue;
+        };
+        let shift = last - k;
+        if sad == 0 && shift == 0 {
+            return Some(0);
+        }
+        if best.is_some() && sad == limit {
+            ambiguous = true;
+            best = best.map(|v: usize| v.min(shift));
+        } else {
+            best = Some(shift);
+            limit = sad;
+            ambiguous = false;
+        }
+    }
+    // Blank areas and repeated patterns cannot establish how far the page moved.
+    if ambiguous && best != Some(0) {
+        None
+    } else {
+        best
+    }
+}
+
 pub struct Stitcher {
     last: RgbaImage,
-    w: usize,
+    stride: usize,
     data: Vec<u8>,
 }
 impl Stitcher {
-    pub fn new(first: RgbaImage) -> Self {
-        Self {
-            w: first.width() as usize,
-            data: first.as_raw().clone(),
-            last: first,
+    pub fn new(first: RgbaImage) -> Result<Self, String> {
+        let size = first.as_raw().len();
+        if first.width() == 0 || first.height() == 0 {
+            return Err("长图尺寸无效".into());
         }
-    }
-    pub fn height(&self) -> usize {
-        self.data.len() / (self.w * 4)
-    }
-    pub fn thumbnail(&self) -> RgbaImage {
-        let scale = (96. / self.w as f64)
-            .min(64. / self.height() as f64)
-            .min(1.);
-        let w = (self.w as f64 * scale).round().max(1.) as u32;
-        let h = (self.height() as f64 * scale).round().max(1.) as u32;
-        RgbaImage::from_fn(w, h, |x, y| {
-            let col = x as usize * self.w / w as usize;
-            let row = y as usize * self.height() / h as usize;
-            let offset = (row * self.w + col) * 4;
-            Rgba(self.data[offset..offset + 4].try_into().unwrap())
+        if size > MAX_BYTES {
+            return Err("长图首帧超过 512 MiB，请缩小选区".into());
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| "可用内存不足，请缩小长图选区")?;
+        data.extend_from_slice(first.as_raw());
+        Ok(Self {
+            stride: first.width() as usize * 4,
+            last: first,
+            data,
         })
     }
+
+    pub fn height(&self) -> usize {
+        self.data.len() / self.stride
+    }
+
     pub fn finish(self) -> Result<RgbaImage, String> {
-        RgbaImage::from_raw(self.w as u32, self.height() as u32, self.data)
+        RgbaImage::from_raw(self.last.width(), self.height() as u32, self.data)
             .ok_or_else(|| "长图尺寸无效".into())
     }
-    fn row_diff(&self, old_y: usize, frame: &RgbaImage, new_y: usize) -> f64 {
-        let mut diff = 0u32;
-        let mut n = 0;
-        let step = (self.w / 64).max(1);
-        for x in (self.w / 20..self.w - self.w / 20).step_by(step) {
-            let a = self.last.get_pixel(x as u32, old_y as u32);
-            let b = frame.get_pixel(x as u32, new_y as u32);
-            diff += u32::from(a[0].abs_diff(b[0]))
-                + u32::from(a[1].abs_diff(b[1]))
-                + u32::from(a[2].abs_diff(b[2]));
-            n += 3;
-        }
-        diff as f64 / n.max(1) as f64
-    }
-    pub fn append(&mut self, frame: RgbaImage) -> Result<Progress, String> {
+
+    pub fn prepare(&mut self, frame: &RgbaImage) -> Result<Progress, String> {
         if self.last.dimensions() != frame.dimensions() {
             return Err("显示设置已改变，请结束本次长截图".into());
         }
-        let h = frame.height() as usize;
-        if self.last == frame {
+        if &self.last == frame {
             return Ok(Progress::Duplicate);
         }
-        // Identify a fixed footer without letting an unchanged, blank viewport consume the search.
-        let sticky = (0..h / 3)
-            .take_while(|n| self.row_diff(h - 1 - n, &frame, h - 1 - n) < 0.5)
+
+        let height = frame.height() as usize;
+        let old_rows = self.last.as_raw().rchunks_exact(self.stride);
+        let new_rows = frame.as_raw().rchunks_exact(self.stride);
+        let fixed = old_rows
+            .zip(new_rows)
+            .take(height / 3)
+            .take_while(|(a, b)| a == b)
             .count();
-        let bottom = h - sticky;
-        let band = (bottom / 3).clamp(16, 96);
-        let mut best = (f64::MAX, 0usize);
-        for shift in 0..=bottom - band {
-            let start = bottom - band;
-            let mut sum = 0.;
-            let mut n = 0;
-            for y in (start..bottom).step_by((band / 16).max(1)) {
-                sum += self.row_diff(y, &frame, y - shift);
-                n += 1;
-            }
-            let score = sum / n as f64;
-            if score < best.0 {
-                best = (score, shift);
-            }
-        }
-        if best.0 > 9. {
+        let bottom = height - fixed;
+        let end = self.data.len() - fixed * self.stride;
+        let source = frame.as_raw();
+        let profile: Vec<_> = source[..bottom * self.stride]
+            .chunks_exact(self.stride)
+            .map(RowProfile::new)
+            .collect();
+        let align = |skip| match_tail(&self.data[..end], source, &profile, self.stride, skip);
+        let Some((shift, skip)) = align(0)
+            .map(|s| (s, 0))
+            .or_else(|| align(FALLBACK_SHIFT).map(|s| (s, FALLBACK_SHIFT)))
+        else {
             return Ok(Progress::Gap);
-        }
-        let shift = best.1;
+        };
         if shift == 0 {
             return Ok(Progress::Duplicate);
         }
-        // Verify a second, separated band to avoid guessing when the footer is a repeating pattern.
-        let overlap = bottom - shift;
-        let sample = shift + overlap / 3;
-        if self.row_diff(sample, &frame, sample - shift) > 22. {
-            return Ok(Progress::Gap);
-        }
-        let row = self.w * 4;
-        let extra = shift * row;
-        if self.data.len().saturating_add(extra) > 512 * 1024 * 1024 {
+        let extra = shift * self.stride;
+        let required = self.data.len() + extra;
+        if required > MAX_BYTES {
             return Err("长图达到 512 MiB，请完成并保存已捕获内容".into());
         }
         self.data
             .try_reserve_exact(extra)
             .map_err(|_| "可用内存不足，请保存已捕获内容")?;
-        self.data.truncate(self.data.len() - sticky * row);
+        Ok(Progress::Extend(Join {
+            keep_bytes: end - skip * self.stride,
+            frame_start: (bottom - shift - skip) * self.stride,
+        }))
+    }
+
+    // The matching frame also supplies the rows below a shifted template.
+    // This replaces old footer/hover pixels while growing by exactly the shift.
+    pub fn append(&mut self, frame: RgbaImage, join: Join) {
+        self.data.truncate(join.keep_bytes);
         self.data
-            .extend_from_slice(&frame.as_raw()[(bottom - shift) * row..]);
+            .extend_from_slice(&frame.as_raw()[join.frame_start..]);
         self.last = frame;
-        Ok(Progress::Added)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    fn viewport(offset: u32, height: u32, footer: u32, footer_color: u8) -> RgbaImage {
+        RgbaImage::from_fn(47, height, |x, y| {
+            if y >= height - footer {
+                return Rgba([footer_color, footer_color, footer_color, 255]);
+            }
+            // Make distinct rows and columns without external fixtures or random state.
+            let n = (offset + y).wrapping_mul(0x9e37_79b9) ^ x.wrapping_mul(0x85eb_ca6b);
+            let n = (n ^ (n >> 16)).wrapping_mul(0x27d4_eb2d);
+            Rgba([n as u8, (n >> 8) as u8, (n >> 16) as u8, 255])
+        })
+    }
+
+    fn append(stitch: &mut Stitcher, frame: RgbaImage) {
+        let Progress::Extend(join) = stitch.prepare(&frame).unwrap() else {
+            panic!("expected an overlapping frame");
+        };
+        stitch.append(frame, join);
+    }
+
+    #[test]
+    fn short_viewport_joins_and_exact_repeat_adds_nothing() {
+        let mut stitch = Stitcher::new(viewport(0, 64, 0, 0)).unwrap();
+        let next = viewport(30, 64, 0, 0);
+        append(&mut stitch, next.clone());
+        assert!(matches!(stitch.prepare(&next), Ok(Progress::Duplicate)));
+        assert_eq!(stitch.finish().unwrap(), viewport(0, 94, 0, 0));
+    }
+
+    #[test]
+    fn blank_tail_does_not_invent_rows() {
+        let first = RgbaImage::from_pixel(32, 64, Rgba([255; 4]));
+        let mut next = first.clone();
+        next.put_pixel(1, 0, Rgba([0, 0, 0, 255]));
+        let mut stitch = Stitcher::new(first.clone()).unwrap();
+        assert!(matches!(stitch.prepare(&next), Ok(Progress::Duplicate)));
+        assert_eq!(stitch.finish().unwrap(), first);
+    }
+
+    #[test]
+    fn returning_after_a_gap_joins_against_the_last_accepted_tail() {
+        let mut stitch = Stitcher::new(viewport(0, 144, 0, 0)).unwrap();
+        append(&mut stitch, viewport(32, 144, 0, 0));
+        assert!(matches!(
+            stitch.prepare(&viewport(500, 144, 0, 0)),
+            Ok(Progress::Gap)
+        ));
+        append(&mut stitch, viewport(64, 144, 0, 0));
+        assert_eq!(stitch.finish().unwrap(), viewport(0, 208, 0, 0));
+    }
+
+    #[test]
+    fn fixed_footer_appears_once_after_multiple_joins() {
+        let mut stitch = Stitcher::new(viewport(0, 128, 19, 30)).unwrap();
+        append(&mut stitch, viewport(26, 128, 19, 30));
+        append(&mut stitch, viewport(52, 128, 19, 30));
+        assert_eq!(stitch.finish().unwrap(), viewport(0, 180, 19, 30));
+    }
+
+    #[test]
+    fn shifted_template_replaces_changed_footer_without_extra_rows() {
+        let mut stitch = Stitcher::new(viewport(0, 128, 16, 0)).unwrap();
+        append(&mut stitch, viewport(28, 128, 16, 255));
+        assert_eq!(stitch.finish().unwrap(), viewport(0, 156, 16, 255));
     }
 }

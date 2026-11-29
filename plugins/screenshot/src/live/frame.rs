@@ -1,5 +1,5 @@
 //! Non-interactive capture outline. An owned HWND per visible edge keeps the
-//! backing buffers two pixels wide, even for selections spanning several screens.
+//! backing buffers narrow, even for selections spanning several screens.
 use crate::{geometry::Area, native};
 use gpui_kit::Hsla;
 use std::{ptr::null_mut, sync::OnceLock};
@@ -68,6 +68,7 @@ pub(super) fn show(
     region: Area,
     monitors: &[Area],
     color: Hsla,
+    n: i32,
 ) -> Result<(), String> {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
     let instance = unsafe { GetModuleHandleW(null_mut()) };
@@ -83,7 +84,6 @@ pub(super) fn show(
         return Err("无法创建采集边框".into());
     }
     let brush = colorref(color);
-    let n = 2;
     let edges = [
         Area::new(region.x - n, region.y - n, region.w + 2 * n, n),
         Area::new(region.x - n, region.bottom(), region.w + 2 * n, n),
