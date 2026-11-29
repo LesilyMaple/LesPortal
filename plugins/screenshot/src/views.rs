@@ -331,11 +331,12 @@ pub fn recognition(raw: RgbaImage, data: Recognition, cx: &mut App) -> Result<()
 }
 
 struct LongView {
-    image: RgbaImage,
+    image: Arc<RgbaImage>,
     display: Vec<(Arc<RenderImage>, u32)>,
     run: Rc<Run>,
     anchor: Area,
     error: String,
+    saving: bool,
 }
 impl Render for LongView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -356,8 +357,10 @@ impl Render for LongView {
                 Button::new(label)
                     .small()
                     .label(label)
+                    .disabled(self.saving && label != "丢弃")
                     .on_click(cx.listener(move |v, _, w, c| {
                         if v.run.ended.get()
+                            || (v.saving && label != "丢弃")
                             || v.run
                                 .ticket
                                 .cancelled
@@ -372,19 +375,31 @@ impl Render for LongView {
                                     v.run.complete("long-copied", r, c);
                                 }
                                 "另存 PNG" => {
-                                    if let Some(p) =
-                                        native::save_dialog(native::hwnd(w), false, true)?
-                                    {
-                                        if v.run
-                                            .ticket
-                                            .cancelled
-                                            .load(std::sync::atomic::Ordering::Acquire)
-                                        {
-                                            return Ok(());
-                                        }
-                                        native::save_image(&v.image, &p, &v.run.ticket)?;
-                                        v.run.complete("long-saved", r, c);
-                                    }
+                                    v.saving = true;
+                                    let image = v.image.clone();
+                                    let owner = w.window_handle();
+                                    let task = v.run.save_image(
+                                        w,
+                                        native::SaveFormat::LongPng,
+                                        r,
+                                        c,
+                                        move || Ok(image),
+                                    );
+                                    c.spawn(async move |view, cx| {
+                                        let result = task.await;
+                                        let _ = view.update(cx, |v, c| {
+                                            if !v.run.active(owner) {
+                                                return;
+                                            }
+                                            v.saving = false;
+                                            if let Err(e) = result {
+                                                v.error = e;
+                                            }
+                                            c.notify();
+                                        });
+                                    })
+                                    .detach();
+                                    c.notify();
                                 }
                                 "钉图" => {
                                     let height = native::monitors()
@@ -392,7 +407,7 @@ impl Render for LongView {
                                         .find(|m| m.has(Pt::new(r.x, r.y)))
                                         .map_or(1200, |m| m.h);
                                     let zoom = (height as f32 * 0.8 / r.h as f32).min(1.);
-                                    let image = v.image.clone();
+                                    let image = v.image.as_ref().clone();
                                     v.run
                                         .ticket
                                         .commit_if_active(|| pin_at_zoom(image, r, zoom, c))?;
@@ -403,6 +418,14 @@ impl Render for LongView {
                             Ok(())
                         })();
                         if let Err(e) = out {
+                            if !v
+                                .run
+                                .ticket
+                                .cancelled
+                                .load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                v.run.ticket.error("LONG_ACTION_FAILED", &e);
+                            }
                             v.error = e;
                             c.notify();
                         }
@@ -458,14 +481,15 @@ pub fn long_preview(
             let r = run.clone();
             w.on_window_should_close(c, move |_, c| {
                 r.finish(Ok(None), c);
-                true
+                false
             });
             c.new(|_| LongView {
-                image,
+                image: Arc::new(image),
                 display,
                 anchor,
                 run: run.clone(),
                 error: String::new(),
+                saving: false,
             })
         },
     )

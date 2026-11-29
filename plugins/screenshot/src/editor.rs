@@ -26,11 +26,15 @@ pub struct Run {
     pub ticket: Ticket,
     pub views: RefCell<Vec<AnyWindowHandle>>,
     pub ended: Cell<bool>,
+    dialog: RefCell<Option<Rc<native::SaveDialog>>>,
 }
 impl Run {
     pub fn clear(&self, cx: &mut App) {
+        self.clear_then(cx, || {});
+    }
+    fn clear_then(&self, cx: &mut App, after: impl FnOnce() + 'static) {
         let windows = self.views.take();
-        cx.defer(move |cx| {
+        let close = move |cx: &mut App| {
             for win in windows {
                 let _ = win.update(cx, |_, w, _| {
                     native::hide(native::hwnd(w));
@@ -38,20 +42,125 @@ impl Run {
                 });
             }
             native::flush();
-        });
+            after();
+        };
+        let dialog = self.dialog.borrow().clone();
+        if let Some(dialog) = dialog {
+            dialog.dismiss();
+            cx.spawn(async move |cx| {
+                dialog.wait().await;
+                cx.update(close);
+            })
+            .detach();
+        } else {
+            cx.defer(close);
+        }
     }
     pub fn finish(&self, r: Result<Option<(&'static str, u32, u32)>, String>, cx: &mut App) {
         if !self.ended.replace(true) {
             if matches!(&r, Ok(None)) {
                 self.ticket.cancel();
             }
-            self.clear(cx);
             let ticket = self.ticket.clone();
-            cx.defer(move |_| ticket.done(r));
+            self.clear_then(cx, move || ticket.done(r));
         }
     }
     pub fn complete(&self, name: &'static str, a: Area, cx: &mut App) {
         self.finish(Ok(Some((name, a.w as u32, a.h as u32))), cx);
+    }
+
+    pub fn active(&self, owner: AnyWindowHandle) -> bool {
+        !self.ended.get()
+            && !self.ticket.cancelled.load(Ordering::Acquire)
+            && self.views.borrow().contains(&owner)
+    }
+
+    pub fn choose_path(
+        self: &Rc<Self>,
+        w: &Window,
+        format: native::SaveFormat,
+        cx: &App,
+    ) -> Task<Result<Option<std::path::PathBuf>, String>> {
+        let run = self.clone();
+        let owner = w.window_handle();
+        let hwnd = native::hwnd(w);
+        cx.spawn(async move |_| {
+            if !run.active(owner) || run.dialog.borrow().is_some() {
+                return Ok(None);
+            }
+            run.ticket.diagnostic("info", "SAVE_DIALOG_OPEN");
+            let choice = match native::open_save_dialog(hwnd, format, run.ticket.cancelled.clone())
+            {
+                Ok((dialog, result)) => {
+                    *run.dialog.borrow_mut() = Some(Rc::new(dialog));
+                    let picked = result
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err("保存对话框已退出".into()));
+                    run.dialog.borrow_mut().take();
+                    picked
+                }
+                Err(e) => Err(e),
+            };
+            if !run.active(owner) {
+                return Ok(None);
+            }
+            if let Err(e) = &choice {
+                run.ticket.error("SAVE_DIALOG_FAILED", e);
+            }
+            choice
+        })
+    }
+
+    pub fn save_image(
+        self: &Rc<Self>,
+        w: &Window,
+        format: native::SaveFormat,
+        area: Area,
+        cx: &App,
+        pixels: impl FnOnce() -> Result<Arc<RgbaImage>, String> + Send + 'static,
+    ) -> Task<Result<(), String>> {
+        let choice = self.choose_path(w, format, cx);
+        let run = self.clone();
+        let owner = w.window_handle();
+        let worker = cx.background_executor().clone();
+        cx.spawn(async move |cx| {
+            let Some(path) = choice.await? else {
+                return Ok(());
+            };
+            if !run.active(owner) {
+                return Ok(());
+            }
+            let prepared = worker
+                .spawn(async move {
+                    let image = pixels()?;
+                    native::prepare_image(&image, &path)
+                })
+                .await;
+            if !run.active(owner) {
+                return Ok(());
+            }
+            let result = prepared.and_then(|(tmp, destination)| {
+                cx.update(|cx| {
+                    run.ticket.commit_if_active(|| {
+                        tmp.persist(destination).map_err(|e| e.to_string())?;
+                        let outcome = if format == native::SaveFormat::LongPng {
+                            "long-saved"
+                        } else {
+                            "saved"
+                        };
+                        run.complete(outcome, area, cx);
+                        Ok(())
+                    })
+                })
+            });
+            if let Err(e) = &result
+                && run.active(owner)
+            {
+                run.ticket.error("IMAGE_SAVE_FAILED", e);
+            }
+            result
+        })
     }
 }
 pub fn texture(mut img: RgbaImage) -> Arc<RenderImage> {
@@ -71,6 +180,21 @@ fn crop(img: &RgbaImage, r: Area, b: Area) -> RgbaImage {
     .to_image()
 }
 
+fn selection_image(
+    frame: &RgbaImage,
+    selected: Area,
+    desktop: Area,
+    marks: &[Mark],
+    draft: Option<&Mark>,
+) -> Result<RgbaImage, String> {
+    let base = crop(frame, selected, desktop);
+    if marks.is_empty() && draft.is_none() {
+        Ok(base)
+    } else {
+        annotation::render(&base, marks, draft)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Gesture {
     New(Pt),
@@ -85,7 +209,7 @@ struct AnnotationPreview {
 struct Model {
     run: Rc<Run>,
     bounds: Area,
-    frame: RgbaImage,
+    frame: Arc<RgbaImage>,
     monitors: Vec<Area>,
     windows: Vec<Area>,
     pointer: Pt,
@@ -127,11 +251,13 @@ impl Model {
     }
     fn final_image(&self) -> Result<RgbaImage, String> {
         let r = self.selected.ok_or("请先框选")?;
-        let base = crop(&self.frame, r, self.bounds);
-        if self.marks.is_empty() && self.draft.is_none() {
-            return Ok(base);
-        }
-        annotation::render(&base, &self.marks, self.draft.as_ref())
+        selection_image(
+            &self.frame,
+            r,
+            self.bounds,
+            &self.marks,
+            self.draft.as_ref(),
+        )
     }
     fn annotation_preview(&mut self) -> Option<&(Area, RgbaImage)> {
         if self
@@ -312,13 +438,31 @@ impl Overlay {
                     run.complete("copied", r, cx);
                 }
                 "另存" => {
-                    if let Some(path) = native::save_dialog(h, false, false)? {
-                        if run.ticket.cancelled.load(Ordering::Acquire) {
-                            return Ok(());
+                    m.busy = true;
+                    let frame = m.frame.clone();
+                    let bounds = m.bounds;
+                    let marks = m.marks.clone();
+                    let draft = m.draft.clone();
+                    let task = run.save_image(w, native::SaveFormat::Image, r, cx, move || {
+                        selection_image(&frame, r, bounds, &marks, draft.as_ref()).map(Arc::new)
+                    });
+                    let model = self.model.clone();
+                    let owner = w.window_handle();
+                    cx.spawn(async move |_, cx| {
+                        let result = task.await;
+                        if !run.active(owner) {
+                            return;
                         }
-                        native::save_image(&m.final_image()?, &path, &run.ticket)?;
-                        run.complete("saved", r, cx);
-                    }
+                        cx.update(|cx| {
+                            let mut m = model.borrow_mut();
+                            m.busy = false;
+                            if let Err(e) = result {
+                                m.notice = e;
+                            }
+                            cx.refresh_windows();
+                        });
+                    })
+                    .detach();
                 }
                 "钉图" => {
                     let pixels = m.final_image()?;
@@ -354,7 +498,10 @@ impl Overlay {
                                 Ok(()) => {
                                     run.complete(if id == "二维码" { "qr" } else { "ocr" }, r, cx)
                                 }
-                                Err(why) => m.notice = why,
+                                Err(why) => {
+                                    run.ticket.error("RECOGNITION_FAILED", &why);
+                                    m.notice = why;
+                                }
                             }
                             cx.refresh_windows();
                         });
@@ -386,6 +533,9 @@ impl Overlay {
             Ok(())
         })();
         if let Err(e) = result {
+            if !m.run.ticket.cancelled.load(Ordering::Acquire) {
+                m.run.ticket.error("EDITOR_ACTION_FAILED", &e);
+            }
             m.notice = e;
         }
         cx.refresh_windows();
@@ -487,7 +637,7 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
     let model = Rc::new(RefCell::new(Model {
         run: run.clone(),
         bounds,
-        frame,
+        frame: Arc::new(frame),
         monitors: monitors.clone(),
         windows: native::window_candidates(),
         pointer: p,
@@ -535,7 +685,7 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
             let close = run.clone();
             w.on_window_should_close(cx, move |_, cx| {
                 close.finish(Ok(None), cx);
-                true
+                false
             });
             w.focus(&focus, cx);
             cx.new(|c| {
@@ -594,6 +744,7 @@ pub fn serve(rx: async_channel::Receiver<Ui>) {
                                     ticket,
                                     views: Default::default(),
                                     ended: Cell::new(false),
+                                    dialog: Default::default(),
                                 });
                                 if let Err(e) = start(run.clone(), cx) {
                                     run.finish(Err(e), cx);
@@ -611,12 +762,14 @@ pub fn serve(rx: async_channel::Receiver<Ui>) {
                         });
                         cmd = rx.recv().await.ok();
                     }
-                    cx.update(|cx| {
-                        if let Some(run) = current {
-                            run.finish(Ok(None), cx);
+                    if let Some(run) = current {
+                        cx.update(|cx| run.finish(Ok(None), cx));
+                        let dialog = run.dialog.borrow().clone();
+                        if let Some(dialog) = dialog {
+                            dialog.wait().await;
                         }
-                        cx.quit();
-                    });
+                    }
+                    cx.update(|cx| cx.quit());
                 })
                 .detach();
             });

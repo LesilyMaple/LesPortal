@@ -3,17 +3,27 @@ use gpui_kit::Window;
 use image::RgbaImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
+    cell::RefCell,
     ffi::OsString,
     mem::size_of,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
-    System::{DataExchange::*, Memory::*},
+    System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        DataExchange::*,
+        Memory::*,
+        Threading::GetCurrentThreadId,
+    },
     UI::{Controls::Dialogs::*, HiDpi::*, WindowsAndMessaging::*},
 };
 
@@ -362,7 +372,122 @@ unsafe extern "system" fn file_format_changed(
     }
     0
 }
-pub fn save_dialog(owner: HWND, video: bool, long: bool) -> Result<Option<PathBuf>, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SaveFormat {
+    Image,
+    LongPng,
+    Mp4,
+}
+
+pub struct SaveDialog {
+    stop: Arc<AtomicBool>,
+    finished: async_channel::Receiver<()>,
+}
+
+impl SaveDialog {
+    pub fn dismiss(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+    pub async fn wait(&self) {
+        let _ = self.finished.recv().await;
+    }
+}
+
+type SaveChoice = Result<Option<PathBuf>, String>;
+
+pub fn open_save_dialog(
+    owner: HWND,
+    format: SaveFormat,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(SaveDialog, async_channel::Receiver<SaveChoice>), String> {
+    let (result, choice) = async_channel::bounded(1);
+    let (alive, finished) = async_channel::bounded::<()>(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    // The owner is kept alive by Run until this thread leaves the native modal loop.
+    let owner = owner as isize;
+    std::thread::Builder::new()
+        .name("screenshot-save-dialog".into())
+        .spawn(move || {
+            let picked = show_save_dialog(owner as HWND, format, cancelled, stopping);
+            drop(alive);
+            let _ = result.try_send(picked);
+        })
+        .map_err(|e| format!("无法启动保存对话框 · {e}"))?;
+    Ok((SaveDialog { stop, finished }, choice))
+}
+
+thread_local! {
+    static DIALOG_CANCEL: RefCell<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+}
+
+// Closing both the shell dialog and an open overwrite prompt is necessary
+// before Windows can release the owner. Only touch dialogs on this dedicated STA.
+unsafe extern "system" fn cancel_save_dialog(_: HWND, _: u32, _: usize, _: u32) {
+    if DIALOG_CANCEL.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|(cancel, stop)| {
+            cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire)
+        })
+    }) {
+        unsafe {
+            EnumThreadWindows(GetCurrentThreadId(), Some(close_save_dialog), 0);
+        }
+    }
+}
+
+unsafe extern "system" fn close_save_dialog(hwnd: HWND, _: LPARAM) -> i32 {
+    let mut class = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    if class[..n as usize]
+        .iter()
+        .copied()
+        .eq("#32770".encode_utf16())
+    {
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+fn show_save_dialog(
+    owner: HWND,
+    format: SaveFormat,
+    cancelled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> SaveChoice {
+    if cancelled.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    if hr < 0 {
+        return Err(format!("初始化保存对话框失败 · HRESULT 0x{hr:08X}"));
+    }
+    let timer = unsafe { SetTimer(null_mut(), 0, 100, Some(cancel_save_dialog)) };
+    if timer == 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe {
+            CoUninitialize();
+        }
+        return Err(format!("无法监听保存对话框取消 · {error}"));
+    }
+    DIALOG_CANCEL.with(|slot| slot.replace(Some((cancelled.clone(), stop.clone()))));
+    let picked = if cancelled.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+        Ok(None)
+    } else {
+        choose_path(owner, format)
+    };
+    DIALOG_CANCEL.with(|slot| slot.take());
+    unsafe {
+        KillTimer(null_mut(), timer);
+        CoUninitialize();
+    }
+    picked
+}
+
+fn choose_path(owner: HWND, format: SaveFormat) -> SaveChoice {
+    let video = format == SaveFormat::Mp4;
+    let long = format == SaveFormat::LongPng;
     let filters = if video {
         "MP4 视频\0*.mp4\0\0"
     } else if long {
@@ -402,10 +527,13 @@ pub fn save_dialog(owner: HWND, video: bool, long: bool) -> Result<Option<PathBu
         ..Default::default()
     };
     if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
-        return if unsafe { CommDlgExtendedError() } == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        return if error == 0 {
             Ok(None)
         } else {
-            Err("无法打开保存对话框".into())
+            Err(format!(
+                "无法打开保存对话框 · CommDlgExtendedError 0x{error:04X}"
+            ))
         };
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -426,13 +554,21 @@ pub fn save_dialog(owner: HWND, video: bool, long: bool) -> Result<Option<PathBu
     }
     Ok(Some(destination))
 }
-pub fn save_image(img: &RgbaImage, dst: &Path, ticket: &crate::ipc::Ticket) -> Result<(), String> {
+pub fn prepare_image(
+    img: &RgbaImage,
+    dst: &Path,
+) -> Result<(tempfile::NamedTempFile, PathBuf), String> {
     use image::ImageFormat;
-    let parent = dst.parent().ok_or("无效的保存路径")?;
+    let parent = dst
+        .parent()
+        .ok_or("无效的保存路径")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let name = dst.file_name().ok_or("无效的保存文件名")?;
     let jpeg = dst
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| e.to_string())?;
     let mut writer = std::io::BufWriter::new(tmp.as_file_mut());
     if jpeg {
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 90)
@@ -444,5 +580,6 @@ pub fn save_image(img: &RgbaImage, dst: &Path, ticket: &crate::ipc::Ticket) -> R
     }
     std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
     drop(writer);
-    ticket.commit_if_active(|| tmp.persist(dst).map(|_| ()).map_err(|e| e.to_string()))
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    Ok((tmp, parent.join(name)))
 }

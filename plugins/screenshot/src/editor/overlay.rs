@@ -217,7 +217,7 @@ impl Render for Overlay {
                 let w0 = 13.min(m.bounds.w as u32);
                 let h0 = 13.min(m.bounds.h as u32);
                 let sample = image::imageops::crop_imm(
-                    &m.frame,
+                    m.frame.as_ref(),
                     (p.x - 6).clamp(0, m.bounds.w - w0 as i32) as u32,
                     (p.y - 6).clamp(0, m.bounds.h - h0 as i32) as u32,
                     w0,

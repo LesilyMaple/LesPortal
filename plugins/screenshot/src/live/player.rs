@@ -159,6 +159,11 @@ impl Player {
         };
         if self.decoder.send(cmd).is_err() {
             self.notice = "视频预览解码器已停止".into();
+            if !self.run.ticket.cancelled.load(Ordering::Acquire) {
+                self.run
+                    .ticket
+                    .error("DECODER_HANDOFF_FAILED", &self.notice);
+            }
             self.playing = false;
         }
         cx.notify();
@@ -181,6 +186,11 @@ impl Player {
         if self.decoder.send(Command::Release(cmd)).is_err() {
             self.busy = false;
             self.notice = "无法交接录屏文件，原分段已保留".into();
+            if !self.run.ticket.cancelled.load(Ordering::Acquire) {
+                self.run
+                    .ticket
+                    .error("DECODER_HANDOFF_FAILED", &self.notice);
+            }
         }
         cx.notify();
     }
@@ -213,14 +223,27 @@ impl Player {
                 self.seek(self.at, self.playing, cx);
             }
             "循环" => self.repeat = !self.repeat,
-            "另存 MP4" => match native::save_dialog(native::hwnd(w), true, false) {
-                _ if self.run.ended.get() || self.run.ticket.cancelled.load(Ordering::Acquire) => {
-                    self.release(RecordCommand::Keep, cx);
-                }
-                Ok(Some(path)) => self.release(RecordCommand::Save(path), cx),
-                Ok(None) => {}
-                Err(e) => self.notice = e,
-            },
+            "另存 MP4" => {
+                self.busy = true;
+                let owner = w.window_handle();
+                let choice = self.run.choose_path(w, native::SaveFormat::Mp4, cx);
+                cx.spawn(async move |view, cx| {
+                    let result = choice.await;
+                    let _ = view.update(cx, |v, cx| {
+                        if !v.run.active(owner) {
+                            return;
+                        }
+                        v.busy = false;
+                        match result {
+                            Ok(Some(path)) => v.release(RecordCommand::Save(path), cx),
+                            Ok(None) => {}
+                            Err(e) => v.notice = e,
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             "丢弃" => self.confirm_discard = true,
             "确认丢弃" => self.release(RecordCommand::Discard, cx),
             "保留" => self.confirm_discard = false,
@@ -411,6 +434,9 @@ pub(super) fn open(
                                 }
                                 Frame::Error(id, s) if id == v.generation => {
                                     v.playing = false;
+                                    if !v.run.ticket.cancelled.load(Ordering::Acquire) {
+                                        v.run.ticket.error("PREVIEW_DECODE_FAILED", &s);
+                                    }
                                     v.notice = s;
                                 }
                                 _ => {}
