@@ -509,10 +509,15 @@ fn show_save_dialog(
     picked
 }
 
-fn longshot_directory() -> Option<Vec<u16>> {
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath};
+fn default_save_directory(video: bool) -> Option<Vec<u16>> {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_Videos, SHGetKnownFolderPath};
     let mut folder = null_mut();
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, 0, null_mut(), &mut folder) };
+    let known = if video {
+        &FOLDERID_Videos
+    } else {
+        &FOLDERID_Pictures
+    };
+    let hr = unsafe { SHGetKnownFolderPath(known, 0, null_mut(), &mut folder) };
     if folder.is_null() {
         return None;
     }
@@ -540,31 +545,26 @@ fn choose_path(owner: HWND, format: SaveFormat) -> SaveChoice {
         "PNG 图片\0*.png\0JPEG 图片\0*.jpg;*.jpeg\0\0"
     };
     let filters: Vec<_> = filters.encode_utf16().collect();
-    let directory = if long { longshot_directory() } else { None };
+    let directory = default_save_directory(video);
     let mut buf = vec![0u16; 32768];
-    let base = if long {
-        let mut now = SYSTEMTIME::default();
-        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
-        format!(
-            "longshot-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
-            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
-        )
-    } else if video {
-        "录屏".to_owned()
-    } else {
-        "截图".to_owned()
+    let (title, prefix, suffix) = match format {
+        SaveFormat::Image => (windows_sys::w!("保存截图"), "screenshot", ""),
+        SaveFormat::LongPng => (windows_sys::w!("保存长截图"), "longshot", ".png"),
+        SaveFormat::Mp4 => (windows_sys::w!("保存录屏"), "record", ".mp4"),
     };
+    let mut now = SYSTEMTIME::default();
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+    let base = format!(
+        "{prefix}-{:04}{:02}{:02}-{:02}{:02}{:02}{suffix}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+    );
     for (b, c) in buf.iter_mut().zip(base.encode_utf16()) {
         *b = c;
     }
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
-        lpstrTitle: if long {
-            windows_sys::w!("保存长截图")
-        } else {
-            null()
-        },
+        lpstrTitle: title,
         lpstrInitialDir: directory.as_ref().map_or(null(), |path| path.as_ptr()),
         lpstrFilter: filters.as_ptr(),
         nFilterIndex: 1,
