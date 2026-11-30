@@ -226,6 +226,33 @@ impl Child {
             _ => Err(last_error("WaitForSingleObject")),
         }
     }
+    /// Keep both handles until Windows signals that the child's file handles are closed.
+    pub fn stop_and_wait(&self, wait: Duration) -> io::Result<()> {
+        if self.done(Duration::ZERO)? {
+            return Ok(());
+        }
+        if let Err(e) = check("TerminateJobObject", unsafe {
+            TerminateJobObject(self.job.as_raw_handle(), 1)
+        }) {
+            // The decoder may have finished between the poll and the stop request.
+            if !self.done(Duration::ZERO)? {
+                return Err(e);
+            }
+        }
+        if self.done(wait)? {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(WAIT_TIMEOUT as i32))
+        }
+    }
+
+    pub fn join_stopped_readers(self) {
+        drop(self.job);
+        // A deliberately interrupted frame may end halfway through its payload.
+        let _ = self.output.join();
+        let _ = self.errors.join();
+    }
+
     pub fn finish(mut self, wait: Duration) -> Result<Vec<u8>, String> {
         self.stdin.take();
         let timed_out = !self.done(wait).map_err(|e| e.to_string())?;

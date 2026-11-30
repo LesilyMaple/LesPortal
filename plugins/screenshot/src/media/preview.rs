@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use super::{
     process::{self, Child},
     recording::{ffmpeg, file_url},
@@ -87,13 +90,35 @@ impl PreviewStream {
             child: Some(child),
         })
     }
+    pub fn release(active: &mut Option<Self>) -> Result<(), String> {
+        if let Some(child) = active.as_ref().and_then(|stream| stream.child.as_ref()) {
+            child
+                .stop_and_wait(Duration::from_secs(5))
+                .map_err(|e| format!("释放录屏预览文件失败，请重试 · {e}"))?;
+        }
+        if let Some(Self { rx, child }) = active.take() {
+            // The reader may be blocked sending a frame to a full queue.
+            drop(rx);
+            if let Some(child) = child {
+                child.join_stopped_readers();
+            }
+        }
+        Ok(())
+    }
     pub fn try_frame(&mut self) -> Result<Option<RgbaImage>, String> {
         match self.rx.try_recv() {
             Ok(img) => Ok(Some(img)),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => {
+                if let Some(child) = self.child.as_ref()
+                    && !child
+                        .done(Duration::from_secs(2))
+                        .map_err(|e| e.to_string())?
+                {
+                    return Err("预览帧管道已关闭，解码器仍在运行".into());
+                }
                 if let Some(child) = self.child.take() {
-                    child.finish(Duration::from_secs(2))?;
+                    child.finish(Duration::ZERO)?;
                 }
                 Ok(None)
             }

@@ -18,8 +18,8 @@ use std::{
 };
 
 enum Command {
-    Play(u64, f64, f64),
-    Still(u64, f64),
+    Play(f64, f64),
+    Still(f64),
     Pause,
     Release(RecordCommand),
 }
@@ -27,13 +27,14 @@ enum Frame {
     Image(u64, f64, Arc<RenderImage>),
     End(u64),
     Error(u64, String),
+    CommandFailed(u64, &'static str, String),
 }
 const SPEEDS: [f64; 6] = [0.5, 1., 1.5, 2., 3., 4.];
 
 fn decode(
     path: &Path,
     max_width: u32,
-    commands: mpsc::Receiver<Command>,
+    commands: mpsc::Receiver<(u64, Command)>,
     frames: &async_channel::Sender<Frame>,
     rec: &mpsc::Sender<RecordCommand>,
 ) {
@@ -50,16 +51,31 @@ fn decode(
         } else {
             Duration::from_secs(60)
         };
-        match commands.recv_timeout(wait) {
-            Ok(Command::Pause) => {
-                drop(stream.take());
+        let received = commands.recv_timeout(wait);
+        if let Ok((id, _)) = &received
+            && let Err(reason) = media::PreviewStream::release(&mut stream)
+        {
+            if frames
+                .send_blocking(Frame::CommandFailed(*id, "PREVIEW_RELEASE_FAILED", reason))
+                .is_err()
+            {
+                break;
             }
-            Ok(Command::Release(cmd)) => {
-                drop(stream.take());
-                let _ = rec.send(cmd);
+            continue;
+        }
+        match received {
+            Ok((_, Command::Pause)) => {}
+            Ok((id, Command::Release(cmd))) => {
+                if rec.send(cmd).is_err() {
+                    let _ = frames.send_blocking(Frame::CommandFailed(
+                        id,
+                        "DECODER_HANDOFF_FAILED",
+                        "无法交接录屏文件，已保留录像".into(),
+                    ));
+                    break;
+                }
             }
-            Ok(Command::Still(id, at)) => {
-                drop(stream.take());
+            Ok((id, Command::Still(at))) => {
                 let message = match media::preview_frame(path, at, max_width) {
                     Ok(image) => Frame::Image(id, at, texture(image)),
                     Err(e) => Frame::Error(id, e),
@@ -68,8 +84,7 @@ fn decode(
                     break;
                 }
             }
-            Ok(Command::Play(id, at, speed)) => {
-                drop(stream.take());
+            Ok((id, Command::Play(at, speed))) => {
                 generation = id;
                 position = at;
                 rate = speed;
@@ -113,8 +128,15 @@ fn decode(
                         next = Instant::now() + Duration::from_millis(8);
                     }
                     Err(e) => {
-                        drop(stream.take());
-                        if frames.send_blocking(Frame::Error(generation, e)).is_err() {
+                        // Keep the child owned if the release itself fails, so a queued
+                        // save/discard must still wait for it before touching the file.
+                        let reason = media::PreviewStream::release(&mut stream)
+                            .err()
+                            .unwrap_or(e);
+                        if frames
+                            .send_blocking(Frame::Error(generation, reason))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -122,6 +144,8 @@ fn decode(
             }
         }
     }
+    // A closed preview no longer issues file commands, but its decoder also needs reaping.
+    let _ = media::PreviewStream::release(&mut stream);
 }
 
 struct Player {
@@ -129,7 +153,7 @@ struct Player {
     session: Rc<record::Session>,
     area: Area,
     dir: PathBuf,
-    decoder: mpsc::Sender<Command>,
+    decoder: mpsc::Sender<(u64, Command)>,
     duration: f64,
     at: f64,
     generation: u64,
@@ -153,11 +177,11 @@ impl Player {
         self.playing = play;
         self.generation += 1;
         let cmd = if play {
-            Command::Play(self.generation, self.at, SPEEDS[self.speed])
+            Command::Play(self.at, SPEEDS[self.speed])
         } else {
-            Command::Still(self.generation, self.at)
+            Command::Still(self.at)
         };
-        if self.decoder.send(cmd).is_err() {
+        if self.decoder.send((self.generation, cmd)).is_err() {
             self.notice = "视频预览解码器已停止".into();
             if !self.run.ticket.cancelled.load(Ordering::Acquire) {
                 self.run
@@ -183,7 +207,11 @@ impl Player {
         self.busy = true;
         self.playing = false;
         self.generation += 1;
-        if self.decoder.send(Command::Release(cmd)).is_err() {
+        if self
+            .decoder
+            .send((self.generation, Command::Release(cmd)))
+            .is_err()
+        {
             self.busy = false;
             self.notice = "无法交接录屏文件，原分段已保留".into();
             if !self.run.ticket.cancelled.load(Ordering::Acquire) {
@@ -210,7 +238,11 @@ impl Player {
             "播放" if self.playing => {
                 self.generation += 1;
                 self.playing = false;
-                if self.decoder.send(Command::Pause).is_err() {
+                if self
+                    .decoder
+                    .send((self.generation, Command::Pause))
+                    .is_err()
+                {
                     self.notice = "视频预览解码器已停止".into();
                     self.run
                         .ticket
@@ -360,6 +392,14 @@ pub(super) fn open(
                                     if v.repeat {
                                         v.seek(0., true, cx);
                                     }
+                                }
+                                Frame::CommandFailed(id, code, reason) if id == v.generation => {
+                                    if !v.run.ticket.cancelled.load(Ordering::Acquire) {
+                                        v.run.ticket.error(code, &reason);
+                                        v.notice = reason;
+                                    }
+                                    v.busy = false;
+                                    v.playing = false;
                                 }
                                 Frame::Error(id, s) if id == v.generation => {
                                     v.playing = false;
