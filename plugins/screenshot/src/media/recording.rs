@@ -10,15 +10,20 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle},
+    },
     path::{Component, Path, PathBuf, Prefix},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, FILE_SHARE_WRITE,
+    DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, ReOpenFile,
+    SetFileInformationByHandle,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -290,6 +295,162 @@ fn pin_directory(path: &Path) -> io::Result<fs::File> {
     }
     Ok(file)
 }
+
+const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupPart {
+    Segment,
+    Index,
+    Preview,
+    Directory,
+}
+
+impl CleanupPart {
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Segment => ("录屏分段", "MP4_CLEANUP_SEGMENT_FAILED"),
+            Self::Index => ("录屏分段清单", "MP4_CLEANUP_INDEX_FAILED"),
+            Self::Preview => ("录屏 MP4", "MP4_CLEANUP_PREVIEW_FAILED"),
+            Self::Directory => ("录屏会话目录", "MP4_CLEANUP_DIR_FAILED"),
+        }
+    }
+    fn failure(self, cause: io::Error) -> CleanupError {
+        CleanupError {
+            part: self,
+            cause,
+            rollback: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CleanupError {
+    part: CleanupPart,
+    cause: io::Error,
+    rollback: Option<(CleanupPart, io::Error)>,
+}
+impl CleanupError {
+    pub fn report(&self, ticket: &Ticket) {
+        let error = self.cause.to_string();
+        ticket.error(self.part.labels().1, &error);
+        ticket.error("MP4_CLEANUP_FAILED", &error);
+        if let Some((part, cause)) = &self.rollback {
+            ticket.error(part.labels().1, &cause.to_string());
+            ticket.error("MP4_CLEANUP_ROLLBACK_FAILED", &cause.to_string());
+        }
+    }
+    pub fn message(&self) -> String {
+        let name = self.part.labels().0;
+        if matches!(self.cause.raw_os_error(), Some(32 | 33)) {
+            if self.part == CleanupPart::Preview {
+                return "录像文件正在使用，请关闭占用它的程序后重试，也可尝试另存录像。".into();
+            }
+            return format!("{name}正在使用，请关闭占用它的程序后重试。");
+        }
+        format!("清理{name}失败 · {}", self.cause)
+    }
+}
+
+fn disposition(file: &fs::File, delete: bool) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Retain all DELETE handles until every file is marked. In particular, a
+/// non-sharing player must never cost the user their recoverable segments.
+fn delete_media_files(
+    dir: &Path,
+    last: u32,
+    active: Option<&Ticket>,
+) -> Result<bool, CleanupError> {
+    let mut files = Vec::new();
+    let names = (1..=last)
+        .map(|n| (CleanupPart::Segment, format!("segment-{n:06}.mkv")))
+        .chain([
+            (CleanupPart::Index, "segments.ffconcat".into()),
+            (CleanupPart::Preview, "recording.mp4".into()),
+        ]);
+    for (part, name) in names {
+        let file = match fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir.join(name))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(part.failure(e)),
+        };
+        let meta = file.metadata().map_err(|e| part.failure(e))?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(part.failure(io::Error::other("文件已被替换")));
+        }
+        if meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0 {
+            return Err(part.failure(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "文件带有只读属性",
+            )));
+        }
+        files.push((part, file));
+    }
+    // Cancellation may win while the files are being inspected. Once accepted,
+    // a discard commits the complete set before passing the gate to cancellation.
+    let _gate = active.map(|t| t.commit_gate.lock().unwrap_or_else(|p| p.into_inner()));
+    if active.is_some_and(|t| t.cancelled.load(Ordering::Acquire)) {
+        return Ok(false);
+    }
+    for (index, (part, file)) in files.iter().enumerate() {
+        if let Err(e) = disposition(file, true) {
+            let mut error = part.failure(e);
+            for (previous, file) in files[..index].iter().rev() {
+                if let Err(e) = disposition(file, false) {
+                    error.rollback.get_or_insert((*previous, e));
+                }
+            }
+            return Err(error);
+        }
+    }
+    drop(files);
+    Ok(true)
+}
+
+fn remove_session_directory(guard: fs::File) -> io::Result<()> {
+    fn reopen(file: &fs::File, access: u32) -> io::Result<fs::File> {
+        let handle = unsafe {
+            ReOpenFile(
+                file.as_raw_handle(),
+                access,
+                SHARE_ALL,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { fs::File::from_raw_handle(handle) })
+    }
+    // The lifetime guard denies DELETE. Keep a sharing handle to the same
+    // directory while releasing that guard, then reopen the object by handle.
+    let anchor = reopen(&guard, FILE_READ_ATTRIBUTES)?;
+    drop(guard);
+    let delete = reopen(&anchor, DELETE)?;
+    match disposition(&delete, true) {
+        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        other => other,
+    }
+}
 pub struct PreparedRecording {
     area: Area,
     display: RecordingDisplay,
@@ -350,12 +511,13 @@ impl Recording {
             finished: false,
         };
         if let Err(e) = rec.resume(ticket) {
-            drop(rec.dir_guard.take());
-            let _ = fs::remove_dir(&rec.dir);
+            if let Some(guard) = rec.dir_guard.take() {
+                let _ = remove_session_directory(guard);
+            }
             return Err(e);
         }
         if let Err(e) = check_cancel(cancel) {
-            rec.discard()?;
+            let _ = rec.discard(None).map_err(|e| e.message())?;
             return Err(e);
         }
         Ok(rec)
@@ -581,35 +743,21 @@ impl Recording {
                 .map_err(|e| io_failure("MP4_REPLACE_FAILED")(e.error))
         })
     }
-    fn cleanup(&mut self) -> io::Result<()> {
-        // Only remove generated names in the private UUID directory. Leave any user additions intact.
-        if !self.dir.try_exists()? {
-            return Ok(());
-        }
-        if fs::symlink_metadata(&self.dir)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("临时目录已被替换"));
-        }
-        for name in (1..=self.next_segment)
-            .map(|n| format!("segment-{n:06}.mkv"))
-            .chain(["segments.ffconcat".into(), "recording.mp4".into()])
-        {
-            let path = self.dir.join(name);
-            if let Err(e) = fs::remove_file(path)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                return Err(e);
-            }
-        }
-        drop(self.dir_guard.take());
-        match fs::remove_dir(&self.dir) {
-            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
-            other => other,
-        }
-    }
-    pub fn discard(&mut self) -> Result<(), String> {
+    /// A directory warning follows successful removal of all owned media.
+    pub fn discard(
+        &mut self,
+        active: Option<&Ticket>,
+    ) -> Result<Option<CleanupError>, CleanupError> {
         let _ = self.pause();
         self.finished = true;
-        self.cleanup().map_err(|e| e.to_string())
+        if self.dir_guard.is_none() || !delete_media_files(&self.dir, self.next_segment, active)? {
+            return Ok(None);
+        }
+        Ok(self
+            .dir_guard
+            .take()
+            .and_then(|guard| remove_session_directory(guard).err())
+            .map(|e| CleanupPart::Directory.failure(e)))
     }
 }
 impl Drop for Recording {
@@ -684,6 +832,64 @@ fn movie_duration(path: &Path) -> io::Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_preview_preserves_owned_files_and_discard_can_be_retried() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let files = [
+            "segment-000001.mkv",
+            "segments.ffconcat",
+            "recording.mp4",
+            "notes.txt",
+        ];
+        for name in files {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        let preview = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(dir.join("recording.mp4"))
+            .unwrap();
+
+        let error = delete_media_files(dir, 1, None).unwrap_err();
+        assert_eq!(error.part, CleanupPart::Preview);
+        assert_eq!(error.cause.raw_os_error(), Some(32));
+        for name in files {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), name);
+        }
+
+        drop(preview);
+        assert!(delete_media_files(dir, 1, None).unwrap());
+        for name in &files[..3] {
+            assert!(!dir.join(name).exists());
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "notes.txt"
+        );
+        assert!(remove_session_directory(pin_directory(dir).unwrap()).is_ok());
+        assert!(dir.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn empty_directory_lock_is_reported_after_owned_media_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("session");
+        fs::create_dir(&dir).unwrap();
+        let guard = pin_directory(&dir).unwrap();
+        let external = pin_directory(&dir).unwrap();
+        fs::write(dir.join("recording.mp4"), "preview").unwrap();
+        assert!(delete_media_files(&dir, 0, None).unwrap());
+        assert_eq!(
+            remove_session_directory(guard).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        assert!(!dir.join("recording.mp4").exists());
+        drop(external);
+        remove_session_directory(pin_directory(&dir).unwrap()).unwrap();
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn single_segment_input_bypasses_concat() {

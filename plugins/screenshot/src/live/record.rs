@@ -152,7 +152,6 @@ fn worker(
     ticket: &Ticket,
 ) -> Result<(), String> {
     let cancelled = ticket.cancelled.as_ref();
-    let gate = &ticket.commit_gate;
     let send = |event| events.send_blocking(event).is_ok();
     ticket.diagnostic("info", "RECORDING_STARTING");
     let root = PathBuf::from(
@@ -273,43 +272,35 @@ fn worker(
                 } else {
                     exported = true;
                     ticket.diagnostic("info", "MP4_EXPORT_SAVED");
-                    match rec.discard() {
-                        Ok(()) => {
+                    match rec.discard(None) {
+                        Ok(None) => {
                             send(Event::Saved);
                             return Ok(());
                         }
-                        Err(e) => {
-                            // Saving succeeded even if some recovery files remain.
-                            ticket.error("MP4_CLEANUP_FAILED", &e);
+                        Ok(Some(e)) | Err(e) => {
+                            // The exported file is already committed.
+                            e.report(ticket);
                             send(Event::SavedWithRecovery);
                             Ok(())
                         }
                     }
                 }
             }
-            Command::Discard if !exported => {
-                // Confirm discard and cancellation in the same order as save.
-                // Once accepted, cleanup owns only this recording's known files.
-                {
-                    let _commit = gate.lock().unwrap_or_else(|e| e.into_inner());
-                    if cancelled.load(Ordering::Acquire) {
-                        send(Event::Closed);
-                        return Ok(());
+            Command::Discard if !exported => match rec.discard(Some(ticket)) {
+                Ok(warning) => {
+                    if let Some(warning) = warning {
+                        warning.report(ticket);
                     }
+                    send(Event::Closed);
+                    return Ok(());
                 }
-                match rec.discard() {
-                    Ok(()) => {
-                        send(Event::Closed);
-                        return Ok(());
+                Err(e) => {
+                    if !cancelled.load(Ordering::Acquire) {
+                        e.report(ticket);
                     }
-                    Err(e) => {
-                        if !cancelled.load(Ordering::Acquire) {
-                            ticket.error("MP4_CLEANUP_FAILED", &e);
-                        }
-                        Err(e)
-                    }
+                    Err(e.message())
                 }
-            }
+            },
             _ => Ok(()),
         };
         if let Err(e) = result {
