@@ -12,6 +12,14 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 录屏丢弃修复 0.4.8
+
+在「插件库 → 截图 → 选择升级 ZIP」导入 [Windows x64 完整版 0.4.8](target/screenshot-releases/discard-0.4.8-win-x64/LesPortal-Screenshot-0.4.8-win-x64.zip)。本次只更新含录屏的完整版，沿用已安装的 Host。
+
+0.4.7 的两次本机日志都先记录 `RECORDING_MP4_READY`，点丢弃时记录 `MP4_CLEANUP_FAILED` 和 `WIN32_00000020`。预览在正常播放、跳转和暂停后都可能留下正在退出的 FFmpeg。0.4.8 在后台等待解码器退出，才把文件交回给录屏线程。若其他程序仍占用录像，解除占用后可再次丢弃。已在其他位置保存的 MP4 独立于会话清理。
+
+已完成插件全目标 Release 类型检查、离线构建及 ZIP 核对。包内程序与 Release 产物一致，26 个受管资源的长度与 SHA-256 和上一版一致。ZIP 的 SHA-256 为 `c766ba0b89ec2724524d21284ded61bd3038f4969d11512770c073213305665d`。播放中和切换预览状态后立即丢弃、外部文件占用后的重试、按 Esc 保留录像均待用户在 Windows 实机验收。[操作步骤与预期](plugins/screenshot/README.md#用户实机验收)
+
 ## 截图插件 0.4.7
 
 在「插件库 → 截图 → 选择升级 ZIP」选对应功能的包。完整版含录屏、长截图、OCR 和二维码。原有动作、快捷键和授权策略继续有效，可信且已启用的插件默认直接执行。
