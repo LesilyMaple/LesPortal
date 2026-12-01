@@ -1,0 +1,526 @@
+mod placement;
+mod presentation;
+
+use crate::{
+    bridge::{FileChoice, Status, UiAction, UiEvent},
+    data::{Clean, Item, Kind, Payload, Stats},
+    native::FileCheck,
+};
+use gpui_kit::{
+    component::input::{InputEvent, InputState},
+    prelude::*,
+    *,
+};
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc::Sender},
+};
+
+pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
+            let appearance = std::env::var_os("LESPORTAL_APPEARANCE_FILE").map(PathBuf::from);
+            lesportal_ui::when_appearance_ready(appearance, cx, move |cx| {
+                cx.spawn(async move |cx| {
+                    let mut open: Option<(AnyWindowHandle, Entity<HistoryWindow>)> = None;
+                    while let Ok(event) = rx.recv().await {
+                        if matches!(event, UiEvent::Quit) {
+                            break;
+                        }
+                        cx.update(|cx| match event {
+                            UiEvent::Open { execution, status } => {
+                                if let Some((old, view)) = open.take() {
+                                    if view.read(cx).execution == execution
+                                        && old.update(cx, |_, w, _| w.activate_window()).is_ok()
+                                    {
+                                        open = Some((old, view));
+                                        return;
+                                    }
+                                    let _ = old.update(cx, |_, w, cx| {
+                                        view.update(cx, |view, _| view.closing = true);
+                                        w.remove_window();
+                                    });
+                                }
+                                let opts = WindowOptions {
+                                    window_bounds: Some(WindowBounds::centered(
+                                        size(px(740.), px(548.)),
+                                        cx,
+                                    )),
+                                    window_min_size: Some(size(px(380.), px(300.))),
+                                    ..Default::default()
+                                };
+                                let result = lesportal_ui::open_window(
+                                    "剪贴板历史",
+                                    opts,
+                                    cx,
+                                    |w, cx| {
+                                        placement::position(w);
+                                        cx.new(|cx| {
+                                            HistoryWindow::new(
+                                                execution.clone(),
+                                                status,
+                                                tx.clone(),
+                                                w,
+                                                cx,
+                                            )
+                                        })
+                                    },
+                                );
+                                match result {
+                                    Ok((handle, view)) => {
+                                        open = Some((handle, view));
+                                    }
+                                    Err(_) => {
+                                        let _ = tx.send(UiAction::Failed {
+                                            execution,
+                                            stage: "WINDOW_OPEN_FAILED",
+                                        });
+                                    }
+                                }
+                            }
+                            UiEvent::Close { execution } => {
+                                if open
+                                    .as_ref()
+                                    .is_some_and(|(_, view)| view.read(cx).execution == execution)
+                                    && let Some((handle, view)) = open.take()
+                                {
+                                    let _ = handle.update(cx, |_, w, cx| {
+                                        view.update(cx, |view, _| view.closing = true);
+                                        w.remove_window();
+                                    });
+                                }
+                            }
+                            event => {
+                                if let Some((handle, view)) = open.as_ref() {
+                                    let _ = handle.update(cx, |_, w, cx| {
+                                        view.update(cx, |view, cx| view.receive(event, w, cx));
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        });
+}
+
+struct Row {
+    item: Item,
+    thumbnail: Option<Arc<Image>>,
+}
+
+enum Preview {
+    Loading,
+    Text(String),
+    Files(Vec<String>),
+    Image(Arc<Image>),
+}
+
+enum Page {
+    History,
+    Details(i64, Preview),
+    Settings,
+    Cleaning(Clean, Option<Stats>),
+    Files(Vec<FileCheck>),
+}
+
+struct HistoryWindow {
+    execution: String,
+    tx: Sender<UiAction>,
+    status: Status,
+    query: Entity<InputState>,
+    text: String,
+    kind: Option<Kind>,
+    pinned_only: bool,
+    seq: u64,
+    loaded: bool,
+    rows: Vec<Row>,
+    selected: Option<i64>,
+    marks: Vec<(i64, Kind)>,
+    multi: bool,
+    page: Page,
+    notice: Option<String>,
+    busy: bool,
+    closing: bool,
+    was_active: bool,
+    stats: Option<Stats>,
+    scroll: UniformListScrollHandle,
+}
+
+impl HistoryWindow {
+    fn new(
+        execution: String,
+        status: Status,
+        tx: Sender<UiAction>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索内容、来源应用或文件路径"));
+        cx.subscribe_in(&query, w, |v, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = v.query.read(cx).value().to_string();
+                if v.text != text {
+                    v.text = text;
+                    v.selected = None;
+                    v.search(true, cx);
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        let this = cx.weak_entity();
+        let handle = w.window_handle();
+        cx.intercept_keystrokes(move |event, w, cx| {
+            if w.window_handle() == handle
+                && event.input_preference != InputPreference::CharacterInput
+            {
+                let _ = this.update(cx, |v, cx| {
+                    if v.key(&event.keystroke, w, cx) {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.observe_window_activation(w, |v, w, cx| {
+            if w.is_window_active() {
+                v.was_active = true;
+            } else if v.was_active && !v.busy && !v.closing {
+                v.cancel(w, cx);
+            }
+        })
+        .detach();
+        let view = cx.weak_entity();
+        w.on_window_should_close(cx, move |_, cx| {
+            let _ = view.update(cx, |v, _| v.report_close());
+            true
+        });
+        cx.on_release(|view, cx| {
+            view.release_images(cx);
+        })
+        .detach();
+        query.read(cx).focus_handle(cx).focus(w, cx);
+        let mut state = Self {
+            execution,
+            tx,
+            status,
+            query,
+            text: String::new(),
+            kind: None,
+            pinned_only: false,
+            seq: 0,
+            loaded: false,
+            rows: vec![],
+            selected: None,
+            marks: vec![],
+            multi: false,
+            page: Page::History,
+            notice: None,
+            busy: false,
+            closing: false,
+            was_active: w.is_window_active(),
+            stats: None,
+            scroll: UniformListScrollHandle::new(),
+        };
+        state.search(true, cx);
+        state
+    }
+
+    fn report_close(&mut self) {
+        if !self.closing {
+            self.closing = true;
+            let _ = self.tx.send(UiAction::Cancel {
+                execution: self.execution.clone(),
+            });
+        }
+    }
+
+    fn cancel(&mut self, w: &mut Window, _: &mut Context<Self>) {
+        self.report_close();
+        w.remove_window();
+    }
+
+    fn send(&mut self, make: impl FnOnce(String) -> UiAction) {
+        if self.tx.send(make(self.execution.clone())).is_err() {
+            self.busy = false;
+            self.notice = Some("插件连接已关闭，请重新打开剪贴板历史。".into());
+        }
+    }
+
+    fn release_images(&self, cx: &mut App) {
+        for thumbnail in self.rows.iter().filter_map(|r| r.thumbnail.as_ref()) {
+            ImageSource::Image(thumbnail.clone()).remove_asset(cx);
+        }
+        if let Page::Details(_, Preview::Image(image)) = &self.page {
+            ImageSource::Image(image.clone()).remove_asset(cx);
+        }
+    }
+
+    fn search(&mut self, replace: bool, cx: &mut App) {
+        if replace {
+            self.loaded = false;
+            self.release_images(cx);
+            self.rows.clear();
+            self.notice = None;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let (seq, kind, query) = (self.seq, self.kind, self.text.clone());
+        self.send(|execution| UiAction::Search {
+            execution,
+            seq,
+            kind,
+            query,
+        });
+    }
+
+    fn receive(&mut self, event: UiEvent, w: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            UiEvent::Listed {
+                execution,
+                seq,
+                items,
+            } if execution == self.execution && seq == self.seq => {
+                self.loaded = true;
+                let mut previous: std::collections::HashMap<_, _> = self
+                    .rows
+                    .drain(..)
+                    .filter_map(|r| r.thumbnail.map(|image| (r.item.id, image)))
+                    .collect();
+                self.rows = items
+                    .into_iter()
+                    .filter(|i| !self.pinned_only || i.pinned)
+                    .map(|mut item| {
+                        let thumbnail = item.thumbnail.take().map(|p| {
+                            previous
+                                .remove(&item.id)
+                                .unwrap_or_else(|| Arc::new(Image::from_bytes(ImageFormat::Png, p)))
+                        });
+                        Row { item, thumbnail }
+                    })
+                    .collect();
+                for image in previous.into_values() {
+                    ImageSource::Image(image).remove_asset(cx);
+                }
+                if !self.rows.iter().any(|r| Some(r.item.id) == self.selected) {
+                    self.selected = self.rows.first().map(|r| r.item.id);
+                }
+            }
+            UiEvent::Detail {
+                execution,
+                id,
+                payload,
+            } if execution == self.execution => {
+                if let Page::Details(current, content) = &mut self.page
+                    && *current == id
+                {
+                    *content = match payload {
+                        Payload::Text { text, .. } => Preview::Text(text),
+                        Payload::Files(paths) => Preview::Files(paths),
+                        Payload::Image(bytes) => {
+                            Preview::Image(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+                        }
+                    };
+                }
+            }
+            UiEvent::Status { execution, status } if execution == self.execution => {
+                self.status = status;
+            }
+            UiEvent::Notice { execution, text } if execution == self.execution => {
+                self.busy = false;
+                self.notice = Some(text);
+            }
+            UiEvent::Refresh { execution } if execution == self.execution => {
+                self.search(false, cx);
+                match self.page {
+                    Page::Settings => self.request_stats(Clean::All),
+                    Page::Cleaning(scope, _) => self.request_stats(scope),
+                    _ => {}
+                }
+            }
+            UiEvent::Files { execution, checks } if execution == self.execution => {
+                self.busy = false;
+                self.notice = None;
+                self.page = Page::Files(checks);
+            }
+            UiEvent::Stats {
+                execution,
+                scope,
+                stats,
+            } if execution == self.execution => {
+                if matches!(scope, Clean::All) {
+                    self.stats = Some(stats);
+                }
+                if let Page::Cleaning(s, value) = &mut self.page
+                    && *s == scope
+                {
+                    *value = Some(stats);
+                }
+            }
+            UiEvent::Written { execution } if execution == self.execution => {
+                self.busy = true;
+                self.notice = Some("已写入剪贴板，正在返回原窗口…".into());
+            }
+            _ => return,
+        }
+        if matches!(self.page, Page::History) && w.is_window_active() && self.busy {
+            lesportal_ui::ScrollContainer::cancel(w, cx);
+        }
+        cx.notify();
+    }
+
+    fn request_stats(&mut self, scope: Clean) {
+        self.send(|execution| UiAction::Stats { execution, scope });
+    }
+
+    fn select_kind(&mut self, kind: Option<Kind>, w: &mut Window, cx: &mut Context<Self>) {
+        self.kind = kind;
+        self.selected = None;
+        self.search(true, cx);
+        self.query.read(cx).focus_handle(cx).focus(w, cx);
+    }
+
+    fn toggle_mark(&mut self, id: i64) {
+        if let Some(i) = self.marks.iter().position(|m| m.0 == id) {
+            self.marks.remove(i);
+            self.notice = None;
+            return;
+        }
+        let Some(item) = self.rows.iter().find(|r| r.item.id == id).map(|r| &r.item) else {
+            return;
+        };
+        if item.kind == Kind::Image {
+            self.notice = Some("图片只能单条使用。".into());
+            return;
+        }
+        if self
+            .marks
+            .first()
+            .is_some_and(|m| (m.1 == Kind::Files) != (item.kind == Kind::Files))
+        {
+            self.notice = Some("文件与文字需要分别合并。请先取消已选项。".into());
+            return;
+        }
+        self.multi = true;
+        self.marks.push((id, item.kind));
+        self.notice = None;
+    }
+
+    fn use_items(&mut self, plain: bool, copy_only: bool, w: &Window) {
+        if self.busy {
+            return;
+        }
+        let ids: Vec<_> = if self.multi && matches!(self.page, Page::History) {
+            self.marks.iter().map(|m| m.0).collect()
+        } else {
+            self.selected.into_iter().collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        self.busy = true;
+        self.notice = None;
+        let hwnd = placement::hwnd(w);
+        self.send(|execution| UiAction::Use {
+            execution,
+            ids,
+            plain,
+            copy_only,
+            hwnd,
+        });
+    }
+
+    fn details(&mut self) {
+        if let Some(id) = self.selected {
+            self.page = Page::Details(id, Preview::Loading);
+            self.send(|execution| UiAction::Details { execution, id });
+        }
+    }
+
+    fn main_page(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Page::Details(_, Preview::Image(image)) = &self.page {
+            ImageSource::Image(image.clone()).remove_asset(cx);
+        }
+        self.page = Page::History;
+        self.notice = None;
+        self.query.read(cx).focus_handle(cx).focus(w, cx);
+    }
+
+    fn key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.closing
+            || self.query.read(cx).focus_handle(cx).is_focused(w)
+                && self
+                    .query
+                    .update(cx, |i, cx| i.marked_text_range(w, cx).is_some())
+        {
+            return false;
+        }
+        let focused = self.query.read(cx).focus_handle(cx).is_focused(w);
+        if key.key == "escape" {
+            if self.busy {
+                return true;
+            }
+            match self.page {
+                Page::Cleaning(_, _) => {
+                    self.page = Page::Settings;
+                    self.request_stats(Clean::All);
+                }
+                Page::Files(_) => {
+                    let hwnd = placement::hwnd(w);
+                    self.send(|execution| UiAction::FilesChoice {
+                        execution,
+                        choice: FileChoice::Cancel,
+                        hwnd,
+                    });
+                    self.main_page(w, cx);
+                }
+                Page::Details(..) | Page::Settings => self.main_page(w, cx),
+                Page::History if self.multi => {
+                    self.multi = false;
+                    self.marks.clear();
+                    self.notice = None;
+                }
+                Page::History if !self.text.is_empty() => {
+                    self.query.update(cx, |i, cx| i.set_value("", w, cx));
+                }
+                Page::History => self.cancel(w, cx),
+            }
+        } else if !matches!(self.page, Page::History) || self.busy || !focused {
+            return false;
+        } else {
+            match (key.key.as_str(), key.modifiers.control) {
+                ("up" | "down", false) if !self.rows.is_empty() => {
+                    let n = self.rows.len();
+                    let i = self
+                        .rows
+                        .iter()
+                        .position(|r| Some(r.item.id) == self.selected)
+                        .unwrap_or(0);
+                    let i = if key.key == "up" {
+                        (i + n - 1) % n
+                    } else {
+                        (i + 1) % n
+                    };
+                    self.selected = Some(self.rows[i].item.id);
+                    self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+                }
+                ("f2", false) => self.details(),
+                ("enter", plain) => self.use_items(plain, false, w),
+                ("insert", false) | ("space", true) => {
+                    if let Some(id) = self.selected {
+                        self.toggle_mark(id);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        cx.notify();
+        true
+    }
+}
