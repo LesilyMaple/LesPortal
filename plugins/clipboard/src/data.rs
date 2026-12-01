@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::{
     fmt, fs,
-    io::{self, Cursor},
+    io::{self, Cursor, Write},
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -34,7 +34,26 @@ impl Fault {
         }
     }
     pub fn log(&self, execution: Option<&str>) {
-        crate::preferences::diagnostic(execution, self.stage, self.code);
+        static WRITER: Mutex<()> = Mutex::new(());
+        let Some(dir) = std::env::var_os("LESPORTAL_PLUGIN_CACHE_DIR") else {
+            return;
+        };
+        let path = PathBuf::from(dir).join("clipboard-diagnostics.log");
+        let Ok(_guard) = WRITER.lock() else { return };
+        if fs::metadata(&path).is_ok_and(|m| m.len() >= 1024 * 1024) {
+            let previous = path.with_extension("previous.log");
+            let _ = fs::remove_file(&previous);
+            let _ = fs::rename(&path, previous);
+        }
+        let id = execution
+            .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        if let Ok(mut out) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::json!({"unixMs":now_ms(),"execution":id,"stage":self.stage,"systemCode":self.code})
+            );
+        }
     }
 }
 impl fmt::Display for Fault {
@@ -87,7 +106,6 @@ pub struct Item {
     pub pinned: bool,
     pub rich: bool,
     pub files: Vec<String>,
-    pub thumbnail: Option<Vec<u8>>,
     pub width: u32,
     pub height: u32,
 }
@@ -115,6 +133,7 @@ pub struct Stats {
     pub images: usize,
     pub image_bytes: u64,
     pub bytes: u64,
+    pub pending: bool,
 }
 
 #[derive(Clone)]
@@ -150,6 +169,20 @@ impl History {
             .map_err(|e| Fault::db("历史库打开失败", e))?;
         db.busy_timeout(Duration::from_millis(1000))
             .map_err(|e| Fault::db("历史库初始化失败", e))?;
+        use rusqlite::functions::FunctionFlags;
+        db.create_scalar_function(
+            "contains_folded",
+            2,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| {
+                let source = ctx.get_raw(0).as_str()?;
+                let needle = ctx.get_raw(1).as_str()?;
+                Ok(source.to_uppercase().contains(needle))
+            },
+        )
+        .map_err(|e| Fault::db("搜索初始化失败", e))?;
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|e| Fault::db("历史版本读取失败", e))?;
@@ -181,17 +214,23 @@ impl History {
         let pending: bool = db
             .query_row("SELECT EXISTS(SELECT 1 FROM maintenance)", [], |r| r.get(0))
             .map_err(|e| Fault::db("清理状态读取失败", e))?;
-        if pending {
-            finish_full_purge(&db)?;
-        }
-        Ok(Self(Arc::new(Store {
+        let purge_error = if pending {
+            finish_full_purge(&db).err()
+        } else {
+            None
+        };
+        let history = Self(Arc::new(Store {
             db: Mutex::new(db),
             generation: AtomicU64::new(0),
             revision: AtomicU64::new(0),
             cleared_sequence: AtomicU64::new(u64::MAX),
-            purge_pending: AtomicBool::new(false),
+            purge_pending: AtomicBool::new(purge_error.is_some()),
             last_fault: Mutex::new(None),
-        })))
+        }));
+        if let Some(error) = purge_error {
+            history.capture_failed(error);
+        }
+        Ok(history)
     }
     fn db(&self) -> Res<MutexGuard<'_, Connection>> {
         let db = self.lock()?;
@@ -353,15 +392,22 @@ pub(crate) fn encode_png(image: &DynamicImage) -> Res<Vec<u8>> {
     Ok(out.into_inner())
 }
 
-fn snippet(text: &str, query: &str) -> String {
-    let offset = if query.is_empty() {
-        0
-    } else {
-        // ASCII case conversion leaves byte offsets intact, also for non-ASCII search terms.
-        text.to_ascii_lowercase()
-            .find(&query.to_ascii_lowercase())
-            .unwrap_or(0)
-    };
+fn snippet(text: &str, folded_query: &str) -> String {
+    // A Unicode case mapping can expand (ß→SS) or change the UTF-8 byte offset. Display the
+    // original text while locating the hit with the same mapping as the search predicate.
+    let mut offset = 0;
+    if !folded_query.is_empty()
+        && let Some(hit) = text.to_uppercase().find(folded_query)
+    {
+        let mut pos = 0;
+        for (index, ch) in text.char_indices() {
+            pos += ch.to_uppercase().map(char::len_utf8).sum::<usize>();
+            if pos > hit {
+                offset = index;
+                break;
+            }
+        }
+    }
     let prefix = &text[..offset];
     let start = prefix.char_indices().rev().nth(24).map_or(0, |(i, _)| i);
     let content = &text[start..];
@@ -407,19 +453,19 @@ impl History {
     pub fn query(&self, kind: Option<Kind>, query: &str) -> Res<Vec<Item>> {
         let db = self.db()?;
         let mut stmt = db.prepare_cached("SELECT id,kind,text_value,origin,copied,used,pinned,html IS NOT NULL OR rtf IS NOT NULL,
-            files,thumb,width,height FROM entries WHERE (?1 IS NULL OR kind=?1) AND
-            (?2='' OR instr(lower(text_value),lower(?2))>0 OR instr(lower(origin),lower(?2))>0 OR
-             (kind=3 AND EXISTS (SELECT 1 FROM json_each(entries.files) WHERE instr(lower(value),lower(?2))>0)))
-            ORDER BY pinned DESC,max(copied,coalesce(used,0)) DESC,id DESC").map_err(|e| Fault::db("查询历史失败",e))?;
-        let query = query.trim();
+            files,width,height FROM entries WHERE (?1 IS NULL OR kind=?1) AND
+            (?2='' OR contains_folded(text_value,?2) OR contains_folded(origin,?2) OR
+             (kind=3 AND EXISTS (SELECT 1 FROM json_each(entries.files) WHERE contains_folded(value,?2))))
+            ORDER BY copied DESC,id DESC").map_err(|e| Fault::db("查询历史失败",e))?;
+        let query = query.trim().to_uppercase();
         let rows = stmt
             .query_map(params![kind.map(Kind::code), query], |row| {
                 let kind = Kind::from_code(row.get(1)?)?;
                 let files = file_list(row.get(8)?)?;
-                let width = row.get(10)?;
-                let height = row.get(11)?;
+                let width = row.get(9)?;
+                let height = row.get(10)?;
                 let text = match kind {
-                    Kind::Text | Kind::Link => snippet(row.get_ref(2)?.as_str()?, query),
+                    Kind::Text | Kind::Link => snippet(row.get_ref(2)?.as_str()?, &query),
                     Kind::Files => files
                         .iter()
                         .filter_map(|p| std::path::Path::new(p).file_name())
@@ -438,7 +484,6 @@ impl History {
                     pinned: row.get(6)?,
                     rich: row.get(7)?,
                     files,
-                    thumbnail: row.get(9)?,
                     width,
                     height,
                 })
@@ -449,6 +494,23 @@ impl History {
     }
     pub fn payload(&self, id: i64) -> Res<Payload> {
         read_payload(&*self.db()?, id)
+    }
+    pub fn thumbnails(&self, ids: &[i64]) -> Res<Vec<(i64, Vec<u8>)>> {
+        let db = self.db()?;
+        let mut stmt = db
+            .prepare_cached("SELECT thumb FROM entries WHERE id=?1 AND kind=2")
+            .map_err(|e| Fault::db("读取图片预览失败", e))?;
+        let mut result = Vec::new();
+        for &id in ids {
+            if let Some(png) = stmt
+                .query_row([id], |r| r.get(0))
+                .optional()
+                .map_err(|e| Fault::db("读取图片预览失败", e))?
+            {
+                result.push((id, png));
+            }
+        }
+        Ok(result)
     }
 
     pub fn prepare(&self, ids: &[i64], plain: bool) -> Res<Payload> {
@@ -547,6 +609,7 @@ impl History {
                         images: r.get::<_,i64>(1)? as usize,
                         image_bytes: r.get::<_,i64>(2)? as u64,
                         bytes: r.get::<_,i64>(3)? as u64,
+                        pending: self.0.purge_pending.load(Ordering::Acquire),
                     })
                 },
             )
@@ -562,6 +625,8 @@ impl History {
             db.execute("INSERT OR IGNORE INTO maintenance(purge) VALUES(1)", [])
                 .map_err(|e| Fault::db("全清意图保存失败，请重试", e))?;
             self.0.purge_pending.store(true, Ordering::Release);
+        }
+        if matches!(scope, Clean::All | Clean::Normal) {
             self.cancel_pending();
             self.0.cleared_sequence.store(
                 u64::from(unsafe {
@@ -569,6 +634,8 @@ impl History {
                 }),
                 Ordering::Release,
             );
+        }
+        if scope == Clean::All {
             self.changed();
             let removed = finish_full_purge(&db)?;
             self.0.purge_pending.store(false, Ordering::Release);
