@@ -9,6 +9,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GlobalFree, HGLOBAL, HWND},
+    Globalization::{CP_ACP, MultiByteToWideChar},
     System::{
         DataExchange::*,
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
@@ -22,14 +23,35 @@ use windows_sys::Win32::{
 };
 
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
-const MAX_RICH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RICH_UNITS: usize = 1_000_000;
+// Allow up to four encoded bytes per character and padding in a clipboard HGLOBAL.
+const MAX_RICH_BYTES: usize = 4 * MAX_RICH_UNITS + 65_536;
 pub(super) enum Capture {
     Ready(Payload),
     Dib(Vec<u8>),
 }
 impl Capture {
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Dib(data) | Self::Ready(Payload::Image(data)) => data.capacity(),
+            Self::Ready(Payload::Text { text, html, rtf }) => {
+                text.capacity()
+                    + html.as_ref().map_or(0, Vec::capacity)
+                    + rtf.as_ref().map_or(0, Vec::capacity)
+            }
+            Self::Ready(Payload::Files(paths)) => {
+                paths.capacity() * size_of::<String>()
+                    + paths.iter().map(String::capacity).sum::<usize>()
+            }
+        }
+    }
     pub(super) fn into_payload(self) -> Res<Payload> {
         match self {
+            Self::Ready(Payload::Text { text, html, rtf }) => Ok(Payload::Text {
+                text,
+                html: html.and_then(|v| bounded_rich(v, false)),
+                rtf: rtf.and_then(|v| bounded_rich(v, true)),
+            }),
             Self::Ready(value) => Ok(value),
             Self::Dib(bytes) => {
                 let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(bytes))
@@ -48,6 +70,69 @@ impl Capture {
             }
         }
     }
+}
+
+fn is_wide_format(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff])
+}
+
+fn bounded_rich(mut raw: Vec<u8>, rtf: bool) -> Option<Vec<u8>> {
+    if is_wide_format(&raw) {
+        if raw.len() % 2 != 0 && raw.last() == Some(&0) {
+            raw.pop();
+        }
+        while raw.ends_with(&[0, 0]) {
+            raw.truncate(raw.len() - 2);
+        }
+        let units = raw.len().checked_sub(2)? / 2;
+        return (raw.len() % 2 == 0 && units > 0 && units <= MAX_RICH_UNITS).then_some(raw);
+    }
+    while raw.last() == Some(&0) {
+        raw.pop();
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    // Even with multibyte code pages the number of UTF-16 units never exceeds this byte count.
+    // Preserve the original encoding, CF_HTML offsets, and RTF control words on every path.
+    if raw.len() <= MAX_RICH_UNITS {
+        return Some(raw);
+    }
+    let declared = if rtf {
+        const TAG: &[u8] = b"\\ansicpg";
+        let header = &raw[..raw.len().min(2048)];
+        header
+            .windows(TAG.len())
+            .position(|w| w == TAG)
+            .and_then(|index| {
+                let tail = &header[index + TAG.len()..];
+                let len = tail.iter().take_while(|b| b.is_ascii_digit()).count();
+                std::str::from_utf8(&tail[..len]).ok()?.parse::<u32>().ok()
+            })
+    } else {
+        None
+    };
+    let units = if declared.is_none()
+        && let Ok(text) = std::str::from_utf8(&raw)
+    {
+        text.encode_utf16().take(MAX_RICH_UNITS + 1).count()
+    } else {
+        let len = unsafe {
+            MultiByteToWideChar(
+                declared.unwrap_or(CP_ACP),
+                0,
+                raw.as_ptr(),
+                raw.len() as i32,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if len <= 0 {
+            return None;
+        }
+        len as usize
+    };
+    (units <= MAX_RICH_UNITS).then_some(raw)
 }
 pub(super) enum Snapshot {
     Content(Capture, String),
@@ -234,19 +319,9 @@ impl Formats {
                 .collect();
             let text = String::from_utf16_lossy(&chars);
             let rich = |format| {
-                if available(format) {
-                    bytes(format, MAX_RICH_BYTES)
-                        .ok()
-                        .map(|mut v| {
-                            while v.last() == Some(&0) {
-                                v.pop();
-                            }
-                            v
-                        })
-                        .filter(|v| !v.is_empty())
-                } else {
-                    None
-                }
+                available(format)
+                    .then(|| bytes(format, MAX_RICH_BYTES).ok())
+                    .flatten()
             };
             Capture::Ready(Payload::Text {
                 text,
@@ -286,6 +361,9 @@ impl Formats {
                     if let Some(bytes) = data {
                         let mut terminated = bytes.clone();
                         terminated.push(0);
+                        if is_wide_format(bytes) {
+                            terminated.push(0);
+                        }
                         formats.push((format, Writable::new(&terminated)?));
                     }
                 }

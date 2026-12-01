@@ -8,7 +8,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -53,6 +53,7 @@ struct Pending {
     generation: u64,
     source: String,
     copied: i64,
+    bytes: usize,
 }
 
 fn system(stage: &'static str) -> Fault {
@@ -144,12 +145,18 @@ fn service(
         return Err(system("创建剪贴板消息窗口失败"));
     }
     let formats = Formats::register()?;
-    let (work, jobs) = mpsc::sync_channel::<Pending>(4);
+    // Keep the message thread available while the recorder compresses an image or commits to disk.
+    // A byte budget allows bursts of short text while bounding the memory occupied by large images.
+    const QUEUE_BYTES: usize = 384 * 1024 * 1024;
+    let (work, jobs) = mpsc::channel::<Pending>();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let queued_by_worker = queued.clone();
     let store = history.clone();
     let worker = thread::Builder::new()
         .name("clipboard-capture".into())
         .spawn(move || {
             while let Ok(pending) = jobs.recv() {
+                queued_by_worker.fetch_sub(pending.bytes, Ordering::AcqRel);
                 if store.generation() != pending.generation {
                     continue;
                 }
@@ -225,18 +232,38 @@ fn service(
             let generation = history.generation();
             match formats.read(window.0, seq) {
                 Ok(formats::Snapshot::Content(capture, source)) => {
+                    let bytes = capture
+                        .heap_bytes()
+                        .saturating_add(source.capacity())
+                        .saturating_add(256);
+                    // This thread is the only producer, so its previous load is an upper bound
+                    // on the current byte count until it queues the next item.
+                    if queued.load(Ordering::Acquire).saturating_add(bytes) > QUEUE_BYTES {
+                        history.capture_failed(Fault::new("历史采集积压，本次复制已跳过"));
+                        continue;
+                    }
                     let entry = Pending {
                         capture,
                         source,
                         generation,
                         copied: now_ms(),
+                        bytes,
                     };
-                    if work.try_send(entry).is_err() {
-                        history.capture_failed(Fault::new("历史采集积压，本次复制已跳过"));
+                    queued.fetch_add(bytes, Ordering::AcqRel);
+                    if work.send(entry).is_err() {
+                        break Err(Fault::new("历史采集线程已退出"));
                     }
                 }
                 Ok(formats::Snapshot::Excluded) => history.cancel_pending(),
-                Ok(formats::Snapshot::Skipped) => (),
+                Ok(formats::Snapshot::Skipped) => {
+                    // Rendering a delayed format can advance the sequence during a read. Re-observe
+                    // the new sequence and its exclusion markers with a fresh clipboard lock.
+                    if unsafe { GetClipboardSequenceNumber() } != seq {
+                        unsafe {
+                            PostMessageW(window.0, WM_CLIPBOARDUPDATE, 0, 0);
+                        }
+                    }
+                }
                 Err(e) => history.capture_failed(e),
             }
         } else {
