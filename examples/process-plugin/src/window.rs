@@ -136,17 +136,16 @@ fn open(request: OpenRequest, cx: &mut App) {
                 match command {
                     WindowCommand::Activate(expected) if !attempted => {
                         attempted = true;
-                        let result = handle
-                            .update(cx, |_, w, _| {
-                                if !surface.active.load(Ordering::Acquire) {
-                                    return Err(None);
-                                }
-                                lesportal_ui::request_window_foreground(
-                                    lesportal_ui::foreground_window_handle(w),
-                                    expected,
-                                )
-                            })
-                            .unwrap_or(Err(None));
+                        let live = handle
+                            .update(cx, |_, w, _| lesportal_ui::foreground_window_handle(w))
+                            .ok()
+                            == Some(hwnd);
+                        // Win32 may synchronously deliver GPUI input while activating.
+                        let result = if live && surface.active.load(Ordering::Acquire) {
+                            lesportal_ui::request_window_foreground(hwnd, expected)
+                        } else {
+                            Err(None)
+                        };
                         let _ = surface.updates.send(WindowUpdate::Attempted(result));
                     }
                     WindowCommand::Commit => {

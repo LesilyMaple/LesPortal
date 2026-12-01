@@ -31,6 +31,31 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
                         if matches!(event, UiEvent::Quit) {
                             break;
                         }
+                        if let UiEvent::ForegroundProceed {
+                            execution,
+                            expected,
+                        } = event
+                        {
+                            let prepared = open.as_ref().and_then(|(handle, view)| {
+                                handle
+                                    .update(cx, |_, w, cx| {
+                                        view.update(cx, |v, _| v.prepare_activation(&execution, w))
+                                    })
+                                    .ok()
+                                    .flatten()
+                            });
+                            if let Some((hwnd, active)) = prepared
+                                && active.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                // WM_ACTIVATE can synchronously deliver input to GPUI.
+                                // The main thread must not hold an App or Window update here.
+                                let result =
+                                    lesportal_ui::request_window_foreground(hwnd, expected);
+                                let _ =
+                                    tx.send(UiAction::ForegroundAttempted { execution, result });
+                            }
+                            continue;
+                        }
                         cx.update(|cx| match event {
                             UiEvent::Open {
                                 execution,
@@ -380,29 +405,24 @@ impl HistoryWindow {
         });
     }
 
+    fn prepare_activation(
+        &mut self,
+        execution: &str,
+        w: &Window,
+    ) -> Option<(u64, Arc<std::sync::atomic::AtomicBool>)> {
+        if self.attempted || self.closing || execution != self.execution {
+            return None;
+        }
+        let active = self.handoff.clone()?;
+        self.attempted = true;
+        Some((placement::hwnd(w), active))
+    }
+
     fn receive(&mut self, event: UiEvent, w: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
         match event {
-            UiEvent::ForegroundProceed {
-                execution,
-                expected,
-            } if execution == self.execution => {
-                if !self.attempted
-                    && self
-                        .handoff
-                        .as_ref()
-                        .is_some_and(|active| active.load(std::sync::atomic::Ordering::Acquire))
-                {
-                    self.attempted = true;
-                    let result =
-                        lesportal_ui::request_window_foreground(placement::hwnd(w), expected);
-                    let _ = self
-                        .tx
-                        .send(UiAction::ForegroundAttempted { execution, result });
-                }
-            }
             UiEvent::ForegroundConfirmed { execution } if execution == self.execution => {
                 self.handoff = None;
                 if placement::is_foreground(w) {
