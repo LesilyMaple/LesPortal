@@ -536,6 +536,11 @@ impl HistoryWindow {
             .child(Label::new("历史占用与清理").font_weight(FontWeight::SEMIBOLD));
         if let Some(stats) = self.stats {
             panel = panel.child(hint(stats_text(stats), cx));
+            if stats.pending {
+                panel = panel.child(Label::new(
+                    "上次清空尚未完成，请选择「清理全部记录（含固定）」继续。",
+                ));
+            }
         }
         panel = panel.child(hint(
             "记录保留到手动清理。按天数清理使用复制时间，并保留固定项。",
@@ -573,6 +578,7 @@ impl HistoryWindow {
     }
 
     fn cleaning(&self, scope: Clean, stats: Option<Stats>, cx: &mut Context<Self>) -> Div {
+        let resume = scope == Clean::All && stats.is_some_and(|value| value.pending);
         let mut body = div()
             .flex()
             .flex_col()
@@ -598,18 +604,25 @@ impl HistoryWindow {
                     v.request_stats(Clean::All);
                 }))
                 .child(
-                    self.control("confirm-clean", "确认清理", cx, move |v, _, cx| {
-                        v.release_images(cx);
-                        v.marks.clear();
-                        v.multi = false;
-                        v.page = Page::Settings;
-                        v.stats = None;
-                        v.send(|execution| UiAction::Clean { execution, scope });
-                    })
+                    self.control(
+                        "confirm-clean",
+                        if resume {
+                            "继续完成清空"
+                        } else {
+                            "确认清理"
+                        },
+                        cx,
+                        move |v, _, cx| {
+                            v.release_images(cx);
+                            v.marks.clear();
+                            v.multi = false;
+                            v.page = Page::Settings;
+                            v.stats = None;
+                            v.send(|execution| UiAction::Clean { execution, scope });
+                        },
+                    )
                     .danger()
-                    .disabled(
-                        self.busy || stats.is_none_or(|v| scope != Clean::All && v.count == 0),
-                    ),
+                    .disabled(self.busy || stats.is_none_or(|v| v.count == 0 && !resume)),
                 ),
         );
         body
