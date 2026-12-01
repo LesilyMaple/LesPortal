@@ -203,6 +203,7 @@ fn tray_worker_releases_missing_and_dismissed_menus_but_keeps_an_open_menu() {
     let menu = PanelRequest {
         fields: ContextFields::default(),
         target: None,
+        paste: None,
         open_menu_by: Some(opens_by),
         application: None,
         tray_selection: Some(open_source),

@@ -155,6 +155,7 @@ fn trusted_package_with_default_policy_reaches_runtime_admission_without_a_promp
         TargetId::action(PLUGIN, "echo"),
         json!({"text":"synthetic", "delayMs":0}),
         true,
+        None,
     );
     assert!(matches!(receipt, Err(error) if error.starts_with("ACTION_UNAVAILABLE")));
     assert!(library.state.activity.prompt.is_none());

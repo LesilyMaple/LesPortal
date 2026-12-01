@@ -857,6 +857,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replayed_paste_receipt_does_not_issue_another_notification() {
+        let identity = Instance {
+            probe_from: None,
+            standby: false,
+            plugin_id: "fixture".into(),
+            runtime_id: "fixture-runtime".into(),
+            generation: 1,
+        };
+        let state = Arc::new(Mutex::new(SessionSnapshot::starting(&identity)));
+        let stopping = StopSignal::default();
+        let mut interaction = Interaction {
+            paste_panel: true,
+            risk: Some(stopping.risk.lock().unwrap().receipt(false)),
+            ..Default::default()
+        };
+        // A session without a ready peer takes the pure copy-only fallback, with
+        // no native window or clipboard access. Replaying it must be idempotent.
+        for _ in 0..2 {
+            let reply =
+                interaction.paste_once("first", 0, 0, &state, &stopping, &identity.runtime_id);
+            assert!(
+                matches!(reply, Message::ClipboardPasteResult { status, .. } if status == "targetUnavailable")
+            );
+        }
+        assert_eq!(state.lock().unwrap().paste_notices.len(), 1);
+    }
+
+    #[test]
     fn optional_public_invocation_requires_successful_feature_negotiation() {
         let mut raw: Value = serde_json::from_slice(include_bytes!(
             "../../../../examples/process-plugin/package-runtime-a/manifest.json"
