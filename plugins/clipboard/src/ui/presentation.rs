@@ -555,7 +555,12 @@ impl HistoryWindow {
             )
             .child(Label::new("历史占用与清理").font_weight(FontWeight::SEMIBOLD));
         if let Some(stats) = self.stats {
-            panel = panel.child(hint(stats_text(stats), cx));
+            panel = panel
+                .child(hint(
+                    format!("历史库占用 {}", size_text(stats.disk_bytes)),
+                    cx,
+                ))
+                .child(hint(stats_text(stats), cx));
             if stats.pending {
                 panel = panel.child(Label::new(
                     "上次清空尚未完成，请选择「清理全部记录（含固定）」继续。",
