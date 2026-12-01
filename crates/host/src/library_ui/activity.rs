@@ -3,6 +3,33 @@ use crate::catalog::activity::{PolicyChange, RiskPolicy};
 use crate::library::{ActivityCommand, RuntimeCommand};
 
 impl LibraryWindow {
+    pub(super) fn notify_paste_failures(&self, state: &LibraryState) {
+        let Some(desktop) = &self.desktop else { return };
+        for (plugin, session) in &state.sessions {
+            let previous = self
+                .state
+                .sessions
+                .get(plugin)
+                .filter(|prior| prior.runtime_id == session.runtime_id);
+            for (id, status) in &session.paste_notices {
+                if previous.is_some_and(|s| s.paste_notices.iter().any(|(seen, _)| seen == id)) {
+                    continue;
+                }
+                let text = match *status {
+                    "clipboardChanged" => lesportal_ui::zh!("clipboard.pasteChanged"),
+                    "targetUnavailable" => lesportal_ui::zh!("clipboard.pasteNoTarget"),
+                    _ => lesportal_ui::zh!("clipboard.pasteRejected"),
+                };
+                if !desktop.show_notification(lesportal_ui::zh!("clipboard.pasteTitle"), text) {
+                    crate::plugin_process::host_log(format_args!(
+                        "event=clipboard_paste_notice_failed execution_id={id} system_error={:?}",
+                        std::io::Error::last_os_error().raw_os_error()
+                    ));
+                }
+            }
+        }
+    }
+
     pub(super) fn sync_interaction_prompt(
         &mut self,
         state: &LibraryState,

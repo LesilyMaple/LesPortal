@@ -58,6 +58,16 @@ impl Interaction {
         host_log(format_args!(
             "event=clipboard_paste runtime_id={runtime} execution_id={id} status={status} system_code={system_code:?}"
         ));
+        if authorized && status != "sent" {
+            let mut snapshot = state.lock().unwrap();
+            // The UI receives coalesced snapshots. Keep short bursts of independent
+            // user requests; the cached IPC reply above cannot enqueue a duplicate.
+            if snapshot.paste_notices.len() >= 32 {
+                snapshot.paste_notices.pop_front();
+            }
+            snapshot.paste_notices.push_back((id.into(), status));
+            snapshot.revision += 1;
+        }
         let reply = Message::ClipboardPasteResult {
             execution_id: id.into(),
             status: status.into(),

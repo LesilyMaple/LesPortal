@@ -189,6 +189,7 @@ impl LibraryWindow {
                             return;
                         }
                         let imported = state.imported != view.state.imported;
+                        view.notify_paste_failures(&state);
                         let background_page = state.sessions.iter().find_map(|(id, session)| {
                             let request = session.background_settings_request.as_ref()?;
                             let previous = view.state.sessions.get(id)
