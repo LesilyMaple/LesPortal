@@ -18,7 +18,7 @@ pub fn foreground_window_handle(window: &Window) -> u64 {
 
 /// Make one foreground request from the thread owning this visible plugin window.
 /// Host independently checks which window actually received the foreground.
-pub fn request_window_foreground(hwnd: u64) -> Result<(), Option<u32>> {
+pub fn request_window_foreground(hwnd: u64, expected_foreground: u64) -> Result<(), Option<u32>> {
     let window = hwnd as HWND;
     let mut pid = 0;
     unsafe {
@@ -30,8 +30,12 @@ pub fn request_window_foreground(hwnd: u64) -> Result<(), Option<u32>> {
         {
             return Err(None);
         }
-        if GetForegroundWindow() == window {
+        let foreground = GetForegroundWindow();
+        if foreground == window {
             return Ok(());
+        }
+        if foreground as usize as u64 != expected_foreground {
+            return Err(None);
         }
         SetLastError(0);
         if SetForegroundWindow(window) == 0 {
