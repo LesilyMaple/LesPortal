@@ -132,7 +132,8 @@ impl LibraryWindow {
                 while let Ok(request) = open_rx.recv().await {
                     match cx.update(|_, app| {
                         view.update(app, |v, cx| {
-                            v.state.activity.closing || v.activate_palette(cx)
+                            v.state.activity.closing
+                                || v.activate_palette(|| request.paste_target(), cx)
                         })
                     }) {
                         Ok(Ok(true)) => continue,
@@ -188,6 +189,14 @@ impl LibraryWindow {
                             return;
                         }
                         let imported = state.imported != view.state.imported;
+                        let background_page = state.sessions.iter().find_map(|(id, session)| {
+                            let request = session.background_settings_request.as_ref()?;
+                            let previous = view.state.sessions.get(id)
+                                .and_then(|s| s.background_settings_request.as_ref());
+                            (previous != Some(request) && !state.activity.closing
+                                && state.packages.iter().any(|p| p.enabled && p.manifest.plugin_id == *id))
+                                .then(|| id.clone())
+                        });
                         let replaced = view.package().zip(state.packages.iter().find(|p| p.manifest.plugin_id == view.selected))
                             .is_some_and(|(old, new)| old.content_hash != new.content_hash || old.source != new.source);
                         // 窗口可能直接收到下一代的 Ready，跳过停用与启动快照。
@@ -250,6 +259,15 @@ impl LibraryWindow {
                         }
                         view.sync_desktop(&state, cx);
                         view.state = state;
+                        if let Some(id) = background_page {
+                            view.package_filter = "all";
+                            view.navigate(ShellPage::Manage, cx);
+                            view.select(id, window, cx);
+                            if let Some(desktop) = &view.desktop {
+                                desktop.reveal();
+                            }
+                            window.activate_window();
+                        }
                         if matches!(&view.page, ShellPage::Plugin(id) if !view.state.packages.iter().any(|p| &p.manifest.plugin_id == id)) {
                             view.navigate(ShellPage::Manage, cx);
                         }

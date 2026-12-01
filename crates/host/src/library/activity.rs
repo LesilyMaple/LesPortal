@@ -148,6 +148,7 @@ pub(crate) enum ActivityCommand {
 }
 #[derive(Clone)]
 pub(crate) struct RiskPrompt {
+    paste: Option<crate::desktop::paste::Target>,
     pub token: String,
     pub plugin: String,
     pub action: String,
@@ -521,7 +522,7 @@ impl Library {
         if super::panel::selection_contract(package, definition) != contract {
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
-        self.request_target(c, target, input, false)
+        self.request_target(c, target, input, false, None)
             .map(|r| r.notice())
     }
 
@@ -531,6 +532,7 @@ impl Library {
         target: TargetId,
         input: Value,
         from_panel: bool,
+        paste: Option<crate::desktop::paste::Target>,
     ) -> Result<PanelReceipt, String> {
         let TargetId {
             plugin,
@@ -560,6 +562,7 @@ impl Library {
             .find(|a| a.action_id == action)
             .ok_or("动作不可用")?;
         a.input.validate(&input).map_err(|e| e.to_string())?;
+        let paste = paste.filter(|_| pkg.manifest.permits_clipboard_paste(a));
         match self.state.activity.risk_policy(pkg, a) {
             "deny" => {
                 self.diagnostics.host(&plugin, "RISK_DENIED");
@@ -572,6 +575,7 @@ impl Library {
                 }
                 let token = uuid::Uuid::new_v4().to_string();
                 self.state.activity.prompt = Some(RiskPrompt {
+                    paste,
                     token: token.clone(),
                     from_panel,
                     config,
@@ -584,7 +588,7 @@ impl Library {
                 return Ok(PanelReceipt::Confirmation(token));
             }
         }
-        self.invoke_runtime(c, &plugin, &action, input, config.as_deref())
+        self.invoke_runtime(c, &plugin, &action, input, config.as_deref(), paste)
             .map(PanelReceipt::Submitted)
     }
 
@@ -628,6 +632,7 @@ impl Library {
             &target.action,
             p.input,
             target.config.as_deref(),
+            p.paste,
         )
         .map(PanelReceipt::Submitted)
     }

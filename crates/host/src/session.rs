@@ -145,6 +145,7 @@ pub(crate) struct SessionSnapshot {
     pub force_stop: Option<ForceStopState>,
     pub unresolved_process_alive: bool,
     pub background: bool,
+    pub background_settings_request: Option<String>,
     pub health: Option<String>,
     pub(crate) entrypoint_rejected: bool,
     write_closed: bool,
@@ -169,6 +170,7 @@ impl SessionSnapshot {
             task_force: false,
             force_executions: Vec::new(),
             background: false,
+            background_settings_request: None,
             health: None,
             entrypoint_rejected: false,
             write_closed: false,
@@ -297,8 +299,14 @@ struct StopSignal {
     force_process: Mutex<Option<ForceProcess>>,
 }
 
+#[derive(Default)]
+pub(crate) struct InvocationOrigin {
+    pub surface: std::sync::Weak<crate::desktop::interaction::Origin>,
+    pub paste: Option<crate::desktop::paste::Target>,
+}
+
 struct Invocation {
-    origin: std::sync::Weak<crate::desktop::interaction::Origin>,
+    origin: InvocationOrigin,
     id: String,
     action_id: String,
     input: Value,
@@ -677,7 +685,7 @@ impl Session {
         input: Value,
         policy: &str,
         individually_confirmed: bool,
-        origin: std::sync::Weak<crate::desktop::interaction::Origin>,
+        origin: InvocationOrigin,
         global_queued: usize,
         awaiting_feedback: &std::collections::BTreeSet<String>,
         persist: impl FnOnce(

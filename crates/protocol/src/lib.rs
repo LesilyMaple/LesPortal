@@ -21,8 +21,10 @@ pub const FEATURES: &[&str] = &[
     "windows.open",
     "upgrade.prepare",
     "runtime.control",
+    "runtime.backgroundSettings",
     "actions.cancel",
     "desktop.interaction",
+    "clipboard.paste",
     "storage.privateHistory",
     "publicAction.invoke",
     "settings.secret.read",
@@ -147,10 +149,25 @@ pub enum Message {
     },
     #[serde(rename = "desktop.interaction.end")]
     EndInteraction { execution_id: String },
+    #[serde(rename = "clipboard.paste.request")]
+    ClipboardPasteRequest {
+        execution_id: String,
+        sequence: u32,
+        panel_window: u64,
+    },
+    #[serde(rename = "clipboard.paste.result")]
+    ClipboardPasteResult {
+        execution_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_code: Option<u32>,
+    },
     #[serde(rename = "action.cancel")]
     Cancel { execution_id: String },
     #[serde(rename = "action.cancelled")]
     Cancelled { execution_id: String },
+    #[serde(rename = "runtime.backgroundSettings.open")]
+    OpenBackgroundSettings { execution_id: String },
     #[serde(rename = "runtime.ping")]
     Ping { sequence: u64 },
     #[serde(rename = "runtime.pong")]

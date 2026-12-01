@@ -14,9 +14,59 @@ struct Interaction {
     risk: Option<RiskReceipt>,
     lease: Option<crate::desktop::interaction::Lease>,
     used: bool,
+    paste_panel: bool,
+    paste: Option<crate::desktop::paste::Target>,
+    paste_reply: Option<Message>,
 }
 
 impl Interaction {
+    fn paste_once(
+        &mut self,
+        id: &str,
+        panel: u64,
+        sequence: u32,
+        state: &Shared,
+        stopping: &StopSignal,
+        runtime: &str,
+    ) -> Message {
+        if let Some(prior) = &self.paste_reply {
+            return prior.clone();
+        }
+        // Commit a policy change and send input under the same authorization boundary.
+        let risk = stopping.risk.lock().unwrap();
+        let authorized = self.paste_panel
+            && self.risk.is_some_and(|r| risk.valid(r))
+            && !stopping.requested.load(Ordering::Acquire)
+            && !stopping.wait_for_exit.load(Ordering::Acquire);
+        let phase = state.lock().unwrap().phase.clone();
+        let running = || {
+            state_of(state, id) == Some(ExecutionState::Running)
+                && !stopping.requested.load(Ordering::Acquire)
+                && !stopping.wait_for_exit.load(Ordering::Acquire)
+        };
+        let (status, system_code) = match (authorized && running(), phase, self.paste.take()) {
+            (true, SessionPhase::Ready { pid }, _)
+                if !crate::desktop::paste::clipboard_current(sequence, pid) =>
+            {
+                ("clipboardChanged", None)
+            }
+            (true, SessionPhase::Ready { pid }, Some(target)) => {
+                target.paste(panel, pid, sequence, running)
+            }
+            _ => ("targetUnavailable", None),
+        };
+        host_log(format_args!(
+            "event=clipboard_paste runtime_id={runtime} execution_id={id} status={status} system_code={system_code:?}"
+        ));
+        let reply = Message::ClipboardPasteResult {
+            execution_id: id.into(),
+            status: status.into(),
+            system_code,
+        };
+        self.paste_reply = Some(reply.clone());
+        reply
+    }
+
     fn admitted(&self, stopping: &StopSignal) -> bool {
         self.risk
             .is_some_and(|r| stopping.risk.lock().unwrap().valid(r))
@@ -96,7 +146,9 @@ fn receive(
         | Message::Error { execution_id, .. }
         | Message::Cancelled { execution_id }
         | Message::BeginInteraction { execution_id }
+        | Message::ClipboardPasteRequest { execution_id, .. }
         | Message::EndInteraction { execution_id } => execution_id.clone(),
+        Message::OpenBackgroundSettings { execution_id } => execution_id.clone(),
         Message::PublicInvoke { parent, .. } => parent.clone(),
         _ => return Err(invalid("调用阶段收到不支持的消息")),
     };
@@ -127,6 +179,22 @@ fn receive(
                     "插件返回的数据不符合已发布的输出契约",
                 )
             }
+        }
+        Message::ClipboardPasteRequest {
+            sequence,
+            panel_window,
+            ..
+        } if call.accepted => {
+            let reply = call.interaction.paste_once(
+                &id,
+                panel_window,
+                sequence,
+                state,
+                stopping,
+                &identity.runtime_id,
+            );
+            stopping.public_replies.lock().unwrap().push_back(reply);
+            return Ok(());
         }
         Message::BeginInteraction { .. }
             if call.accepted && negotiated.iter().any(|f| f == "desktop.interaction") =>
@@ -166,6 +234,9 @@ fn receive(
         }
         Message::Cancelled { .. } if call.interaction.used => ExecutionState::InteractionDismissed,
         Message::Cancelled { .. } if call.cancelling => ExecutionState::Cancelled,
+        Message::Cancelled { .. } if call.accepted && call.interaction.paste_panel => {
+            ExecutionState::InteractionDismissed
+        }
         Message::Error {
             namespace,
             code,
@@ -188,6 +259,20 @@ fn receive(
                 code,
                 message: message.unwrap_or_else(|| "插件报告动作失败".into()),
             }
+        }
+        Message::OpenBackgroundSettings { .. }
+            if call.accepted
+                && !call.cancelling
+                && negotiated.iter().any(|f| f == "runtime.backgroundSettings")
+                && manifest.roles.iter().any(|r| r == "backgroundServices")
+                && call.interaction.admitted(stopping) =>
+        {
+            let mut snapshot = state.lock().unwrap();
+            if snapshot.background_settings_request.as_ref() != Some(&id) {
+                snapshot.background_settings_request = Some(id.clone());
+                snapshot.revision += 1;
+            }
+            return Ok(());
         }
         Message::PublicInvoke {
             request_id,
@@ -525,7 +610,10 @@ pub(super) fn drive(
         };
         set_health(state, warning);
         for (id, call) in &mut pending {
-            if call.interaction.used && !call.cancelling && !call.interaction.admitted(stopping) {
+            if (call.interaction.used || call.interaction.paste_panel)
+                && !call.cancelling
+                && !call.interaction.admitted(stopping)
+            {
                 // A revoked grant or a draining plugin must relinquish the wheel
                 // immediately. The execution still awaits its real terminal receipt.
                 call.interaction.lease.take();
@@ -707,6 +795,16 @@ pub(super) fn drive(
                 "event=action_invoke runtime_id={} execution_id={id} action_id={action}",
                 identity.runtime_id
             ));
+            let paste_panel = request.risk.is_some()
+                && features.iter().any(|f| f == "clipboard.paste")
+                && find_action(&manifest.actions, &action)
+                    .is_some_and(|a| manifest.permits_clipboard_paste(a));
+            if paste_panel && let SessionPhase::Ready { pid } = state.lock().unwrap().phase {
+                // Transfer the foreground-launch privilege to this specific user-invoked panel.
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid)
+                };
+            }
             let sent = pipe.until(now + ACK, stop).write_all(&bytes);
             drop(risk_guard);
             if write_failed(sent, &mut write_drain) {
@@ -722,7 +820,9 @@ pub(super) fn drive(
                 id,
                 InFlight {
                     interaction: Interaction {
-                        origin: request.origin,
+                        origin: request.origin.surface,
+                        paste: request.origin.paste,
+                        paste_panel,
                         risk: request.risk,
                         ..Default::default()
                     },

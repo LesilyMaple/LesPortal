@@ -12,6 +12,7 @@ pub(crate) struct PanelEntry {
     ranking: PanelRanking,
     selection: ContextInput,
     app: ContextInput,
+    paste: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +43,7 @@ enum ContextInput {
 pub(crate) struct ContextFields {
     pub app: bool,
     pub selection: bool,
+    pub paste: bool,
 }
 
 fn accepts_context(input: &Value, field: &str, explicit: bool) -> bool {
@@ -68,6 +70,7 @@ impl ContextFields {
         Self {
             app: needs("app", "context.app"),
             selection: needs("selection", "context.selection"),
+            paste: pkg.manifest.permits_clipboard_paste(a),
         }
     }
 }
@@ -77,6 +80,7 @@ impl PanelEntry {
         ContextFields {
             app: self.app != ContextInput::Unused,
             selection: self.selection != ContextInput::Unused,
+            paste: self.paste,
         }
     }
 
@@ -102,6 +106,7 @@ impl PanelEntry {
 
 #[derive(Clone, Default, Debug)]
 pub(crate) struct PanelContext {
+    pub paste: Option<crate::desktop::paste::Target>,
     pub app: Option<String>,
     pub selection: Option<String>,
     pub unavailable: Option<String>,
@@ -204,8 +209,7 @@ impl LibraryState {
         let available = self.published_actions();
         for pkg in &self.packages {
             for a in &pkg.manifest.actions {
-                if a.context_inputs.is_empty()
-                    || self.activity.risk_policy(pkg, a) == "deny"
+                if self.activity.risk_policy(pkg, a) == "deny"
                     || !available.contains(&(pkg.manifest.plugin_id.clone(), a.action_id.clone()))
                     || self
                         .pending_uninstalls
@@ -217,7 +221,8 @@ impl LibraryState {
                 let needed = ContextFields::for_action(pkg, a, &a.defaults, false);
                 fields.app |= needed.app;
                 fields.selection |= needed.selection;
-                if fields.app && fields.selection {
+                fields.paste |= needed.paste;
+                if fields.app && fields.selection && fields.paste {
                     return fields;
                 }
             }
@@ -304,6 +309,7 @@ impl LibraryState {
             contract: selection_contract(pkg, a),
             selection,
             app,
+            paste: fields.paste,
         }
     }
 
@@ -414,7 +420,7 @@ impl Library {
                 return Err(reason);
             }
         }
-        self.request_target(c, target, input, from_panel)
+        self.request_target(c, target, input, from_panel, context.paste)
     }
 
     pub(super) fn panel_command(

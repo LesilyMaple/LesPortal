@@ -2,6 +2,7 @@ mod clipboard;
 mod context;
 mod hotkey;
 pub(crate) mod interaction;
+pub(crate) mod paste;
 mod preferences;
 mod selection;
 mod wheel;

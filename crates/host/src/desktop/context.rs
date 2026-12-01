@@ -18,7 +18,7 @@ use windows_sys::Win32::{
 #[cfg(test)]
 mod tests;
 
-thread_local! { static PANEL_FIELDS:Cell<ContextFields> = const {Cell::new(ContextFields {app:false, selection:false})}; }
+thread_local! { static PANEL_FIELDS:Cell<ContextFields> = const {Cell::new(ContextFields {app:false, selection:false, paste:false})}; }
 
 pub(super) fn needs_selection() -> bool {
     PANEL_FIELDS.get().selection
@@ -30,6 +30,7 @@ pub(super) fn set_panel_fields(fields: ContextFields) {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TargetContext {
+    pub paste: Option<super::paste::Target>,
     pub application: Option<String>,
     pub selected_text: Option<String>,
     pub unavailable: Option<String>,
@@ -37,6 +38,7 @@ pub(crate) struct TargetContext {
 impl From<TargetContext> for PanelContext {
     fn from(c: TargetContext) -> Self {
         Self {
+            paste: c.paste,
             app: c.application,
             selection: c.selected_text,
             unavailable: c.unavailable,
@@ -52,11 +54,26 @@ pub(crate) struct PanelRequest {
     open_menu_by: Option<Instant>,
     application: Option<String>,
     tray_selection: Option<TraySource>,
+    paste: Option<super::paste::Target>,
 }
 
 impl PanelRequest {
+    pub(crate) fn paste_target(&self) -> Option<super::paste::Target> {
+        if !self.fields.paste || !PANEL_FIELDS.get().paste {
+            return None;
+        }
+        if self.open_menu_by.is_some() {
+            return self.paste.clone();
+        }
+        let target = self
+            .target
+            .filter(|t| t.captured.elapsed() < CAPTURE_BUDGET)?;
+        super::paste::Target::pin(target.window, target.pid)
+    }
+
     pub(super) fn pinned(target: Option<hotkey::Target>) -> Self {
         Self {
+            paste: None,
             fields: PANEL_FIELDS.get(),
             target,
             open_menu_by: None,
@@ -78,6 +95,9 @@ impl PanelRequest {
             None
         };
         Self {
+            paste: target
+                .filter(|_| fields.paste)
+                .and_then(|t| super::paste::Target::pin(t.window, t.pid)),
             fields,
             target,
             open_menu_by: Some(open_menu_by),
@@ -103,11 +123,15 @@ impl PanelRequest {
         let fields = ContextFields {
             app: self.fields.app && current.app,
             selection: self.fields.selection && current.selection,
+            paste: self.fields.paste && current.paste,
         };
         let (tx, rx) = async_channel::bounded(1);
         let authority = SelectionAuthority::new(commands, SelectionTrigger::Panel);
         if self.open_menu_by.is_some() {
-            let mut snapshot = TargetContext::default();
+            let mut snapshot = TargetContext {
+                paste: self.paste.filter(|_| fields.paste),
+                ..Default::default()
+            };
             if fields.app {
                 snapshot.application = self.application;
             }
@@ -146,7 +170,12 @@ impl TargetContext {
         authorize: SelectionAuthority,
         done: impl FnOnce(Self) + Send + 'static,
     ) {
-        let mut snapshot = Self::default();
+        let mut snapshot = Self {
+            paste: target
+                .filter(|t| fields.paste && t.captured.elapsed() < CAPTURE_BUDGET)
+                .and_then(|t| super::paste::Target::pin(t.window, t.pid)),
+            ..Default::default()
+        };
         if !fields.app && !fields.selection {
             done(snapshot);
             return;

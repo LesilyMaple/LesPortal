@@ -183,8 +183,9 @@ impl Library {
         action: &str,
         input: Value,
         config: Option<&str>,
+        paste: Option<crate::desktop::paste::Target>,
     ) -> Result<String, String> {
-        self.invoke_traced(catalog, id, action, input, None, config)
+        self.invoke_traced(catalog, id, action, input, None, config, paste)
     }
     pub(super) fn invoke_traced(
         &mut self,
@@ -194,6 +195,7 @@ impl Library {
         input: Value,
         parent: Option<(String, String)>,
         config: Option<&str>,
+        paste: Option<crate::desktop::paste::Target>,
     ) -> Result<String, String> {
         if self.state.upgrade_blocks(id)
             || self.state.pending_disables.contains(id)
@@ -256,7 +258,10 @@ impl Library {
             input,
             &policy,
             individually_confirmed,
-            self.entry_surface.clone(),
+            crate::session::InvocationOrigin {
+                surface: self.entry_surface.clone(),
+                paste,
+            },
             queued,
             &self.awaiting_feedback,
             |definition, input| {
@@ -574,6 +579,7 @@ impl Library {
                     &call.action,
                     call.input,
                     Some((call.parent.clone(), root)),
+                    None,
                     None,
                 )
             })();

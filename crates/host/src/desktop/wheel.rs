@@ -418,6 +418,7 @@ struct Gesture {
     threshold: Point,
     geometry: Geometry,
     target: target::Target,
+    press_was_foreground: bool,
     tray_point: Option<Point>,
     app: String,
     local: bool,

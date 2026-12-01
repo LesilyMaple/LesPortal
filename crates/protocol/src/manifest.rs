@@ -240,6 +240,21 @@ fn distinct(list: &[String], field: &str) -> io::Result<()> {
 }
 
 impl Manifest {
+    /// Only a cooperative privileged action may obtain a target-bound paste request.
+    pub fn permits_clipboard_paste(&self, action: &ActionDefinition) -> bool {
+        action.risk == "privileged"
+            && action.cancellation == "cooperative"
+            && self
+                .requested_permissions
+                .iter()
+                .any(|p| p == "clipboard.paste")
+            && self
+                .required_features
+                .iter()
+                .chain(&self.optional_features)
+                .any(|f| f == "clipboard.paste")
+    }
+
     pub fn platform_issue(&self) -> Option<String> {
         if !self.accepts_host_api(HOST_API).unwrap_or(false) {
             return Some(format!("当前 Host API {HOST_API} 不在包要求的范围内"));

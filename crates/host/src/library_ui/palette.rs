@@ -15,10 +15,19 @@ use gpui_kit::{
 use lesportal_ui::ScrollContainer;
 
 impl LibraryWindow {
-    pub(super) fn activate_palette(&self, cx: &mut Context<Self>) -> bool {
-        self.palette.as_ref().is_some_and(|(handle, _)| {
+    pub(super) fn activate_palette(
+        &self,
+        paste: impl FnOnce() -> Option<crate::desktop::paste::Target>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.palette.as_ref().is_some_and(|(handle, view)| {
             handle
-                .update(cx, |_, window, _| window.activate_window())
+                .update(cx, |_, window, app| {
+                    if !window.is_window_active() {
+                        let _ = view.update(app, |palette, _| palette.context.paste = paste());
+                    }
+                    window.activate_window();
+                })
                 .is_ok()
         })
     }
@@ -44,7 +53,9 @@ impl LibraryWindow {
         if self.state.activity.closing {
             return;
         }
-        if matches!(start, PaletteStart::Normal) && self.activate_palette(cx) {
+        if matches!(start, PaletteStart::Normal)
+            && self.activate_palette(|| context.paste.clone(), cx)
+        {
             return;
         }
         if let Some((handle, _)) = self.palette.take() {
