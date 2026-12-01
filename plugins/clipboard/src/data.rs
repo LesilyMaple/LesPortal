@@ -133,6 +133,7 @@ pub struct Stats {
     pub images: usize,
     pub image_bytes: u64,
     pub bytes: u64,
+    pub disk_bytes: u64,
     pub pending: bool,
 }
 
@@ -600,7 +601,8 @@ impl History {
             .query_row(
                 "SELECT count(*),count(png),coalesce(sum(length(png)+coalesce(length(thumb),0)),0),
                 coalesce(sum(coalesce(length(png),0)+coalesce(length(thumb),0)+coalesce(length(html),0)+coalesce(length(rtf),0)+
-                length(cast(text_value AS blob))+length(cast(files AS blob))+length(cast(origin AS blob))+length(identity)),0)
+                length(cast(text_value AS blob))+length(cast(files AS blob))+length(cast(origin AS blob))+length(identity)),0),
+                (SELECT page_count*page_size FROM pragma_page_count,pragma_page_size)
             FROM entries WHERE (?1 OR pinned=0) AND copied<=?2",
                 params![all, until],
                 |r| {
@@ -609,6 +611,7 @@ impl History {
                         images: r.get::<_,i64>(1)? as usize,
                         image_bytes: r.get::<_,i64>(2)? as u64,
                         bytes: r.get::<_,i64>(3)? as u64,
+                        disk_bytes: r.get::<_,i64>(4)? as u64,
                         pending: self.0.purge_pending.load(Ordering::Acquire),
                     })
                 },
