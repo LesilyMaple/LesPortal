@@ -3,10 +3,14 @@ mod paths;
 pub use paths::{FileCheck, FileState, check_files};
 
 use crate::data::{Fault, History, Payload, Res, now_ms};
-use formats::{Capture, Formats};
+use formats::{Capture, Formats, Prepared};
 use std::{
     ptr::{null, null_mut},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
 };
 use windows_sys::Win32::{
@@ -25,13 +29,14 @@ const WAKE: u32 = WM_APP + 97;
 type Reply<T> = mpsc::SyncSender<Res<T>>;
 enum Request {
     Listen(bool, Reply<()>),
-    Write(Payload, Reply<u32>),
+    Write(Prepared, u64, Arc<AtomicBool>, Reply<u32>),
     Stop,
 }
 #[derive(Clone)]
 pub struct Clipboard(Arc<Controller>);
 struct Controller {
     thread_id: u32,
+    formats: Formats,
     send: mpsc::Sender<Request>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
@@ -67,12 +72,13 @@ impl Clipboard {
                 }
             })
             .map_err(|e| Fault::io("剪贴板线程启动失败", &e))?;
-        let thread_id = startup
+        let (thread_id, formats) = startup
             .recv()
             .map_err(|_| Fault::new("剪贴板线程未就绪"))??;
         Ok(Self(Arc::new(Controller {
             send,
             thread_id,
+            formats,
             join: Mutex::new(Some(join)),
         })))
     }
@@ -90,8 +96,14 @@ impl Clipboard {
     pub fn set_recording(&self, enabled: bool) -> Res<()> {
         self.request(|reply| Request::Listen(enabled, reply))
     }
-    pub fn write(&self, payload: &Payload) -> Res<u32> {
-        self.request(|reply| Request::Write(payload.clone(), reply))
+    pub fn write(&self, payload: &Payload, panel: u64, active: Arc<AtomicBool>) -> Res<u32> {
+        if !active.load(Ordering::Acquire) {
+            return Err(Fault::new("粘贴已取消"));
+        }
+        // Prepare large image formats on the calling action's worker. Authorization changes and
+        // the Windows listener remain responsive while the image is decoded or memory allocated.
+        let formats = self.0.formats.prepare(payload)?;
+        self.request(|reply| Request::Write(formats, panel, active, reply))
     }
 }
 impl Drop for Controller {
@@ -109,7 +121,7 @@ impl Drop for Controller {
 fn service(
     history: History,
     requests: mpsc::Receiver<Request>,
-    ready: &mpsc::SyncSender<Res<u32>>,
+    ready: &mpsc::SyncSender<Res<(u32, Formats)>>,
 ) -> Res<()> {
     let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
     let window = Window(unsafe {
@@ -150,7 +162,7 @@ fn service(
             }
         })
         .map_err(|e| Fault::io("历史采集线程启动失败", &e))?;
-    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    let _ = ready.send(Ok((unsafe { GetCurrentThreadId() }, formats)));
     let mut listening = false;
     let mut baseline = unsafe { GetClipboardSequenceNumber() };
     let mut msg = MSG::default();
@@ -166,8 +178,8 @@ fn service(
             while let Ok(request) = requests.try_recv() {
                 match request {
                     Request::Stop => break 'pump Ok(()),
-                    Request::Write(data, reply) => {
-                        let result = formats.write(window.0, &data);
+                    Request::Write(data, panel, active, reply) => {
+                        let result = data.write(window.0, panel, &active);
                         if let Ok(seq) = &result {
                             baseline = *seq;
                         }

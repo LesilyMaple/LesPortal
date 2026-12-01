@@ -54,6 +54,7 @@ pub(super) enum Snapshot {
     Excluded,
     Skipped,
 }
+#[derive(Clone, Copy)]
 pub(super) struct Formats {
     png: u32,
     html: u32,
@@ -96,6 +97,10 @@ impl Drop for Locked {
     }
 }
 struct Writable(HGLOBAL);
+// The process-global allocation is only exposed after unlocking. The single owner may free it or
+// transfer it to the system from any thread; no Rust reference into the allocation crosses threads.
+unsafe impl Send for Writable {}
+pub(super) struct Prepared(Vec<(u32, Writable)>);
 impl Drop for Writable {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -264,7 +269,7 @@ impl Formats {
         }
     }
 
-    pub(super) fn write(&self, window: HWND, payload: &Payload) -> Res<u32> {
+    pub(super) fn prepare(&self, payload: &Payload) -> Res<Prepared> {
         let mut formats = Vec::new();
         match payload {
             Payload::Text { text, html, rtf } => {
@@ -312,12 +317,27 @@ impl Formats {
                 formats.push((u32::from(CF_DIBV5), Writable::new(&dib)?));
             }
         }
-        // Allocate all formats before altering the existing clipboard.
+        Ok(Prepared(formats))
+    }
+}
+impl Prepared {
+    pub(super) fn write(
+        self,
+        window: HWND,
+        panel: u64,
+        active: &std::sync::atomic::AtomicBool,
+    ) -> Res<u32> {
         let open = Open::acquire(window, None)?.ok_or_else(|| Fault::new("打开剪贴板失败"))?;
+        if !active.load(std::sync::atomic::Ordering::Acquire)
+            || panel == 0
+            || unsafe { GetForegroundWindow() } as usize as u64 != panel
+        {
+            return Err(Fault::new("浮窗已取消或焦点已改变，本次未写入剪贴板"));
+        }
         if unsafe { EmptyClipboard() } == 0 {
             return Err(system("替换剪贴板失败"));
         }
-        for (format, mut data) in formats {
+        for (format, mut data) in self.0 {
             if unsafe { SetClipboardData(format, data.0) }.is_null() {
                 return Err(system("写入剪贴板格式失败，请重试"));
             }
