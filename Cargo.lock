@@ -3360,14 +3360,13 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "lesportal-clipboard"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-channel",
  "gpui-kit",
  "image",
  "lesportal-protocol",
  "lesportal-ui",
- "raw-window-handle",
  "rusqlite",
  "serde_json",
  "sha2 0.10.9",
@@ -3420,7 +3419,7 @@ dependencies = [
 
 [[package]]
 name = "lesportal-screenshot"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "async-channel",
  "gpui-kit",
