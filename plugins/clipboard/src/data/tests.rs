@@ -128,3 +128,112 @@ fn files_merge_in_selection_order_without_duplicate_paths_or_cross_type_output()
     assert!(history.prepare(&[a, text_id], false).is_err());
     assert!(history.prepare(&[text_id, b], false).is_err());
 }
+
+#[test]
+fn age_and_ordinary_cleanup_keep_pins_and_exclude_late_captures_from_the_old_generation() {
+    let (root, history) = fixture();
+    let now = now_ms();
+    copy(&history, text("旧固定", None, None), now - 120 * DAY);
+    let pinned = only(&history, None, "旧固定").id;
+    history.pin(pinned).unwrap();
+    copy(&history, text("旧普通", None, None), now - 120 * DAY);
+    let used = only(&history, None, "旧普通").id;
+    history.touch(used).unwrap();
+    copy(&history, text("四十天", None, None), now - 40 * DAY);
+    copy(&history, text("昨天", None, None), now - DAY);
+
+    assert_eq!(history.stats(Clean::Days90).unwrap().count, 1);
+    assert_eq!(
+        history
+            .clean_with_sequence(Clean::Days90, || panic!(
+                "age cleanup should not inspect the clipboard"
+            ))
+            .unwrap(),
+        1
+    );
+    assert!(history.payload(used).is_err());
+    assert_eq!(history.stats(Clean::Days30).unwrap().count, 1);
+    assert_eq!(
+        history
+            .clean_with_sequence(Clean::Days30, || panic!(
+                "age cleanup should not inspect the clipboard"
+            ))
+            .unwrap(),
+        1
+    );
+
+    let old_generation = history.generation();
+    assert_eq!(
+        history.clean_with_sequence(Clean::Normal, || 77).unwrap(),
+        1
+    );
+    assert!(history.was_cleared(77));
+    history
+        .record(
+            text("迟到的旧快照", None, None),
+            "fixture",
+            now,
+            old_generation,
+        )
+        .unwrap();
+    assert_eq!(only(&history, None, "").id, pinned);
+    drop(history);
+    let reopened = History::open_in(root.path()).unwrap();
+    assert_eq!(only(&reopened, None, "").id, pinned);
+}
+
+#[test]
+fn reopening_replays_full_purge_at_both_durable_interruption_points() {
+    for (trigger, remaining_rows) in [
+        (
+            "CREATE TEMP TRIGGER interrupt BEFORE DELETE ON main.entries
+           BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+            2,
+        ),
+        (
+            "CREATE TEMP TRIGGER interrupt BEFORE DELETE ON main.maintenance
+           BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+            0,
+        ),
+    ] {
+        let (root, history) = fixture();
+        let settings = root.path().join("preferences.json");
+        fs::write(&settings, b"fixture preferences").unwrap();
+        copy(&history, text("固定正文", None, None), 10);
+        history.pin(only(&history, None, "").id).unwrap();
+        let picture = encode_png(&DynamicImage::new_rgba8(2, 2)).unwrap();
+        copy(&history, Payload::Image(picture), 20);
+        let image_id = only(&history, Some(Kind::Image), "").id;
+        assert_eq!(history.thumbnails(&[image_id]).unwrap().len(), 1);
+        assert!(history.stats(Clean::All).unwrap().image_bytes > 0);
+
+        // TEMP triggers vanish with this connection, leaving only the interrupted on-disk state.
+        history.lock().unwrap().execute_batch(trigger).unwrap();
+        assert!(history.clean_with_sequence(Clean::All, || 42).is_err());
+        assert!(history.query(None, "").is_err());
+        let interrupted = history.stats(Clean::All).unwrap();
+        assert!(interrupted.pending);
+        assert_eq!(interrupted.count, remaining_rows);
+        assert!(
+            history
+                .record(
+                    text("不得入库", None, None),
+                    "fixture",
+                    30,
+                    history.generation()
+                )
+                .is_err()
+        );
+        drop(history);
+
+        let reopened = History::open_in(root.path()).unwrap();
+        let clean = reopened.stats(Clean::All).unwrap();
+        assert!(!clean.pending);
+        assert_eq!((clean.count, clean.images, clean.image_bytes), (0, 0, 0));
+        assert!(reopened.thumbnails(&[image_id]).unwrap().is_empty());
+        assert!(reopened.query(None, "").unwrap().is_empty());
+        assert_eq!(fs::read(&settings).unwrap(), b"fixture preferences");
+        copy(&reopened, text("恢复后的新复制", None, None), 40);
+        assert_eq!(only(&reopened, None, "").text, "恢复后的新复制");
+    }
+}
