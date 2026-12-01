@@ -86,6 +86,15 @@ pub(super) fn run(
         let pipe = Server::create(&endpoint)?;
         let mut command = Command::new(&run_exe);
         command.env_clear();
+        if manifest
+            .required_features
+            .iter()
+            .any(|f| f == "storage.privateHistory")
+        {
+            let history = dir.join("history");
+            fs::create_dir(&history)?;
+            command.env("LESPORTAL_PLUGIN_HISTORY_DIR", history);
+        }
         for name in [
             "SystemRoot",
             "WINDIR",
@@ -206,6 +215,35 @@ pub(super) fn run(
                         execution_id,
                         error: Some("INTERACTION_UNAVAILABLE".into()),
                     }
+                }
+                Message::ClipboardPasteRequest { execution_id, .. }
+                    if execution_id == execution && manifest.permits_clipboard_paste(def) =>
+                {
+                    Message::ClipboardPasteResult {
+                        execution_id,
+                        status: "targetUnavailable".into(),
+                        system_code: None,
+                    }
+                }
+                Message::BackgroundState { enabled: false }
+                    if features.iter().any(|f| f == "runtime.control") =>
+                {
+                    continue;
+                }
+                Message::OpenBackgroundSettings { execution_id }
+                    if execution_id == execution
+                        && features.iter().any(|f| f == "runtime.backgroundSettings") =>
+                {
+                    writeln!(
+                        log,
+                        "event=background_settings_unavailable execution_id={execution}"
+                    )?;
+                    continue;
+                }
+                Message::Cancelled { execution_id }
+                    if execution_id == execution && manifest.permits_clipboard_paste(def) =>
+                {
+                    break Err(invalid("ACTION_CANCELLED · 已收起剪贴板历史"));
                 }
                 Message::QueryCapability {
                     request_id,

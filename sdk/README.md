@@ -120,6 +120,14 @@ $runs = Join-Path $project 'dev-runs'
 
 使用同一项目的可丢弃副本进行两次负例。先删掉 `pluginId`，另一次将 `actions[0].output.type` 改为不受支持的类型，在每种情况下分别调用 `check` 和 `package`，并指定尚不存在的输出路径。预期返回非零、给出原因，目标目录或 ZIP 均不产生。恢复合法清单并重编后可生成正式包。单独记录已执行的模拟场景、结果、正式包 SHA-256 和成功导入的版本。
 
+## 剪贴板回贴与独立历史目录
+
+独立窗口动作可在清单中声明 `clipboard.paste` 权限及同名必需特性，使用 `privileged` 风险和协作取消。动作保持在途直至用户选用或收起浮窗，复用原有授权策略。从前台插件窗口将内容写入系统剪贴板后，允许 Host 恢复前台，向 Host 发送 `clipboard.paste.request`，携带本次 `executionId`、Windows 剪贴板 `sequence` 和插件自己的 `panelWindow`。目标身份由 Host 在触发时保存。应用名、窗口标题及插件指定的目标句柄都不能代替原窗口。
+
+同一执行的回贴请求至多发键一次。Host 回应 `clipboard.paste.result`，其中 `status` 为 `sent`、`targetUnavailable`、`clipboardChanged` 或 `inputRejected`，可附 `systemCode`。回复 `sent` 表示已发出按键。插件在收到回复后收窗并提交不含内容的状态。用户主动收起可发送 `action.cancelled`。模拟器为回贴返回 `targetUnavailable`。
+
+声明必需特性 `storage.privateHistory` 的插件可从 `LESPORTAL_PLUGIN_HISTORY_DIR` 读取其专属便携历史目录。该目录跨安装数据代共享，独立于升级快照。业务负责兼容已有格式、保护未知版本和清理全部派生文件；探测与待切换会话在正式激活前不修改它。模拟器提供隔离目录。插件需要用户管理后台授权时，可协商 `runtime.backgroundSettings`，从已接受的交互调用发送 `runtime.backgroundSettings.open` 和本次执行 ID，Host 打开本插件的管理页，用户自行操作授权。
+
 ## 截图动作的桌面交互会话
 
 交互式截图动作在清单中声明 `screen.capture` 权限、`privileged` 风险和 `cooperative` 取消。将 `desktop.interaction` 与 `actions.cancel` 列入 `requiredFeatures` 并在注册时确认。动作照常由命令面板、鼠标轮盘、插件库或已配置的快捷键发起。临时窗面与最终图片由插件进程管理。
