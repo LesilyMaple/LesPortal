@@ -5,7 +5,7 @@
   },
   "pluginId": "org.lesportal.example",
   "name": "独立进程示例",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": {
     "name": "LesPortal 开发示例"
   },
@@ -30,8 +30,14 @@
     "windows.open"
   ],
   "optionalFeatures": [
-    "diagnostics.events"
+    "diagnostics.events",
+    "windows.foregroundHandoff"
   ],
+  "extensions": {
+    "windows.foregroundHandoff": {
+      "open-window": {"windowId": "example", "mode": "normal"}
+    }
+  },
   "roles": [
     "actions",
     "windows"

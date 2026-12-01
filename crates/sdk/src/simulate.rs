@@ -160,6 +160,31 @@ pub(super) fn run(
         };
         let features = validate_registration(&manifest, receive(deadline)?)?;
         writeln!(log, "event=registered execution_id={execution}")?;
+        let stop_child = |child: &mut Child| -> io::Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            write_frame(&mut pipe.until(deadline, &stopping), &send(Message::Stop))?;
+            while child.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    return Err(invalid("STOP_TIMEOUT · 开发子进程未按期退出"));
+                }
+                thread::sleep(Duration::from_millis(12));
+            }
+            Ok(())
+        };
+        if features
+            .iter()
+            .any(|f| f == lesportal_protocol::FOREGROUND_HANDOFF)
+            && manifest.foreground_window(action).is_some()
+        {
+            stop_child(&mut child.0)?;
+            writeln!(
+                log,
+                "event=foreground_unavailable execution_id={execution} status=noDesktop"
+            )?;
+            return Err(invalid(
+                "NO_INTERACTIVE_DESKTOP · 模拟器无交互桌面，请在 Host 内验证窗口前台交接",
+            ));
+        }
         let deadline = Instant::now() + RESULT;
         write_frame(
             &mut pipe.until(deadline, &stopping),
@@ -289,17 +314,7 @@ pub(super) fn run(
             };
             write_frame(&mut pipe.until(deadline, &stopping), &send(reply))?;
         };
-        let stop_deadline = Instant::now() + Duration::from_secs(3);
-        write_frame(
-            &mut pipe.until(stop_deadline, &stopping),
-            &send(Message::Stop),
-        )?;
-        while child.0.try_wait()?.is_none() {
-            if Instant::now() >= stop_deadline {
-                return Err(invalid("STOP_TIMEOUT · 开发子进程未按期退出"));
-            }
-            thread::sleep(Duration::from_millis(12));
-        }
+        stop_child(&mut child.0)?;
         outcome
     })();
     match result {

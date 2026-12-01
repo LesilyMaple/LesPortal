@@ -1,4 +1,9 @@
 use std::sync::mpsc::Sender;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::Instant;
 
 use async_channel::Receiver;
@@ -10,6 +15,62 @@ use gpui_kit::{
 pub(crate) struct OpenRequest {
     pub deadline: Instant,
     pub reply: Sender<Result<(), &'static str>>,
+    pub foreground: Option<PreparedWindow>,
+}
+
+pub(crate) enum WindowUpdate {
+    Ready(u64),
+    Attempted(Result<(), Option<u32>>),
+}
+
+enum WindowCommand {
+    Activate(u64),
+    Commit,
+}
+
+pub(crate) struct PendingWindow {
+    pub updates: mpsc::Receiver<WindowUpdate>,
+    commands: async_channel::Sender<WindowCommand>,
+    active: Arc<AtomicBool>,
+}
+
+pub(crate) struct PreparedWindow {
+    updates: Sender<WindowUpdate>,
+    commands: Receiver<WindowCommand>,
+    active: Arc<AtomicBool>,
+}
+
+impl PendingWindow {
+    pub fn prepare() -> (Self, PreparedWindow) {
+        let (updates, responses) = mpsc::channel();
+        let (commands, instructions) = async_channel::unbounded();
+        let active = Arc::new(AtomicBool::new(true));
+        (
+            Self {
+                updates: responses,
+                commands,
+                active: active.clone(),
+            },
+            PreparedWindow {
+                updates,
+                commands: instructions,
+                active,
+            },
+        )
+    }
+    pub fn activate(&self, expected: u64) {
+        let _ = self.commands.try_send(WindowCommand::Activate(expected));
+    }
+    pub fn commit(&self) {
+        let _ = self.commands.try_send(WindowCommand::Commit);
+    }
+}
+
+impl Drop for PendingWindow {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        self.commands.close();
+    }
 }
 
 struct ExampleWindow;
@@ -33,11 +94,17 @@ impl Render for ExampleWindow {
 }
 
 fn open(request: OpenRequest, cx: &mut App) {
-    if Instant::now() >= request.deadline {
+    if Instant::now() >= request.deadline
+        || request
+            .foreground
+            .as_ref()
+            .is_some_and(|p| !p.active.load(Ordering::Acquire))
+    {
         let _ = request.reply.send(Err("WINDOW_OPEN_TIMEOUT"));
         return;
     }
     let options = WindowOptions {
+        focus: request.foreground.is_none(),
         window_bounds: Some(WindowBounds::centered(size(px(400.), px(220.)), cx)),
         ..Default::default()
     };
@@ -49,6 +116,53 @@ fn open(request: OpenRequest, cx: &mut App) {
         let _ = request.reply.send(Err("WINDOW_OPEN_FAILED"));
         return;
     };
+    if let Some(surface) = request.foreground {
+        let hwnd = handle
+            .update(cx, |_, window, _| {
+                lesportal_ui::foreground_window_handle(window)
+            })
+            .unwrap_or(0);
+        if hwnd == 0 || surface.updates.send(WindowUpdate::Ready(hwnd)).is_err() {
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+            let _ = request.reply.send(Err("WINDOW_OPEN_FAILED"));
+            return;
+        }
+        cx.spawn(async move |cx| {
+            let mut attempted = false;
+            while let Ok(command) = surface.commands.recv().await {
+                if !surface.active.load(Ordering::Acquire) {
+                    break;
+                }
+                match command {
+                    WindowCommand::Activate(expected) if !attempted => {
+                        attempted = true;
+                        let result = handle
+                            .update(cx, |_, w, _| {
+                                if !surface.active.load(Ordering::Acquire) {
+                                    return Err(None);
+                                }
+                                lesportal_ui::request_window_foreground(
+                                    lesportal_ui::foreground_window_handle(w),
+                                    expected,
+                                )
+                            })
+                            .unwrap_or(Err(None));
+                        let _ = surface.updates.send(WindowUpdate::Attempted(result));
+                    }
+                    WindowCommand::Commit => {
+                        if request.reply.send(Ok(())).is_ok() {
+                            return;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        })
+        .detach();
+        return;
+    }
     cx.activate(true);
     let _ = handle.update(cx, |_, window, _| {
         window.on_next_frame(move |window, _| {

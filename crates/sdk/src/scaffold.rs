@@ -56,6 +56,7 @@ pub(super) fn create(kind: &str, id: &str, destination: &Path) -> io::Result<()>
                     "package/manifest.json" => {
                         let mut value = lesportal_protocol::parse_json(bytes)?;
                         value["pluginId"] = id.into();
+                        value["version"] = "0.1.0".into();
                         let manifest =
                             serde_json::to_vec_pretty(&value).map_err(io::Error::other)?;
                         Manifest::parse(&manifest)?;

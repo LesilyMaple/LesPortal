@@ -1,15 +1,15 @@
 //! Shared GPUI Kit presentation for the Host and standalone window template.
-mod input;
 #[cfg(windows)]
 mod foreground;
-#[cfg(windows)]
-pub use foreground::{foreground_window_handle, request_window_foreground};
+mod input;
 #[cfg(windows)]
 mod layered_bitmap;
 #[cfg(windows)]
 mod material;
 mod scroll;
 mod titlebar;
+#[cfg(windows)]
+pub use foreground::{foreground_window_handle, request_window_foreground};
 pub use input::Input;
 #[cfg(windows)]
 pub use layered_bitmap::LayeredBitmap;

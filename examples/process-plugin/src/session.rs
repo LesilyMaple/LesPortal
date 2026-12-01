@@ -11,7 +11,7 @@ use lesportal_protocol::pipe::{client_has_data, connect_client};
 use lesportal_protocol::{FEATURES, Frame, Manifest, Message, read_frame, write_frame};
 use serde_json::{Value, json};
 
-use crate::window::{self, OpenRequest};
+use crate::window::{self, OpenRequest, PendingWindow, PreparedWindow, WindowUpdate};
 #[path = "runtime_loop.rs"]
 mod runtime_loop;
 
@@ -174,7 +174,7 @@ impl Session {
     ) -> io::Result<()> {
         let reason = match code {
             "EMPTY_TEXT" => lesportal_ui::zh!("error.emptyText"),
-            "WINDOW_OPEN_FAILED" => lesportal_ui::zh!("window.failed"),
+            "WINDOW_OPEN_FAILED" | "WINDOW_FOREGROUND_FAILED" => lesportal_ui::zh!("window.failed"),
             "WINDOW_OPEN_TIMEOUT" => lesportal_ui::zh!("window.timeout"),
             "FILE_UNAVAILABLE" => lesportal_ui::zh!("error.file"),
             "DUPLICATE_EXECUTION" => lesportal_ui::zh!("error.duplicate"),
@@ -212,6 +212,10 @@ impl Session {
                 .optional_features
                 .iter()
                 .any(|f| f == "diagnostics.events");
+        let foreground = features
+            .iter()
+            .any(|f| f == lesportal_protocol::FOREGROUND_HANDOFF)
+            && self.manifest.foreground_window("open-window").is_some();
         self.send(Message::Register {
             version: self.manifest.version.clone(),
             actions: self.manifest.actions.clone(),
@@ -278,13 +282,26 @@ impl Session {
         }
         let mut completed: VecDeque<(Instant, String)> = VecDeque::new();
         loop {
-            let (execution_id, action_id, parameters) = match self.receive()? {
+            let (execution_id, action_id, parameters, handoff) = match self.receive()? {
                 Message::Stop => return Ok(()),
                 Message::Invoke {
                     execution_id,
                     action_id,
                     parameters,
-                } => (execution_id, action_id, parameters),
+                } => (execution_id, action_id, parameters, false),
+                Message::ForegroundInvoke {
+                    execution_id,
+                    action_id,
+                    parameters,
+                } if foreground && action_id == "open-window" => {
+                    (execution_id, action_id, parameters, true)
+                }
+                Message::ForegroundProceed { execution_id, .. }
+                | Message::ForegroundResult { execution_id, .. }
+                    if completed.iter().any(|(_, id)| id == &execution_id) =>
+                {
+                    continue;
+                }
                 _ => return Err(invalid("空闲期间收到意外消息")),
             };
             let action = self
@@ -321,10 +338,40 @@ impl Session {
                     execution_id: Some(execution_id.clone()),
                 })?;
             }
-            let result = match self.start(&action_id, &parameters) {
+            let (window, prepared) = if handoff {
+                let (window, prepared) = PendingWindow::prepare();
+                (Some(window), Some(prepared))
+            } else {
+                (None, None)
+            };
+            let pending = if handoff {
+                self.start_window(&parameters, prepared)
+            } else {
+                self.start(&action_id, &parameters)
+            };
+            let mut permitted = false;
+            let mut settled = false;
+            let result = match pending {
                 Ok(pending) => loop {
                     if let Some(outcome) = pending.finished() {
                         break outcome;
+                    }
+                    if let Some(window) = &window {
+                        while let Ok(update) = window.updates.try_recv() {
+                            let message = match update {
+                                WindowUpdate::Ready(hwnd) => Message::ForegroundReady {
+                                    execution_id: execution_id.clone(),
+                                    window_id: "example".into(),
+                                    hwnd,
+                                },
+                                WindowUpdate::Attempted(result) => Message::ForegroundAttempted {
+                                    execution_id: execution_id.clone(),
+                                    activated: result.is_ok(),
+                                    system_code: result.err().flatten(),
+                                },
+                            };
+                            self.send(message)?;
+                        }
                     }
                     if client_has_data(&self.pipe)? {
                         match self.receive()? {
@@ -332,14 +379,58 @@ impl Session {
                             Message::Invoke {
                                 execution_id: repeated,
                                 ..
+                            }
+                            | Message::ForegroundInvoke {
+                                execution_id: repeated,
+                                ..
                             } if repeated == execution_id => continue,
+                            Message::ForegroundProceed {
+                                execution_id: id,
+                                expected_foreground,
+                            } if id == execution_id && window.is_some() => {
+                                if !permitted && !settled {
+                                    permitted = true;
+                                    if let Some(w) = &window {
+                                        w.activate(expected_foreground);
+                                    }
+                                }
+                            }
+                            Message::ForegroundResult {
+                                execution_id: id,
+                                status,
+                                system_code,
+                            } if id == execution_id && window.is_some() => {
+                                if settled {
+                                    continue;
+                                }
+                                settled = true;
+                                if status == "cancelled" {
+                                    break Err("WINDOW_FOREGROUND_CANCELLED");
+                                }
+                                if status != "activated" || !permitted {
+                                    crate::log(format_args!(
+                                        "foreground_failed execution_id={} system_code={system_code:?}",
+                                        log_id(&execution_id)
+                                    ));
+                                    break Err("WINDOW_FOREGROUND_FAILED");
+                                }
+                                if let Some(w) = &window {
+                                    w.commit();
+                                }
+                            }
+                            Message::Cancel { execution_id: id }
+                                if id == execution_id && window.is_some() =>
+                            {
+                                break Err("WINDOW_FOREGROUND_CANCELLED");
+                            }
                             _ => return Err(invalid("在途调用期间收到意外消息")),
                         }
                     }
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(if handoff { 8 } else { 40 }));
                 },
                 Err(code) => Err(code),
             };
+            drop(window);
             let result = match result {
                 // 验收夹具故意返回错误类型，交由 Host 独立执行输出契约校验。
                 Ok(_) if action_id == "echo" && self.fault == Some(Fault::InvalidOutput) => {
@@ -361,6 +452,9 @@ impl Session {
                         "action_terminal_sent execution_id={} action_id={action_id} code=RESULT",
                         log_id(&execution_id)
                     ));
+                }
+                Err("WINDOW_FOREGROUND_CANCELLED") => {
+                    self.send(Message::Cancelled { execution_id })?
                 }
                 Err(code) => self.reject(&execution_id, &action_id, code)?,
             }
@@ -398,23 +492,33 @@ impl Session {
                 }
                 Ok(Pending::Result(json!({"file": path})))
             }
-            "open-window" => {
-                let mode = parameters["mode"].as_str();
-                if self.fault == Some(Fault::WindowCrash) || mode == Some("crash-before-show") {
-                    crate::log("window_fixture_exit_before_first_frame");
-                    std::process::exit(86);
-                }
-                if self.fault == Some(Fault::WindowOpenFailed) || mode == Some("init-failure") {
-                    return Err("WINDOW_OPEN_FAILED");
-                }
-                let (reply, receipt) = mpsc::channel();
-                let deadline = Instant::now() + WINDOW_DEADLINE;
-                self.windows
-                    .try_send(OpenRequest { deadline, reply })
-                    .map_err(|_| "WINDOW_OPEN_FAILED")?;
-                Ok(Pending::Window { deadline, receipt })
-            }
+            "open-window" => self.start_window(parameters, None),
             _ => Err("UNKNOWN_ACTION"),
         }
+    }
+
+    fn start_window(
+        &self,
+        parameters: &Value,
+        foreground: Option<PreparedWindow>,
+    ) -> Result<Pending, &'static str> {
+        let mode = parameters["mode"].as_str();
+        if self.fault == Some(Fault::WindowCrash) || mode == Some("crash-before-show") {
+            crate::log("window_fixture_exit_before_first_frame");
+            std::process::exit(86);
+        }
+        if self.fault == Some(Fault::WindowOpenFailed) || mode == Some("init-failure") {
+            return Err("WINDOW_OPEN_FAILED");
+        }
+        let (reply, receipt) = mpsc::channel();
+        let deadline = Instant::now() + WINDOW_DEADLINE;
+        self.windows
+            .try_send(OpenRequest {
+                deadline,
+                reply,
+                foreground,
+            })
+            .map_err(|_| "WINDOW_OPEN_FAILED")?;
+        Ok(Pending::Window { deadline, receipt })
     }
 }

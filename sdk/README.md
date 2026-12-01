@@ -120,6 +120,24 @@ $runs = Join-Path $project 'dev-runs'
 
 使用同一项目的可丢弃副本进行两次负例。先删掉 `pluginId`，另一次将 `actions[0].output.type` 改为不受支持的类型，在每种情况下分别调用 `check` 和 `package`，并指定尚不存在的输出路径。预期返回非零、给出原因，目标目录或 ZIP 均不产生。恢复合法清单并重编后可生成正式包。单独记录已执行的模拟场景、结果、正式包 SHA-256 和成功导入的版本。
 
+## 插件窗口前台交接
+
+Windows 窗口模板和独立示例的 `open-window` 动作支持 `windows.foregroundHandoff`。将能力放入 `optionalFeatures`，并在 `extensions` 中把动作绑定到清单里的首个窗口。只在双方握手成功、实际收到 `windows.foreground.invoke` 时启用交接。普通 `action.invoke` 沿用该版本插件原有的开窗流程。
+
+```json
+{
+  "windows.foregroundHandoff": {
+    "open-window": {"windowId": "example", "mode": "normal"}
+  }
+}
+```
+
+上例是 `extensions` 的内容。普通窗口先无激活地创建并完成布局，再把当前执行 ID、声明的窗口 ID 和真实 HWND 通过 `windows.foreground.ready` 交给 Host。收到 `windows.foreground.proceed` 后，窗口所属 UI 线程核对调用仍有效、前台仍与 `expectedForeground` 相符，调用 `lesportal_ui::request_window_foreground` 一次，并用 `windows.foreground.attempted` 返回结果和可取得的系统码。
+
+Host 以实际前台窗口确认成功。收到 `windows.foreground.result` 的 `activated` 后，可以聚焦输入框或返回 `opened`。同一执行的重复通知只能生效一次。取消、失败、超时或连接断开时收回本次准备的窗口，丢弃迟到通知。开窗交接只限于用户刚触发的首个窗口。截图的 `mode: "capture"` 还要求原有桌面交互许可、轮盘退场和桌面重绘完成后才取屏。[SDK 窗口示例](../examples/process-plugin/src/window.rs) · [会话处理](../examples/process-plugin/src/session.rs)
+
+SDK 模拟器完成注册后，会对已协商的前台窗口动作返回 `NO_INTERACTIVE_DESKTOP`，在日志写入 `status=noDesktop`。实际前台、键盘焦点和多屏截图在 Host 的桌面入口验收。[模拟器](../crates/sdk/src/simulate.rs)
+
 ## 剪贴板回贴与独立历史目录
 
 独立窗口动作可在清单中声明 `clipboard.paste` 权限及同名必需特性，使用 `privileged` 风险和协作取消。动作保持在途直至用户选用或收起浮窗，复用原有授权策略。从前台插件窗口将内容写入系统剪贴板后，允许 Host 恢复前台，向 Host 发送 `clipboard.paste.request`，携带本次 `executionId`、Windows 剪贴板 `sequence` 和插件自己的 `panelWindow`。目标身份由 Host 在触发时保存。应用名、窗口标题及插件指定的目标句柄都不能代替原窗口。
