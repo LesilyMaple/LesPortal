@@ -240,6 +240,14 @@ impl Library {
         if self.awaiting_feedback.len() + self.state.activity.feedback.len() >= 256 {
             return Err("QUEUE_FULL · 前一批任务结果仍待交付，请稍后重试。".into());
         }
+        let foreground = self
+            .entry_foreground
+            .as_ref()
+            .filter(|_| parent.is_none() && pkg.manifest.foreground_window(action).is_some())
+            .cloned();
+        if let Some(source) = &foreground {
+            source.enroll(pkg.manifest.action_title(def));
+        }
         let execution = Uuid::new_v4().to_string();
         let root = parent
             .as_ref()
@@ -259,6 +267,7 @@ impl Library {
             &policy,
             individually_confirmed,
             crate::session::InvocationOrigin {
+                foreground,
                 surface: self.entry_surface.clone(),
                 paste,
             },

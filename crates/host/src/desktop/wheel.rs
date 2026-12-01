@@ -176,6 +176,7 @@ fn pump_sent_until(finished: impl Fn() -> bool) {
 }
 
 struct Dispatch {
+    foreground: Option<super::foreground::Previous>,
     trigger: WheelTrigger,
     shell_check: ShellCheck,
     context: TargetContext,
@@ -223,6 +224,7 @@ fn dispatch_worker(
         .name("lesportal-wheel-submit".into())
         .spawn(move || {
             for request in requests {
+                let previous = request.foreground;
                 let (trigger, context) = match request.resolve(&commands) {
                     Ok(resolved) => resolved,
                     Err(reason) => {
@@ -231,11 +233,18 @@ fn dispatch_worker(
                     }
                 };
                 let (reply, response) = async_channel::bounded(1);
-                let result = commands.send(Command::Wheel(WheelCommand::Submit {
+                let source = previous.map(|p| {
+                    super::foreground::Source::direct("wheel", &trigger.binding.target.plugin, p)
+                });
+                let cmd = Command::Wheel(WheelCommand::Submit {
                     trigger,
                     context: context.into(),
                     reply,
-                }));
+                });
+                let result = commands.send(match source {
+                    Some(s) => Command::FromForeground(s, Box::new(cmd)),
+                    None => cmd,
+                });
                 if result.is_err() {
                     break;
                 }

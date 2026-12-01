@@ -283,6 +283,10 @@ impl DriverState {
                         }
                         Ok(contract) => {
                             let request = Dispatch {
+                                foreground: pick
+                                    .fields
+                                    .handoff
+                                    .then(crate::desktop::foreground::Previous::current),
                                 trigger: WheelTrigger {
                                     source: source.name.clone(),
                                     slot,

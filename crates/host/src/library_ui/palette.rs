@@ -1,6 +1,7 @@
 mod editor;
 
 use super::*;
+use crate::desktop::foreground::{Previous, Source};
 use crate::{
     desktop::{Navigation, TargetContext},
     library::{ActivityCommand, PanelCommand, PanelContext, PanelEntry, PanelReceipt, TargetId},
@@ -24,7 +25,10 @@ impl LibraryWindow {
             handle
                 .update(cx, |_, window, app| {
                     if !window.is_window_active() {
-                        let _ = view.update(app, |palette, _| palette.context.paste = paste());
+                        let _ = view.update(app, |palette, _| {
+                            palette.context.paste = paste();
+                            palette.previous = Previous::current();
+                        });
                     }
                     window.activate_window();
                 })
@@ -69,6 +73,7 @@ impl LibraryWindow {
         let candidates = self.home.index(&self.state, cx);
         let owner = cx.weak_entity();
         let owner_window = window.window_handle();
+        let previous = Previous::current();
         let opened =
             lesportal_ui::open_window(lesportal_ui::zh!("palette.title"), options, cx, |w, app| {
                 app.new(|cx| {
@@ -77,6 +82,7 @@ impl LibraryWindow {
                         candidates,
                         self.commands.clone(),
                         (owner, owner_window),
+                        previous,
                         context,
                         start,
                         w,
@@ -230,6 +236,8 @@ enum MenuAction {
 }
 
 pub(super) struct Palette {
+    previous: Previous,
+    handoff: Option<Arc<Source>>,
     state: Arc<LibraryState>,
     commands: Sender<Command>,
     owner: (WeakEntity<LibraryWindow>, AnyWindowHandle),
@@ -254,6 +262,13 @@ pub(super) struct Palette {
 
 impl Drop for Palette {
     fn drop(&mut self) {
+        if let Some(source) = self.handoff.take()
+            && !source.released()
+            && !source.expected_target()
+            && !source.transitioning()
+        {
+            source.cancel();
+        }
         if let Some(token) = self.confirm.take() {
             let _ = self
                 .commands
@@ -268,6 +283,7 @@ impl Palette {
         candidates: Arc<Vec<Candidate>>,
         commands: Sender<Command>,
         owner: (WeakEntity<LibraryWindow>, AnyWindowHandle),
+        previous: Previous,
         context: TargetContext,
         start: PaletteStart,
         w: &mut Window,
@@ -301,8 +317,16 @@ impl Palette {
         })
         .detach();
         cx.observe_window_activation(w, |p, w, _| {
-            if !w.is_window_active() && p.state.activity.desktop.close_on_blur {
-                w.remove_window();
+            if !w.is_window_active() {
+                if let Some(source) = &p.handoff {
+                    if source.released() || source.expected_target() || !source.cancelled() {
+                        return;
+                    }
+                    source.cancel();
+                }
+                if p.state.activity.desktop.close_on_blur {
+                    w.remove_window();
+                }
             }
         })
         .detach();
@@ -324,6 +348,8 @@ impl Palette {
         });
         let info = context.unavailable.clone();
         let mut p = Self {
+            previous,
+            handoff: None,
             state,
             commands,
             owner,
@@ -453,6 +479,10 @@ impl Palette {
         }
         if matches!(nav, Navigation::Close) {
             if self.pending {
+                if let Some(source) = &self.handoff {
+                    source.cancel();
+                    w.remove_window();
+                }
                 return true;
             }
             if let Some(token) = self.confirm.take() {
@@ -537,9 +567,13 @@ impl Palette {
         }
         let (send, recv) = async_channel::bounded(1);
         let origin = crate::desktop::interaction::Origin::new(w);
-        let command = Command::FromSurface(
-            Arc::downgrade(&origin),
-            Box::new(Command::Panel(build(send))),
+        let source = Source::panel(self.previous, origin.clone());
+        let command = Command::FromForeground(
+            source.clone(),
+            Box::new(Command::FromSurface(
+                Arc::downgrade(&origin),
+                Box::new(Command::Panel(build(send))),
+            )),
         );
         if self.commands.send(command).is_err() {
             self.error = Some(lesportal_ui::zh!("palette.disconnected").into());
@@ -548,6 +582,7 @@ impl Palette {
         }
         self.error = None;
         self.pending = true;
+        self.handoff = Some(source.clone());
         cx.notify();
         let commands = self.commands.clone();
         cx.spawn_in(w, async move |view, cx| {
@@ -555,6 +590,12 @@ impl Palette {
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err(lesportal_ui::zh!("palette.noReceipt").into()));
+            let outcome = if matches!(&receipt, Ok(PanelReceipt::Submitted(_))) && source.enrolled()
+            {
+                Some(source.completion.recv().await.unwrap_or("unavailable"))
+            } else {
+                None
+            };
             let orphan = match &receipt {
                 Ok(PanelReceipt::Confirmation(t)) => Some(t.clone()),
                 _ => None,
@@ -562,7 +603,28 @@ impl Palette {
             let shown = cx.update(|w, app| {
                 view.update(app, |p, cx| {
                     p.pending = false;
+                    p.handoff = None;
                     match receipt {
+                        Ok(PanelReceipt::Submitted(_))
+                            if outcome.is_some_and(|s| !matches!(s, "activated" | "legacy")) =>
+                        {
+                            if source.released()
+                                || (outcome == Some("cancelled")
+                                    && p.state.activity.desktop.close_on_blur)
+                            {
+                                w.remove_window();
+                            } else if outcome != Some("cancelled") {
+                                let title = p
+                                    .current()
+                                    .map_or(lesportal_ui::zh!("palette.target"), |choice| {
+                                        choice.entry.title.as_str()
+                                    });
+                                p.error = Some(format!(
+                                    lesportal_ui::zh!("foreground.failed"),
+                                    title = title
+                                ));
+                            }
+                        }
                         Ok(PanelReceipt::Submitted(_execution)) => {
                             origin.hide_transient();
                             w.remove_window();

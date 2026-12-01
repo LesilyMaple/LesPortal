@@ -18,7 +18,7 @@ use windows_sys::Win32::{
 #[cfg(test)]
 mod tests;
 
-thread_local! { static PANEL_FIELDS:Cell<ContextFields> = const {Cell::new(ContextFields {app:false, selection:false, paste:false})}; }
+thread_local! { static PANEL_FIELDS:Cell<ContextFields> = const {Cell::new(ContextFields {app:false, selection:false, paste:false, handoff:false})}; }
 
 pub(super) fn needs_selection() -> bool {
     PANEL_FIELDS.get().selection
@@ -121,6 +121,7 @@ impl PanelRequest {
     pub(crate) async fn resolve(self, commands: mpsc::Sender<Command>) -> Option<TargetContext> {
         let current = PANEL_FIELDS.get();
         let fields = ContextFields {
+            handoff: false,
             app: self.fields.app && current.app,
             selection: self.fields.selection && current.selection,
             paste: self.fields.paste && current.paste,

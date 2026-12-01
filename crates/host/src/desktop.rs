@@ -1,5 +1,6 @@
 mod clipboard;
 mod context;
+pub(crate) mod foreground;
 mod hotkey;
 pub(crate) mod interaction;
 pub(crate) mod paste;
@@ -226,6 +227,13 @@ pub(crate) struct PromptPresentation {
     hidden: bool,
     minimized: bool,
 }
+impl PromptPresentation {
+    pub(crate) fn previous(&self) -> foreground::Previous {
+        foreground::Previous::from_hwnd(
+            self.previous.current().unwrap_or(std::ptr::null_mut()) as usize
+        )
+    }
+}
 
 pub(crate) struct Desktop {
     window: usize,
@@ -299,9 +307,9 @@ impl Desktop {
         theme: &gpui_kit::component::Theme,
     ) -> Option<Vec<String>> {
         let catalog_changed = previous.revision == 0 || state.panel_index_changed(previous);
-        if catalog_changed
-            || !std::sync::Arc::ptr_eq(&previous.activity.prefs, &state.activity.prefs)
-        {
+        let routes_changed = catalog_changed
+            || !std::sync::Arc::ptr_eq(&previous.activity.prefs, &state.activity.prefs);
+        if routes_changed {
             let fields = state.panel_context_fields();
             context::set_panel_fields(fields);
         }
@@ -315,13 +323,13 @@ impl Desktop {
         }
         drop(events);
         if let Some(wheel) = &self.wheel
-            && (catalog_changed
+            && (routes_changed
                 || !std::sync::Arc::ptr_eq(&previous.wheel, &state.wheel)
                 || previous.writable != state.writable
                 || previous.activity.desktop.wheel_threshold
                     != state.activity.desktop.wheel_threshold)
         {
-            wheel.update(state, catalog_changed, theme);
+            wheel.update(state, routes_changed, theme);
         }
         let prefs = &state.activity.desktop;
         if previous.revision == 0 || prefs != &previous.activity.desktop {
@@ -331,7 +339,7 @@ impl Desktop {
                 }
             });
         }
-        (catalog_changed
+        (routes_changed
             || prefs.panel_key != previous.activity.desktop.panel_key
             || !std::sync::Arc::ptr_eq(&state.activity.bindings, &previous.activity.bindings))
         .then(|| self.sync_keys(state))
@@ -700,15 +708,52 @@ unsafe extern "system" fn window_proc(
                 Destination::Panel => {
                     let _ = open.try_send(PanelRequest::pinned(target));
                 }
-                Destination::Action(binding, contract, fields) => {
+                Destination::Action(binding, contract, mut fields) => {
+                    let previous = target.map_or_else(foreground::Previous::current, |t| {
+                        foreground::Previous::from_hwnd(t.window)
+                    });
+                    let mut pinned = None;
+                    // Acquire the registered hotkey's foreground right on its own message thread.
+                    // Snapshot a paste destination before a cold-start window can change focus.
+                    let immediate = if fields.handoff && !fields.selection {
+                        if fields.paste {
+                            pinned = target
+                                .filter(|t| t.captured.elapsed() < context::CAPTURE_BUDGET)
+                                .and_then(|t| paste::Target::pin(t.window, t.pid));
+                            fields.paste = false;
+                        }
+                        Some(foreground::Source::direct(
+                            "hotkey",
+                            &binding.plugin,
+                            previous,
+                        ))
+                    } else {
+                        None
+                    };
                     let authority = context::SelectionAuthority::new(
                         commands.clone(),
                         SelectionTrigger::Hotkey(binding.clone(), contract.clone()),
                     );
-                    TargetContext::at_trigger(fields, target, authority, move |target| {
-                        let _ = commands.send(Command::Activity(
-                            ActivityCommand::HotkeyWithContext(binding, contract, target.into()),
+                    TargetContext::at_trigger(fields, target, authority, move |mut target| {
+                        if pinned.is_some() {
+                            target.paste = pinned;
+                        }
+                        // Actions that also request selection must finish reading the original
+                        // control before any cold-start UI changes its accessibility focus.
+                        let src = immediate.or_else(|| {
+                            fields.handoff.then(|| {
+                                foreground::Source::direct("hotkey", &binding.plugin, previous)
+                            })
+                        });
+                        let command = Command::Activity(ActivityCommand::HotkeyWithContext(
+                            binding,
+                            contract,
+                            target.into(),
                         ));
+                        let _ = commands.send(match src {
+                            Some(s) => Command::FromForeground(s, Box::new(command)),
+                            None => command,
+                        });
                     });
                 }
             }

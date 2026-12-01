@@ -39,7 +39,11 @@ use crate::session::{
 };
 
 pub(crate) enum Command {
-    FromSurface(std::sync::Weak<crate::desktop::interaction::Origin>, Box<Command>),
+    FromForeground(Arc<crate::desktop::foreground::Source>, Box<Command>),
+    FromSurface(
+        std::sync::Weak<crate::desktop::interaction::Origin>,
+        Box<Command>,
+    ),
     SystemEnding,
     FeedbackPresented(u64),
     ExitFeedbackDrained(u64),
@@ -297,6 +301,7 @@ impl LibraryService {
 
 #[derive(Default)]
 struct Library {
+    entry_foreground: Option<Arc<crate::desktop::foreground::Source>>,
     entry_surface: std::sync::Weak<crate::desktop::interaction::Origin>,
     exit_started: Option<std::time::Instant>,
     skipped_exit_history: ExitHistoryErrors,
@@ -547,9 +552,16 @@ impl Library {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
+            let (foreground, command) = match command {
+                Command::FromForeground(source, inner) => (Some(source), *inner),
+                other => (None, other),
+            };
             let (origin, command) = match command {
                 Command::FromSurface(origin, inner) => (origin, *inner),
-                command => (Default::default(), command),
+                command => (
+                    foreground.as_ref().map(|s| s.surface()).unwrap_or_default(),
+                    command,
+                ),
             };
             if matches!(command, Command::SystemEnding) {
                 return self.end_system_session(catalog.clone(), &updates);
@@ -620,12 +632,23 @@ impl Library {
                         )
                 )
             {
+                if let Some(source) = foreground {
+                    source.finish("cancelled", None);
+                }
                 self.state.notice = Some(Err("正在退出，已停止接收新请求。".into()));
                 changed = true;
                 continue;
             }
             self.entry_surface = origin;
+            self.entry_foreground = foreground;
             let result = self.apply(command, catalog);
+            if let Some(source) = self.entry_foreground.take() {
+                if !source.enrolled() {
+                    source.finish("legacy", None);
+                } else if result.is_err() {
+                    source.finish("unavailable", None);
+                }
+            }
             self.entry_surface = Default::default();
             self.state.notice = Some(result);
             changed = true;
@@ -1040,7 +1063,9 @@ impl Library {
             _ => {}
         }
         match command {
-            Command::FromSurface(..) => unreachable!("source extracted before admission"),
+            Command::FromSurface(..) | Command::FromForeground(..) => {
+                unreachable!("source extracted before admission")
+            }
             Command::SelectionNeeded { .. } => {
                 unreachable!("read-only preflight handled by serve")
             }

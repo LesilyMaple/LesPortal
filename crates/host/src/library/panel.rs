@@ -13,6 +13,7 @@ pub(crate) struct PanelEntry {
     selection: ContextInput,
     app: ContextInput,
     paste: bool,
+    handoff: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +45,7 @@ pub(crate) struct ContextFields {
     pub app: bool,
     pub selection: bool,
     pub paste: bool,
+    pub handoff: bool,
 }
 
 fn accepts_context(input: &Value, field: &str, explicit: bool) -> bool {
@@ -71,6 +73,7 @@ impl ContextFields {
             app: needs("app", "context.app"),
             selection: needs("selection", "context.selection"),
             paste: pkg.manifest.permits_clipboard_paste(a),
+            handoff: pkg.manifest.foreground_window(&a.action_id).is_some(),
         }
     }
 }
@@ -81,6 +84,7 @@ impl PanelEntry {
             app: self.app != ContextInput::Unused,
             selection: self.selection != ContextInput::Unused,
             paste: self.paste,
+            handoff: self.handoff,
         }
     }
 
@@ -310,6 +314,7 @@ impl LibraryState {
             selection,
             app,
             paste: fields.paste,
+            handoff: fields.handoff && self.activity.risk_policy(pkg, a) == "allow",
         }
     }
 

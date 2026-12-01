@@ -45,6 +45,14 @@ pub(super) fn wheel_retired(token: usize) {
 pub(crate) struct Origin(usize);
 
 impl Origin {
+    pub(crate) fn from_handle(hwnd: usize) -> Arc<Self> {
+        Arc::new(Self(hwnd))
+    }
+
+    pub(crate) fn hwnd(&self) -> usize {
+        self.0
+    }
+
     pub(crate) fn new(window: &gpui_kit::Window) -> Arc<Self> {
         let hwnd = HasWindowHandle::window_handle(window)
             .ok()

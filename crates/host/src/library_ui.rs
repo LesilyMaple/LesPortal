@@ -2,6 +2,7 @@ mod activity;
 mod desktop_settings;
 pub(crate) mod feedback;
 mod governance;
+mod launch_hint;
 mod manager;
 mod palette;
 mod panel_home;
@@ -53,6 +54,7 @@ pub(crate) struct LibraryWindow {
     setting_editor: Option<governance::SettingEditor>,
     prompt_presentation: Option<(String, crate::desktop::PromptPresentation)>,
     prompt_origin: Option<(String, Arc<crate::desktop::interaction::Origin>)>,
+    prompt_handoff: Option<Arc<crate::desktop::foreground::Source>>,
     package_filter: &'static str,
     desktop: Option<std::rc::Rc<crate::desktop::Desktop>>,
     chord_input: Entity<InputState>,
@@ -103,6 +105,7 @@ impl LibraryWindow {
             .is_none()
             .then(|| lesportal_ui::zh!("host.wheel.desktopUnavailable").to_owned());
         if let Some(tray) = desktop.clone() {
+            launch_hint::install(tray.clone(), cx);
             // The wheel stays available from the tray even while this window is hidden.
             cx.observe_global::<gpui_kit::component::Theme>(|view, cx| {
                 if let Some(desktop) = &view.desktop {
@@ -389,6 +392,7 @@ impl LibraryWindow {
             setting_editor: None,
             prompt_presentation: None,
             prompt_origin: None,
+            prompt_handoff: None,
             package_filter: "all",
             expanded_parameters: None,
             config_page: 0,

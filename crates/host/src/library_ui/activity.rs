@@ -38,6 +38,14 @@ impl LibraryWindow {
     ) {
         let prompt = state.activity.prompt.as_ref();
         if self
+            .prompt_handoff
+            .as_ref()
+            .is_some_and(|s| !s.done() && !s.released())
+            && !show_risk
+        {
+            return;
+        }
+        if self
             .prompt_presentation
             .as_ref()
             .is_some_and(|(token, _)| prompt.is_none_or(|p| &p.token != token))
@@ -65,17 +73,57 @@ impl LibraryWindow {
             && let (Some(prompt), Some(desktop)) = (prompt, &self.desktop)
             && state.packages.iter().any(|p| {
                 p.manifest.plugin_id == prompt.plugin
-                    && p.manifest
-                        .required_features
-                        .iter()
-                        .chain(&p.manifest.optional_features)
-                        .any(|f| f == "desktop.interaction")
+                    && (p.manifest.foreground_window(&prompt.action).is_some()
+                        || p.manifest
+                            .required_features
+                            .iter()
+                            .chain(&p.manifest.optional_features)
+                            .any(|f| f == "desktop.interaction"))
             })
         {
             self.prompt_presentation = Some((prompt.token.clone(), desktop.before_prompt()));
         }
     }
 
+    fn confirm_from_window(&mut self, token: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let origin = crate::desktop::interaction::Origin::new(w);
+        let previous = self
+            .prompt_presentation
+            .as_ref()
+            .map(|(_, p)| p.previous())
+            .unwrap_or_else(crate::desktop::foreground::Previous::current);
+        let source = crate::desktop::foreground::Source::confirmation(previous, origin.hwnd());
+        let confirm = Command::Activity(ActivityCommand::Confirm(token.into()));
+        let scoped = Command::FromSurface(Arc::downgrade(&origin), Box::new(confirm));
+        self.send(
+            Command::FromForeground(source.clone(), Box::new(scoped)),
+            cx,
+        );
+        if self.pending.is_none() {
+            return;
+        }
+        self.prompt_origin = Some((token.into(), origin));
+        self.prompt_handoff = Some(source.clone());
+        cx.spawn_in(w, async move |view, cx| {
+            source.wait_for_release_or_finish().await;
+            let _ = cx.update(|w, app| {
+                view.update(app, |v, _| {
+                    if v.prompt_handoff
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(s, &source))
+                    {
+                        v.prompt_handoff = None;
+                        let state = v.state.clone();
+                        v.sync_interaction_prompt(&state, false, w);
+                    }
+                })
+            });
+        })
+        .detach();
+    }
     pub(super) fn request_exit(&mut self, cx: &mut Context<Self>) {
         if self.state.activity.closing {
             if let Some(desktop) = &self.desktop {
@@ -364,22 +412,7 @@ impl LibraryWindow {
                                     .primary()
                                     .label(lesportal_ui::zh!("palette.confirm"))
                                     .on_click(cx.listener(move |v, _, w, cx| {
-                                        if v.pending.is_some() {
-                                            return;
-                                        }
-                                        let origin = crate::desktop::interaction::Origin::new(w);
-                                        v.send(
-                                            Command::FromSurface(
-                                                Arc::downgrade(&origin),
-                                                Box::new(Command::Activity(
-                                                    ActivityCommand::Confirm(token.clone()),
-                                                )),
-                                            ),
-                                            cx,
-                                        );
-                                        if v.pending.is_some() {
-                                            v.prompt_origin = Some((token.clone(), origin));
-                                        }
+                                        v.confirm_from_window(&token, w, cx)
                                     })),
                             ),
                     ),

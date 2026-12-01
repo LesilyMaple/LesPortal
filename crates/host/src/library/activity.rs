@@ -272,10 +272,9 @@ impl LibraryState {
 
     pub(crate) fn binding_context(&self, b: &Binding) -> Option<(String, ContextFields)> {
         let (pkg, action, input, explicit) = self.resolve_binding(b)?;
-        Some((
-            super::panel::selection_contract(pkg, action),
-            ContextFields::for_action(pkg, action, input, explicit),
-        ))
+        let mut fields = ContextFields::for_action(pkg, action, input, explicit);
+        fields.handoff &= self.activity.risk_policy(pkg, action) == "allow";
+        Some((super::panel::selection_contract(pkg, action), fields))
     }
 
     fn resolve_binding(
