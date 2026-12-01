@@ -1,5 +1,6 @@
 use crate::data::{Clean, Item, Kind, Payload, Stats};
 use crate::native::FileCheck;
+use std::sync::{Arc, atomic::AtomicBool};
 
 #[derive(Clone, Copy)]
 pub struct Status {
@@ -13,6 +14,14 @@ pub enum UiEvent {
     Open {
         execution: String,
         status: Status,
+        handoff: Option<Arc<AtomicBool>>,
+    },
+    ForegroundProceed {
+        execution: String,
+        expected: u64,
+    },
+    ForegroundConfirmed {
+        execution: String,
     },
     Listed {
         execution: String,
@@ -70,6 +79,14 @@ pub enum FileChoice {
 }
 
 pub enum UiAction {
+    ForegroundReady {
+        execution: String,
+        hwnd: u64,
+    },
+    ForegroundAttempted {
+        execution: String,
+        result: Result<(), Option<u32>>,
+    },
     Search {
         execution: String,
         seq: u64,
@@ -139,7 +156,9 @@ pub enum UiAction {
 impl UiAction {
     pub fn execution(&self) -> &str {
         match self {
-            Self::Search { execution, .. }
+            Self::ForegroundReady { execution, .. }
+            | Self::ForegroundAttempted { execution, .. }
+            | Self::Search { execution, .. }
             | Self::Thumbnails { execution, .. }
             | Self::Details { execution, .. }
             | Self::Pin { execution, .. }

@@ -99,6 +99,7 @@ impl Services {
 pub struct Ticket {
     pub id: String,
     pub active: Arc<AtomicBool>,
+    pub foreground: bool,
 }
 
 pub enum Work {
@@ -196,6 +197,7 @@ impl Controller {
                 match job {
                     Work::Open(ticket) => {
                         let execution = ticket.id.clone();
+                        let handoff = ticket.foreground.then(|| ticket.active.clone());
                         self.active = Some(ticket);
                         self.files = None;
                         self.paste = PasteState::Idle;
@@ -204,6 +206,7 @@ impl Controller {
                         self.emit(UiEvent::Open {
                             execution,
                             status: self.services.status(),
+                            handoff,
                         });
                     }
                     Work::Action(action) if self.current(action.execution()) => {
@@ -489,6 +492,9 @@ impl Controller {
                     execution_id: id.into(),
                 });
                 self.finish(id, Some("openedSettings"));
+            }
+            UiAction::ForegroundReady { .. } | UiAction::ForegroundAttempted { .. } => {
+                unreachable!("window handoff replies are sent directly by the session")
             }
             UiAction::Cancel { .. } => self.finish(id, None),
             UiAction::Failed { stage, .. } => {

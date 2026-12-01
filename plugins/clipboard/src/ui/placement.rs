@@ -1,5 +1,5 @@
 use gpui_kit::Window;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+pub(super) use lesportal_ui::foreground_window_handle as hwnd;
 use windows_sys::Win32::{
     Foundation::{FILETIME, POINT, SYSTEMTIME},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
@@ -11,13 +11,6 @@ use windows_sys::Win32::{
         },
     },
 };
-
-pub(super) fn hwnd(window: &Window) -> u64 {
-    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as u64,
-        _ => 0,
-    }
-}
 
 pub(super) fn is_foreground(window: &Window) -> bool {
     let handle = hwnd(window);

@@ -1,6 +1,6 @@
 [package]
 name = "lesportal-clipboard"
-version = "1.0.0"
+version = "1.0.1"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -10,7 +10,6 @@ lesportal-protocol = { path = "../../crates/protocol" }
 lesportal-ui = { path = "../../crates/ui" }
 gpui-kit = "=0.10.0"
 async-channel = "=2.5.0"
-raw-window-handle = "=0.6.2"
 rusqlite = { version = "=0.43.0", features = ["bundled", "functions"] }
 image = { version = "=0.25.10", default-features = false, features = ["png", "bmp"] }
 sha2 = "=0.10.9"

@@ -32,10 +32,25 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
                             break;
                         }
                         cx.update(|cx| match event {
-                            UiEvent::Open { execution, status } => {
+                            UiEvent::Open {
+                                execution,
+                                status,
+                                handoff,
+                            } => {
+                                if handoff.as_ref().is_some_and(|active| {
+                                    !active.load(std::sync::atomic::Ordering::Acquire)
+                                }) {
+                                    return;
+                                }
                                 if let Some((old, view)) = open.take() {
                                     if view.read(cx).execution == execution
-                                        && old.update(cx, |_, w, _| w.activate_window()).is_ok()
+                                        && old
+                                            .update(cx, |_, w, _| {
+                                                if handoff.is_none() {
+                                                    w.activate_window();
+                                                }
+                                            })
+                                            .is_ok()
                                     {
                                         open = Some((old, view));
                                         return;
@@ -46,6 +61,7 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
                                     });
                                 }
                                 let opts = WindowOptions {
+                                    focus: handoff.is_none(),
                                     window_bounds: Some(WindowBounds::centered(
                                         size(px(740.), px(548.)),
                                         cx,
@@ -63,6 +79,7 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
                                             HistoryWindow::new(
                                                 execution.clone(),
                                                 status,
+                                                handoff.clone(),
                                                 tx.clone(),
                                                 w,
                                                 cx,
@@ -72,6 +89,14 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
                                 );
                                 match result {
                                     Ok((handle, view)) => {
+                                        if handoff.is_some() {
+                                            let _ = handle.update(cx, |_, w, _| {
+                                                let _ = tx.send(UiAction::ForegroundReady {
+                                                    execution,
+                                                    hwnd: placement::hwnd(w),
+                                                });
+                                            });
+                                        }
                                         open = Some((handle, view));
                                     }
                                     Err(_) => {
@@ -194,6 +219,8 @@ enum Page {
 
 struct HistoryWindow {
     execution: String,
+    handoff: Option<Arc<std::sync::atomic::AtomicBool>>,
+    attempted: bool,
     tx: Sender<UiAction>,
     status: Status,
     query: Entity<InputState>,
@@ -221,6 +248,7 @@ impl HistoryWindow {
     fn new(
         execution: String,
         status: Status,
+        handoff: Option<Arc<std::sync::atomic::AtomicBool>>,
         tx: Sender<UiAction>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -256,6 +284,9 @@ impl HistoryWindow {
         cx.observe_window_activation(w, |v, w, cx| {
             if w.is_window_active() {
                 v.was_active = true;
+                if v.handoff.is_some() {
+                    v.query.read(cx).focus_handle(cx).focus(w, cx);
+                }
             } else if v.was_active && !v.awaiting_host && !v.closing {
                 v.cancel(w, cx);
             }
@@ -270,9 +301,13 @@ impl HistoryWindow {
             view.release_images(cx);
         })
         .detach();
-        query.read(cx).focus_handle(cx).focus(w, cx);
+        if handoff.is_none() || placement::is_foreground(w) {
+            query.read(cx).focus_handle(cx).focus(w, cx);
+        }
         let mut state = Self {
             execution,
+            handoff,
+            attempted: false,
             tx,
             status,
             query,
@@ -350,6 +385,30 @@ impl HistoryWindow {
             return;
         }
         match event {
+            UiEvent::ForegroundProceed {
+                execution,
+                expected,
+            } if execution == self.execution => {
+                if !self.attempted
+                    && self
+                        .handoff
+                        .as_ref()
+                        .is_some_and(|active| active.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    self.attempted = true;
+                    let result =
+                        lesportal_ui::request_window_foreground(placement::hwnd(w), expected);
+                    let _ = self
+                        .tx
+                        .send(UiAction::ForegroundAttempted { execution, result });
+                }
+            }
+            UiEvent::ForegroundConfirmed { execution } if execution == self.execution => {
+                self.handoff = None;
+                if placement::is_foreground(w) {
+                    self.query.read(cx).focus_handle(cx).focus(w, cx);
+                }
+            }
             UiEvent::Listed {
                 execution,
                 seq,
@@ -483,7 +542,7 @@ impl HistoryWindow {
     }
 
     fn use_items(&mut self, plain: bool, copy_only: bool, w: &Window) {
-        if self.busy {
+        if self.busy || self.handoff.is_some() {
             return;
         }
         let ids: Vec<_> = if self.multi && matches!(self.page, Page::History) {

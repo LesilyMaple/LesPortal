@@ -5,7 +5,7 @@ use crate::{
 };
 use async_channel::Sender;
 use lesportal_protocol::{
-    Frame, Manifest, Message,
+    FOREGROUND_HANDOFF, Frame, Manifest, Message,
     pipe::{client_has_data, connect_client},
     read_frame, write_frame,
 };
@@ -39,6 +39,7 @@ pub fn run(events: &Sender<UiEvent>, actions: mpsc::Receiver<UiAction>) -> io::R
         events,
         actions,
         diagnostics: false,
+        foreground: false,
         live: None,
         completed: VecDeque::new(),
         worker: None,
@@ -57,9 +58,13 @@ pub fn run(events: &Sender<UiEvent>, actions: mpsc::Receiver<UiAction>) -> io::R
         return Err(io::Error::other("Host 缺少剪贴板插件所需能力"));
     }
     session.diagnostics = features.iter().any(|f| f == "diagnostics.events");
+    session.foreground = features.iter().any(|f| f == FOREGROUND_HANDOFF);
     let mut supported = manifest.required_features;
     if session.diagnostics {
         supported.push("diagnostics.events".into());
+    }
+    if session.foreground {
+        supported.push(FOREGROUND_HANDOFF.into());
     }
     session.send(Message::Register {
         version: manifest.version,
@@ -78,6 +83,7 @@ struct Session<'a> {
     events: &'a Sender<UiEvent>,
     actions: mpsc::Receiver<UiAction>,
     diagnostics: bool,
+    foreground: bool,
     live: Option<Ticket>,
     completed: VecDeque<String>,
     authorized: bool,
@@ -204,6 +210,38 @@ impl Session<'_> {
         }
         Ok(())
     }
+    fn finish_foreground(&mut self, id: String, status: &str, code: Option<u32>) -> io::Result<()> {
+        let Some(ticket) = self.live.as_mut().filter(|t| t.id == id && t.foreground) else {
+            return Ok(());
+        };
+        if status == "activated" {
+            ticket.foreground = false;
+            let _ = self
+                .events
+                .send_blocking(UiEvent::ForegroundConfirmed { execution: id });
+            return Ok(());
+        }
+        ticket.active.store(false, Ordering::Release);
+        self.live = None;
+        let _ = self.events.send_blocking(UiEvent::Close {
+            execution: id.clone(),
+        });
+        self.command(Work::Cancel(id.clone()))?;
+        if status == "cancelled" {
+            self.send(Message::Cancelled {
+                execution_id: id.clone(),
+            })?;
+        } else {
+            let fault = Fault {
+                stage: "剪贴板窗口未能取得前台",
+                code: code.map(i64::from),
+            };
+            fault.log(Some(&id));
+            self.error(id.clone(), "WINDOW_FOREGROUND_FAILED", fault.to_string())?;
+        }
+        self.remember(id);
+        Ok(())
+    }
     fn flush_ui(&mut self) -> io::Result<()> {
         // Collapse only consecutive typing requests; never reorder a selection or mutation.
         let mut search = None;
@@ -229,6 +267,37 @@ impl Session<'_> {
             }
             match action {
                 UiAction::Cancel { execution } => self.cancel(execution)?,
+                UiAction::ForegroundReady { execution, hwnd } => {
+                    if self
+                        .live
+                        .as_ref()
+                        .is_some_and(|t| t.foreground && t.active.load(Ordering::Acquire))
+                    {
+                        self.send(Message::ForegroundReady {
+                            execution_id: execution,
+                            window_id: "history".into(),
+                            hwnd,
+                        })?;
+                    }
+                }
+                UiAction::ForegroundAttempted { execution, result } => {
+                    if self
+                        .live
+                        .as_ref()
+                        .is_some_and(|t| t.foreground && t.active.load(Ordering::Acquire))
+                    {
+                        self.send(Message::ForegroundAttempted {
+                            execution_id: execution,
+                            activated: result.is_ok(),
+                            system_code: result.err().flatten(),
+                        })?;
+                    }
+                }
+                // Only read-only list loading and cancellation precede foreground confirmation.
+                UiAction::Thumbnails { .. } | UiAction::Failed { .. } => {
+                    self.command(Work::Action(action))?
+                }
+                _ if self.live.as_ref().is_some_and(|t| t.foreground) => {}
                 other => self.command(Work::Action(other))?,
             }
         }
@@ -278,12 +347,19 @@ impl Session<'_> {
     fn serve(&mut self, mut activated: bool, probe: bool) -> io::Result<()> {
         loop {
             while client_has_data(&self.pipe)? {
-                match self.receive()? {
+                let message = self.receive()?;
+                let handoff = matches!(&message, Message::ForegroundInvoke { .. });
+                match message {
                     Message::Invoke {
                         execution_id,
                         action_id,
                         parameters,
-                    } if activated => {
+                    }
+                    | Message::ForegroundInvoke {
+                        execution_id,
+                        action_id,
+                        parameters,
+                    } if activated && (!handoff || self.foreground) => {
                         if self.completed.contains(&execution_id)
                             || self.live.as_ref().is_some_and(|t| t.id == execution_id)
                         {
@@ -306,12 +382,33 @@ impl Session<'_> {
                         let ticket = Ticket {
                             id: execution_id,
                             active: Arc::new(true.into()),
+                            foreground: handoff,
                         };
                         self.live = Some(ticket.clone());
                         self.ensure_worker()?;
                         if self.worker.is_some() {
                             self.command(Work::Open(ticket))?;
                         }
+                    }
+                    Message::ForegroundProceed {
+                        execution_id,
+                        expected_foreground,
+                    } if self.foreground => {
+                        if self.live.as_ref().is_some_and(|t| {
+                            t.id == execution_id && t.foreground && t.active.load(Ordering::Acquire)
+                        }) {
+                            let _ = self.events.send_blocking(UiEvent::ForegroundProceed {
+                                execution: execution_id,
+                                expected: expected_foreground,
+                            });
+                        }
+                    }
+                    Message::ForegroundResult {
+                        execution_id,
+                        status,
+                        system_code,
+                    } if self.foreground => {
+                        self.finish_foreground(execution_id, &status, system_code)?;
                     }
                     Message::Cancel { execution_id } => self.cancel(execution_id)?,
                     Message::ClipboardPasteResult {
