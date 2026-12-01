@@ -1,6 +1,6 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-11-29。当前可领取 Windows x64 截图插件及配套 Host，历史 M4 发行记录保留下方。M2、M3 原生桌面验收仍按各自的清单执行。
+> 更新于 2026-12-01。此处提供 Windows x64 剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
 
 ## 构建后同步桌面程序
 
@@ -11,6 +11,27 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 ```
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+
+## 剪贴板历史 1.0.0
+
+本机从桌面「LesPortal」重新启动已同步的 Host。在「插件库」导入剪贴板插件 ZIP，信任并启用。首次在命令面板搜索「剪贴板历史」，点浮窗中的「管理后台授权」，在 Host 允许该插件后台运行。浮窗显示「正在记录」后，下一次复制才会进入历史。要在另一台 Windows x64 电脑单独安装，可先将配套 Host 解压到可写便携目录再导入插件。
+
+| 发行文件 | ZIP 的 SHA-256 |
+| --- | --- |
+| [剪贴板历史 1.0.0 独立安装包](target/clipboard-releases/1.0.0/LesPortal-Clipboard-1.0.0-win-x64.zip) | `68ADB695A9B69833F21255A8BE690111C612554AD561FE0BD71690E9EE5A78A5` |
+| [配套空平台 Host](target/clipboard-releases/1.0.0/LesPortal-Host-win-x64.zip) | `D1DB6F35CE85A972B56D857A65EB480A8DBC823E50E320D1FBCBF8AEE29D0434` |
+
+工作区全部目标通过 Windows x64 Release 离线类型检查，Host、插件、SDK 和开发入口用的示例已构建。已逐项核对 ZIP 内的文件名、数量及 SHA-256。插件包根目录包含清单和 `lesportal-clipboard.exe`，Host 包根目录只有 `lesportal-host.exe`。两个桌面入口已同步并回读，实际 Host 的 SHA-256 均为 `CB7AAC8DA426005393A8834B46ECC3A5BAEBA75EAD187FF5341E1FC86F8123B6`。
+
+在 Windows x64 MSVC 开发命令行中可用下列命令复建。打包目标使用新的输出目录。重新构建 Host 后按上节命令同步桌面。
+
+```bat
+cargo check --workspace --all-targets --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -j 6
+cargo build -p lesportal-host -p lesportal-clipboard -p lesportal-sdk -p lesportal-example --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -j 6
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Plugin.ps1 -Manifest plugins\clipboard\package\manifest.json -Executable target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-clipboard.exe -OutputZip target\clipboard-releases\rebuild\LesPortal-Clipboard-1.0.0-win-x64.zip -Sdk target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-sdk.exe
+```
+
+本次沿用工作区锁定的依赖版本。5 个隔离数据库回归用例已编译，测试由用户执行。Windows 10/11 的真实窗口焦点、Office 富文本、剪贴板连续变化、文件失效与清理恢复仍待实机验收。[操作、预期结果和回归命令](plugins/clipboard/README.md#用户实机验收)
 
 ## 录屏丢弃修复 0.4.8
 
