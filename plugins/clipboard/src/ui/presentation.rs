@@ -111,7 +111,11 @@ impl HistoryWindow {
                 .map(|index| {
                     let item = &v.rows[index];
                     let id = item.id;
-                    let mut meta = vec![kind_name(item.kind).to_owned()];
+                    let mut meta = vec![if item.kind == Kind::Text && !item.rich {
+                        "纯文本".to_owned()
+                    } else {
+                        kind_name(item.kind).to_owned()
+                    }];
                     if item.rich {
                         meta.push("富文本".into());
                     }
@@ -479,6 +483,16 @@ impl HistoryWindow {
                 ),
                 cx,
             ));
+            if matches!(i.kind, Kind::Text | Kind::Link) {
+                body = body.child(hint(
+                    if i.rich {
+                        "已保留富文本格式"
+                    } else {
+                        "纯文本"
+                    },
+                    cx,
+                ));
+            }
         }
         body.child(ScrollContainer::vertical(detail))
     }
