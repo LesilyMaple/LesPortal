@@ -5,6 +5,7 @@
 | 任务 | 入口 |
 | --- | --- |
 | 查看日常操作修复顺序和验收方法 | [日常操作问题与修复](07_质量测试与验收/23_日常操作问题与修复.md) |
+| 追踪插件窗口为何没有取得键盘焦点 | [用户入口和前台变化](crates/host/src/desktop/foreground.rs)、[Host 窗口确认和诊断](crates/host/src/session/foreground.rs)、[剪贴板、截图与 SDK 的发行及验收](RUNBOOK.md#插件窗口前台交接-2026-12-01) |
 | 开始协作 | [项目索引](PROJECT_INDEX.md)、[协作约定](AGENTS.md)、[编码输入](AI编码需求输入规则_V2.7.md) |
 | 看决策与证据缺口 | [决策](DECISIONS.md)、[风险](RISKS.md)、[运行手册](RUNBOOK.md) |
 | 调整 Host 单实例与重复启动唤起 | [启动入口](crates/host/src/main.rs)、[Windows 单实例协调](crates/host/src/single_instance.rs)、[SYS-005 需求](03_需求规格/08_主程序运行与系统集成PRD.md#sys-005--host严格单实例) |

@@ -12,6 +12,38 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 插件窗口前台交接 2026-12-01
+
+本机完全退出 LesPortal 后，从桌面快捷方式重新打开。在「插件库 → 剪贴板历史 → 选择升级 ZIP」导入 1.0.1。安装截图的用户选择与原阶段对应的 0.x.9。需要持续采集剪贴板时在插件管理中检查本代后台授权。历史数据使用原便携目录。其他电脑从配套空平台 Host 启动，分别导入需要的插件。
+
+| Windows x64 发行文件 | 用途 |
+| --- | --- |
+| [剪贴板历史 1.0.1](target/foreground-releases/20261201-win-x64/LesPortal-Clipboard-1.0.1-win-x64.zip) | 修复从浏览器上方的命令面板再次呼出时，历史浮窗可能落在浏览器后面的问题 |
+| [配套 Host](target/foreground-releases/20261201-win-x64/LesPortal-Host-win-x64.zip) | 命令面板、轮盘、快捷键的窗口交接与本地诊断 |
+| [标注截图 0.1.9](target/foreground-releases/20261201-win-x64/LesPortal-Screenshot-0.1.9-win-x64.zip) · [离线识别 0.2.9](target/foreground-releases/20261201-win-x64/LesPortal-Screenshot-0.2.9-win-x64.zip) · [长截图 0.3.9](target/foreground-releases/20261201-win-x64/LesPortal-Screenshot-0.3.9-win-x64.zip) · [含录屏完整版 0.4.9](target/foreground-releases/20261201-win-x64/LesPortal-Screenshot-0.4.9-win-x64.zip) | 入口退场并完成桌面重绘后取屏，光标屏的框选层接收键盘输入 |
+| [窗口示例 0.1.1](target/foreground-releases/20261201-win-x64/LesPortal-Example-0.1.1-win-x64.zip) · [离线 SDK](target/foreground-releases/20261201-win-x64/LesPortal-SDK-win-x64.zip) | 在命令面板调用「打开示例窗口」或用 `lesportal-sdk new window` 创建插件 |
+
+工作区已通过 Windows x64 Release 全目标离线类型检查并完成构建。已逐项核对 8 个 ZIP 的程序、清单、SDK 文件与截图资源。截图四期分别包含 3、22、22、26 项受管文件。普通和开发模式桌面入口均已回读，实际 Host 的 SHA-256 为 `54491B589AD9AD0E5C6E356BC0BCFCFE1EF167938EA3B067F8B46613604CB339`。本次沿用既有依赖。启动提示在 Host 中组合共享窗口、GPUI Kit 标签及取消按钮。[发行包 SHA-256 清单](target/foreground-releases/20261201-win-x64/SHA256SUMS.txt) · [启动提示组件](crates/host/src/library_ui/launch_hint.rs)
+
+**实机验收由用户执行。**
+
+| 操作 | 预期结果 |
+| --- | --- |
+| 从桌面打开剪贴板，点击任务栏浏览器，再从命令面板呼出剪贴板，直接打字。完全退出 Host 重开后和监听进程运行时各做一次。 | 文字进入剪贴板搜索框。浏览器键盘输入位置没有收到这段文字。 |
+| 在同一应用打开 A、B 两个窗口。从 A 分别用命令面板、直达快捷键、轮盘呼出历史，回贴一段合成文字。另试等待期间点 B，或在启动提示按 Esc。 | 正常完成时只有 A 收到文字。主动离开时本次调用取消，迟到窗口不能重新取得前台。 |
+| 双屏分别把光标放在两块屏幕，经三个入口调用截图。另将风险策略设为「每次确认」后重复。 | 冻结画面里没有命令面板、轮盘或启动提示。光标屏可直接接收 Esc，退出后两屏恢复。 |
+| 从命令面板调用窗口示例，另试其 `init-failure` 与 `crash-before-show` 参数。按任务执行 ID 查看本地 Host 日志。 | 正常示例取得前台。失败回收本次窗口并保留本地记录，界面可再次发起动作。系统拒绝切前台时提示重新呼出。 |
+| 在独立便携副本中分别配对新 Host 和旧插件、旧 Host 和新插件。用新版 SDK 模拟已声明前台交接的窗口动作。 | 两种旧组合使用原有开窗方式。模拟器报告 `NO_INTERACTIVE_DESKTOP`。原有剪贴板历史及固定项可查。 |
+
+协议和会话的隔离用例可由用户在 x64 MSVC 环境手工执行。预期全部通过。
+
+```bat
+cargo test -p lesportal-protocol --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo foreground_tests
+cargo test -p lesportal-host --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo foreground::
+```
+
+工作区复建命令为 `cargo build --workspace --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -j 6`。使用 `scripts/Package-Plugin.ps1` 分别打包剪贴板和窗口示例。四期截图及 Host 使用 `python plugins/screenshot/package.py --with-host --output <新的输出目录>`。SDK ZIP 包含本次 SDK 程序、本仓库打包脚本和 SDK 指南。Host 构建完成后按本页顶部的命令同步桌面。[技术接口](sdk/README.md) · [剪贴板验收](plugins/clipboard/README.md#用户实机验收) · [截图验收](plugins/screenshot/README.md#用户实机验收)
+
 ## 剪贴板历史 1.0.0
 
 本机从桌面「LesPortal」重新启动已同步的 Host。在「插件库」导入剪贴板插件 ZIP，信任并启用。首次在命令面板搜索「剪贴板历史」，点浮窗中的「管理后台授权」，在 Host 允许该插件后台运行。浮窗显示「正在记录」后，下一次复制才会进入历史。要在另一台 Windows x64 电脑单独安装，可先将配套 Host 解压到可写便携目录再导入插件。
