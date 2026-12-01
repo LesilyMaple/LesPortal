@@ -1,6 +1,6 @@
 use async_channel::Sender;
 use lesportal_protocol::{
-    Frame, Manifest, Message,
+    FOREGROUND_HANDOFF, Frame, Manifest, Message,
     pipe::{client_has_data, connect_client},
     read_frame, write_frame,
 };
@@ -20,12 +20,15 @@ use std::{
 pub struct Ticket {
     pub id: String,
     pub phase: u8,
+    pub foreground_handoff: bool,
     pub cancelled: Arc<AtomicBool>,
     pub commit_gate: Arc<std::sync::Mutex<()>>,
     pub events: mpsc::Sender<Event>,
 }
 pub enum Event {
     Release(String),
+    ForegroundReady(String, u64),
+    ForegroundAttempted(String, Result<(), Option<u32>>),
     Diagnostic {
         id: String,
         level: &'static str,
@@ -35,6 +38,10 @@ pub enum Event {
     Finished(String, Result<Option<(&'static str, u32, u32)>, String>),
 }
 impl Ticket {
+    fn presenting(&self, id: &str) -> bool {
+        self.id == id && self.foreground_handoff && !self.cancelled.load(Ordering::Acquire)
+    }
+
     pub fn diagnostic(&self, level: &'static str, code: &'static str) {
         self.record(level, code, None);
     }
@@ -77,6 +84,9 @@ impl Ticket {
 pub enum Ui {
     Start(Ticket),
     Cancel(String),
+    Present(String, u64),
+    ForegroundConfirmed(String),
+    ForegroundFailed(String, &'static str),
 }
 // Existing UI errors are localized strings. Only the numeric system/tool
 // code is safe to include in a Host diagnostic alongside the operation.
@@ -141,6 +151,13 @@ fn diagnostics_extract_only_numeric_causes() {
 // Only stable, content-free diagnostics may leave the plugin process.
 fn report(reason: &str) -> (&'static str, &'static str) {
     match reason {
+        "FOREGROUND_DENIED" => (
+            "FOREGROUND_DENIED",
+            "Windows 未允许截图取得前台，请重新呼出",
+        ),
+        "FOREGROUND_TIMEOUT" => ("FOREGROUND_TIMEOUT", "等待截图窗口激活超时，请重新呼出"),
+        "FOREGROUND_UNAVAILABLE" => ("FOREGROUND_UNAVAILABLE", "截图窗口无法取得前台，请重新呼出"),
+        "FOREGROUND_NO_DESKTOP" => ("FOREGROUND_NO_DESKTOP", "当前没有可交互的桌面"),
         "INTERACTION_BUSY" => ("INTERACTION_BUSY", "另一项桌面交互尚未结束"),
         "INTERACTION_DENIED" => ("INTERACTION_DENIED", "当前执行没有屏幕采集授权"),
         "INTERACTION_NOT_READY" => ("INTERACTION_NOT_READY", "截图入口未能及时退场，请重试"),
@@ -238,6 +255,11 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
     if diagnostics {
         registered.push("diagnostics.events".into());
     }
+    let foreground = features.iter().any(|s| s == FOREGROUND_HANDOFF)
+        && manifest.foreground_window("screenshot.region").is_some();
+    if foreground {
+        registered.push(FOREGROUND_HANDOFF.into());
+    }
     send(
         &mut pipe,
         Message::Register {
@@ -264,10 +286,35 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
             Ok::<(), io::Error>(())
         };
     let mut opened = false;
+    let mut foreground_settled = false;
     let mut completed = VecDeque::new();
     loop {
         while let Ok(e) = updates.try_recv() {
             match e {
+                Event::ForegroundReady(id, hwnd)
+                    if !foreground_settled && live.as_ref().is_some_and(|t| t.presenting(&id)) =>
+                {
+                    send(
+                        &mut pipe,
+                        Message::ForegroundReady {
+                            execution_id: id,
+                            window_id: "capture".into(),
+                            hwnd,
+                        },
+                    )?;
+                }
+                Event::ForegroundAttempted(id, result)
+                    if !foreground_settled && live.as_ref().is_some_and(|t| t.presenting(&id)) =>
+                {
+                    send(
+                        &mut pipe,
+                        Message::ForegroundAttempted {
+                            execution_id: id,
+                            activated: result.is_ok(),
+                            system_code: result.err().flatten(),
+                        },
+                    )?;
+                }
                 Event::Diagnostic {
                     id,
                     level,
@@ -321,12 +368,22 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
             thread::sleep(Duration::from_millis(12));
             continue;
         }
-        match receive(&mut pipe)? {
+        let message = receive(&mut pipe)?;
+        let handoff = matches!(&message, Message::ForegroundInvoke { .. });
+        match message {
             Message::Invoke {
                 execution_id,
                 action_id,
                 parameters,
+            }
+            | Message::ForegroundInvoke {
+                execution_id,
+                action_id,
+                parameters,
             } => {
+                if handoff && !foreground {
+                    return Err(Error::other("未协商窗口前台交接"));
+                }
                 if completed.contains(&execution_id)
                     || live.as_ref().is_some_and(|t| t.id == execution_id)
                 {
@@ -350,6 +407,7 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                 let ticket = Ticket {
                     id: execution_id.clone(),
                     phase,
+                    foreground_handoff: handoff,
                     cancelled: Arc::new(AtomicBool::new(false)),
                     commit_gate: Default::default(),
                     events: events.clone(),
@@ -363,7 +421,61 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                 )?;
                 live = Some(ticket);
                 opened = false;
+                foreground_settled = false;
                 send(&mut pipe, Message::BeginInteraction { execution_id })?;
+            }
+            Message::ForegroundProceed {
+                execution_id,
+                expected_foreground,
+            } if foreground => {
+                if opened
+                    && !foreground_settled
+                    && live.as_ref().is_some_and(|t| t.presenting(&execution_id))
+                {
+                    gui.send_blocking(Ui::Present(execution_id, expected_foreground))
+                        .map_err(Error::other)?;
+                }
+            }
+            Message::ForegroundResult {
+                execution_id,
+                status,
+                system_code,
+            } if foreground => {
+                let Some(t) = &live else { continue };
+                if t.id != execution_id || !t.foreground_handoff || foreground_settled {
+                    continue;
+                }
+                foreground_settled = true;
+                if status == "activated" {
+                    if opened && !t.cancelled.load(Ordering::Acquire) {
+                        gui.send_blocking(Ui::ForegroundConfirmed(execution_id))
+                            .map_err(Error::other)?;
+                    }
+                    continue;
+                }
+                t.cancel();
+                let failure = match status.as_str() {
+                    "cancelled" => None,
+                    "denied" => Some("FOREGROUND_DENIED"),
+                    "timeout" => Some("FOREGROUND_TIMEOUT"),
+                    "noDesktop" => Some("FOREGROUND_NO_DESKTOP"),
+                    _ => Some("FOREGROUND_UNAVAILABLE"),
+                };
+                if let Some(code) = failure {
+                    t.record("error", code, system_code.map(|v| format!("WIN32_{v:08X}")));
+                }
+                if opened {
+                    let event = match failure {
+                        Some(code) => Ui::ForegroundFailed(execution_id, code),
+                        None => Ui::Cancel(execution_id),
+                    };
+                    gui.send_blocking(event).map_err(Error::other)?;
+                } else {
+                    t.done(match failure {
+                        Some(code) => Err(code.into()),
+                        None => Ok(None),
+                    });
+                }
             }
             Message::InteractionReady {
                 execution_id,

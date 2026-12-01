@@ -24,13 +24,71 @@ use std::{
 };
 use windows_sys::Win32::Foundation::HWND;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Foreground {
+    Preparing,
+    Ready(u64),
+    AwaitingConfirmation,
+    Active,
+}
+
 pub struct Run {
     pub ticket: Ticket,
     pub views: RefCell<Vec<AnyWindowHandle>>,
     pub ended: Cell<bool>,
     dialog: RefCell<Option<Rc<native::SaveDialog>>>,
+    foreground: Cell<Foreground>,
 }
 impl Run {
+    fn input_ready(&self) -> bool {
+        self.foreground.get() == Foreground::Active
+            && !self.ended.get()
+            && !self.ticket.cancelled.load(Ordering::Acquire)
+    }
+
+    fn announce_first_frame(self: &Rc<Self>, window: AnyWindowHandle, cx: &mut App) {
+        let run = self.clone();
+        let registered = window.update(cx, |_, w, _| {
+            w.on_next_frame(move |w, _| {
+                if run.ended.get() || run.ticket.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let hwnd = native::hwnd(w) as usize as u64;
+                run.foreground.set(Foreground::Ready(hwnd));
+                let _ = run.ticket.events.send(crate::ipc::Event::ForegroundReady(
+                    run.ticket.id.clone(),
+                    hwnd,
+                ));
+            });
+        });
+        if registered.is_err() {
+            self.finish(Err("无法建立置顶窗口".into()), cx);
+        }
+    }
+
+    fn present(&self, expected: u64) {
+        let Foreground::Ready(hwnd) = self.foreground.get() else {
+            return;
+        };
+        let _guard = self
+            .ticket
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.ended.get() || self.ticket.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        self.foreground.set(Foreground::AwaitingConfirmation);
+        let result = lesportal_ui::request_window_foreground(hwnd, expected);
+        let _ = self
+            .ticket
+            .events
+            .send(crate::ipc::Event::ForegroundAttempted(
+                self.ticket.id.clone(),
+                result,
+            ));
+    }
+
     pub fn clear(&self, cx: &mut App) {
         self.clear_then(cx, || {});
     }
@@ -673,6 +731,13 @@ impl Overlay {
     }
     fn key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
         let key = k.key.as_str();
+        if !self.model.borrow().run.input_ready() {
+            if key == "escape" {
+                self.model.borrow().run.finish(Ok(None), cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.model.borrow().typing.is_some() && self.input.read(cx).has_selection_focus(w, cx) {
             if key == "escape" {
                 self.model.borrow_mut().typing = None;
@@ -774,7 +839,7 @@ impl Overlay {
 }
 fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
     if run.ticket.cancelled.load(Ordering::Acquire) {
-        run.finish(Ok(None), cx);
+        // The IPC worker queues cancellation or the precise foreground failure after Start.
         return Ok(());
     }
     let monitors = native::monitors();
@@ -792,7 +857,13 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
     } else {
         Vec::new()
     };
+    if run.ticket.cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let frame = native::capture(bounds)?;
+    if run.ticket.cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let p = native::cursor();
     let current = monitors
         .iter()
@@ -840,6 +911,9 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
     });
     let mut popups = Vec::new();
     for monitor in monitors {
+        if run.ticket.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let m = model.clone();
         let weight = weight.clone();
         let bg = texture(crop(&model.borrow().frame, monitor, bounds));
@@ -899,19 +973,24 @@ fn start(run: Rc<Run>, cx: &mut App) -> Result<(), String> {
             .update(cx, |_, w, _| native::hwnd(w))
             .map_err(|e| e.to_string())?;
         model.borrow_mut().overlays.push(hwnd);
-        popups.push((hwnd, monitor));
+        popups.push((handle, hwnd, monitor));
     }
     // Win32 positioning can immediately dispatch WM_SIZE and WM_DPICHANGED.
     // Register every exclusion first, then reveal without holding a GPUI update borrow.
-    popups.sort_by_key(|(_, screen)| *screen == current);
+    popups.sort_by_key(|(_, _, screen)| *screen == current);
     cx.spawn(async move |cx| {
-        for (hwnd, monitor) in popups {
+        for (handle, hwnd, monitor) in popups {
             if run.ended.get() || run.ticket.cancelled.load(Ordering::Acquire) {
                 return;
             }
-            if let Err(e) = native::popup(hwnd, monitor, monitor == current) {
+            let primary = monitor == current;
+            if let Err(e) = native::popup(hwnd, monitor, primary && !run.ticket.foreground_handoff)
+            {
                 cx.update(|cx| run.finish(Err(e), cx));
                 return;
+            }
+            if primary && run.ticket.foreground_handoff {
+                cx.update(|cx| run.announce_first_frame(handle, cx));
             }
         }
         cx.update(|cx| cx.refresh_windows());
@@ -935,9 +1014,14 @@ pub fn serve(rx: async_channel::Receiver<Ui>) {
                     let mut cmd = Some(first);
                     let mut current: Option<Rc<Run>> = None;
                     while let Some(msg) = cmd.take() {
-                        cx.update(|cx| match msg {
-                            Ui::Start(ticket) => {
+                        match msg {
+                            Ui::Start(ticket) => cx.update(|cx| {
                                 let run = Rc::new(Run {
+                                    foreground: Cell::new(if ticket.foreground_handoff {
+                                        Foreground::Preparing
+                                    } else {
+                                        Foreground::Active
+                                    }),
                                     ticket,
                                     views: Default::default(),
                                     ended: Cell::new(false),
@@ -947,16 +1031,45 @@ pub fn serve(rx: async_channel::Receiver<Ui>) {
                                     run.finish(Err(e), cx);
                                 }
                                 current = Some(run);
+                            }),
+                            Ui::Present(id, expected) => {
+                                // SetForegroundWindow may synchronously run window callbacks.
+                                if let Some(run) = &current
+                                    && run.ticket.id == id
+                                {
+                                    run.present(expected);
+                                }
+                            }
+                            Ui::ForegroundConfirmed(id) => {
+                                if let Some(run) = &current
+                                    && run.ticket.id == id
+                                    && matches!(
+                                        run.foreground.get(),
+                                        Foreground::Ready(_) | Foreground::AwaitingConfirmation
+                                    )
+                                    && !run.ended.get()
+                                    && !run.ticket.cancelled.load(Ordering::Acquire)
+                                {
+                                    run.foreground.set(Foreground::Active);
+                                    cx.update(|cx| cx.refresh_windows());
+                                }
+                            }
+                            Ui::ForegroundFailed(id, reason) => {
+                                if let Some(run) = &current
+                                    && run.ticket.id == id
+                                {
+                                    cx.update(|cx| run.finish(Err(reason.into()), cx));
+                                }
                             }
                             Ui::Cancel(id) => {
                                 if let Some(run) = &current
                                     && run.ticket.id == id
                                     && !live::cancel(&id)
                                 {
-                                    run.finish(Ok(None), cx);
+                                    cx.update(|cx| run.finish(Ok(None), cx));
                                 }
                             }
-                        });
+                        }
                         cmd = rx.recv().await.ok();
                     }
                     if let Some(run) = current {

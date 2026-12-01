@@ -70,6 +70,9 @@ impl Render for Overlay {
                     .size_full()
                     .object_fit(ObjectFit::Fill),
             );
+        if !m.run.input_ready() {
+            return view;
+        }
         let screen_w = screen.w as f32 / s;
         let screen_h = screen.h as f32 / s;
         let revision = m.revision;
