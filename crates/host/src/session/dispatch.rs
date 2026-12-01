@@ -11,6 +11,7 @@ pub(crate) struct PublicCall {
 #[derive(Default)]
 struct Interaction {
     origin: std::sync::Weak<crate::desktop::interaction::Origin>,
+    foreground: Option<foreground::Handoff>,
     risk: Option<RiskReceipt>,
     lease: Option<crate::desktop::interaction::Lease>,
     used: bool,
@@ -20,6 +21,17 @@ struct Interaction {
 }
 
 impl Interaction {
+    fn foreground_allowed(&self, stopping: &StopSignal, policy: &DispatchRisk) -> bool {
+        self.risk.is_none_or(|r| policy.valid(r))
+            && !stopping.requested.load(Ordering::Acquire)
+            && !stopping.wait_for_exit.load(Ordering::Acquire)
+    }
+
+    fn presentation_complete(&self) -> bool {
+        self.foreground
+            .as_ref()
+            .is_none_or(|f| f.status() == Some("activated"))
+    }
     fn paste_once(
         &mut self,
         id: &str,
@@ -156,6 +168,8 @@ fn receive(
         | Message::Error { execution_id, .. }
         | Message::Cancelled { execution_id }
         | Message::BeginInteraction { execution_id }
+        | Message::ForegroundReady { execution_id, .. }
+        | Message::ForegroundAttempted { execution_id, .. }
         | Message::ClipboardPasteRequest { execution_id, .. }
         | Message::EndInteraction { execution_id } => execution_id.clone(),
         Message::OpenBackgroundSettings { execution_id } => execution_id.clone(),
@@ -181,7 +195,9 @@ fn receive(
         Message::Result { output, .. } if call.accepted => {
             let action = find_action(&manifest.actions, &call.action)
                 .ok_or_else(|| invalid("动作契约缺失"))?;
-            if action.output.validate(&output).is_ok() {
+            if !call.interaction.presentation_complete() {
+                ExecutionState::platform_error("WINDOW_NOT_FOREGROUND", "窗口未确认在前台")
+            } else if action.output.validate(&output).is_ok() {
                 ExecutionState::Succeeded(Arc::new(output))
             } else {
                 ExecutionState::platform_error(
@@ -190,11 +206,55 @@ fn receive(
                 )
             }
         }
+        Message::ForegroundReady {
+            window_id, hwnd, ..
+        } if call.accepted => {
+            let policy = stopping.risk.lock().unwrap();
+            let allowed = !call.cancelling
+                && call.interaction.foreground_allowed(stopping, &policy)
+                && state_of(state, &id) == Some(ExecutionState::Running);
+            let handoff = call
+                .interaction
+                .foreground
+                .as_mut()
+                .ok_or_else(|| invalid("窗口不属于本次交接"))?;
+            if handoff.status().is_some() {
+                return Ok(());
+            }
+            let reply = if allowed {
+                handoff.ready(&window_id, hwnd)
+            } else {
+                Some(handoff.finish("cancel", "cancelled", None))
+            };
+            if handoff.status().is_some() {
+                call.interaction.lease.take();
+            }
+            if let Some(reply) = reply {
+                stopping.public_replies.lock().unwrap().push_back(reply);
+            }
+            return Ok(());
+        }
+        Message::ForegroundAttempted {
+            activated,
+            system_code,
+            ..
+        } if call.accepted => {
+            let handoff = call
+                .interaction
+                .foreground
+                .as_mut()
+                .ok_or_else(|| invalid("窗口不属于本次交接"))?;
+            if let Some(reply) = handoff.attempted(activated, system_code) {
+                call.interaction.lease.take();
+                stopping.public_replies.lock().unwrap().push_back(reply);
+            }
+            return Ok(());
+        }
         Message::ClipboardPasteRequest {
             sequence,
             panel_window,
             ..
-        } if call.accepted => {
+        } if call.accepted && call.interaction.presentation_complete() => {
             let reply = call.interaction.paste_once(
                 &id,
                 panel_window,
@@ -214,6 +274,7 @@ fn receive(
                 .iter()
                 .chain(&manifest.optional_features)
                 .any(|feature| feature == "desktop.interaction");
+            let policy = stopping.risk.lock().unwrap();
             let allowed = declared
                 && manifest
                     .requested_permissions
@@ -222,10 +283,28 @@ fn receive(
                 && find_action(&manifest.actions, &call.action)
                     .is_some_and(|a| a.risk == "privileged" && a.cancellation == "cooperative")
                 && !call.cancelling
-                && call.interaction.admitted(stopping)
+                && call.interaction.risk.is_some()
+                && call.interaction.foreground_allowed(stopping, &policy)
                 && state_of(state, &id) == Some(ExecutionState::Running);
-            let result = if allowed {
-                call.interaction.begin()
+            let result = if allowed
+                && call
+                    .interaction
+                    .foreground
+                    .as_ref()
+                    .is_none_or(|f| f.status().is_none())
+            {
+                let already_begun = call.interaction.used;
+                let result = call.interaction.begin();
+                if !already_begun
+                    && result.is_none()
+                    && let Some(handoff) = &mut call.interaction.foreground
+                    && let Err(reply) = handoff.grant_capture()
+                {
+                    call.interaction.lease.take();
+                    stopping.public_replies.lock().unwrap().push_back(reply);
+                    return Ok(());
+                }
+                result
             } else {
                 Some(Err("INTERACTION_DENIED"))
             };
@@ -244,6 +323,9 @@ fn receive(
         }
         Message::Cancelled { .. } if call.interaction.used => ExecutionState::InteractionDismissed,
         Message::Cancelled { .. } if call.cancelling => ExecutionState::Cancelled,
+        Message::Cancelled { .. } if call.accepted && call.interaction.foreground.is_some() => {
+            ExecutionState::InteractionDismissed
+        }
         Message::Cancelled { .. } if call.accepted && call.interaction.paste_panel => {
             ExecutionState::InteractionDismissed
         }
@@ -273,6 +355,7 @@ fn receive(
         Message::OpenBackgroundSettings { .. }
             if call.accepted
                 && !call.cancelling
+                && call.interaction.presentation_complete()
                 && negotiated.iter().any(|f| f == "runtime.backgroundSettings")
                 && manifest.roles.iter().any(|r| r == "backgroundServices")
                 && call.interaction.admitted(stopping) =>
@@ -369,6 +452,18 @@ pub(super) fn drive(
     features: &[String],
 ) -> io::Result<()> {
     let manifest = &package.manifest;
+    let _peer = if identity.probe_from.is_none()
+        && manifest
+            .optional_features
+            .iter()
+            .chain(&manifest.required_features)
+            .any(|f| f == lesportal_protocol::FOREGROUND_HANDOFF)
+        && let SessionPhase::Ready { pid } = state.lock().unwrap().phase
+    {
+        crate::desktop::foreground::Peer::register(&manifest.plugin_id, pid, features)
+    } else {
+        None
+    };
     let stop = &stopping.requested;
     let controlled =
         identity.probe_from.is_none() && features.iter().any(|f| f == "runtime.control");
@@ -620,6 +715,24 @@ pub(super) fn drive(
         };
         set_health(state, warning);
         for (id, call) in &mut pending {
+            if call
+                .interaction
+                .foreground
+                .as_ref()
+                .is_some_and(|f| f.status().is_none())
+            {
+                let policy = stopping.risk.lock().unwrap();
+                let revoked = call.cancelling
+                    || !call.interaction.foreground_allowed(stopping, &policy)
+                    || state_of(state, id) == Some(ExecutionState::CancelRequested);
+                let handoff = call.interaction.foreground.as_mut().unwrap();
+                if let Some(reply) = handoff.poll(revoked) {
+                    if handoff.status().is_some_and(|s| s != "activated") {
+                        call.interaction.lease.take();
+                    }
+                    stopping.public_replies.lock().unwrap().push_back(reply);
+                }
+            }
             if (call.interaction.used || call.interaction.paste_panel)
                 && !call.cancelling
                 && !call.interaction.admitted(stopping)
@@ -672,11 +785,13 @@ pub(super) fn drive(
                     {
                         // A background Host may lack foreground rights. Leave the
                         // visible plugin surface usable by an explicit user click.
-                        unsafe {
-                            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                                pid,
-                            )
-                        };
+                        if let Some(handoff) = &mut call.interaction.foreground {
+                            handoff.capture_cleared();
+                        } else {
+                            unsafe {
+                                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid)
+                            };
+                        }
                     } else {
                         result = Err("INTERACTION_UNAVAILABLE");
                     }
@@ -691,6 +806,25 @@ pub(super) fn drive(
         }
         let replies: Vec<_> = stopping.public_replies.lock().unwrap().drain(..).collect();
         for mut reply in replies {
+            // Cancellation or revocation can win after Ready was read but before this write.
+            if let Message::ForegroundProceed { execution_id, .. } = &reply {
+                let Some(call) = pending.get(execution_id) else {
+                    continue;
+                };
+                let risk = stopping.risk.lock().unwrap();
+                let allowed = !call.cancelling
+                    && call
+                        .interaction
+                        .foreground
+                        .as_ref()
+                        .is_some_and(|f| f.status().is_none())
+                    && call.interaction.foreground_allowed(stopping, &risk)
+                    && state_of(state, execution_id) == Some(ExecutionState::Running);
+                if allowed && write_failed(sent(reply), &mut write_drain) {
+                    continue 'drive;
+                }
+                continue;
+            }
             if let Message::PublicResult {
                 request_id,
                 parent,
@@ -726,6 +860,26 @@ pub(super) fn drive(
             if write_failed(sent(reply), &mut write_drain) {
                 continue 'drive;
             }
+        }
+        let expired: Vec<_> = pending
+            .iter()
+            .filter_map(|(id, call)| {
+                let terminal = call
+                    .interaction
+                    .foreground
+                    .as_ref()?
+                    .unacknowledged_failure()?;
+                Some((id.clone(), terminal))
+            })
+            .collect();
+        for (id, terminal) in expired {
+            host_log(format_args!(
+                "event=foreground_cleanup_timeout runtime_id={} execution_id={id}",
+                identity.runtime_id
+            ));
+            record_state(state, stopping, &id, terminal)?;
+            pending.remove(&id);
+            completed.insert(id, &identity.runtime_id);
         }
         queue.extend(requests.try_iter());
         if !queue.is_empty() {
@@ -770,10 +924,48 @@ pub(super) fn drive(
             }
             let id = request.id;
             let action = request.action_id;
-            let msg = Message::Invoke {
-                execution_id: id.clone(),
-                action_id: action.clone(),
-                parameters: request.input,
+            let mut launch = request.foreground;
+            if let Some(source) = &mut launch
+                && let Some(status) = source.interruption()
+            {
+                source.finish("queue", status, None);
+                let end = if status == "cancelled" {
+                    ExecutionState::InteractionDismissed
+                } else {
+                    ExecutionState::platform_error(
+                        "WINDOW_NOT_FOREGROUND",
+                        "无法核实调用来源，请重新呼出",
+                    )
+                };
+                record_state(state, stopping, &id, end)?;
+                continue;
+            }
+            let foreground = launch.and_then(|mut launch| {
+                let phase = state.lock().unwrap().phase.clone();
+                if let SessionPhase::Ready { pid } = phase
+                    && features
+                        .iter()
+                        .any(|f| f == lesportal_protocol::FOREGROUND_HANDOFF)
+                    && let Some(binding) = manifest.foreground_window(&action)
+                {
+                    Some(foreground::Handoff::new(launch, binding, pid))
+                } else {
+                    launch.finish("negotiate", "legacy", None);
+                    None
+                }
+            });
+            let msg = if foreground.is_some() {
+                Message::ForegroundInvoke {
+                    execution_id: id.clone(),
+                    action_id: action.clone(),
+                    parameters: request.input,
+                }
+            } else {
+                Message::Invoke {
+                    execution_id: id.clone(),
+                    action_id: action.clone(),
+                    parameters: request.input,
+                }
             };
             let mut bytes = Vec::new();
             if write_frame(&mut bytes, &identity.frame(msg)).is_err() {
@@ -809,7 +1001,10 @@ pub(super) fn drive(
                 && features.iter().any(|f| f == "clipboard.paste")
                 && find_action(&manifest.actions, &action)
                     .is_some_and(|a| manifest.permits_clipboard_paste(a));
-            if paste_panel && let SessionPhase::Ready { pid } = state.lock().unwrap().phase {
+            if paste_panel
+                && foreground.is_none()
+                && let SessionPhase::Ready { pid } = state.lock().unwrap().phase
+            {
                 // Transfer the foreground-launch privilege to this specific user-invoked panel.
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid)
@@ -830,6 +1025,7 @@ pub(super) fn drive(
                 id,
                 InFlight {
                     interaction: Interaction {
+                        foreground,
                         origin: request.origin.surface,
                         paste: request.origin.paste,
                         paste_panel,

@@ -1,6 +1,7 @@
 mod child;
 mod dispatch;
 mod force_stop;
+mod foreground;
 mod receipts;
 #[cfg(test)]
 mod tests;
@@ -305,10 +306,12 @@ struct StopSignal {
 pub(crate) struct InvocationOrigin {
     pub surface: std::sync::Weak<crate::desktop::interaction::Origin>,
     pub paste: Option<crate::desktop::paste::Target>,
+    pub foreground: Option<Arc<crate::desktop::foreground::Source>>,
 }
 
 struct Invocation {
     origin: InvocationOrigin,
+    foreground: Option<foreground::Launch>,
     id: String,
     action_id: String,
     input: Value,
@@ -687,7 +690,7 @@ impl Session {
         input: Value,
         policy: &str,
         individually_confirmed: bool,
-        origin: InvocationOrigin,
+        mut origin: InvocationOrigin,
         global_queued: usize,
         awaiting_feedback: &std::collections::BTreeSet<String>,
         persist: impl FnOnce(
@@ -695,6 +698,10 @@ impl Session {
             &Value,
         ) -> Result<(i64, crate::catalog::activity::SessionResult), String>,
     ) -> Result<i64, String> {
+        let foreground = origin
+            .foreground
+            .take()
+            .map(|source| foreground::Launch::new(source, id));
         let action =
             find_action(&self.actions, action_id).ok_or("ACTION_UNAVAILABLE · 未注册的动作")?;
         action
@@ -771,6 +778,7 @@ impl Session {
         self.requests
             .try_send(Invocation {
                 origin,
+                foreground,
                 id: id.into(),
                 action_id: action_id.into(),
                 input,
