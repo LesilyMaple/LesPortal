@@ -173,9 +173,10 @@ fn wide(text: &OsStr) -> Vec<u16> {
 fn environment(overrides: &[(&str, &OsStr)]) -> Vec<u16> {
     let mut fields: Vec<_> = env::vars_os()
         .filter(|(name, _)| {
-            !overrides
-                .iter()
-                .any(|(key, _)| name.eq_ignore_ascii_case(OsStr::new(key)))
+            !name.eq_ignore_ascii_case(OsStr::new("LESPORTAL_PLUGIN_HISTORY_DIR"))
+                && !overrides
+                    .iter()
+                    .any(|(key, _)| name.eq_ignore_ascii_case(OsStr::new(key)))
         })
         .collect();
     fields.extend(

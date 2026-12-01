@@ -1196,46 +1196,45 @@ fn spawn_plugin(
             "包入口不是绝对路径",
         ));
     }
-    Child::spawn(
-        exe,
-        &[
-            (
-                "LESPORTAL_APPEARANCE_FILE",
-                std::env::current_exe()?
-                    .with_file_name("data")
-                    .join("platform")
-                    .join("appearance.json")
-                    .as_os_str(),
-            ),
-            ("LESPORTAL_PIPE_NAME", OsStr::new(pipe_name)),
-            ("LESPORTAL_HOST_PID", OsStr::new(&process::id().to_string())),
-            ("LESPORTAL_RUNTIME_ID", OsStr::new(&identity.runtime_id)),
-            (
-                "LESPORTAL_GENERATION",
-                OsStr::new(&identity.generation.to_string()),
-            ),
-            (
-                "LESPORTAL_PLUGIN_DATA_DIR",
-                package.standard_data.as_os_str(),
-            ),
-            ("LESPORTAL_PLUGIN_CACHE_DIR", package.cache.as_os_str()),
-            ("LESPORTAL_PLUGIN_TEMP_DIR", package.temporary.as_os_str()),
-            (
-                "LESPORTAL_PLUGIN_SETTINGS_JSON",
-                OsStr::new(&package.settings_json),
-            ),
-            (
-                "LESPORTAL_START_MODE",
-                OsStr::new(if identity.probe_from.is_some() {
-                    "upgrade-check"
-                } else if identity.standby {
-                    "upgrade-standby"
-                } else {
-                    "normal"
-                }),
-            ),
-        ],
-    )
+    let appearance = std::env::current_exe()?
+        .with_file_name("data")
+        .join("platform")
+        .join("appearance.json");
+    let host_pid = process::id().to_string();
+    let generation = identity.generation.to_string();
+    let mut env = vec![
+        ("LESPORTAL_APPEARANCE_FILE", appearance.as_os_str()),
+        ("LESPORTAL_PIPE_NAME", OsStr::new(pipe_name)),
+        ("LESPORTAL_HOST_PID", OsStr::new(&host_pid)),
+        ("LESPORTAL_RUNTIME_ID", OsStr::new(&identity.runtime_id)),
+        ("LESPORTAL_GENERATION", OsStr::new(&generation)),
+        (
+            "LESPORTAL_PLUGIN_DATA_DIR",
+            package.standard_data.as_os_str(),
+        ),
+        ("LESPORTAL_PLUGIN_CACHE_DIR", package.cache.as_os_str()),
+        ("LESPORTAL_PLUGIN_TEMP_DIR", package.temporary.as_os_str()),
+        (
+            "LESPORTAL_PLUGIN_SETTINGS_JSON",
+            OsStr::new(&package.settings_json),
+        ),
+        (
+            "LESPORTAL_START_MODE",
+            OsStr::new(if identity.probe_from.is_some() {
+                "upgrade-check"
+            } else if identity.standby {
+                "upgrade-standby"
+            } else {
+                "normal"
+            }),
+        ),
+    ];
+    if identity.probe_from.is_none()
+        && let Some(history) = &package.history
+    {
+        env.push(("LESPORTAL_PLUGIN_HISTORY_DIR", history.as_os_str()));
+    }
+    Child::spawn(exe, &env)
 }
 
 fn end_active(snapshot: &mut SessionSnapshot, terminal: ExecutionState) {

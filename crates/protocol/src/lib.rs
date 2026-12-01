@@ -23,6 +23,7 @@ pub const FEATURES: &[&str] = &[
     "runtime.control",
     "actions.cancel",
     "desktop.interaction",
+    "storage.privateHistory",
     "publicAction.invoke",
     "settings.secret.read",
     "capability.query",

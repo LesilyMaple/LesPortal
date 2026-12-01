@@ -415,6 +415,15 @@ pub(super) fn prepare(
         generation_directory(plugin_data, &manifest.plugin_id, generation, create_storage)?;
     guards.extend(data_guards);
     let standard_data = data.join("standard");
+    // User-cleared history must not be resurrected by rolling back a generation.
+    let history = manifest
+        .required_features
+        .iter()
+        .any(|feature| feature == "storage.privateHistory")
+        .then(|| data_directory(plugin_data, &manifest.plugin_id).join("history"));
+    if let Some(path) = &history {
+        guards.push(ensure_directory(path)?);
+    }
     let cache = data.join("cache");
     guards.push(if create_storage {
         ensure_directory(&standard_data)?
@@ -430,6 +439,7 @@ pub(super) fn prepare(
         executable,
         manifest,
         standard_data,
+        history,
         cache,
         temporary,
         entry_check: Some(check),
@@ -659,8 +669,14 @@ pub(super) fn uninstall(
     let mut programs = BTreeMap::new();
     let mut generations = BTreeMap::new();
     let mut originals = Vec::new();
+    let mut owns_history = false;
     for (v, keep) in versions {
         let manifest = Manifest::parse(&v.manifest)?;
+        owns_history |= v.owns_data
+            && manifest
+                .required_features
+                .iter()
+                .any(|feature| feature == "storage.privateHistory");
         let files = package_paths(&manifest)?;
         let source = PathBuf::from(&v.source);
         originals.extend(files.iter().map(|file| source.join(file)));
@@ -686,6 +702,9 @@ pub(super) fn uninstall(
     let mut parents = Vec::new();
     if let Some(root) = existing_directory(&data)? {
         parents.push(root);
+        if delete_data && owns_history {
+            standards.push(data.join("history"));
+        }
         for (generation, keep) in generations {
             let dir = if generation.is_empty() {
                 data.clone()
