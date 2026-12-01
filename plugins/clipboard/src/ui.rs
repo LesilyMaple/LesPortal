@@ -210,6 +210,7 @@ struct HistoryWindow {
     page: Page,
     notice: Option<String>,
     busy: bool,
+    awaiting_host: bool,
     closing: bool,
     was_active: bool,
     stats: Option<Stats>,
@@ -255,7 +256,7 @@ impl HistoryWindow {
         cx.observe_window_activation(w, |v, w, cx| {
             if w.is_window_active() {
                 v.was_active = true;
-            } else if v.was_active && !v.busy && !v.closing {
+            } else if v.was_active && !v.awaiting_host && !v.closing {
                 v.cancel(w, cx);
             }
         })
@@ -288,6 +289,7 @@ impl HistoryWindow {
             page: Page::History,
             notice: None,
             busy: false,
+            awaiting_host: false,
             closing: false,
             was_active: w.is_window_active(),
             stats: None,
@@ -314,6 +316,7 @@ impl HistoryWindow {
     fn send(&mut self, make: impl FnOnce(String) -> UiAction) {
         if self.tx.send(make(self.execution.clone())).is_err() {
             self.busy = false;
+            self.awaiting_host = false;
             self.notice = Some("插件连接已关闭，请重新打开剪贴板历史。".into());
         }
     }
@@ -343,6 +346,9 @@ impl HistoryWindow {
     }
 
     fn receive(&mut self, event: UiEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         match event {
             UiEvent::Listed {
                 execution,
@@ -387,6 +393,10 @@ impl HistoryWindow {
             }
             UiEvent::Notice { execution, text } if execution == self.execution => {
                 self.busy = false;
+                self.awaiting_host = false;
+                self.notice = Some(text);
+            }
+            UiEvent::RecordingNotice { execution, text } if execution == self.execution => {
                 self.notice = Some(text);
             }
             UiEvent::Refresh { execution } if execution == self.execution => {
@@ -417,8 +427,15 @@ impl HistoryWindow {
                 }
             }
             UiEvent::Written { execution } if execution == self.execution => {
+                if !w.is_window_active() || !placement::is_foreground(w) {
+                    self.cancel(w, cx);
+                    return;
+                }
                 self.busy = true;
+                self.awaiting_host = true;
                 self.notice = Some("已写入剪贴板，正在返回原窗口…".into());
+                // Arm the activation observer before Host can restore the original window.
+                self.send(|execution| UiAction::ReturnFocus { execution });
             }
             _ => return,
         }

@@ -6,7 +6,9 @@ use windows_sys::Win32::{
     System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-        WindowsAndMessaging::{GetCursorPos, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos},
+        WindowsAndMessaging::{
+            GetCursorPos, GetForegroundWindow, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        },
     },
 };
 
@@ -15,6 +17,11 @@ pub(super) fn hwnd(window: &Window) -> u64 {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as u64,
         _ => 0,
     }
+}
+
+pub(super) fn is_foreground(window: &Window) -> bool {
+    let handle = hwnd(window);
+    handle != 0 && unsafe { GetForegroundWindow() } as usize as u64 == handle
 }
 
 pub(super) fn position(window: &Window) {
