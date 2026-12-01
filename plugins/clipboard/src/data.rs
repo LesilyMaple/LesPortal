@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt, fs,
     io::{self, Cursor, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -161,11 +161,13 @@ impl History {
     pub fn open() -> Res<Self> {
         let path = std::env::var_os("LESPORTAL_PLUGIN_HISTORY_DIR")
             .ok_or_else(|| Fault::new("历史目录未授权"))?;
-        let dir = PathBuf::from(path);
+        Self::open_in(Path::new(&path))
+    }
+    fn open_in(dir: &Path) -> Res<Self> {
         if !dir.is_absolute() {
             return Err(Fault::new("历史目录无效"));
         }
-        fs::create_dir_all(&dir).map_err(|e| Fault::io("历史目录创建失败", &e))?;
+        fs::create_dir_all(dir).map_err(|e| Fault::io("历史目录创建失败", &e))?;
         let mut db = Connection::open(dir.join("history.sqlite3"))
             .map_err(|e| Fault::db("历史库打开失败", e))?;
         db.busy_timeout(Duration::from_millis(1000))
@@ -619,6 +621,15 @@ impl History {
             .map_err(|e| Fault::db("统计历史失败", e))
     }
     pub fn clean(&self, scope: Clean) -> Res<usize> {
+        self.clean_with_sequence(scope, || unsafe {
+            windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+        })
+    }
+    fn clean_with_sequence(
+        &self,
+        scope: Clean,
+        current_sequence: impl FnOnce() -> u32,
+    ) -> Res<usize> {
         let db = if scope == Clean::All {
             self.lock()?
         } else {
@@ -631,12 +642,9 @@ impl History {
         }
         if matches!(scope, Clean::All | Clean::Normal) {
             self.cancel_pending();
-            self.0.cleared_sequence.store(
-                u64::from(unsafe {
-                    windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
-                }),
-                Ordering::Release,
-            );
+            self.0
+                .cleared_sequence
+                .store(u64::from(current_sequence()), Ordering::Release);
         }
         if scope == Clean::All {
             self.changed();
@@ -678,3 +686,6 @@ impl Clean {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
