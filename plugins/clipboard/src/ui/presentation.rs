@@ -89,6 +89,8 @@ impl HistoryWindow {
             "未授权后台记录"
         } else if self.status.paused {
             "已暂停记录"
+        } else if !self.status.listening {
+            "记录未启动"
         } else {
             "正在记录"
         }
@@ -300,6 +302,8 @@ impl HistoryWindow {
                 "授权后台记录后，新复制的内容会出现在这里。"
             } else if self.status.paused {
                 "记录已暂停，可在设置中恢复。"
+            } else if !self.status.listening {
+                "记录未启动，可在设置中重试。"
             } else {
                 "还没有记录，复制一段文字后再来查看。"
             };
@@ -502,12 +506,14 @@ impl HistoryWindow {
                             "pause",
                             if self.status.paused {
                                 "恢复记录"
+                            } else if !self.status.listening {
+                                "重试记录"
                             } else {
                                 "暂停记录"
                             },
                             cx,
                             |v, _, _| {
-                                let paused = !v.status.paused;
+                                let paused = v.status.listening && !v.status.paused;
                                 v.send(|execution| UiAction::Pause { execution, paused });
                             },
                         ))
