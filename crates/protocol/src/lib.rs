@@ -11,14 +11,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use manifest::{
-    ActionDefinition, Capability, Dependency, Manifest, PluginSetting, Publisher, WindowDefinition,
+    ActionDefinition, Capability, Dependency, ForegroundMode, ForegroundWindow, Manifest,
+    PluginSetting, Publisher, WindowDefinition,
 };
 pub use schema::Schema;
 
 pub const HOST_API: &str = "0.1.0";
+pub const FOREGROUND_HANDOFF: &str = "windows.foregroundHandoff";
 pub const FEATURES: &[&str] = &[
     "actions.invoke",
     "windows.open",
+    FOREGROUND_HANDOFF,
     "upgrade.prepare",
     "runtime.control",
     "runtime.backgroundSettings",
@@ -137,6 +140,37 @@ pub enum Message {
         execution_id: String,
         action_id: String,
         parameters: Value,
+    },
+    #[serde(rename = "windows.foreground.invoke")]
+    ForegroundInvoke {
+        execution_id: String,
+        action_id: String,
+        parameters: Value,
+    },
+    #[serde(rename = "windows.foreground.ready")]
+    ForegroundReady {
+        execution_id: String,
+        window_id: String,
+        hwnd: u64,
+    },
+    #[serde(rename = "windows.foreground.proceed")]
+    ForegroundProceed {
+        execution_id: String,
+        expected_foreground: u64,
+    },
+    #[serde(rename = "windows.foreground.attempted")]
+    ForegroundAttempted {
+        execution_id: String,
+        activated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_code: Option<u32>,
+    },
+    #[serde(rename = "windows.foreground.result")]
+    ForegroundResult {
+        execution_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_code: Option<u32>,
     },
     #[serde(rename = "action.accepted")]
     Accepted { execution_id: String },

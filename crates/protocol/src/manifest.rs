@@ -5,7 +5,32 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{FEATURES, HOST_API, MAX_MANIFEST_BYTES, Schema, invalid, json};
+use crate::{FEATURES, FOREGROUND_HANDOFF, HOST_API, MAX_MANIFEST_BYTES, Schema, invalid, json};
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForegroundMode {
+    Normal,
+    Capture,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForegroundWindow {
+    pub window_id: String,
+    pub mode: ForegroundMode,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct Extensions {
+    #[serde(
+        rename = "windows.foregroundHandoff",
+        skip_serializing_if = "Option::is_none"
+    )]
+    foreground: Option<BTreeMap<String, ForegroundWindow>>,
+    #[serde(flatten)]
+    other: BTreeMap<String, Value>,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -197,7 +222,7 @@ pub struct Manifest {
     #[serde(default)]
     resources: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
-    extensions: BTreeMap<String, Value>,
+    extensions: Extensions,
 }
 
 fn at(field: &str, reason: &str) -> io::Error {
@@ -240,6 +265,55 @@ fn distinct(list: &[String], field: &str) -> io::Result<()> {
 }
 
 impl Manifest {
+    pub fn foreground_window(&self, action: &str) -> Option<ForegroundWindow> {
+        self.extensions.foreground.as_ref()?.get(action).cloned()
+    }
+
+    fn check_foreground_windows(&self) -> io::Result<()> {
+        let Some(bindings) = &self.extensions.foreground else {
+            return Ok(());
+        };
+        let field = "/extensions/windows.foregroundHandoff";
+        let has = |name: &str| {
+            self.required_features
+                .iter()
+                .chain(&self.optional_features)
+                .any(|f| f == name)
+        };
+        if bindings.is_empty() || !has(FOREGROUND_HANDOFF) || !has("windows.open") {
+            return Err(at(field, "需要窗口能力和至少一个动作绑定"));
+        }
+        for (id, binding) in bindings {
+            let action = self
+                .actions
+                .iter()
+                .find(|a| &a.action_id == id && a.visibility == "public");
+            if action.is_none()
+                || !self
+                    .windows
+                    .iter()
+                    .any(|w| w.window_id == binding.window_id)
+            {
+                return Err(at(field, "需要已声明的公开动作和窗口"));
+            }
+            if binding.mode == ForegroundMode::Capture
+                && !(has("desktop.interaction")
+                    && self
+                        .requested_permissions
+                        .iter()
+                        .any(|p| p == "screen.capture")
+                    && action
+                        .is_some_and(|a| a.risk == "privileged" && a.cancellation == "cooperative"))
+            {
+                return Err(at(
+                    field,
+                    "取屏窗口需要桌面交互、取屏权限以及可取消的高风险动作",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Only a cooperative privileged action may obtain a target-bound paste request.
     pub fn permits_clipboard_paste(&self, action: &ActionDefinition) -> bool {
         action.risk == "privileged"
@@ -479,6 +553,7 @@ impl Manifest {
             }
             text_field(&window.title_key, &format!("/windows/{i}/titleKey"))?;
         }
+        self.check_foreground_windows()?;
         ids.clear();
         for cap in &self.capabilities {
             if !valid_id(&cap.capability_id)
@@ -549,5 +624,65 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod foreground_tests {
+    use super::*;
+
+    fn example() -> Value {
+        serde_json::json!({
+            "manifestVersion":{"major":1,"minor":0}, "pluginId":"example.window", "name":"Example",
+            "version":"1.0.0", "publisher":{"name":"Example"}, "license":"MIT", "entrypoint":"sample.exe",
+            "target":{"os":"windows","arch":"x86_64"},
+            "hostApi":{"minInclusive":"0.1.0","maxExclusive":"0.2.0"},
+            "wireProtocol":{"major":1,"minMinor":0,"maxMinor":0},
+            "requiredFeatures":["windows.open","actions.invoke"], "optionalFeatures":[FOREGROUND_HANDOFF],
+            "roles":["actions","windows"], "actions":[{"actionId":"open-window","contractVersion":"1.0.0",
+                "titleKey":"open","visibility":"public","input":{"type":"object"},"output":{"type":"object"},
+                "risk":"readOnly","concurrency":"rejectDuplicate","cancellation":"unsupported","retrySafety":"notDeclared"}],
+            "windows":[{"windowId":"example","titleKey":"window"}], "dependencies":[],
+            "requestedPermissions":[], "dataSchemaVersion":0,
+            "extensions":{"vendor.example":{"any":1}}
+        })
+    }
+
+    fn parse(input: &Value) -> io::Result<Manifest> {
+        Manifest::parse(&serde_json::to_vec(input).unwrap())
+    }
+
+    #[test]
+    fn foreground_is_opt_in_per_window_action() {
+        let mut input = example();
+        assert!(
+            parse(&input)
+                .unwrap()
+                .foreground_window("open-window")
+                .is_none()
+        );
+        input["extensions"][FOREGROUND_HANDOFF] =
+            serde_json::json!({"open-window": {"windowId": "example", "mode": "normal"}});
+        let manifest = parse(&input).unwrap();
+        assert_eq!(
+            manifest.foreground_window("open-window").unwrap().mode,
+            ForegroundMode::Normal
+        );
+        assert!(manifest.foreground_window("echo").is_none());
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap()["extensions"]["vendor.example"]["any"],
+            1
+        );
+    }
+
+    #[test]
+    fn foreground_rejects_an_unknown_window_and_unprivileged_capture() {
+        let mut input = example();
+        input["extensions"][FOREGROUND_HANDOFF] =
+            serde_json::json!({"open-window": {"windowId": "other", "mode": "normal"}});
+        assert!(parse(&input).is_err());
+        input["extensions"][FOREGROUND_HANDOFF]["open-window"] =
+            serde_json::json!({"windowId": "example", "mode": "capture"});
+        assert!(parse(&input).is_err());
     }
 }
