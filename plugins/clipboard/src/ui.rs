@@ -110,9 +110,71 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
         });
 }
 
-struct Row {
-    item: Item,
-    thumbnail: Option<Arc<Image>>,
+/// Keep at most one outstanding read for this view. Missing thumbnails are cached as well:
+/// a deleted record or an older entry with no small preview must not schedule a read every frame.
+#[derive(Default)]
+struct Thumbnails {
+    cache: std::collections::VecDeque<(i64, Option<Arc<Image>>)>,
+    pending: Vec<i64>,
+    visible_count: usize,
+}
+
+impl Thumbnails {
+    fn clear(&mut self, cx: &mut App) {
+        for (_, image) in self.cache.drain(..) {
+            if let Some(image) = image {
+                ImageSource::Image(image).remove_asset(cx);
+            }
+        }
+        self.pending.clear();
+        self.visible_count = 0;
+    }
+
+    fn image(&self, id: i64) -> Option<Arc<Image>> {
+        self.cache
+            .iter()
+            .find(|(cached, _)| *cached == id)?
+            .1
+            .clone()
+    }
+
+    fn visible(&mut self, items: &[Item]) -> Vec<i64> {
+        let mut missing = Vec::new();
+        let mut visible = 0;
+        for item in items.iter().filter(|item| item.kind == Kind::Image) {
+            visible += 1;
+            if let Some(index) = self.cache.iter().position(|entry| entry.0 == item.id) {
+                let cached = self.cache.remove(index).expect("index from current cache");
+                self.cache.push_back(cached);
+            } else if self.pending.is_empty() && missing.len() < 32 {
+                missing.push(item.id);
+            }
+        }
+        // GPUI measures a single row before asking for the actual visible range.
+        if items.len() > 1 {
+            self.visible_count = visible;
+        }
+        if !missing.is_empty() {
+            self.pending.clone_from(&missing);
+        }
+        missing
+    }
+
+    fn receive(&mut self, images: Vec<(i64, Vec<u8>)>, cx: &mut App) {
+        let mut images: std::collections::HashMap<_, _> = images.into_iter().collect();
+        for id in self.pending.drain(..) {
+            let image = images
+                .remove(&id)
+                .map(|p| Arc::new(Image::from_bytes(ImageFormat::Png, p)));
+            self.cache.push_back((id, image));
+        }
+        let limit = 48.max(self.visible_count + 1);
+        while self.cache.len() > limit {
+            if let Some((_, Some(image))) = self.cache.pop_front() {
+                ImageSource::Image(image).remove_asset(cx);
+            }
+        }
+    }
 }
 
 enum Preview {
@@ -140,7 +202,8 @@ struct HistoryWindow {
     pinned_only: bool,
     seq: u64,
     loaded: bool,
-    rows: Vec<Row>,
+    rows: Vec<Item>,
+    thumbnails: Thumbnails,
     selected: Option<i64>,
     marks: Vec<(i64, Kind)>,
     multi: bool,
@@ -168,7 +231,7 @@ impl HistoryWindow {
                 if v.text != text {
                     v.text = text;
                     v.selected = None;
-                    v.search(true, cx);
+                    v.search(true);
                     cx.notify();
                 }
             }
@@ -218,6 +281,7 @@ impl HistoryWindow {
             seq: 0,
             loaded: false,
             rows: vec![],
+            thumbnails: Thumbnails::default(),
             selected: None,
             marks: vec![],
             multi: false,
@@ -229,7 +293,7 @@ impl HistoryWindow {
             stats: None,
             scroll: UniformListScrollHandle::new(),
         };
-        state.search(true, cx);
+        state.search(true);
         state
     }
 
@@ -254,19 +318,17 @@ impl HistoryWindow {
         }
     }
 
-    fn release_images(&self, cx: &mut App) {
-        for thumbnail in self.rows.iter().filter_map(|r| r.thumbnail.as_ref()) {
-            ImageSource::Image(thumbnail.clone()).remove_asset(cx);
-        }
+    fn release_images(&mut self, cx: &mut App) {
+        self.thumbnails.clear(cx);
         if let Page::Details(_, Preview::Image(image)) = &self.page {
             ImageSource::Image(image.clone()).remove_asset(cx);
         }
     }
 
-    fn search(&mut self, replace: bool, cx: &mut App) {
+    fn search(&mut self, replace: bool) {
+        self.thumbnails.pending.clear();
         if replace {
             self.loaded = false;
-            self.release_images(cx);
             self.rows.clear();
             self.notice = None;
         }
@@ -288,29 +350,20 @@ impl HistoryWindow {
                 items,
             } if execution == self.execution && seq == self.seq => {
                 self.loaded = true;
-                let mut previous: std::collections::HashMap<_, _> = self
-                    .rows
-                    .drain(..)
-                    .filter_map(|r| r.thumbnail.map(|image| (r.item.id, image)))
-                    .collect();
                 self.rows = items
                     .into_iter()
                     .filter(|i| !self.pinned_only || i.pinned)
-                    .map(|mut item| {
-                        let thumbnail = item.thumbnail.take().map(|p| {
-                            previous
-                                .remove(&item.id)
-                                .unwrap_or_else(|| Arc::new(Image::from_bytes(ImageFormat::Png, p)))
-                        });
-                        Row { item, thumbnail }
-                    })
                     .collect();
-                for image in previous.into_values() {
-                    ImageSource::Image(image).remove_asset(cx);
+                if !self.rows.iter().any(|r| Some(r.id) == self.selected) {
+                    self.selected = self.rows.first().map(|r| r.id);
                 }
-                if !self.rows.iter().any(|r| Some(r.item.id) == self.selected) {
-                    self.selected = self.rows.first().map(|r| r.item.id);
-                }
+            }
+            UiEvent::Thumbnails {
+                execution,
+                seq,
+                images,
+            } if execution == self.execution && seq == self.seq => {
+                self.thumbnails.receive(images, cx);
             }
             UiEvent::Detail {
                 execution,
@@ -337,7 +390,7 @@ impl HistoryWindow {
                 self.notice = Some(text);
             }
             UiEvent::Refresh { execution } if execution == self.execution => {
-                self.search(false, cx);
+                self.search(false);
                 match self.page {
                     Page::Settings => self.request_stats(Clean::All),
                     Page::Cleaning(scope, _) => self.request_stats(scope),
@@ -382,7 +435,7 @@ impl HistoryWindow {
     fn select_kind(&mut self, kind: Option<Kind>, w: &mut Window, cx: &mut Context<Self>) {
         self.kind = kind;
         self.selected = None;
-        self.search(true, cx);
+        self.search(true);
         self.query.read(cx).focus_handle(cx).focus(w, cx);
     }
 
@@ -392,7 +445,7 @@ impl HistoryWindow {
             self.notice = None;
             return;
         }
-        let Some(item) = self.rows.iter().find(|r| r.item.id == id).map(|r| &r.item) else {
+        let Some(item) = self.rows.iter().find(|r| r.id == id) else {
             return;
         };
         if item.kind == Kind::Image {
@@ -500,14 +553,14 @@ impl HistoryWindow {
                     let i = self
                         .rows
                         .iter()
-                        .position(|r| Some(r.item.id) == self.selected)
+                        .position(|r| Some(r.id) == self.selected)
                         .unwrap_or(0);
                     let i = if key.key == "up" {
                         (i + n - 1) % n
                     } else {
                         (i + 1) % n
                     };
-                    self.selected = Some(self.rows[i].item.id);
+                    self.selected = Some(self.rows[i].id);
                     self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
                 }
                 ("f2", false) => self.details(),

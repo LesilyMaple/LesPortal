@@ -96,10 +96,18 @@ impl HistoryWindow {
 
     fn row_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let render = cx.processor(|v, range: std::ops::Range<usize>, _, cx| {
+            let ids = v.thumbnails.visible(&v.rows[range.clone()]);
+            if !ids.is_empty() {
+                let seq = v.seq;
+                v.send(|execution| UiAction::Thumbnails {
+                    execution,
+                    seq,
+                    ids,
+                });
+            }
             range
                 .map(|index| {
-                    let row = &v.rows[index];
-                    let item = &row.item;
+                    let item = &v.rows[index];
                     let id = item.id;
                     let mut meta = vec![kind_name(item.kind).to_owned()];
                     if item.rich {
@@ -154,13 +162,15 @@ impl HistoryWindow {
                                 .text_color(cx.theme().primary),
                             )
                         })
-                        .when_some(row.thumbnail.clone(), |row, image| {
-                            row.child(
-                                img(image)
-                                    .w(px(44.))
-                                    .h(px(36.))
-                                    .object_fit(ObjectFit::Contain),
-                            )
+                        .when(item.kind == Kind::Image, |row| {
+                            row.child(div().w(px(44.)).h(px(36.)).when_some(
+                                v.thumbnails.image(id),
+                                |frame, image| {
+                                    frame.child(
+                                        img(image).size_full().object_fit(ObjectFit::Contain),
+                                    )
+                                },
+                            ))
                         })
                         .child(
                             div()
@@ -303,9 +313,11 @@ impl HistoryWindow {
                     .justify_center()
                     .child(hint(msg, cx))
                     .when(!self.loaded && self.notice.is_some(), |d| {
-                        d.child(self.control("retry-load", "重新读取", cx, |v, _, cx| {
-                            v.search(true, cx)
-                        }))
+                        d.child(
+                            self.control("retry-load", "重新读取", cx, |v, _, _| {
+                                v.search(true)
+                            }),
+                        )
                     })
                     .when(self.loaded && !self.status.authorized, |d| {
                         d.child(self.control("empty-auth", "管理后台授权", cx, |v, _, _| {
@@ -318,14 +330,13 @@ impl HistoryWindow {
         }
         let selected = self
             .selected
-            .and_then(|id| self.rows.iter().find(|r| r.item.id == id))
-            .map(|r| &r.item);
+            .and_then(|id| self.rows.iter().find(|r| r.id == id));
         let mut footer = strip();
         if self.multi {
             let hidden = self
                 .marks
                 .iter()
-                .filter(|m| !self.rows.iter().any(|r| r.item.id == m.0))
+                .filter(|m| !self.rows.iter().any(|r| r.id == m.0))
                 .count();
             let kind = if self.marks.first().is_some_and(|m| m.1 == Kind::Files) {
                 "个文件条目"
@@ -384,7 +395,7 @@ impl HistoryWindow {
     }
 
     fn details_view(&self, id: i64, preview: &Preview, cx: &mut Context<Self>) -> Div {
-        let item = self.rows.iter().find(|r| r.item.id == id).map(|r| &r.item);
+        let item = self.rows.iter().find(|r| r.id == id);
         let mut detail = div().id("history-detail").p(px(8.)).flex_1().min_h_0();
         detail = match preview {
             Preview::Loading => detail.child(hint("正在读取内容…", cx)),
@@ -432,6 +443,7 @@ impl HistoryWindow {
                 ))
                 .child(
                     self.control("details-delete", "删除本条", cx, move |v, w, cx| {
+                        v.thumbnails.clear(cx);
                         v.send(|execution| UiAction::Delete { execution, id });
                         v.marks.retain(|m| m.0 != id);
                         v.main_page(w, cx);
@@ -586,7 +598,8 @@ impl HistoryWindow {
                     v.request_stats(Clean::All);
                 }))
                 .child(
-                    self.control("confirm-clean", "确认清理", cx, move |v, _, _| {
+                    self.control("confirm-clean", "确认清理", cx, move |v, _, cx| {
+                        v.release_images(cx);
                         v.marks.clear();
                         v.multi = false;
                         v.page = Page::Settings;
