@@ -35,6 +35,14 @@ impl Input {
         self
     }
 
+    pub fn on_paste(
+        mut self,
+        handler: impl Fn(&gpui_kit::ClipboardItem, &mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.editor = self.editor.on_paste(handler);
+        self
+    }
+
     pub fn cleanable(mut self, cleanable: bool) -> Self {
         self.editor = self.editor.cleanable(cleanable);
         self

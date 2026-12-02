@@ -1,4 +1,6 @@
 mod editor;
+mod text_entry;
+pub(super) use text_entry::TextEntry;
 
 use super::*;
 use crate::desktop::foreground::{Previous, Source};
@@ -233,7 +235,13 @@ pub(super) fn search_index(
         !previous.is_empty() && needle.starts_with(&previous)
     });
     if narrowing {
-        visible.retain(|&i| i < ordinary && candidates[i].search.contains(&needle));
+        visible.retain(|&i| {
+            i < ordinary
+                && candidates[i]
+                    .search
+                    .lines()
+                    .any(|name| name.contains(&needle))
+        });
     } else {
         visible.clear();
         visible.extend(
@@ -243,7 +251,7 @@ pub(super) fn search_index(
                 .filter_map(|(i, c)| {
                     let entry = &c.entry;
                     let matched = if !needle.is_empty() || browse_all {
-                        c.search.contains(&needle)
+                        c.search.lines().any(|name| name.contains(&needle))
                     } else {
                         entry.context_match(context).is_some_and(|applies| {
                             let rank = state.panel_ranking(&entry.target);
@@ -290,7 +298,7 @@ pub(super) struct Palette {
     commands: Sender<Command>,
     owner: (WeakEntity<LibraryWindow>, AnyWindowHandle),
     context: PanelContext,
-    query: Entity<InputState>,
+    query: TextEntry,
     last_query: String,
     candidates: Arc<Vec<Candidate>>,
     visible: Vec<usize>,
@@ -341,29 +349,22 @@ impl Palette {
             PaletteStart::Preview { query, .. } => query.clone(),
             _ => String::new(),
         };
-        let query = cx.new(|cx| {
-            InputState::new(w, cx)
-                .placeholder(lesportal_ui::zh!("palette.query"))
-                .default_value(initial_query.clone())
-        });
-        cx.subscribe_in(&query, w, |p, _, event: &InputEvent, w, cx| {
-            if matches!(event, InputEvent::Change) {
-                let query = p.query.read(cx).value().to_string();
-                if p.last_query == query {
-                    return;
-                }
-                let previous = std::mem::replace(&mut p.last_query, query);
-                p.browse_all = false;
-                p.menu = None;
-                p.pressed = None;
-                p.error = None;
-                p.info = None;
-                ScrollContainer::cancel(w, cx);
-                p.filter(true, Some(&previous), cx);
-                cx.notify();
+        let query = TextEntry::plain(&initial_query, lesportal_ui::zh!("palette.query"), w, cx);
+        query.on_change(w, cx, |p, w, cx| {
+            let query = p.query.value(cx).to_string();
+            if p.last_query == query {
+                return;
             }
-        })
-        .detach();
+            let previous = std::mem::replace(&mut p.last_query, query);
+            p.browse_all = false;
+            p.menu = None;
+            p.pressed = None;
+            p.error = None;
+            p.info = None;
+            ScrollContainer::cancel(w, cx);
+            p.filter(true, Some(&previous), cx);
+            cx.notify();
+        });
         cx.observe_window_activation(w, |p, w, _| {
             if !w.is_window_active() {
                 if let Some(source) = &p.handoff {
@@ -426,7 +427,7 @@ impl Palette {
             _keys: keys,
         };
         p.filter(true, None, cx);
-        p.query.read(cx).focus_handle(cx).focus(w, cx);
+        p.query.focus_handle(cx).focus(w, cx);
         if let PaletteStart::Edit(id) = start {
             if let Some(c) = p.candidates.iter().find(|c| c.entry.target == id) {
                 p.selected = Some(c.choice());
@@ -451,7 +452,7 @@ impl Palette {
     fn filter(&mut self, reset: bool, previous: Option<&str>, cx: &mut Context<Self>) {
         search_index(
             &self.candidates,
-            &self.query.read(cx).value(),
+            &self.query.value(cx),
             self.browse_all,
             &self.context,
             &self.state,
@@ -504,7 +505,7 @@ impl Palette {
             .as_ref()
             .and_then(|e| e.inputs().last())
             .unwrap_or_else(|| self.query.clone());
-        input.read(cx).focus_handle(cx).focus(w, cx);
+        input.focus_handle(cx).focus(w, cx);
     }
     fn on_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(nav) = self.state.activity.desktop.navigation(key, |binding| {
@@ -517,10 +518,7 @@ impl Palette {
         if let Some(editor) = &self.editor {
             inputs.extend(editor.inputs());
         }
-        if inputs.into_iter().any(|input| {
-            input.read(cx).focus_handle(cx).is_focused(w)
-                && input.update(cx, |i, cx| i.marked_text_range(w, cx).is_some())
-        }) {
+        if inputs.into_iter().any(|input| input.composing(w, cx)) {
             return false;
         }
         if matches!(nav, Navigation::Close) {
@@ -537,7 +535,7 @@ impl Palette {
                     .send(Command::Activity(ActivityCommand::Dismiss(token)));
                 self.restore_focus(w, cx);
             } else if self.editor.take().is_some() {
-                self.query.read(cx).focus_handle(cx).focus(w, cx);
+                self.query.focus_handle(cx).focus(w, cx);
             } else if self.menu.take().is_none() {
                 w.remove_window();
             }
@@ -547,9 +545,9 @@ impl Palette {
         if self.pending || self.confirm.is_some() || self.editor.is_some() {
             return false;
         }
-        let query_focused = self.query.read(cx).focus_handle(cx).is_focused(w);
+        let query_focused = self.query.focus_handle(cx).is_focused(w);
         match nav {
-            Navigation::Focus => self.query.read(cx).focus_handle(cx).focus(w, cx),
+            Navigation::Focus => self.query.focus_handle(cx).focus(w, cx),
             Navigation::Previous | Navigation::Next => {
                 let next = matches!(nav, Navigation::Next);
                 if let Some(i) = self.menu {
@@ -576,7 +574,7 @@ impl Palette {
                     self.submit(c, None, w, cx);
                 } else if self.candidates.is_empty() {
                     self.show_library(w, cx);
-                } else if self.query.read(cx).value().trim().is_empty() {
+                } else if self.query.value(cx).trim().is_empty() {
                     self.browse_all = true;
                     self.filter(true, None, cx);
                 }
@@ -713,7 +711,7 @@ impl Palette {
         }
         let mut context = self.context.clone();
         if c.use_query && input.is_none() {
-            context.palette_text = Some(self.query.read(cx).value().to_string());
+            context.palette_text = Some(self.query.value(cx).to_string());
         }
         self.await_submit(
             |reply| PanelCommand::Submit {
@@ -734,7 +732,7 @@ impl Palette {
         }
         self.error = None;
         self.menu = Some(0);
-        self.query.read(cx).focus_handle(cx).focus(w, cx);
+        self.query.focus_handle(cx).focus(w, cx);
         cx.notify();
     }
     fn menu_actions(&self) -> Vec<(MenuAction, &'static str)> {
@@ -840,7 +838,7 @@ impl Palette {
                         Ok(()) => {
                             p.info = Some(ok.into());
                             p.editor = None;
-                            p.query.read(cx).focus_handle(cx).focus(w, cx);
+                            p.query.focus_handle(cx).focus(w, cx);
                         }
                         Err(e) => {
                             p.error = Some(e);
@@ -863,6 +861,7 @@ impl Palette {
                     let choice = c.choice();
                     let selected = p.selected.as_ref() == Some(&choice);
                     let down = choice.clone();
+                    let up = choice.clone();
                     let mut detail = vec![e.plugin_name.as_str()];
                     if e.target.config.is_some() {
                         detail.push(&e.action_title);
@@ -922,9 +921,17 @@ impl Palette {
                                 }
                                 p.selected = Some(down.clone());
                                 p.pressed = Some(down.clone());
-                                p.query.read(cx).focus_handle(cx).focus(w, cx);
+                                p.query.focus_handle(cx).focus(w, cx);
                                 p.error = None;
                                 cx.notify();
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |p, _, w, cx| {
+                                if p.pressed.take().as_ref() == Some(&up) {
+                                    p.submit(up.clone(), None, w, cx);
+                                }
                             }),
                         )
                         .on_mouse_down(
@@ -972,7 +979,7 @@ impl Palette {
                     lesportal_ui::zh!("palette.empty"),
                     lesportal_ui::zh!("palette.emptyHint"),
                 )
-            } else if self.query.read(cx).value().trim().is_empty() {
+            } else if self.query.value(cx).trim().is_empty() {
                 (
                     lesportal_ui::zh!("palette.homeEmpty"),
                     lesportal_ui::zh!("palette.homeHint"),
@@ -1002,11 +1009,7 @@ impl Palette {
         }
         body.on_mouse_up(
             MouseButton::Left,
-            cx.listener(|p, _, w, cx| {
-                if let Some(choice) = p.pressed.take() {
-                    p.submit(choice, None, w, cx);
-                }
-            }),
+            cx.listener(|p, _, _, _| p.pressed = None),
         )
         .on_mouse_up_out(
             MouseButton::Left,
@@ -1093,13 +1096,12 @@ impl Render for Palette {
             page = page.child(editor.view(self.pending, cx));
         } else {
             page = page
-                .child(
-                    Input::new(&self.query)
-                        .bg(cx.theme().colors.list)
-                        .aria_label(lesportal_ui::zh!("palette.queryLabel"))
-                        .cleanable(true)
-                        .disabled(self.pending),
-                )
+                .child(self.query.control(
+                    lesportal_ui::zh!("palette.queryLabel"),
+                    self.candidates.last().is_some_and(|c| c.use_query),
+                    self.pending,
+                    |input| input.bg(cx.theme().colors.list).cleanable(true),
+                ))
                 .child(self.result_area(cx));
             if let Some(menu) = self.menu {
                 let mut actions = div()
@@ -1135,14 +1137,14 @@ impl Render for Palette {
                         .on_click(cx.listener(|p, _, w, cx| {
                             let browse = !p.browse_all;
                             p.last_query.clear();
-                            if !p.query.read(cx).value().is_empty() {
-                                p.query.update(cx, |q, cx| q.set_value("", w, cx));
+                            if !p.query.value(cx).is_empty() {
+                                p.query.clear(w, cx);
                             }
                             p.menu = None;
                             p.error = None;
                             p.browse_all = browse;
                             p.filter(true, None, cx);
-                            p.query.read(cx).focus_handle(cx).focus(w, cx);
+                            p.query.focus_handle(cx).focus(w, cx);
                             cx.notify();
                         })),
                 );
@@ -1194,5 +1196,77 @@ impl Render for Palette {
             );
         }
         page
+    }
+}
+
+#[cfg(test)]
+mod text_route_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn package(id: &str, accepts_text: bool) -> InstalledPackage {
+        let mut raw: Value = serde_json::from_slice(include_bytes!(
+            "../../../../examples/process-plugin/package/manifest.json"
+        ))
+        .unwrap();
+        raw["pluginId"] = json!(id);
+        raw["runtime"] = json!({"mode":"onDemand"});
+        raw["requiredFeatures"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("runtime.control"));
+        if accepts_text {
+            raw["optionalFeatures"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("palette.textInput"));
+            raw["extensions"]["palette.textInput"] =
+                json!({"echo":{"field":"text","match":"nonEmptyText"}});
+        }
+        InstalledPackage {
+            manifest: serde_json::from_value(raw).unwrap(),
+            enabled: true,
+            source: String::from("fixture"),
+            content_hash: String::from("synthetic"),
+            configs: Default::default(),
+            named_configs: Default::default(),
+            unavailable_configs: Default::default(),
+            settings: Default::default(),
+            unavailable_settings: vec![],
+            saved_secrets: vec![],
+            pending_uninstall: None,
+        }
+    }
+
+    #[test]
+    fn command_and_text_candidates_keep_distinct_identity_through_search_and_preview() {
+        let mut state = LibraryState::default();
+        state.packages = vec![package("example.a", true), package("example.b", false)];
+        let index = build_index(&state);
+        let echo = |c: &&Candidate| c.entry.target.action == "echo";
+        let routes = index.iter().filter(echo).collect::<Vec<_>>();
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].row_title(), routes[1].row_title());
+        assert!(!routes[0].matches_choice(&routes[1].choice()));
+        assert!(!routes[0].matches_choice(&routes[2].choice()));
+        let mut visible = vec![];
+        let context = PanelContext::default();
+        search_index(&index, "echo", false, &context, &state, None, &mut visible);
+        assert!(visible.iter().all(|&i| !index[i].use_query));
+        search_index(&index, "ec", false, &context, &state, None, &mut visible);
+        assert!(index[*visible.last().unwrap()].use_query);
+        search_index(
+            &index,
+            "echo\r\n\r\nkeep this",
+            false,
+            &context,
+            &state,
+            Some("ec"),
+            &mut visible,
+        );
+        assert_eq!(visible.len(), 1);
+        let preview_choice = index[visible[0]].choice();
+        assert!(routes[2].matches_choice(&preview_choice));
+        assert!(!routes[1].matches_choice(&preview_choice));
     }
 }

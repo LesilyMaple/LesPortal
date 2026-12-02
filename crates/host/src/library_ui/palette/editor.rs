@@ -20,7 +20,7 @@ struct Field {
     key: String,
     contextual: bool,
     schema: Schema,
-    input: Entity<InputState>,
+    input: TextEntry,
     mode: FieldMode,
 }
 
@@ -59,11 +59,11 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub(super) fn inputs(&self) -> impl Iterator<Item = Entity<InputState>> + '_ {
+    pub(super) fn inputs(&self) -> impl Iterator<Item = TextEntry> + '_ {
         self.fields
             .iter()
             .map(|f| f.input.clone())
-            .chain(std::iter::once(self.name.clone()))
+            .chain(std::iter::once(TextEntry::line(self.name.clone())))
     }
 
     fn parameters(&self, run: bool, cx: &App) -> Result<Value, String> {
@@ -77,7 +77,7 @@ impl Editor {
                 }
                 FieldMode::Null => Value::Null,
                 FieldMode::Value => {
-                    let text = field.input.read(cx).value();
+                    let text = field.input.value(cx);
                     if text.is_empty() && run && field.contextual {
                         continue;
                     }
@@ -165,7 +165,7 @@ impl Editor {
                                     {
                                         f.mode = mode;
                                         if mode == FieldMode::Value {
-                                            f.input.read(cx).focus_handle(cx).focus(w, cx);
+                                            f.input.focus_handle(cx).focus(w, cx);
                                         }
                                     }
                                     cx.notify();
@@ -175,11 +175,7 @@ impl Editor {
                     field = field.child(choices);
                 }
                 if f.mode == FieldMode::Value {
-                    field = field.child(
-                        Input::new(&f.input)
-                            .aria_label(f.key.clone())
-                            .disabled(busy),
-                    );
+                    field = field.child(f.input.control(f.key.clone(), true, busy, |input| input));
                 }
                 body = body.child(field);
             }
@@ -229,7 +225,7 @@ impl Editor {
                         .on_click(cx.listener(|p, _, w, cx| {
                             p.editor = None;
                             p.error = None;
-                            p.query.read(cx).focus_handle(cx).focus(w, cx);
+                            p.query.focus_handle(cx).focus(w, cx);
                             cx.notify();
                         })),
                 ),
@@ -312,7 +308,7 @@ impl Palette {
         {
             base.insert(
                 field.clone(),
-                Value::String(self.query.read(cx).value().to_string()),
+                Value::String(self.query.value(cx).to_string()),
             );
         }
         let title = c.row_title();
@@ -329,12 +325,20 @@ impl Palette {
                     Some(Value::Null) | None => String::new(),
                     Some(v) => v.to_string(),
                 };
-                let input = cx.new(|cx| {
-                    InputState::new(w, cx)
-                        .masked(property.has_sensitive_fields())
-                        .placeholder(type_label(property))
-                        .default_value(text)
-                });
+                let input = if e.palette_text_field.as_ref() == Some(key)
+                    || (property.type_name() == "string"
+                        && !property.has_sensitive_fields()
+                        && text.contains(['\r', '\n']))
+                {
+                    TextEntry::plain(&text, type_label(property), w, cx)
+                } else {
+                    TextEntry::line(cx.new(|cx| {
+                        InputState::new(w, cx)
+                            .masked(property.has_sensitive_fields())
+                            .placeholder(type_label(property))
+                            .default_value(text)
+                    }))
+                };
                 fields.push(Field {
                     key: key.clone(),
                     contextual: action.context_inputs.values().any(|f| f == key),
@@ -373,9 +377,9 @@ impl Palette {
         let focus = fields
             .iter()
             .find(|f| f.mode == FieldMode::Value)
-            .map(|f| &f.input)
-            .unwrap_or(&name);
-        focus.read(cx).focus_handle(cx).focus(w, cx);
+            .map(|f| f.input.focus_handle(cx))
+            .unwrap_or_else(|| name.read(cx).focus_handle(cx));
+        focus.focus(w, cx);
         self.error = None;
         self.menu = None;
         self.editor = Some(Editor {

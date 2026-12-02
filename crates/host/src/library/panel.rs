@@ -118,6 +118,71 @@ pub(crate) struct PanelContext {
     pub unavailable: Option<String>,
 }
 
+impl PanelContext {
+    fn action_input(
+        &mut self,
+        manifest: &lesportal_protocol::Manifest,
+        action: &ActionDefinition,
+        mut input: Value,
+        explicit: bool,
+        palette_candidate: bool,
+    ) -> Result<Value, String> {
+        let palette_field = if let Some(text) = self.palette_text.take() {
+            let field = manifest
+                .palette_text_field(&action.action_id)
+                .filter(|_| palette_candidate && !text.trim().is_empty())
+                .ok_or(lesportal_ui::zh!("palette.stale"))?;
+            input
+                .as_object_mut()
+                .ok_or(lesportal_ui::zh!("invoke.objectRequired"))?
+                .insert(field.to_owned(), Value::String(text));
+            Some(field)
+        } else {
+            None
+        };
+        for (source, field) in &action.context_inputs {
+            if !manifest
+                .requested_permissions
+                .iter()
+                .any(|p| p == &format!("context.{source}"))
+            {
+                return Err(lesportal_ui::zh!("invoke.permission").into());
+            }
+            if palette_field == Some(field.as_str()) || !accepts_context(&input, field, explicit) {
+                continue;
+            }
+            let text = match source.as_str() {
+                "app" => self.app.as_deref(),
+                "selection" => self.selection.as_deref().filter(|s| !s.is_empty()),
+                _ => return Err(lesportal_ui::zh!("invoke.unsupported").into()),
+            };
+            if let Some(text) = text {
+                input
+                    .as_object_mut()
+                    .ok_or(lesportal_ui::zh!("invoke.objectRequired"))?
+                    .insert(field.clone(), Value::String(text.into()));
+            } else if action
+                .input
+                .properties()
+                .get(field)
+                .is_some_and(|f| f.required)
+                && input.get(field).is_none()
+            {
+                let mut reason =
+                    format!(lesportal_ui::zh!("invoke.missingContext"), source = source);
+                if source == "selection"
+                    && let Some(detail) = &self.unavailable
+                {
+                    reason.push_str(" · ");
+                    reason.push_str(detail);
+                }
+                return Err(reason);
+            }
+        }
+        Ok(input)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum PanelReceipt {
     Submitted(String),
@@ -389,7 +454,7 @@ impl Library {
         target: TargetId,
         contract: Option<&str>,
         edited: Option<Value>,
-        context: PanelContext,
+        mut context: PanelContext,
         from_panel: bool,
     ) -> Result<PanelReceipt, String> {
         let (pkg, action, saved) = self.state.resolve_target(&target)?;
@@ -402,61 +467,14 @@ impl Library {
             return Err(super::activity::RISK_DENIED.into());
         }
         let explicit = edited.is_some() || target.config.is_some();
-        let mut input = edited.unwrap_or_else(|| saved.clone());
-        let palette_field = if let Some(text) = context.palette_text {
-            let field = pkg
-                .manifest
-                .palette_text_field(&action.action_id)
-                .filter(|_| from_panel && target.config.is_none() && !text.trim().is_empty())
-                .ok_or(lesportal_ui::zh!("palette.stale"))?;
-            input
-                .as_object_mut()
-                .ok_or(lesportal_ui::zh!("invoke.objectRequired"))?
-                .insert(field.to_owned(), Value::String(text));
-            Some(field)
-        } else {
-            None
-        };
-        for (source, field) in &action.context_inputs {
-            if !pkg
-                .manifest
-                .requested_permissions
-                .iter()
-                .any(|p| p == &format!("context.{source}"))
-            {
-                return Err(lesportal_ui::zh!("invoke.permission").into());
-            }
-            if palette_field == Some(field.as_str()) || !accepts_context(&input, field, explicit) {
-                continue;
-            }
-            let text = match source.as_str() {
-                "app" => context.app.as_deref(),
-                "selection" => context.selection.as_deref().filter(|s| !s.is_empty()),
-                _ => return Err(lesportal_ui::zh!("invoke.unsupported").into()),
-            };
-            if let Some(text) = text {
-                input
-                    .as_object_mut()
-                    .ok_or(lesportal_ui::zh!("invoke.objectRequired"))?
-                    .insert(field.clone(), Value::String(text.into()));
-            } else if action
-                .input
-                .properties()
-                .get(field)
-                .is_some_and(|f| f.required)
-                && input.get(field).is_none()
-            {
-                let mut reason =
-                    format!(lesportal_ui::zh!("invoke.missingContext"), source = source);
-                if source == "selection"
-                    && let Some(detail) = &context.unavailable
-                {
-                    reason.push_str(" · ");
-                    reason.push_str(detail);
-                }
-                return Err(reason);
-            }
-        }
+        let input = edited.unwrap_or_else(|| saved.clone());
+        let input = context.action_input(
+            &pkg.manifest,
+            action,
+            input,
+            explicit,
+            from_panel && target.config.is_none(),
+        )?;
         self.request_target(c, target, input, from_panel, context.paste)
     }
 
@@ -627,5 +645,64 @@ impl Library {
             .activity
             .set_bindings(c.bindings().map_err(|e| e.to_string())?);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod text_input_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn explicit_palette_candidate_preserves_paragraphs_and_normal_invocation_uses_selection() {
+        let mut source: Value = serde_json::from_slice(include_bytes!(
+            "../../../../examples/process-plugin/package/manifest.json"
+        ))
+        .unwrap();
+        source["optionalFeatures"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(lesportal_protocol::PALETTE_TEXT_INPUT));
+        source["extensions"]["palette.textInput"] =
+            json!({"print-selection":{"field":"selectedText","match":"nonEmptyText"}});
+        let manifest: lesportal_protocol::Manifest = serde_json::from_value(source).unwrap();
+        let action = manifest
+            .actions
+            .iter()
+            .find(|a| a.action_id == "print-selection")
+            .unwrap();
+        let make_context = |query: Option<&str>| PanelContext {
+            palette_text: query.map(str::to_owned),
+            selection: Some("original selection".into()),
+            app: Some("source.exe".into()),
+            ..Default::default()
+        };
+        let original = "  first\r\n\r\n第二段\nlast  ";
+        let input = make_context(Some(original))
+            .action_input(&manifest, action, json!({}), false, true)
+            .unwrap();
+        assert_eq!(
+            input,
+            json!({"selectedText":original,"sourceApp":"source.exe"})
+        );
+        let normal = make_context(None)
+            .action_input(&manifest, action, json!({}), false, true)
+            .unwrap();
+        assert_eq!(normal["selectedText"], "original selection");
+        let edited = make_context(None)
+            .action_input(
+                &manifest,
+                action,
+                json!({"selectedText":"edited\ntext"}),
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(edited["selectedText"], "edited\ntext");
+        assert!(
+            make_context(Some(original))
+                .action_input(&manifest, action, json!({}), false, false)
+                .is_err()
+        );
     }
 }

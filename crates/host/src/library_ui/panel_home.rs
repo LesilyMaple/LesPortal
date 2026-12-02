@@ -1,16 +1,15 @@
-use super::palette::{Candidate, Choice, PaletteStart, build_index, search_index};
+use super::palette::{Candidate, Choice, PaletteStart, TextEntry, build_index, search_index};
 use super::*;
 use crate::desktop::{Navigation, TargetContext};
 use crate::library::PanelContext;
-use gpui_kit::component::{Sizable, input::InputEvent, list::ListItem};
+use gpui_kit::component::{Sizable, list::ListItem};
 use gpui_kit::{
-    Div, EntityInputHandler, Focusable, InputPreference, ScrollStrategy, Subscription,
-    UniformListScrollHandle, uniform_list,
+    Div, InputPreference, ScrollStrategy, Subscription, UniformListScrollHandle, uniform_list,
 };
 use lesportal_ui::zh;
 
 pub(super) struct PanelHome {
-    query: Entity<InputState>,
+    query: TextEntry,
     snapshot: Option<Arc<LibraryState>>,
     candidates: Arc<Vec<Candidate>>,
     visible: Vec<usize>,
@@ -24,16 +23,13 @@ pub(super) struct PanelHome {
 
 impl PanelHome {
     pub(super) fn new(window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder(zh!("palette.query")));
-        query.read(cx).focus_handle(cx).focus(window, cx);
-        cx.subscribe_in(&query, window, |v, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                v.home.handoff_key = None;
-                ScrollContainer::cancel(window, cx);
-                cx.notify();
-            }
-        })
-        .detach();
+        let query = TextEntry::plain("", zh!("palette.query"), window, cx);
+        query.focus_handle(cx).focus(window, cx);
+        query.on_change(window, cx, |v, window, cx| {
+            v.home.handoff_key = None;
+            ScrollContainer::cancel(window, cx);
+            cx.notify();
+        });
         let own = window.window_handle();
         let view = cx.weak_entity();
         let keys = cx.intercept_keystrokes(move |event, window, app| {
@@ -52,10 +48,8 @@ impl PanelHome {
                         .prompt
                         .as_ref()
                         .is_some_and(|p| !p.is_panel())
-                    || !v.home.query.read(cx).focus_handle(cx).is_focused(window)
-                    || v.home.query.update(cx, |input, cx| {
-                        input.marked_text_range(window, cx).is_some()
-                    })
+                    || !v.home.query.focus_handle(cx).is_focused(window)
+                    || v.home.query.composing(window, cx)
                 {
                     return;
                 }
@@ -115,7 +109,7 @@ impl PanelHome {
     }
 
     fn sync(&mut self, state: &Arc<LibraryState>, cx: &Context<LibraryWindow>) {
-        let query = self.query.read(cx).value();
+        let query = self.query.value(cx);
         let query_changed = self.last_query.as_deref() != Some(query.as_ref());
         if !query_changed
             && self
@@ -203,7 +197,7 @@ impl LibraryWindow {
         self.open_palette_with(
             TargetContext::default(),
             PaletteStart::Preview {
-                query: self.home.query.read(cx).value().to_string(),
+                query: self.home.query.value(cx).to_string(),
                 selected: choice,
                 browse_all: self.home.browse_all,
             },
@@ -221,7 +215,7 @@ impl LibraryWindow {
                     .as_ref()
                     .is_some_and(|(key, _)| key == &event.keystroke.key)
                     && let Some((_, choice)) = v.home.handoff_key.take()
-                    && v.home.query.read(cx).focus_handle(cx).is_focused(window)
+                    && v.home.query.focus_handle(cx).is_focused(window)
                 {
                     v.open_home_result(choice, window, cx);
                     cx.stop_propagation();
@@ -229,12 +223,12 @@ impl LibraryWindow {
                 }
             }))
             .child(Label::new(zh!("panelHome.preview")).text_lg())
-            .child(
-                Input::new(&self.home.query)
-                    .large()
-                    .aria_label(zh!("palette.query"))
-                    .bg(cx.theme().colors.list),
-            )
+            .child(self.home.query.control(
+                zh!("palette.query"),
+                self.home.candidates.last().is_some_and(|c| c.use_query),
+                false,
+                |input| input.large().bg(cx.theme().colors.list),
+            ))
             .child(
                 Label::new(format!(
                     zh!("panelHome.handoff"),
