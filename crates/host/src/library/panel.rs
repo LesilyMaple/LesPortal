@@ -177,6 +177,7 @@ impl LibraryState {
 
     pub(crate) fn panel_index_changed(&self, prev: &Self) -> bool {
         self.activity.closing != prev.activity.closing
+            || self.ai_ready() != prev.ai_ready()
             || self.packages.len() != prev.packages.len()
             || self.packages.iter().zip(&prev.packages).any(|(p, old)| {
                 let id = &p.manifest.plugin_id;
@@ -212,6 +213,9 @@ impl LibraryState {
         }
         let available = self.published_actions();
         for pkg in &self.packages {
+            if pkg.manifest.plugin_id == lesportal_protocol::AI_PROVIDER {
+                continue;
+            }
             for a in &pkg.manifest.actions {
                 if self.activity.risk_policy(pkg, a) == "deny"
                     || !available.contains(&(pkg.manifest.plugin_id.clone(), a.action_id.clone()))
@@ -242,7 +246,10 @@ impl LibraryState {
         let published = self.published_actions();
         for pkg in &self.packages {
             let plugin = &pkg.manifest.plugin_id;
-            if !self.package_discoverable(pkg) || self.pending_uninstalls.contains_key(plugin) {
+            if plugin == lesportal_protocol::AI_PROVIDER
+                || !self.package_discoverable(pkg)
+                || self.pending_uninstalls.contains_key(plugin)
+            {
                 continue;
             }
             let mut available = BTreeMap::new();
@@ -322,6 +329,9 @@ impl LibraryState {
         &self,
         target: &TargetId,
     ) -> Result<(&InstalledPackage, &ActionDefinition, &Value), String> {
+        if target.plugin == lesportal_protocol::AI_PROVIDER {
+            return Err(lesportal_ui::zh!("host.ai.internalAction").into());
+        }
         if self.activity.closing {
             return Err(lesportal_ui::zh!("invoke.quitting").into());
         }
@@ -524,6 +534,9 @@ impl Library {
             return Err(lesportal_ui::zh!("invoke.quitting").into());
         }
         if let Some(key) = key {
+            if target.plugin == lesportal_protocol::AI_PROVIDER {
+                return Err(lesportal_ui::zh!("host.ai.internalAction").into());
+            }
             let contract = if legacy && target.config.is_none() {
                 self.state
                     .packages
