@@ -732,7 +732,7 @@ impl Catalog {
         }
         Ok(count)
     }
-    pub(crate) fn record_submission(
+    pub(crate) fn record_submission<'a>(
         &self,
         cached: &mut Option<Connection>,
         plugin: &str,
@@ -741,8 +741,9 @@ impl Catalog {
         root: &str,
         parent: Option<&str>,
         config: Option<&str>,
-        input: &Value,
+        input: impl Into<Option<&'a Value>>,
     ) -> Result<(i64, SessionResult), String> {
+        let input = input.into();
         let mut run = || -> CatalogResult<(i64, SessionResult)> {
             let db = self.submission_connection(cached)?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -750,8 +751,14 @@ impl Catalog {
                 "SELECT coalesce((SELECT detail_days FROM activity_preferences WHERE plugin_id=?1),0)",
                 [plugin], |r| r.get(0),
             )?;
-            let detail = (days > 0 && !action.input.contains_sensitive_value(input))
-                .then(|| redact(input).to_string());
+            let days = if plugin == lesportal_protocol::AI_PROVIDER || input.is_none() {
+                0
+            } else {
+                days
+            };
+            let detail = input
+                .filter(|v| days > 0 && !action.input.contains_sensitive_value(v))
+                .map(|v| redact(v).to_string());
             // Keep the policy group and submission in the same SQLite writer interval.
             let days_limit = self.result_days_limit(plugin);
             let receipt = tx.query_row("INSERT INTO task_history(id,plugin_id,action_id,root,parent,status,detail_input,expires,config_id,origin_hash,origin_source)
@@ -846,7 +853,8 @@ impl Catalog {
                 && old != status
             {
                 changed = true;
-                let detail = if expiry.is_some()
+                let detail = if plugin != lesportal_protocol::AI_PROVIDER
+                    && expiry.is_some()
                     && let Some(output) = output
                 {
                     let raw: Vec<u8> = tx.query_row(

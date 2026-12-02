@@ -986,11 +986,28 @@ impl Render for Palette {
                     .text_lg(),
                 )
                 .child(Label::new(lesportal_ui::zh!("palette.risk")))
+                .children(
+                    self.state
+                        .activity
+                        .prompt
+                        .as_ref()
+                        .filter(|p| self.confirm.as_ref() == Some(&p.token))
+                        .and_then(|p| p.ai_notice.clone())
+                        .map(Label::new),
+                )
                 .child(
                     Button::new("confirm-panel-risk")
                         .primary()
                         .label(lesportal_ui::zh!("palette.confirm"))
-                        .disabled(self.pending)
+                        .disabled(
+                            self.pending
+                                || !self
+                                    .state
+                                    .activity
+                                    .prompt
+                                    .as_ref()
+                                    .is_some_and(|p| self.confirm.as_ref() == Some(&p.token)),
+                        )
                         .on_click(cx.listener(|p, _, w, cx| {
                             if let Some(token) = p.confirm.take() {
                                 p.await_submit(

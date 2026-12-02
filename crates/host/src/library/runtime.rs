@@ -1,3 +1,4 @@
+mod ai;
 #[cfg(test)]
 mod tests;
 
@@ -120,11 +121,12 @@ struct Link {
 }
 #[derive(Default)]
 pub(super) struct Coordinator {
+    ai: ai::Routes,
     attempts: BTreeMap<String, VecDeque<Instant>>,
     recovery_retries: BTreeMap<String, RecoveryRetry>,
     links: Vec<Link>,
     // Only active calls need ancestry for child admission. Durable history is held by Catalog.
-    ancestry: BTreeMap<String, (String, Vec<String>)>,
+    ancestry: BTreeMap<String, (String, Vec<String>, bool)>,
 }
 
 struct RecoveryRetry {
@@ -185,6 +187,11 @@ impl Library {
         config: Option<&str>,
         paste: Option<crate::desktop::paste::Target>,
     ) -> Result<String, String> {
+        if id == lesportal_protocol::AI_PROVIDER {
+            return Err(
+                "AI_CONNECTION_REQUIRED · 请从 AI 服务设置或已授权的 AI 动作发起调用。".into(),
+            );
+        }
         self.invoke_traced(catalog, id, action, input, None, config, paste)
     }
     pub(super) fn invoke_traced(
@@ -228,11 +235,12 @@ impl Library {
             .filter(|p| def.permits_concurrency(p))
             .unwrap_or(&def.concurrency)
             .clone();
-        let mut path = parent
+        let ancestry = parent
             .as_ref()
-            .and_then(|(p, _)| self.runtime.ancestry.get(p))
-            .map(|(_, p)| p.clone())
-            .unwrap_or_default();
+            .and_then(|(p, _)| self.runtime.ancestry.get(p));
+        let private = ancestry.is_some_and(|(_, _, private)| *private)
+            || self.state.action_uses_ai(id, action);
+        let mut path = ancestry.map(|(_, p, _)| p.clone()).unwrap_or_default();
         if path.len() >= 16 || path.iter().any(|p| p == id) {
             return Err("DEPENDENCY_UNAVAILABLE · 跨插件调用链成环或过深".into());
         }
@@ -282,7 +290,7 @@ impl Library {
                     &root,
                     parent.as_ref().map(|p| p.0.as_str()),
                     config,
-                    input,
+                    (!private).then_some(input),
                 )?;
                 persisted = true;
                 Ok(receipt)
@@ -315,7 +323,7 @@ impl Library {
         usage.insert(target, (count, rowid));
         self.runtime
             .ancestry
-            .insert(execution.clone(), (root, path));
+            .insert(execution.clone(), (root, path, private));
         Ok(execution)
     }
 
@@ -448,7 +456,7 @@ impl Library {
         let mut calls = Vec::new();
         let mut failed = Vec::new();
         let mut blocked_plugins = None;
-        let mut changed = false;
+        let mut changed = self.advance_ai(catalog);
         for (id, s) in &self.live {
             self.diagnostics.collect(id, s, 16);
             // An accepted action can still need its existing grants while draining.
@@ -545,12 +553,20 @@ impl Library {
                 if !parent.ready_for_calls() {
                     return Err("ACTION_UNAVAILABLE · 调用方无法接收子任务回执".into());
                 }
-                if !parent
+                let parent_execution = parent
                     .executions
                     .iter()
-                    .any(|e| e.id == call.parent && e.state == ExecutionState::Running)
+                    .find(|e| e.id == call.parent && e.state == ExecutionState::Running)
+                    .ok_or("父执行已结束或正在取消")?;
+                if call.plugin == lesportal_protocol::AI_PROVIDER {
+                    return Err("PERMISSION_DENIED · AI 提供者只接受通过能力接口调度的请求".into());
+                }
+                if self.state.action_uses_ai(&call.plugin, &call.action)
+                    && !self
+                        .state
+                        .action_uses_ai(&caller, &parent_execution.action_id)
                 {
-                    return Err("父执行已结束或正在取消".into());
+                    return Err("PERMISSION_DENIED · 调用方动作未声明该 AI 依赖".into());
                 }
                 let target = self
                     .state

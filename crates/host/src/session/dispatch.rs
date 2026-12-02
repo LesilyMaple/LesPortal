@@ -481,6 +481,9 @@ pub(super) fn drive(
     let mut ping_at = Instant::now();
     let mut previous = Instant::now();
     let mut background = false;
+    let mut ai_request_ids = std::collections::BTreeSet::<String>::new();
+    let mut recent_ai_ids = std::collections::BTreeSet::<String>::new();
+    let mut ai_expiry = VecDeque::<(Instant, String)>::new();
     let mut final_lookup_deadline = None;
     let mut write_drain = None;
     // Submission checks this snapshot under the same lock both before and after persistence.
@@ -497,6 +500,13 @@ pub(super) fn drive(
     };
     'drive: while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
+        while ai_expiry
+            .front()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            let (_, id) = ai_expiry.pop_front().unwrap();
+            recent_ai_ids.remove(&id);
+        }
         if now.duration_since(previous) > Duration::from_secs(15) {
             last_pong = sequence;
             ping_at = now;
@@ -543,6 +553,129 @@ pub(super) fn drive(
                 }
             }
             match frame {
+                message @ (Message::AiChatStart { .. }
+                | Message::AiChatCancel { .. }
+                | Message::AiProviderOpen { .. }
+                | Message::AiProviderDelta { .. }) => {
+                    let declared = |feature: &str| {
+                        identity.probe_from.is_none()
+                            && (!identity.standby || stopping.published.load(Ordering::Acquire))
+                            && features.iter().any(|f| f == feature)
+                            && manifest.requested_permissions.iter().any(|p| p == feature)
+                    };
+                    match &message {
+                        Message::AiChatStart {
+                            request_id,
+                            parent,
+                            stream,
+                            ..
+                        } => {
+                            let accepted = match parent {
+                                Some(id) => {
+                                    pending.get(id).is_some_and(|p| p.accepted && !p.cancelling)
+                                }
+                                None => {
+                                    background
+                                        && stopping.desired_background.load(Ordering::Acquire)
+                                }
+                            };
+                            let error = if !declared("ai.chat")
+                                || !accepted
+                                || (*stream && !features.iter().any(|f| f == "ai.chat.stream"))
+                            {
+                                Some("AI_PERMISSION_DENIED")
+                            } else if request_id.is_empty()
+                                || request_id.len() > 128
+                                || !request_id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                            {
+                                Some("INPUT_INVALID")
+                            } else if ai_request_ids.contains(request_id) {
+                                continue;
+                            } else if recent_ai_ids.contains(request_id) {
+                                Some("RESULT_ALREADY_DELIVERED")
+                            } else if ai_request_ids.len() >= 64
+                                || ai_request_ids.len() + recent_ai_ids.len() >= 8192
+                            {
+                                Some("QUEUE_FULL")
+                            } else {
+                                None
+                            };
+                            if let Some(code) = error {
+                                let trace = parent
+                                    .as_ref()
+                                    .filter(|id| pending.contains_key(*id))
+                                    .cloned()
+                                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                                host_log(format_args!(
+                                    "event=ai_request_failed plugin_id={} execution_id={trace} step=ipc_admission code={code}",
+                                    identity.plugin_id
+                                ));
+                                if write_failed(
+                                    sent(Message::AiChatResult {
+                                        request_id: request_id.clone(),
+                                        child: Some(trace),
+                                        output: None,
+                                        error: Some(code.into()),
+                                    }),
+                                    &mut write_drain,
+                                ) {
+                                    continue 'drive;
+                                }
+                                continue;
+                            }
+                            ai_request_ids.insert(request_id.clone());
+                        }
+                        Message::AiChatCancel { request_id } => {
+                            if !declared("ai.chat") || !ai_request_ids.contains(request_id) {
+                                continue;
+                            }
+                        }
+                        Message::AiProviderOpen { execution_id }
+                        | Message::AiProviderDelta { execution_id, .. } => {
+                            if identity.plugin_id != lesportal_protocol::AI_PROVIDER
+                                || !declared("ai.provider")
+                                || !pending
+                                    .get(execution_id)
+                                    .is_some_and(|p| p.accepted && !p.cancelling)
+                            {
+                                if let Message::AiProviderOpen { .. } = message
+                                    && write_failed(
+                                        sent(Message::AiProviderConfig {
+                                            execution_id: execution_id.clone(),
+                                            base_url: None,
+                                            model: None,
+                                            api_key: None,
+                                            error: Some("AI_PERMISSION_DENIED".into()),
+                                        }),
+                                        &mut write_drain,
+                                    )
+                                {
+                                    continue 'drive;
+                                }
+                                continue;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    let mut queue = stopping.ai_requests.lock().unwrap();
+                    if let Message::AiProviderDelta { execution_id, text } = &message
+                        && let Some(Message::AiProviderDelta {
+                            execution_id: last,
+                            text: buffer,
+                        }) = queue.back_mut()
+                        && execution_id == last
+                        && buffer.len() + text.len() <= 128 * 1024
+                    {
+                        buffer.push_str(text);
+                        continue;
+                    }
+                    if queue.len() >= 128 {
+                        return Err(invalid("AI 消息等待队列已满"));
+                    }
+                    queue.push_back(message);
+                }
                 Message::Diagnostic {
                     level,
                     code,
@@ -806,6 +939,59 @@ pub(super) fn drive(
         }
         let replies: Vec<_> = stopping.public_replies.lock().unwrap().drain(..).collect();
         for mut reply in replies {
+            if let Message::AiChatResult {
+                request_id,
+                output,
+                error,
+                ..
+            } = &mut reply
+            {
+                if ai_request_ids.remove(request_id) {
+                    recent_ai_ids.insert(request_id.clone());
+                    ai_expiry.push_back((
+                        Instant::now() + Duration::from_secs(300),
+                        request_id.clone(),
+                    ));
+                }
+                if output.as_ref().is_some_and(|v| {
+                    serde_json::to_vec(v).map_or(true, |b| {
+                        b.len() > lesportal_protocol::MAX_FRAME_BYTES - 1024
+                    })
+                }) {
+                    *output = None;
+                    *error = Some("AI_RESPONSE_TOO_LARGE".into());
+                }
+            }
+            if let Message::AiProviderConfig {
+                execution_id,
+                api_key: Some(_),
+                ..
+            } = &reply
+            {
+                let policy = stopping.risk.lock().unwrap();
+                let granted = pending.get(execution_id).is_some_and(|p| {
+                    p.accepted
+                        && !p.cancelling
+                        && p.interaction.risk.is_some_and(|r| policy.valid(r))
+                }) && !stopping.requested.load(Ordering::Acquire)
+                    && !stopping.wait_for_exit.load(Ordering::Acquire)
+                    && state_of(state, execution_id) == Some(ExecutionState::Running);
+                let guarded = if granted {
+                    reply
+                } else {
+                    Message::AiProviderConfig {
+                        execution_id: execution_id.clone(),
+                        base_url: None,
+                        api_key: None,
+                        model: None,
+                        error: Some("AI_PERMISSION_DENIED".into()),
+                    }
+                };
+                if write_failed(sent(guarded), &mut write_drain) {
+                    continue 'drive;
+                }
+                continue;
+            }
             // Cancellation or revocation can win after Ready was read but before this write.
             if let Message::ForegroundProceed { execution_id, .. } = &reply {
                 let Some(call) = pending.get(execution_id) else {

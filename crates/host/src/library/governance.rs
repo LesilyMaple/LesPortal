@@ -36,13 +36,15 @@ type Node = (String, String);
 struct DependencyIndex {
     // The content hash covers every manifest field used by the solver.
     packages: Vec<(String, String, bool)>,
+    ai_ready: bool,
     available: Arc<BTreeSet<Node>>,
     blocked_plugins: Arc<BTreeSet<String>>,
 }
 
 impl DependencyIndex {
     fn matches(&self, state: &LibraryState) -> bool {
-        self.packages.len() == state.packages.len()
+        self.ai_ready == state.ai_ready()
+            && self.packages.len() == state.packages.len()
             && self
                 .packages
                 .iter()
@@ -127,6 +129,7 @@ impl<'a> Resolved<'a> {
                 .collect(),
         );
         *cached = Some(Arc::new(DependencyIndex {
+            ai_ready: state.ai_ready(),
             packages: state
                 .packages
                 .iter()
@@ -163,6 +166,11 @@ impl<'a> Resolved<'a> {
                     out.push((owner.into(), id.into()));
                 }
             } else if dep.kind == "capability" {
+                if dep.target_id == lesportal_protocol::AI_CAPABILITY
+                    && (m.plugin_id != lesportal_protocol::AI_PROVIDER || !self.state.ai_ready())
+                {
+                    continue;
+                }
                 for cap in &m.capabilities {
                     if cap.capability_id == dep.target_id
                         && dep.accepts(&cap.version)
@@ -223,6 +231,8 @@ impl<'a> Resolved<'a> {
             "依赖循环"
         } else if d.kind == "hostApi" {
             "当前平台版本或特性不满足"
+        } else if d.kind == "capability" && d.target_id == lesportal_protocol::AI_CAPABILITY {
+            "请检查 AI 服务的默认连接、模型、密钥及兼容提供者"
         } else if candidates.is_empty() {
             "没有兼容提供者，可导入本地依赖包"
         } else {
@@ -252,6 +262,58 @@ fn affects(d: &Dependency, action: Option<&str>) -> bool {
         || action.is_some_and(|a| d.affected_action_ids.iter().any(|id| id == a))
 }
 impl LibraryState {
+    pub(super) fn action_uses_ai(&self, owner: &str, action: &str) -> bool {
+        let mut stack = vec![(owner.to_owned(), action.to_owned())];
+        let mut visited = BTreeSet::new();
+        while let Some(node) = stack.pop() {
+            if node.0 == lesportal_protocol::AI_PROVIDER {
+                return true;
+            }
+            if !visited.insert(node.clone()) {
+                continue;
+            }
+            let Some(manifest) = self.manifest(&node.0) else {
+                continue;
+            };
+            for dep in &manifest.dependencies {
+                if !dep.affected_action_ids.is_empty() && !dep.affected_action_ids.contains(&node.1)
+                {
+                    continue;
+                }
+                if dep.kind == "capability" && dep.target_id == lesportal_protocol::AI_CAPABILITY {
+                    return true;
+                }
+                if dep.kind == "publicAction"
+                    && let Some((plugin, id)) = dep.target_id.split_once('/')
+                {
+                    stack.push((plugin.into(), id.into()));
+                } else if dep.kind == "capability" {
+                    for p in &self.packages {
+                        for cap in &p.manifest.capabilities {
+                            if cap.capability_id == dep.target_id && dep.accepts(&cap.version) {
+                                stack.push((p.manifest.plugin_id.clone(), cap.action_id.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    pub(super) fn ai_ready(&self) -> bool {
+        self.ai.default_connection().is_some_and(|connection| {
+            connection.key_ready
+                && !connection.model.is_empty()
+                && connection.provider.as_ref().is_some_and(|identity| {
+                    self.packages.iter().any(|p| {
+                        p.manifest.plugin_id == lesportal_protocol::AI_PROVIDER
+                            && p.enabled
+                            && p.content_hash == identity.hash
+                            && p.source == identity.source
+                    })
+                })
+        })
+    }
     fn manifest(&self, id: &str) -> Option<&Manifest> {
         self.packages
             .iter()
@@ -349,6 +411,11 @@ impl LibraryState {
         let r = Resolved::new(self);
         let mut out = Vec::new();
         for p in &self.packages {
+            if capability_id == lesportal_protocol::AI_CAPABILITY
+                && (p.manifest.plugin_id != lesportal_protocol::AI_PROVIDER || !self.ai_ready())
+            {
+                continue;
+            }
             for c in &p.manifest.capabilities {
                 if c.capability_id == capability_id
                     && r.available

@@ -72,6 +72,98 @@ fn old_session(id: &str) -> Session {
 }
 
 #[test]
+fn ai_privacy_follows_declared_action_scope_and_private_parent_receipts() {
+    let (_temp, catalog, mut library, plugin) = installed_fixture();
+    let manifest = &mut library.state.packages[0].manifest;
+    manifest.dependencies.push(
+        serde_json::from_value(serde_json::json!({
+            "dependencyId":"summary","kind":"capability","targetId":"ai.chat",
+            "versionRange":{"minInclusive":"1.0.0","maxExclusive":"2.0.0"},
+            "required":false, "affectedActionIds":["echo"]
+        }))
+        .unwrap(),
+    );
+    assert!(library.state.action_uses_ai(&plugin, "echo"));
+    assert!(!library.state.action_uses_ai(&plugin, "open-window"));
+    let pkg = &library.state.packages[0];
+    catalog
+        .set_activity_policy(
+            &plugin,
+            &pkg.content_hash,
+            &pkg.source,
+            &crate::catalog::activity::PolicyChange::Retention(7),
+        )
+        .unwrap();
+    let definition = pkg
+        .manifest
+        .actions
+        .iter()
+        .find(|a| a.action_id == "echo")
+        .unwrap();
+    let input = serde_json::json!({"text":"unique sensitive input"});
+    let protected = library.state.action_uses_ai(&plugin, "echo");
+    let (_, receipt) = catalog
+        .record_submission(
+            &mut None,
+            &plugin,
+            definition,
+            "private",
+            "private",
+            None,
+            None,
+            (!protected).then_some(&input),
+        )
+        .unwrap();
+    let session = Session::finished_for_recovery(
+        &plugin,
+        Execution {
+            id: "private".into(),
+            action_id: "echo".into(),
+            result: Some(receipt),
+            state: ExecutionState::Succeeded(Arc::new(
+                serde_json::json!({"text":"unique sensitive reply"}),
+            )),
+        },
+    );
+    catalog
+        .observe_executions(&plugin, &session.snapshot())
+        .unwrap();
+    let metadata_only:bool=catalog.connection().unwrap().query_row(
+        "SELECT finished IS NOT NULL AND detail_input IS NULL AND detail_output IS NULL AND expires IS NULL FROM task_history WHERE id='private'",
+        [],|row|row.get(0)).unwrap();
+    assert!(metadata_only);
+}
+
+#[test]
+fn ai_background_requires_both_grants_for_the_running_installation() {
+    let (_temp, _catalog, mut library, plugin) = installed_fixture();
+    library.state.packages[0]
+        .manifest
+        .roles
+        .push("backgroundServices".into());
+    let caller = library.state.packages[0].clone();
+    assert!(!library.state.ai_background_granted(&caller, true));
+    library
+        .state
+        .runtime
+        .choices
+        .insert((plugin.clone(), "background".into()), "true".into());
+    assert!(!library.state.ai_background_granted(&caller, true));
+    library.state.ai.background.insert(
+        plugin.clone(),
+        (caller.content_hash.clone(), caller.source.clone()),
+    );
+    assert!(!library.state.ai_background_granted(&caller, false));
+    assert!(library.state.ai_background_granted(&caller, true));
+    library
+        .state
+        .ai
+        .background
+        .insert(plugin.clone(), ("old hash".into(), caller.source.clone()));
+    assert!(!library.state.ai_background_granted(&caller, true));
+}
+
+#[test]
 fn system_session_ending_retries_a_known_terminal_until_the_shared_deadline() {
     let (_root, catalog, mut library, id) = installed_fixture();
     let db = catalog.connection().unwrap();

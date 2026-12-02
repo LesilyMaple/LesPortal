@@ -289,6 +289,7 @@ struct StopSignal {
     risk: Mutex<DispatchRisk>,
     desired_background: AtomicBool,
     public_calls: Mutex<VecDeque<PublicCall>>,
+    ai_requests: Mutex<VecDeque<Message>>,
     capability_queries: Mutex<VecDeque<(String, String)>>,
     diagnostics: Mutex<VecDeque<(String, String, Option<String>)>>,
     process_exit: Mutex<Option<ProcessExitDiagnostic>>,
@@ -871,6 +872,14 @@ impl Session {
             .drain(..)
             .collect()
     }
+    pub(crate) fn take_ai_requests(&self) -> Vec<Message> {
+        self.stopping
+            .ai_requests
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
     pub(crate) fn take_queries(&self) -> Vec<(String, String)> {
         self.stopping
             .capability_queries
@@ -893,6 +902,27 @@ impl Session {
             .lock()
             .unwrap()
             .push_back(reply);
+    }
+    pub(crate) fn send_ai_delta(&self, request_id: &str, text: String) -> bool {
+        let mut replies = self.stopping.public_replies.lock().unwrap();
+        if let Some(Message::AiChatDelta {
+            request_id: last,
+            text: buffer,
+        }) = replies.back_mut()
+            && last == request_id
+            && buffer.len() + text.len() <= 128 * 1024
+        {
+            buffer.push_str(&text);
+            return true;
+        }
+        if replies.len() >= 32 {
+            return false;
+        }
+        replies.push_back(Message::AiChatDelta {
+            request_id: request_id.into(),
+            text,
+        });
+        true
     }
 
     pub(crate) fn shutdown(&mut self) -> io::Result<()> {

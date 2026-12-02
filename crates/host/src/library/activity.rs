@@ -154,6 +154,8 @@ pub(crate) struct RiskPrompt {
     pub action: String,
     hash: String,
     source: String,
+    ai_connection: Option<(String, i64)>,
+    pub ai_notice: Option<String>,
     input: Value,
     config: Option<String>,
     from_panel: bool,
@@ -257,12 +259,27 @@ impl ActivityState {
 }
 
 impl RiskPrompt {
+    pub(super) fn ai(token: String, plugin: String, description: String, source: String) -> Self {
+        Self {
+            token,
+            plugin,
+            action: description,
+            source,
+            ai_connection: None,
+            ai_notice: None,
+            paste: None,
+            hash: String::new(),
+            input: Value::Null,
+            config: None,
+            from_panel: false,
+        }
+    }
     pub(crate) fn is_panel(&self) -> bool {
         self.from_panel
     }
 
     pub(crate) fn scope(&self) -> &str {
-        &self.source
+        self.ai_notice.as_deref().unwrap_or(&self.source)
     }
 }
 impl LibraryState {
@@ -286,6 +303,9 @@ impl LibraryState {
         &Value,
         bool,
     )> {
+        if b.plugin == lesportal_protocol::AI_PROVIDER {
+            return None;
+        }
         let p = self.packages.iter().find(|p| {
             p.manifest.plugin_id == b.plugin && p.enabled && p.pending_uninstall.is_none()
         })?;
@@ -342,7 +362,9 @@ impl Library {
             {
                 continue;
             }
-            if execution.state == ExecutionState::InteractionDismissed {
+            if execution.state == ExecutionState::InteractionDismissed
+                || plugin == lesportal_protocol::AI_PROVIDER
+            {
                 // Closing the interactive surface is feedback enough. Keep the history handoff.
                 frozen.insert(execution.id.clone(), None);
                 continue;
@@ -573,6 +595,11 @@ impl Library {
                     return Err("请先处理已有的动作确认".into());
                 }
                 let token = uuid::Uuid::new_v4().to_string();
+                let ai = self.state.ai.default_connection().filter(|c| {
+                    c.key_ready
+                        && !c.model.is_empty()
+                        && self.state.action_uses_ai(&plugin, &action)
+                });
                 self.state.activity.prompt = Some(RiskPrompt {
                     paste,
                     token: token.clone(),
@@ -583,6 +610,13 @@ impl Library {
                     input,
                     hash: pkg.content_hash.clone(),
                     source: pkg.source.clone(),
+                    ai_connection: ai.map(|c| (c.id.clone(), c.revision)),
+                    ai_notice: ai.map(|c| {
+                        format!(
+                            "本次动作可向 {} 发送一次 AI 请求（{}，{}），由服务商计费。",
+                            c.endpoint, c.name, c.model
+                        )
+                    }),
                 });
                 return Ok(PanelReceipt::Confirmation(token));
             }
@@ -612,6 +646,9 @@ impl Library {
     ) -> Result<PanelReceipt, String> {
         self.check_prompt(token)?;
         let p = self.state.activity.prompt.take().ok_or("原确认已失效。")?;
+        if let Some(result) = self.confirm_ai(c, token) {
+            return result.map(PanelReceipt::Submitted);
+        }
         let target = TargetId {
             plugin: p.plugin,
             action: p.action,
@@ -625,15 +662,18 @@ impl Library {
             return Err("插件授权、来源或风险策略已改变。".into());
         }
         a.input.validate(&p.input).map_err(|e| e.to_string())?;
-        self.invoke_runtime(
+        let execution = self.invoke_runtime(
             c,
             &target.plugin,
             &target.action,
             p.input,
             target.config.as_deref(),
             p.paste,
-        )
-        .map(PanelReceipt::Submitted)
+        )?;
+        if let Some(profile) = p.ai_connection {
+            self.remember_ai_consent(execution.clone(), profile);
+        }
+        Ok(PanelReceipt::Submitted(execution))
     }
 
     fn trigger_binding(
