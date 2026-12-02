@@ -99,7 +99,7 @@ impl TextEntry {
             let line = self.line.downgrade();
             cx.subscribe_in(p, w, move |owner, p, event: &InputEvent, w, cx| {
                 if matches!(event, InputEvent::Change) {
-                    if expanded.get() && p.read(cx).text().is_empty() {
+                    if expanded.get() && p.read(cx).text().len() == 0 {
                         expanded.set(false);
                         let _ = line.update(cx, |i, cx| {
                             i.set_value("", w, cx);
