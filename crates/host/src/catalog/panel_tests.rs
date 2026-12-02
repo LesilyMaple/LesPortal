@@ -210,6 +210,11 @@ fn v10_risk_migration_keeps_restrictions_and_defaults_allow_after_upgrade() -> C
                  ALTER TABLE activity_preferences ADD COLUMN risk TEXT NOT NULL DEFAULT 'confirm';
                  ALTER TABLE activity_preferences ADD COLUMN risk_hash TEXT;
                  ALTER TABLE activity_preferences ADD COLUMN risk_source TEXT;
+                 DROP TRIGGER ai_forget_provider;
+                 DROP TRIGGER ai_revoke_after_replace;
+                 DROP TABLE ai_background;
+                 DROP TABLE ai_connections;
+                 DROP TABLE ai_setup_failures;
                  PRAGMA user_version=10;",
             )?;
             db.execute(
@@ -229,7 +234,7 @@ fn v10_risk_migration_keeps_restrictions_and_defaults_allow_after_upgrade() -> C
             let version: i64 = catalog
                 .connection()?
                 .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 11);
+            assert_eq!(version, 12);
         }
     }
     Ok(())

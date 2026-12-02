@@ -1,5 +1,6 @@
 //! SQLite 管理安装、授权和卸载保留的配置，磁盘上的目录不会自动成为插件。
 pub(crate) mod activity;
+pub(crate) mod ai;
 mod archive;
 mod panel;
 #[cfg(test)]
@@ -168,7 +169,7 @@ impl Catalog {
                 );
                 PRAGMA user_version = 1;",
             )?,
-            1..=11 => {}
+            1..=12 => {}
             other => return Err(format!("不支持的平台数据库版本 {other}").into()),
         }
         if schema < 2 {
@@ -226,6 +227,9 @@ impl Catalog {
         }
         if schema < 11 {
             activity::migrate_risk_defaults(&tx)?;
+        }
+        if schema < 12 {
+            ai::migrate(&tx)?;
         }
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS task_history_time ON task_history(submitted)",

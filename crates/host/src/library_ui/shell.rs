@@ -8,6 +8,7 @@ pub(super) enum ShellPage {
     Panel,
     Wheel,
     Settings,
+    Ai,
     Manage,
     Tasks,
     Keys,
@@ -48,6 +49,7 @@ impl ShellPage {
             Self::Panel => zh!("library.palette"),
             Self::Wheel => zh!("host.shell.wheel"),
             Self::Settings => zh!("host.shell.preferences"),
+            Self::Ai => lesportal_ui::zh!("host.ai.title"),
             Self::Manage => zh!("host.shell.manage"),
             Self::Tasks => zh!("task.nav"),
             Self::Keys => zh!("desktop.keys"),
@@ -69,6 +71,8 @@ impl LibraryWindow {
         if page != self.page {
             self.material_strength.editing = None;
             self.setting_editor = None;
+            self.ai_editor = None;
+            self.ai_delete = None;
             self.uninstall_delete_data = None;
             self.force_confirmation = None;
             self.upgrade_force_confirmation = None;
@@ -88,7 +92,7 @@ impl LibraryWindow {
     ) -> Button {
         let selected = page == self.page
             || page == ShellPage::Settings
-                && matches!(self.page, ShellPage::Tasks | ShellPage::Keys);
+                && matches!(self.page, ShellPage::Tasks | ShellPage::Keys | ShellPage::Ai);
         let label = page.title(&self.state);
         let child = div()
             .relative()
@@ -225,7 +229,7 @@ impl LibraryWindow {
             ))
     }
 
-    fn settings_link(&self, page: ShellPage, cx: &mut Context<Self>) -> Button {
+    pub(super) fn settings_link(&self, page: ShellPage, cx: &mut Context<Self>) -> Button {
         Button::new(page.key())
             .outline()
             .label(page.title(&self.state))
@@ -245,6 +249,7 @@ impl LibraryWindow {
                     .flex_wrap()
                     .gap_2()
                     .child(self.settings_link(ShellPage::Keys, cx))
+                    .child(self.settings_link(ShellPage::Ai, cx))
                     .child(self.settings_link(ShellPage::Tasks, cx))
                     .child(
                         Button::new("shell-exit")
@@ -281,6 +286,9 @@ impl LibraryWindow {
             card = card.child(line);
         }
         let mut body = div().flex().flex_col().gap_3().child(card);
+        if manifest.plugin_id == AI_PROVIDER {
+            body = body.child(self.settings_link(ShellPage::Ai, cx));
+        }
         let can_edit_settings = self.state.writable
             && package.pending_uninstall.is_none()
             && !self
@@ -324,6 +332,7 @@ impl LibraryWindow {
                 .child(self.wheel_preview(cx))
                 .child(section(cx).child(self.wheel_settings_view(cx))),
             ShellPage::Settings => self.platform_settings(window, cx),
+            ShellPage::Ai => self.ai_settings(cx),
             ShellPage::Keys => self.shortcut_settings_view(cx),
             ShellPage::Tasks => self.task_center(cx),
             ShellPage::Manage => self.manager_view(cx),
@@ -349,7 +358,7 @@ impl Render for LibraryWindow {
                     .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
                     .text_color(cx.theme().muted_foreground),
             );
-        if matches!(self.page, ShellPage::Tasks | ShellPage::Keys) {
+        if matches!(self.page, ShellPage::Tasks | ShellPage::Keys | ShellPage::Ai) {
             header = header.child(self.settings_link(ShellPage::Settings, cx));
         }
         let header = header

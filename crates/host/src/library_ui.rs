@@ -1,4 +1,5 @@
 mod activity;
+mod ai_settings;
 mod desktop_settings;
 pub(crate) mod feedback;
 mod governance;
@@ -26,6 +27,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{Context, Entity, PathPromptOptions, Window, div, prelude::*};
 use lesportal_ui::{Input, ScrollContainer};
+use lesportal_protocol::AI_PROVIDER;
 use serde_json::Value;
 
 use crate::catalog::InstalledPackage;
@@ -52,6 +54,9 @@ pub(crate) struct LibraryWindow {
     feedback_retried:
         std::collections::HashSet<(String, crate::catalog::activity::FeedbackChannel)>,
     setting_editor: Option<governance::SettingEditor>,
+    ai_editor: Option<ai_settings::AiEditor>,
+    ai_delete: Option<(String, i64)>,
+    ai_models_page: Option<(String, usize)>,
     prompt_presentation: Option<(String, crate::desktop::PromptPresentation)>,
     prompt_origin: Option<(String, Arc<crate::desktop::interaction::Origin>)>,
     prompt_handoff: Option<Arc<crate::desktop::foreground::Source>>,
@@ -288,6 +293,7 @@ impl LibraryWindow {
                             let _ = view.commands.send(Command::ExitFeedbackDrained(through));
                         }
                         view.settle_setting();
+                        view.settle_ai_editor();
                         if view.task_force_confirmation.as_ref()
                             != view.state.task_force_target(&view.selected).as_ref()
                         {
@@ -331,6 +337,7 @@ impl LibraryWindow {
                         } else if activated || replaced {
                             let action = view
                                 .package()
+                                .filter(|p| p.manifest.plugin_id != AI_PROVIDER)
                                 .and_then(|package| {
                                     let actions = &package.manifest.actions;
                                     actions
@@ -390,6 +397,9 @@ impl LibraryWindow {
             upgrade_force_confirmation: None,
             task_force_confirmation: None,
             setting_editor: None,
+            ai_editor: None,
+            ai_delete: None,
+            ai_models_page: None,
             prompt_presentation: None,
             prompt_origin: None,
             prompt_handoff: None,
@@ -450,6 +460,7 @@ impl LibraryWindow {
         self.expanded_parameters = None;
         let action = self
             .package()
+            .filter(|p| p.manifest.plugin_id != AI_PROVIDER)
             .and_then(|p| p.manifest.actions.first())
             .map(|a| a.action_id.clone())
             .unwrap_or_default();
@@ -1407,7 +1418,9 @@ impl LibraryWindow {
             .child(self.activity_controls(package, cx))
             .child(self.feedback_settings(package, cx));
         panel = panel.child(self.governance_fields(package, cx));
-        if ready && !manifest.actions.is_empty() {
+        if manifest.plugin_id == AI_PROVIDER {
+            panel = panel.child(self.settings_link(ShellPage::Ai, cx));
+        } else if ready && !manifest.actions.is_empty() {
             let mut actions = div().flex().flex_wrap().gap_2();
             for (index, item) in manifest.actions.iter().enumerate() {
                 let id = item.action_id.clone();

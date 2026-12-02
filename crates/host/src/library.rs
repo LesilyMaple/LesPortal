@@ -1,4 +1,6 @@
 mod panel;
+mod ai_settings;
+pub(crate) use ai_settings::{AiSettingsCommand, ai_error_hint};
 mod selection;
 pub(crate) use selection::SelectionPermit;
 mod wheel;
@@ -59,6 +61,7 @@ pub(crate) enum Command {
         reply: mpsc::SyncSender<Result<Option<SelectionPermit>, String>>,
     },
     Governance(GovernanceCommand),
+    AiSettings(AiSettingsCommand),
     Activity(ActivityCommand),
     Runtime(RuntimeCommand),
     Import(PathBuf),
@@ -162,6 +165,8 @@ impl ForceUninstallRecord {
 #[derive(Clone, Default)]
 pub(crate) struct LibraryState {
     pub revision: u64,
+    pub ai: crate::catalog::ai::AiSettings,
+    pub ai_probe: BTreeMap<String, (String, bool, Option<Result<Vec<String>, String>>)>,
     pub install_review: Option<governance::InstallReview>,
     pub activity: activity::ActivityState,
     pub wheel: Arc<crate::catalog::wheel::WheelLayout>,
@@ -884,6 +889,7 @@ impl Library {
             .collect();
         let packages = catalog.list()?;
         let retained = catalog.list_retained()?;
+        self.state.ai = catalog.ai_settings().map_err(|e| e.to_string())?;
         self.state.favorites = Arc::new(catalog.favorites().map_err(|e| e.to_string())?);
         self.state.wheel = Arc::new(catalog.wheel_layout().map_err(|e| e.to_string())?);
         self.state.usage = Arc::new(catalog.usage().map_err(|e| e.to_string())?);
@@ -1079,6 +1085,7 @@ impl Library {
             Command::Activity(command) => self.activity_command(catalog, command),
             Command::Runtime(command) => self.runtime_command(catalog, command),
             Command::Governance(cmd) => self.governance_command(catalog, cmd),
+            Command::AiSettings(cmd) => self.ai_settings_command(catalog, cmd),
             Command::Import(path) => self.inspect_import(catalog, path),
             Command::PrepareUpgrade { plugin, source } => {
                 self.preview_upgrade(catalog, plugin, source)
