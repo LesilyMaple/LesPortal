@@ -1,6 +1,6 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-12-02。此处提供 Windows x64 AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
+> 更新于 2026-12-03。此处提供 Windows x64 中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
 
 ## 构建后同步桌面程序
 
@@ -11,6 +11,14 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 ```
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+
+## 中英翻译 0.1.0
+
+从桌面重新打开本次 Host，在插件管理里导入并启用[翻译插件 0.1.0](target/translation-releases/0.1.0/LesPortal-Translation-0.1.0-win-x64.zip)。已配置平台 AI 的用户可直接使用。首次配置时，先导入并启用[官方 AI 文本服务提供者](target/ai-releases/20261202-win-x64/LesPortal-AI-Provider-0.1.0-win-x64.zip)，再在「平台设置 → AI 服务」保存连接、模型和 Key 并设为默认。其他机器可使用[配套空平台 Host](target/translation-releases/0.1.0/LesPortal-Host-win-x64.zip)。
+
+呼出命令面板，粘贴一句英文或带空行的段落，执行「翻译文本（使用面板输入的文字）」，预期直接打开窗口并翻译面板原文。只搜完整动作名时仍可从原选区或手动输入开始。实机上的段落保留、重复呼出、默认模型回复和取消由用户按[验收表](plugins/translation/README.md#用户实机验收)核对。
+
+工作区已完成 Windows x64 Release [全目标类型检查](target/m4-build/translation-check.log)和[发行构建](target/m4-build/translation-release.log)。已将两个 ZIP 的全部成员与本次构建或源码清单逐项比对 SHA-256。桌面「LesPortal」和「LesPortal 开发模式」已回读核对，启动目标的 Host SHA-256 均为 `C69B89796F379D69F3920B045B66BA4AA1DCE0731B8C3217102D5B8F41EBE2B1`。[归档哈希](target/translation-releases/0.1.0/SHA256SUMS.txt) · [桌面快捷方式目标](target/m4-build/translation-desktop.log)
 
 ## 短右键回放 2026-12-02
 
