@@ -1,0 +1,418 @@
+mod placement;
+mod presentation;
+
+use crate::{
+    bridge::{UiAction, UiEvent},
+    translation::{Direction, MAX_INPUT_UTF16, Translation},
+};
+use gpui_kit::{
+    component::input::{InputEvent, TextareaState},
+    prelude::*,
+    *,
+};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
+};
+
+type Handoff = Option<Arc<AtomicBool>>;
+type OpenWindow = (AnyWindowHandle, Entity<TranslationWindow>);
+
+pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
+            let appearance = std::env::var_os("LESPORTAL_APPEARANCE_FILE").map(PathBuf::from);
+            lesportal_ui::when_appearance_ready(appearance, cx, move |cx| {
+                cx.spawn(async move |cx| {
+                    let mut open: Option<OpenWindow> = None;
+                    while let Ok(event) = rx.recv().await {
+                        match event {
+                            UiEvent::Quit => break,
+                            UiEvent::Open {
+                                execution,
+                                text,
+                                handoff,
+                            } => {
+                                if handoff
+                                    .as_ref()
+                                    .is_some_and(|active| !active.load(Ordering::Acquire))
+                                {
+                                    continue;
+                                }
+                                if let Some((handle, _)) = &open
+                                    && let Ok(hwnd) = handle.update(cx, |_, w, _| {
+                                        lesportal_ui::foreground_window_handle(w)
+                                    })
+                                {
+                                    // Restoring can synchronously deliver native resize messages to GPUI.
+                                    placement::restore_if_minimized(hwnd);
+                                }
+                                cx.update(|cx| {
+                                    open_for(&mut open, &tx, execution, text, handoff, cx)
+                                });
+                            }
+                            UiEvent::ForegroundProceed {
+                                execution,
+                                expected,
+                            } => {
+                                let target = open.as_ref().and_then(|(handle, view)| {
+                                    handle
+                                        .update(cx, |_, w, cx| {
+                                            view.update(cx, |v, _| v.take_target(&execution, w))
+                                        })
+                                        .ok()
+                                        .flatten()
+                                });
+                                if let Some((hwnd, active)) = target
+                                    && active.load(Ordering::Acquire)
+                                {
+                                    // Activation synchronously delivers window messages. Release the GPUI borrow first.
+                                    let result =
+                                        lesportal_ui::request_window_foreground(hwnd, expected);
+                                    let _ = tx
+                                        .send(UiAction::ForegroundAttempted { execution, result });
+                                }
+                            }
+                            UiEvent::Close { execution } => cx.update(|cx| {
+                                if open
+                                    .as_ref()
+                                    .is_some_and(|(_, v)| v.read(cx).execution == execution)
+                                    && let Some((handle, view)) = open.take()
+                                {
+                                    let _ = handle.update(cx, |_, w, cx| {
+                                        view.update(cx, |v, _| v.closing = true);
+                                        w.remove_window();
+                                    });
+                                }
+                            }),
+                            event => {
+                                if let Some((handle, view)) = &open {
+                                    let _ = handle.update(cx, |_, w, cx| {
+                                        view.update(cx, |v, cx| v.receive(event, w, cx));
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        });
+}
+
+fn open_for(
+    open: &mut Option<OpenWindow>,
+    tx: &Sender<UiAction>,
+    execution: String,
+    text: Option<String>,
+    handoff: Handoff,
+    cx: &mut App,
+) {
+    if handoff
+        .as_ref()
+        .is_some_and(|active| !active.load(Ordering::Acquire))
+    {
+        return;
+    }
+    if let Some((handle, view)) = open
+        && !view.read(cx).closing
+        && handle
+            .update(cx, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    v.begin_open(execution.clone(), text.as_deref(), handoff.clone(), w, cx);
+                });
+            })
+            .is_ok()
+    {
+        return;
+    }
+    let options = WindowOptions {
+        focus: handoff.is_none(),
+        window_bounds: Some(WindowBounds::centered(placement::size(), cx)),
+        window_min_size: Some(size(px(340.), px(330.))),
+        ..Default::default()
+    };
+    let result = lesportal_ui::open_window("翻译", options, cx, |w, cx| {
+        placement::center_on_pointer_display(w);
+        cx.new(|cx| TranslationWindow::new(tx.clone(), w, cx))
+    });
+    let result = result.and_then(|(handle, view)| {
+        handle.update(cx, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_open(execution.clone(), text.as_deref(), handoff, w, cx)
+            });
+        })?;
+        Ok((handle, view))
+    });
+    match result {
+        Ok(window) => *open = Some(window),
+        Err(error) => {
+            let _ = tx.send(UiAction::Failed {
+                execution,
+                step: "WINDOW_OPEN_FAILED",
+                system_code: error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|e| e.raw_os_error())
+                    .map(|n| n as u32),
+            });
+        }
+    }
+}
+
+enum ResultView {
+    Idle,
+    Loading(u64),
+    Ready(Translation),
+    Error(String),
+}
+
+struct TranslationWindow {
+    tx: Sender<UiAction>,
+    execution: String,
+    input: Entity<TextareaState>,
+    source: SharedString,
+    direction: Direction,
+    result: ResultView,
+    sequence: u64,
+    handoff: Handoff,
+    attempted: bool,
+    auto_submit: bool,
+    closing: bool,
+}
+
+impl TranslationWindow {
+    fn new(tx: Sender<UiAction>, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .auto_grow(1, 5)
+                .soft_wrap(true)
+                .placeholder("输入中文或英文")
+        });
+        cx.subscribe_in(&input, w, |v, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) && v.sync_source(cx) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let view = cx.weak_entity();
+        let handle = w.window_handle();
+        cx.intercept_keystrokes(move |event, w, cx| {
+            if w.window_handle() == handle
+                && event.input_preference != InputPreference::CharacterInput
+            {
+                let _ = view.update(cx, |v, cx| {
+                    if v.key(&event.keystroke, w, cx) {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                    }
+                });
+            }
+        })
+        .detach();
+        let view = cx.weak_entity();
+        w.on_window_should_close(cx, move |_, cx| {
+            let _ = view.update(cx, |v, _| v.close());
+            true
+        });
+        Self {
+            tx,
+            execution: String::new(),
+            input,
+            source: SharedString::default(),
+            direction: Direction::Auto,
+            result: ResultView::Idle,
+            sequence: 0,
+            handoff: None,
+            attempted: false,
+            auto_submit: false,
+            closing: false,
+        }
+    }
+
+    fn begin_open(
+        &mut self,
+        execution: String,
+        text: Option<&str>,
+        handoff: Handoff,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.execution != execution && matches!(self.result, ResultView::Loading(_)) {
+            self.invalidate();
+        }
+        self.auto_submit = false;
+        self.execution = execution;
+        self.handoff = handoff;
+        self.attempted = false;
+        if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
+            self.invalidate();
+            self.input.update(cx, |field, cx| {
+                field.set_value(text.to_owned(), w, cx);
+                let end = field.text().len();
+                field.set_selected_range(end..end, cx);
+            });
+            self.source = self.input.read(cx).value();
+            self.auto_submit = true;
+        }
+        if self.handoff.is_some() {
+            let _ = self.tx.send(UiAction::ForegroundReady {
+                execution: self.execution.clone(),
+                hwnd: lesportal_ui::foreground_window_handle(w),
+            });
+        } else {
+            w.activate_window();
+            self.input.read(cx).focus_handle(cx).focus(w, cx);
+            self.submit_prefill(cx);
+        }
+        cx.notify();
+    }
+
+    fn submit_prefill(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.auto_submit) {
+            self.submit(cx);
+        }
+    }
+
+    fn take_target(&mut self, execution: &str, w: &Window) -> Option<(u64, Arc<AtomicBool>)> {
+        if self.closing || self.attempted || self.execution != execution {
+            return None;
+        }
+        let active = self.handoff.clone()?;
+        self.attempted = true;
+        Some((lesportal_ui::foreground_window_handle(w), active))
+    }
+
+    fn receive(&mut self, event: UiEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        match event {
+            UiEvent::ForegroundConfirmed { execution } if execution == self.execution => {
+                self.handoff = None;
+                if placement::is_foreground(w) {
+                    self.input.read(cx).focus_handle(cx).focus(w, cx);
+                }
+                self.submit_prefill(cx);
+            }
+            UiEvent::Translated {
+                execution,
+                request,
+                result,
+            } if execution == self.execution
+                && matches!(self.result, ResultView::Loading(n) if n == request) =>
+            {
+                self.result = match result {
+                    Ok(value) => ResultView::Ready(value),
+                    Err(message) => ResultView::Error(message),
+                };
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn invalidate(&mut self) {
+        if let ResultView::Loading(request) = self.result {
+            let _ = self.tx.send(UiAction::CancelRequest {
+                execution: self.execution.clone(),
+                request,
+            });
+        }
+        self.auto_submit = false;
+        self.result = ResultView::Idle;
+    }
+
+    fn sync_source(&mut self, cx: &App) -> bool {
+        let value = self.input.read(cx).value();
+        if value == self.source {
+            return false;
+        }
+        self.source = value;
+        self.invalidate();
+        true
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.handoff.is_some() {
+            return;
+        }
+        self.sync_source(cx);
+        let source = self.source.clone();
+        if source.trim().is_empty() {
+            return;
+        }
+        self.invalidate();
+        if source.encode_utf16().count() > MAX_INPUT_UTF16 {
+            self.result = ResultView::Error(format!(
+                "待翻译文本最多可包含 {MAX_INPUT_UTF16} 个 UTF-16 代码单元，请缩短后重试。"
+            ));
+            let _ = self.tx.send(UiAction::Report {
+                execution: self.execution.clone(),
+                step: "INPUT_TOO_LONG",
+                system_code: None,
+            });
+        } else {
+            self.sequence = self.sequence.wrapping_add(1);
+            let request = self.sequence;
+            self.result = if self
+                .tx
+                .send(UiAction::Translate {
+                    execution: self.execution.clone(),
+                    request,
+                    source: source.to_string(),
+                    direction: self.direction,
+                })
+                .is_ok()
+            {
+                ResultView::Loading(request)
+            } else {
+                ResultView::Error("插件连接已关闭，请重新打开翻译窗口。".into())
+            };
+        }
+        cx.notify();
+    }
+
+    fn close(&mut self) {
+        if !self.closing {
+            self.closing = true;
+            self.invalidate();
+            let _ = self.tx.send(UiAction::Close {
+                execution: self.execution.clone(),
+            });
+        }
+    }
+
+    fn key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let submit = key.key == "enter"
+            && key.modifiers.control
+            && !key.modifiers.shift
+            && !key.modifiers.alt
+            && !key.modifiers.platform;
+        if self.closing || (!submit && key.key != "escape") {
+            return false;
+        }
+        if self.input.read(cx).focus_handle(cx).is_focused(w)
+            && self
+                .input
+                .update(cx, |v, cx| v.marked_text_range(w, cx).is_some())
+        {
+            return false;
+        }
+        if submit {
+            self.submit(cx);
+        } else {
+            self.close();
+            w.remove_window();
+        }
+        true
+    }
+}
