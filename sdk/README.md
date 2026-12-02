@@ -34,6 +34,8 @@ fn generate(cx: &mut ActionContext<'_>, prompt: String) -> Result<String, Action
 
 全文调用使用 `cx.ai().complete(messages)?`。成功时 `AiReply` 提供最终全文、`finish_reason`、可选的上游用量和子执行 ID。流式回调返回 `ControlFlow::Break(())` 即可停止；要在首段返回前取消，向 `with_cancellation` 传入可跨线程复制的 `AiCancellation`，需要停止时调用 `cancel()`。中断和失败返回 `ActionError`，可读取 `code()` 并通过任务中心核对执行记录。消费插件应按用户选择显示或保存回复，保持正文及 Key 不进入自身诊断。
 
+独立 GPUI 窗口同时处理前台消息、输入修改和 AI 回复时，可在插件的会话线程使用 SDK 的 `ai_chat_start` 构造请求、用 `AiReply::from_result` 解码匹配的终态。保留窗口对应的前台执行，在编辑、重新提交、关窗时用该次请求 ID 发送取消，丢弃迟到的回复。[窗口会话示例](../plugins/translation/src/session.rs)
+
 在 Host 中执行示例的「完整文本调用」和「流式文本调用」。两者应返回字符数、结束原因和子执行 ID；流式结果的 `chunks` 应大于零。打开任务中心，在生成时取消，请检查父子执行终态。SDK 隔离模拟器没有正式连接，调用会得到 `AI_NOT_CONFIGURED`。
 
 需要后台 AI 的插件额外声明 `backgroundServices` 和 `runtime.control`。SDK 在 Host 开启常规后台服务后，按 `Plugin::background_interval` 调用 `background_tick`，该上下文发起的请求由 Host 核对独立的后台 AI 授权。验收时先开启示例的常规后台服务，执行「安排一次后台 AI 调用」再「查看后台调用结果」，未授权应为 `AI_BACKGROUND_DENIED`。到「平台设置 → AI 服务」给该插件授权后重复操作，应得到 `completed`，撤销后下一次再次被拦截。示例每次只在用户安排后发送一条固定消息。[完整可编译示例](examples/ai/src/main.rs)
@@ -147,6 +149,16 @@ $runs = Join-Path $project 'dev-runs'
 ## 验收门禁
 
 使用同一项目的可丢弃副本进行两次负例。先删掉 `pluginId`，另一次将 `actions[0].output.type` 改为不受支持的类型，在每种情况下分别调用 `check` 和 `package`，并指定尚不存在的输出路径。预期返回非零、给出原因，目标目录或 ZIP 均不产生。恢复合法清单并重编后可生成正式包。单独记录已执行的模拟场景、结果、正式包 SHA-256 和成功导入的版本。
+
+## 用命令面板输入原文
+
+处理文本的公开动作可以把 `palette.textInput` 放入清单的 `optionalFeatures`，并在 `extensions` 中声明要填入的字符串字段。例如翻译插件使用以下扩展。
+
+```json
+{"palette.textInput":{"translation.open":{"field":"text","match":"nonEmptyText"}}}
+```
+
+用户输入正文后，面板在普通匹配之后显示额外的正文候选。选择该候选会把当前输入填到声明的字段，原选区不会覆盖它。按完整标题或 ID 搜索动作仍可走普通入口。只打开面板或继续输入时，正文保持在面板中。可使用相同的可选字符串字段接收 `contextInputs.selection`，使轮盘和快捷键共用该动作。安装包可参考[翻译插件清单](../plugins/translation/package/manifest.json)。
 
 ## 插件窗口前台交接
 
