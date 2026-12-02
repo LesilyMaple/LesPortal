@@ -135,6 +135,7 @@ impl LibraryWindow {
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct Choice {
+    use_query: bool,
     id: TargetId,
     contract: String,
 }
@@ -149,13 +150,32 @@ pub(super) enum PaletteStart {
     },
 }
 
+#[derive(Clone)]
 pub(super) struct Candidate {
+    pub(super) use_query: bool,
     pub(super) entry: PanelEntry,
     search: String,
 }
 impl Candidate {
+    fn matches_choice(&self, c: &Choice) -> bool {
+        self.use_query == c.use_query
+            && self.entry.target == c.id
+            && self.entry.contract == c.contract
+    }
+    pub(super) fn row_title(&self) -> String {
+        if self.use_query {
+            format!(
+                lesportal_ui::zh!("palette.useText"),
+                title = self.entry.title
+            )
+        } else {
+            self.entry.title.clone()
+        }
+    }
+
     pub(super) fn choice(&self) -> Choice {
         Choice {
+            use_query: self.use_query,
             id: self.entry.target.clone(),
             contract: self.entry.contract.clone(),
         }
@@ -165,7 +185,7 @@ impl Candidate {
 pub(super) fn build_index(state: &LibraryState) -> Vec<Candidate> {
     let mut entries = state.panel_entries();
     entries.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.target.cmp(&b.target)));
-    entries
+    let mut candidates: Vec<_> = entries
         .into_iter()
         .map(|entry| {
             let search = format!(
@@ -177,9 +197,24 @@ pub(super) fn build_index(state: &LibraryState) -> Vec<Candidate> {
                 entry.target.action
             )
             .to_lowercase();
-            Candidate { entry, search }
+            Candidate {
+                entry,
+                search,
+                use_query: false,
+            }
         })
-        .collect()
+        .collect();
+    let text_actions: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.entry.palette_text_field.is_some())
+        .cloned()
+        .map(|mut c| {
+            c.use_query = true;
+            c
+        })
+        .collect();
+    candidates.extend(text_actions);
+    candidates
 }
 
 pub(super) fn search_index(
@@ -192,28 +227,41 @@ pub(super) fn search_index(
     visible: &mut Vec<usize>,
 ) {
     let needle = query.trim().to_lowercase();
-    if let Some(previous) = previous_query {
+    let ordinary = candidates.partition_point(|c| !c.use_query);
+    let narrowing = previous_query.is_some_and(|previous| {
         let previous = previous.trim().to_lowercase();
-        if !previous.is_empty() && needle.starts_with(&previous) {
-            visible.retain(|&i| candidates[i].search.contains(&needle));
-            return;
-        }
+        !previous.is_empty() && needle.starts_with(&previous)
+    });
+    if narrowing {
+        visible.retain(|&i| i < ordinary && candidates[i].search.contains(&needle));
+    } else {
+        visible.clear();
+        visible.extend(
+            candidates[..ordinary]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let entry = &c.entry;
+                    let matched = if !needle.is_empty() || browse_all {
+                        c.search.contains(&needle)
+                    } else {
+                        entry.context_match(context).is_some_and(|applies| {
+                            let rank = state.panel_ranking(&entry.target);
+                            applies || rank.favorite || rank.uses > 0 || rank.last_used > 0
+                        })
+                    };
+                    matched.then_some(i)
+                }),
+        );
     }
-    visible.clear();
-    visible.extend(candidates.iter().enumerate().filter_map(|(i, c)| {
-        let entry = &c.entry;
-        let matched = if !needle.is_empty() || browse_all {
-            c.search.contains(&needle)
-        } else {
-            entry.context_match(context).is_some_and(|applies| {
-                let rank = state.panel_ranking(&entry.target);
-                applies || rank.favorite || rank.uses > 0 || rank.last_used > 0
-            })
-        };
-        matched.then_some(i)
-    }));
-    if needle.is_empty() && !browse_all {
-        // Stable sorting preserves the catalog's title and target order when ranks tie.
+    if !needle.is_empty() {
+        // Explicit text routes follow normal matches. Looking up this command by its
+        // full name or identifier keeps its ordinary invocation and original selection.
+        visible.extend(
+            (ordinary..candidates.len())
+                .filter(|&i| !candidates[i].search.lines().any(|name| name == needle)),
+        );
+    } else if !browse_all {
         visible.sort_by_cached_key(|&i| {
             let target = &candidates[i].entry.target;
             let rank = state.panel_ranking(target);
@@ -417,9 +465,7 @@ impl Palette {
         }
     }
     fn candidate(&self, c: &Choice) -> Option<&Candidate> {
-        self.candidates
-            .iter()
-            .find(|e| e.entry.target == c.id && e.entry.contract == c.contract)
+        self.candidates.iter().find(|e| e.matches_choice(c))
     }
     fn current(&self) -> Option<&Candidate> {
         self.selected.as_ref().and_then(|c| self.candidate(c))
@@ -440,7 +486,7 @@ impl Palette {
         let index = self.selected.as_ref().and_then(|c| {
             self.visible
                 .iter()
-                .position(|i| self.candidates[*i].entry.target == c.id)
+                .position(|i| self.candidates[*i].matches_choice(c))
         });
         let index = match (index, next) {
             (Some(i), true) => (i + 1).min(last),
@@ -659,13 +705,16 @@ impl Palette {
             && !self
                 .visible
                 .iter()
-                .any(|&i| self.candidates[i].entry.target == c.id)
+                .any(|&i| self.candidates[i].matches_choice(&c))
         {
             self.error = Some(lesportal_ui::zh!("palette.filtered").into());
             cx.notify();
             return;
         }
-        let context = self.context.clone();
+        let mut context = self.context.clone();
+        if c.use_query && input.is_none() {
+            context.palette_text = Some(self.query.read(cx).value().to_string());
+        }
         self.await_submit(
             |reply| PanelCommand::Submit {
                 target: c.id,
@@ -692,6 +741,12 @@ impl Palette {
         let Some(c) = self.current() else {
             return vec![];
         };
+        if c.use_query {
+            return vec![(
+                MenuAction::Parameters,
+                lesportal_ui::zh!("palette.parameters"),
+            )];
+        }
         let e = &c.entry;
         let mut ops = vec![
             (
@@ -822,12 +877,13 @@ impl Palette {
                     if rank.uses > 1 {
                         detail.push(lesportal_ui::zh!("palette.frequent"));
                     }
-                    if e.context_match(&p.context) == Some(true) {
+                    if !c.use_query && e.context_match(&p.context) == Some(true) {
                         detail.push(lesportal_ui::zh!("palette.contextual"));
                     }
                     let description = detail.join(" · ");
-                    ListItem::new(format!("target-{:?}", e.target))
-                        .accessibility_label(format!("{} · {}", e.title, description))
+                    let title = c.row_title();
+                    ListItem::new(format!("target-{:?}-{}", e.target, c.use_query))
+                        .accessibility_label(format!("{title} · {description}"))
                         .selected(selected)
                         .h(lesportal_ui::RESULT_ROW_HEIGHT)
                         .w_full()
@@ -837,7 +893,7 @@ impl Palette {
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .child(Label::new(e.title.clone()).truncate())
+                                .child(Label::new(title).truncate())
                                 .child(
                                     Label::new(description)
                                         .truncate()

@@ -160,6 +160,7 @@
   "palette.browse": "浏览全部",
   "palette.cancel": "取消调用",
   "palette.confirm": "确认执行一次",
+  "palette.useText": "{title}（使用面板输入的文字）",
   "palette.contextual": "当前上下文",
   "palette.disconnected": "插件管理服务已退出。",
   "palette.empty": "还没有可执行的动作",

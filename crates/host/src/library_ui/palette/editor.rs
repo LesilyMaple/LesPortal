@@ -307,7 +307,15 @@ impl Palette {
             return;
         };
         let mut base = input.as_object().cloned().unwrap_or_default();
-        let title = e.title.clone();
+        if c.use_query
+            && let Some(field) = &e.palette_text_field
+        {
+            base.insert(
+                field.clone(),
+                Value::String(self.query.read(cx).value().to_string()),
+            );
+        }
+        let title = c.row_title();
         if mode == EditMode::Parameters {
             for (key, property) in schema.properties() {
                 let value = base.remove(key);

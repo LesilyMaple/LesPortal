@@ -21,6 +21,20 @@ pub struct ForegroundWindow {
     pub mode: ForegroundMode,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PaletteTextInput {
+    field: String,
+    #[serde(rename = "match")]
+    rule: PaletteTextMatch,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum PaletteTextMatch {
+    NonEmptyText,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Extensions {
     #[serde(
@@ -28,6 +42,8 @@ struct Extensions {
         skip_serializing_if = "Option::is_none"
     )]
     foreground: Option<BTreeMap<String, ForegroundWindow>>,
+    #[serde(rename = "palette.textInput", skip_serializing_if = "Option::is_none")]
+    palette_text: Option<BTreeMap<String, PaletteTextInput>>,
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
 }
@@ -267,6 +283,44 @@ fn distinct(list: &[String], field: &str) -> io::Result<()> {
 impl Manifest {
     pub fn foreground_window(&self, action: &str) -> Option<ForegroundWindow> {
         self.extensions.foreground.as_ref()?.get(action).cloned()
+    }
+
+    pub fn palette_text_field(&self, action: &str) -> Option<&str> {
+        Some(
+            self.extensions
+                .palette_text
+                .as_ref()?
+                .get(action)?
+                .field
+                .as_str(),
+        )
+    }
+
+    fn check_palette_text(&self) -> io::Result<()> {
+        let Some(bindings) = &self.extensions.palette_text else {
+            return Ok(());
+        };
+        let location = "/extensions/palette.textInput";
+        if bindings.is_empty()
+            || !self
+                .required_features
+                .iter()
+                .chain(&self.optional_features)
+                .any(|f| f == crate::PALETTE_TEXT_INPUT)
+        {
+            return Err(at(location, "需要声明面板文本特性并绑定至少一个动作"));
+        }
+        for (id, binding) in bindings {
+            let action = self
+                .actions
+                .iter()
+                .find(|a| &a.action_id == id && a.visibility == "public");
+            let field = action.and_then(|a| a.input.properties().get(&binding.field));
+            if !field.is_some_and(|s| s.type_name() == "string" && !s.has_sensitive_fields()) {
+                return Err(at(location, "需要已声明的公开动作及普通文本输入字段"));
+            }
+        }
+        Ok(())
     }
 
     fn check_foreground_windows(&self) -> io::Result<()> {
@@ -554,6 +608,7 @@ impl Manifest {
             text_field(&window.title_key, &format!("/windows/{i}/titleKey"))?;
         }
         self.check_foreground_windows()?;
+        self.check_palette_text()?;
         ids.clear();
         for cap in &self.capabilities {
             if !valid_id(&cap.capability_id)

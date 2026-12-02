@@ -38,6 +38,7 @@ pub(crate) struct TargetContext {
 impl From<TargetContext> for PanelContext {
     fn from(c: TargetContext) -> Self {
         Self {
+            palette_text: None,
             paste: c.paste,
             app: c.application,
             selection: c.selected_text,

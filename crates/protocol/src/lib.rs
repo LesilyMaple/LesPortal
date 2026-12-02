@@ -18,6 +18,7 @@ pub use schema::Schema;
 
 pub const HOST_API: &str = "0.1.0";
 pub const FOREGROUND_HANDOFF: &str = "windows.foregroundHandoff";
+pub const PALETTE_TEXT_INPUT: &str = "palette.textInput";
 pub const AI_CAPABILITY: &str = "ai.chat";
 pub const AI_STREAM: &str = "ai.chat.stream";
 pub const AI_PROVIDER_FEATURE: &str = "ai.provider";
@@ -32,6 +33,7 @@ pub const FEATURES: &[&str] = &[
     "actions.invoke",
     "windows.open",
     FOREGROUND_HANDOFF,
+    PALETTE_TEXT_INPUT,
     "upgrade.prepare",
     "runtime.control",
     "runtime.backgroundSettings",

@@ -282,9 +282,11 @@ impl LibraryWindow {
                     } else {
                         description
                     };
-                    ListItem::new(format!("home-result-{:?}", entry.target))
+                    let title = candidate.row_title();
+                    let row_id = format!("home-result-{:?}-{}", entry.target, candidate.use_query);
+                    ListItem::new(row_id)
                         .selected(v.home.selected.as_ref() == Some(&choice))
-                        .accessibility_label(format!("{} · {}", entry.title, description))
+                        .accessibility_label(format!("{title} · {description}"))
                         .h(lesportal_ui::RESULT_ROW_HEIGHT)
                         .w_full()
                         .child(
@@ -293,7 +295,7 @@ impl LibraryWindow {
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .child(Label::new(entry.title.clone()).truncate())
+                                .child(Label::new(title).truncate())
                                 .child(
                                     Label::new(description)
                                         .truncate()

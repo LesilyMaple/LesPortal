@@ -9,6 +9,7 @@ pub(crate) struct PanelEntry {
     pub plugin_name: String,
     pub action_title: String,
     pub contract: String,
+    pub palette_text_field: Option<String>,
     ranking: PanelRanking,
     selection: ContextInput,
     app: ContextInput,
@@ -110,6 +111,7 @@ impl PanelEntry {
 
 #[derive(Clone, Default, Debug)]
 pub(crate) struct PanelContext {
+    pub palette_text: Option<String>,
     pub paste: Option<crate::desktop::paste::Target>,
     pub app: Option<String>,
     pub selection: Option<String>,
@@ -306,6 +308,11 @@ impl LibraryState {
         };
         let selection = context_input("selection", fields.selection);
         let app = context_input("app", fields.app);
+        let palette_text_field = pkg
+            .manifest
+            .palette_text_field(&a.action_id)
+            .filter(|_| config.is_none())
+            .map(str::to_owned);
         let target = TargetId {
             plugin: pkg.manifest.plugin_id.clone(),
             action: a.action_id.clone(),
@@ -318,6 +325,7 @@ impl LibraryState {
             plugin_name: pkg.manifest.name.clone(),
             action_title: pkg.manifest.action_title(a).into(),
             contract: selection_contract(pkg, a),
+            palette_text_field,
             selection,
             app,
             paste: fields.paste,
@@ -395,6 +403,20 @@ impl Library {
         }
         let explicit = edited.is_some() || target.config.is_some();
         let mut input = edited.unwrap_or_else(|| saved.clone());
+        let palette_field = if let Some(text) = context.palette_text {
+            let field = pkg
+                .manifest
+                .palette_text_field(&action.action_id)
+                .filter(|_| from_panel && target.config.is_none() && !text.trim().is_empty())
+                .ok_or(lesportal_ui::zh!("palette.stale"))?;
+            input
+                .as_object_mut()
+                .ok_or(lesportal_ui::zh!("invoke.objectRequired"))?
+                .insert(field.to_owned(), Value::String(text));
+            Some(field)
+        } else {
+            None
+        };
         for (source, field) in &action.context_inputs {
             if !pkg
                 .manifest
@@ -404,7 +426,7 @@ impl Library {
             {
                 return Err(lesportal_ui::zh!("invoke.permission").into());
             }
-            if !accepts_context(&input, field, explicit) {
+            if palette_field == Some(field.as_str()) || !accepts_context(&input, field, explicit) {
                 continue;
             }
             let text = match source.as_str() {
