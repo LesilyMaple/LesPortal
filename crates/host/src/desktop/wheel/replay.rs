@@ -1,13 +1,14 @@
 use super::{
     Notices,
     geometry::Point,
-    target::{MouseRecipient, Target},
+    target::{Target, TargetError},
     timing,
 };
 use lesportal_ui::zh;
 use std::{
+    cell::Cell,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -15,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::POINT,
+    Foundation::{GetLastError, POINT, SetLastError},
     System::SystemServices::{
         MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_SHIFT, MK_XBUTTON1, MK_XBUTTON2,
     },
@@ -26,283 +27,116 @@ const MAX_REDIRECT_AGE: Duration = Duration::from_millis(250);
 static PHYSICAL_PRESSES: AtomicUsize = AtomicUsize::new(0);
 
 mod tokens;
-use tokens::{NativePair, NativeQueue, ReleasePost};
+use tokens::Tags;
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum RightOwner {
-    #[default]
-    Released,
-    Native,
-    Replay(u32, MouseRecipient),
-    Directed,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReplayFailure {
+    pub(super) id: usize,
+    pub(super) stage: &'static str,
+    pub(super) inserted: Option<u32>,
+    pub(super) win32: Option<u32>,
+    pub(super) stale: bool,
+}
+
+impl ReplayFailure {
+    pub(super) fn report(&self, notices: &Notices) {
+        if !self.stale {
+            let _ = notices.try_send(zh!("wheel.runtime.replay").into());
+        }
+    }
 }
 
 #[derive(Default)]
 struct ButtonStream {
-    owner: Mutex<RightOwner>,
-    native: Mutex<NativeQueue>,
-    observed: Condvar,
-}
-
-impl ButtonStream {
-    fn native_token(&self, mut candidate: impl FnMut() -> u32) -> Option<u32> {
-        // Only the replay worker starts new pairs. Hooks can only release slots.
-        if !self.native.lock().unwrap().can_insert() {
-            return None;
-        }
-        loop {
-            let token = candidate();
-            // The Windows touch/pen signature must not be used for mouse clicks.
-            if token == 0 || token & 0xffff_ff00 == 0xff51_5700 {
-                continue;
-            }
-            let queue = self.native.lock().unwrap();
-            if queue.trace_id(token).is_none()
-                && !matches!(*self.owner.lock().unwrap(), RightOwner::Replay(owner, _) if owner == token)
-            {
-                return Some(token);
-            }
-        }
-    }
-
-    fn post_pair(
-        &self,
-        stopping: &AtomicBool,
-        down: Option<impl FnOnce() -> bool>,
-        mut up: impl FnMut() -> bool,
-        recipient_valid: impl Fn() -> bool,
-    ) -> bool {
-        {
-            // Serialize the nonblocking Posts with forwarded right-button ownership.
-            // Do not hold this lock over SendInput or a target query.
-            let mut owner = self.owner.lock().unwrap();
-            if *owner == RightOwner::Native || stopping.load(Ordering::Acquire) {
-                return false;
-            }
-            let Some(down) = down else { return up() };
-            if !down() {
-                return false;
-            }
-            *owner = RightOwner::Directed;
-            if up() {
-                *owner = RightOwner::Released;
-                return true;
-            }
-        }
-        finish_release(|| {
-            if !recipient_valid() {
-                return None;
-            }
-            let mut owner = self.owner.lock().unwrap();
-            if *owner != RightOwner::Directed {
-                return None;
-            }
-            let posted = up();
-            if posted {
-                *owner = RightOwner::Released;
-            }
-            Some(posted)
-        })
-    }
-
-    fn route_native(&self, id: u32, down: bool, recipient: Option<MouseRecipient>) -> bool {
-        let mut native = self.native.lock().unwrap();
-        let Some(pair) = native.active.as_mut().filter(|pair| pair.token == id) else {
-            // A slow hook can outlive the sender's bounded wait. Only an UP for
-            // the very same previously forwarded DOWN may still pass.
-            return native.route_late(id, down, recipient, &mut self.owner.lock().unwrap());
-        };
-        let mut owner = self.owner.lock().unwrap();
-        if down {
-            if pair.down.is_some() {
-                return false;
-            }
-            let allowed = *owner != RightOwner::Native && recipient == Some(pair.recipient);
-            if allowed {
-                *owner = RightOwner::Replay(id, pair.recipient);
-            }
-            pair.down = Some(allowed);
-            allowed
-        } else {
-            if pair.up.is_some() {
-                return false;
-            }
-            let allowed = pair.forwarded_down
-                && recipient == Some(pair.recipient)
-                && *owner == RightOwner::Replay(id, pair.recipient);
-            if allowed {
-                *owner = RightOwner::Released;
-            }
-            pair.up = Some(allowed);
-            self.observed.notify_one();
-            allowed
-        }
-    }
-
-    fn acknowledge_down(&self, id: u32, forwarded: bool) {
-        let mut native = self.native.lock().unwrap();
-        if let Some(pair) = native
-            .active
-            .as_mut()
-            .filter(|p| p.token == id && p.down == Some(true))
-        {
-            pair.forwarded_down = forwarded;
-            if !forwarded {
-                pair.down = Some(false);
-            }
-        }
-        let mut owner = self.owner.lock().unwrap();
-        native.acknowledge_late(id, forwarded, &mut owner);
-        if !forwarded && matches!(*owner, RightOwner::Replay(current, _) if current == id) {
-            *owner = RightOwner::Released;
-        }
-        self.observed.notify_one();
-    }
-
-    fn insert_pair<Post: FnOnce() -> bool + Send + 'static>(
-        &self,
-        id: u32,
-        trace_id: usize,
-        recipient: MouseRecipient,
-        stopping: &AtomicBool,
-        insert: impl FnOnce() -> u32,
-        mut release: impl FnMut() -> bool,
-        prepare_directed_up: impl FnOnce() -> Option<Post>,
-    ) -> bool {
-        if stopping.load(Ordering::Acquire) {
-            return false;
-        }
-        self.native.lock().unwrap().active = Some(NativePair {
-            token: id,
-            trace_id,
-            recipient,
-            down: None,
-            forwarded_down: false,
-            up: None,
-        });
-        let inserted = insert();
-        let enqueued = match inserted {
-            2 => true,
-            1 => finish_release(|| {
-                if *self.owner.lock().unwrap() == RightOwner::Native {
-                    return None;
-                }
-                Some(release())
-            }),
-            _ => false,
-        };
-        let mut pair = self.native.lock().unwrap();
-        if inserted > 0 {
-            // Keep pumping for an outstanding UP or for a DOWN still inside a
-            // downstream hook. Neither is proof that the target received it.
-            (pair, _) = self
-                .observed
-                .wait_timeout_while(pair, MAX_REDIRECT_AGE, |queue| {
-                    queue
-                        .active
-                        .as_ref()
-                        .is_some_and(|p| (enqueued && p.up.is_none()) || p.awaiting_down_ack())
-                })
-                .unwrap();
-        }
-        let mut post = None;
-        if pair
-            .active
-            .as_ref()
-            .is_some_and(|p| p.down == Some(true) && p.up != Some(true))
-        {
-            // The target lookup may contact another UI thread. Never do that in
-            // the hook or under the registry lock. ACKs may arrive during it.
-            drop(pair);
-            post = prepare_directed_up().map(|post| Box::new(post) as ReleasePost);
-            pair = self.native.lock().unwrap();
-        }
-        let observed = pair.retire(inserted, enqueued, &mut post);
-        if observed.up == Some(true) {
-            return true;
-        }
-        let Some(post) = post else { return false };
-        if !observed.forwarded_down || (enqueued && observed.up != Some(false)) {
-            return false;
-        }
-        drop(pair);
-        let mut owner = self.owner.lock().unwrap();
-        if *owner != RightOwner::Replay(id, recipient) {
-            return false;
-        }
-        let sent = post();
-        *owner = RightOwner::Released;
-        sent
-    }
+    generation: usize,
+    physical_down: bool,
+    forwarded_down: bool,
+    tags: Tags,
 }
 
 thread_local! {
-    // One owner per hook installation, also shared with its directed-message worker.
-    static RIGHT: Arc<ButtonStream> = Arc::default();
+    // The hook and the directed-message worker share only short, nonblocking
+    // state transitions. Never call SendInput or user-window code under this lock.
+    static RIGHT: Arc<Mutex<ButtonStream>> = Arc::default();
+    static INPUT_ACTIVITY: Cell<usize> = const { Cell::new(0) };
 }
 
-// Only events carrying a token from this installation may change replay ownership.
-pub(super) fn tagged(extra: usize) -> Option<(u32, usize)> {
-    let token = u32::try_from(extra).ok().filter(|&token| token != 0)?;
+pub(super) fn note_input_activity() {
+    INPUT_ACTIVITY.set(INPUT_ACTIVITY.get().wrapping_add(1));
+}
+
+pub(super) fn allow_tagged_move(extra: usize) -> bool {
     RIGHT.with(|right| {
-        right
-            .native
-            .lock()
-            .unwrap()
-            .trace_id(token)
-            .map(|trace| (token, trace))
+        let mut state = right.lock().unwrap();
+        let generation = state.generation;
+        state
+            .tags
+            .allow_move(extra as u32, generation, INPUT_ACTIVITY.get())
     })
 }
 
-pub(super) fn route_replay(id: u32, down: bool, point: Point) -> bool {
-    let recipient = MouseRecipient::at(point);
-    RIGHT.with(|right| right.route_native(id, down, recipient))
+pub(super) fn tagged(extra: usize) -> Option<usize> {
+    let token = u32::try_from(extra).ok()?;
+    RIGHT.with(|right| right.lock().unwrap().tags.trace_id(token))
 }
 
-pub(super) fn acknowledge_down(id: u32, forwarded: bool) {
-    RIGHT.with(|right| right.acknowledge_down(id, forwarded));
+pub(super) fn allow_tagged(extra: usize, down: bool) -> bool {
+    RIGHT.with(|right| {
+        let mut state = right.lock().unwrap();
+        let generation = state.generation;
+        state.tags.allow(extra as u32, down, generation)
+    })
+}
+
+pub(super) fn note_physical_right(down: bool) {
+    RIGHT.with(|right| {
+        let mut state = right.lock().unwrap();
+        if down {
+            state.generation = state.generation.wrapping_add(1);
+        }
+        state.physical_down = down;
+    });
 }
 
 pub(super) fn note_forwarded_right(down: bool) {
     RIGHT.with(|right| {
-        *right.owner.lock().unwrap() = if down {
-            RightOwner::Native
-        } else {
-            RightOwner::Released
-        }
+        let mut state = right.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        state.forwarded_down = down;
     });
 }
 
-// A zero result means the release was never queued. Retry only that release,
-// and stop immediately when the original recipient or ownership is gone.
-fn finish_release(mut attempt: impl FnMut() -> Option<bool>) -> bool {
-    for delay in [0, 4, 12, 32] {
-        if delay != 0 {
-            thread::sleep(Duration::from_millis(delay));
-        }
-        match attempt() {
-            Some(true) => return true,
-            None => return false,
-            Some(false) => {}
-        }
-    }
-    false
-}
-
 pub(super) fn note_physical_press() {
-    PHYSICAL_PRESSES.fetch_add(1, Ordering::Relaxed);
+    PHYSICAL_PRESSES.fetch_add(1, Ordering::Release);
 }
 
-fn repair_release(token: u32) -> INPUT {
+fn mouse_input(flags: u32, token: u32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                dwFlags: MOUSEEVENTF_RIGHTUP,
+                dwFlags: flags,
                 dwExtraInfo: token as usize,
                 ..Default::default()
             },
         },
+    }
+}
+
+fn insert(events: &[INPUT]) -> (u32, Option<u32>) {
+    unsafe {
+        SetLastError(0);
+        let count = SendInput(
+            events.len() as u32,
+            events.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
+        // A partial return does not promise to set last error.
+        let code = GetLastError();
+        (
+            count,
+            (count < events.len() as u32 && code != 0).then_some(code),
+        )
     }
 }
 
@@ -334,122 +168,158 @@ impl Endpoint {
 }
 
 pub(super) struct Click {
-    pub(super) target: Arc<Target>,
-    pub(super) down: Endpoint,
-    pub(super) up: Endpoint,
-    pub(super) id: usize,
+    target: Target,
+    down: Endpoint,
+    up: Endpoint,
+    id: usize,
+    trace: usize,
     queued: Instant,
     presses: usize,
+    generation: usize,
     foreground: usize,
+    activity: usize,
 }
 
 impl Click {
-    pub(super) fn new(target: Target, down: Endpoint, up: Endpoint, id: usize) -> Self {
+    pub(super) fn new(
+        target: Target,
+        down: Endpoint,
+        up: Endpoint,
+        id: usize,
+        trace: usize,
+    ) -> Self {
         Self {
-            target: Arc::new(target),
+            target,
             down,
             up,
             id,
+            trace,
             queued: Instant::now(),
-            presses: PHYSICAL_PRESSES.load(Ordering::Relaxed),
+            presses: PHYSICAL_PRESSES.load(Ordering::Acquire),
+            generation: RIGHT.with(|right| right.lock().unwrap().generation),
             foreground: unsafe { GetForegroundWindow() } as usize,
+            activity: INPUT_ACTIVITY.get(),
         }
     }
 
-    fn input_unchanged(&self) -> bool {
-        self.presses == PHYSICAL_PRESSES.load(Ordering::Relaxed)
-            && self.foreground == unsafe { GetForegroundWindow() } as usize
+    fn failure(&self, stage: &'static str, stale: bool) -> ReplayFailure {
+        ReplayFailure {
+            id: self.id,
+            stage,
+            inserted: None,
+            win32: None,
+            stale,
+        }
     }
 
-    fn at_release_target(&self) -> Option<bool> {
+    fn cursor_at_release(&self) -> Result<bool, ReplayFailure> {
+        let mut point = POINT::default();
+        if unsafe { GetPhysicalCursorPos(&mut point) } == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(ReplayFailure {
+                win32: (code != 0).then_some(code),
+                ..self.failure("cursor_position", false)
+            });
+        }
+        Ok(self.up.point == Point(point.x, point.y))
+    }
+
+    fn current(&self, foreground: usize, stopping: &AtomicBool) -> bool {
+        !stopping.load(Ordering::Acquire)
+            && self.queued.elapsed() <= MAX_REDIRECT_AGE
+            && self.presses == PHYSICAL_PRESSES.load(Ordering::Acquire)
+            && foreground == unsafe { GetForegroundWindow() } as usize
+    }
+
+    pub(super) fn submit(
+        self,
+        directed: &mpsc::Sender<Click>,
+        stopping: &AtomicBool,
+    ) -> Result<(), ReplayFailure> {
+        timing::mark(self.trace, "replay_start");
+        if !self.current(self.foreground, stopping) || !self.cursor_at_release()? {
+            return Err(self.failure("native_superseded", true));
+        }
+        let at = super::target::MouseRecipient::at(self.up.point);
+        let stationary = self.down.point == self.up.point;
+        let eligible = self.target.native_surface(at, stationary)
+            && (stationary || self.target.still_at(self.down.point));
+        timing::mark(self.trace, "target_checked");
+        if stationary && !eligible {
+            return Err(self.failure("release_target_changed", true));
+        }
+        if eligible
+            && self.down.keys == self.up.keys
+            && self.up == Endpoint::capture(self.up.point)
+            && let Some(events) = Self::native_events(self.down.point, self.up.point, 0)
+        {
+            return RIGHT.with(|right| self.submit_native(right, stopping, events));
+        }
+        timing::mark(self.trace, "direct_queued");
+        directed
+            .send(self)
+            .map_err(|error| error.0.failure("direct_queue_closed", false))
+    }
+
+    fn submit_native(
+        &self,
+        right: &Mutex<ButtonStream>,
+        stopping: &AtomicBool,
+        mut events: [INPUT; 2],
+    ) -> Result<(), ReplayFailure> {
+        let generation = {
+            let mut state = right.lock().unwrap();
+            if !self.current(self.foreground, stopping)
+                || state.generation != self.generation
+                || state.physical_down
+                || state.forwarded_down
+            {
+                return Err(self.failure("native_superseded", true));
+            }
+            state.generation = state.generation.wrapping_add(1);
+            let token = state.tags.normal(self.trace);
+            for event in &mut events {
+                let mut mouse = unsafe { event.Anonymous.mi };
+                mouse.dwExtraInfo = token as usize;
+                event.Anonymous.mi = mouse;
+            }
+            state.generation
+        };
+        submit_pair(
+            right,
+            generation,
+            self.id,
+            self.trace,
+            &events,
+            || self.repair_move_activity(stopping),
+            insert,
+        )
+    }
+
+    fn repair_move_activity(&self, stopping: &AtomicBool) -> Option<usize> {
+        if self.down.point == self.up.point
+            || INPUT_ACTIVITY.get() != self.activity
+            || !self.current(self.foreground, stopping)
+            || self.up != Endpoint::capture(self.up.point)
+            || !self.target.still_at(self.down.point)
+            || !self
+                .target
+                .native_surface(super::target::MouseRecipient::at(self.up.point), false)
+        {
+            return None;
+        }
         let mut cursor = POINT::default();
         if unsafe { GetPhysicalCursorPos(&mut cursor) } == 0 {
             return None;
         }
-        Some(
-            self.input_unchanged()
-                && Point(cursor.x, cursor.y) == self.up.point
-                && self.target.still_at(self.up.point),
+        // Only undo the original pair's synthetic move to DOWN. If the cursor
+        // is already at UP or has moved on, a plain button release suffices.
+        repair_at_origin(
+            self.down.point,
+            Point(cursor.x, cursor.y),
+            self.activity,
+            INPUT_ACTIVITY.get(),
         )
-    }
-
-    fn deliver(&self, right: &ButtonStream, stopping: &AtomicBool) -> bool {
-        let valid = self.target.valid();
-        timing::mark(self.id, "target_checked");
-        if !valid {
-            return false;
-        }
-        let Some(stationary) = self.at_release_target() else {
-            return false;
-        };
-        let fresh = || self.queued.elapsed() <= MAX_REDIRECT_AGE;
-        // Only an already-active receiver may get a stable click past its redirect deadline.
-        let can_deliver = || {
-            !stopping.load(Ordering::Acquire)
-                && (fresh()
-                    || (stationary
-                        && self.target.hwnd() == unsafe { GetForegroundWindow() }
-                        && self.at_release_target() == Some(true)))
-        };
-        if stationary
-            && self.down.keys == self.up.keys
-            && self.up == Endpoint::capture(self.up.point)
-            && self.target.still_at(self.down.point)
-            && let Some(token) = right.native_token(|| uuid::Uuid::new_v4().as_fields().0)
-            && let Some(events) = Self::native_events(self.down.point, self.up.point, token)
-            && self.at_release_target() == Some(true)
-            && can_deliver()
-        {
-            return right.insert_pair(
-                token,
-                self.id,
-                self.target.receiver(),
-                stopping,
-                || {
-                    timing::mark(self.id, "send_input_begin");
-                    let inserted =
-                        unsafe { SendInput(2, events.as_ptr(), size_of::<INPUT>() as i32) };
-                    timing::mark(self.id, "send_input_end");
-                    inserted
-                },
-                || {
-                    if !self.target.recipient_valid() {
-                        return false;
-                    }
-                    // The hook accepts this repair only while the inserted DOWN
-                    // still owns the button; a consumed wheel gesture never takes it.
-                    let release = repair_release(token);
-                    (unsafe { SendInput(1, &release, size_of::<INPUT>() as i32) }) == 1
-                },
-                || {
-                    let up = self.target.directed_release(self.down, self.up)?;
-                    let target = self.target.clone();
-                    Some(move || target.post_button(&up))
-                },
-            );
-        }
-        // A stable click can survive scheduling delays. After the user has moved
-        // on, only redirect a recent click to its original live recipient.
-        if !can_deliver() {
-            return false;
-        }
-        timing::mark(self.id, "direct_click_begin");
-        let messages = self.target.directed_messages(
-            self.down,
-            self.up,
-            || !stopping.load(Ordering::Acquire) && fresh() && self.input_unchanged(),
-            can_deliver,
-        );
-        let delivered = messages.is_some_and(|(down, up)| {
-            right.post_pair(
-                stopping,
-                down.as_ref().map(|event| || self.target.post_button(event)),
-                || self.target.post_button(&up),
-                || self.target.recipient_valid(),
-            )
-        });
-        timing::mark(self.id, "direct_click_end");
-        delivered
     }
 
     fn native_events(down: Point, up: Point, token: u32) -> Option<[INPUT; 2]> {
@@ -495,6 +365,164 @@ impl Click {
             Anonymous: INPUT_0 { mi },
         }))
     }
+
+    fn direct(
+        &self,
+        right: &Mutex<ButtonStream>,
+        stopping: &AtomicBool,
+    ) -> Result<(), ReplayFailure> {
+        let foreground = Cell::new(self.foreground);
+        let current = || {
+            self.current(foreground.get(), stopping)
+                && right.lock().unwrap().generation == self.generation
+        };
+        if !current() || !self.cursor_at_release()? {
+            return Err(self.failure("direct_superseded", true));
+        }
+        timing::mark(self.trace, "direct_click_begin");
+        let translate = |err: TargetError| ReplayFailure {
+            win32: err.win32,
+            ..self.failure(err.stage, err.stale)
+        };
+        let (down, up) = self
+            .target
+            .directed_messages(self.down, self.up, current, || {
+                foreground.set(self.target.hwnd() as usize)
+            })
+            .map_err(|error| {
+                if current() {
+                    translate(error)
+                } else {
+                    self.failure("direct_superseded", true)
+                }
+            })?;
+        if !self.cursor_at_release()? {
+            return Err(self.failure("direct_superseded", true));
+        }
+        post_directed(
+            right,
+            self.generation,
+            || self.current(foreground.get(), stopping),
+            down.as_ref().map(|event| || self.target.post_button(event)),
+            || self.target.post_button(&up),
+            || self.target.recipient_valid(),
+        )
+        .map_err(translate)?;
+        timing::mark(self.trace, "direct_click_end");
+        Ok(())
+    }
+}
+
+fn post_directed(
+    right: &Mutex<ButtonStream>,
+    generation: usize,
+    current: impl Fn() -> bool,
+    down: Option<impl FnOnce() -> Result<(), TargetError>>,
+    mut up: impl FnMut() -> Result<(), TargetError>,
+    recipient_valid: impl Fn() -> bool,
+) -> Result<(), TargetError> {
+    let stale = |stage| TargetError {
+        stage,
+        win32: None,
+        stale: true,
+    };
+    let owner = generation.wrapping_add(1);
+    let mut last_error = {
+        let mut state = right.lock().unwrap();
+        if !current()
+            || state.generation != generation
+            || state.physical_down
+            || state.forwarded_down
+        {
+            return Err(stale("direct_superseded"));
+        }
+        let Some(down) = down else { return up() };
+        down()?;
+        match up() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                // A DOWN is already queued. Complete only its UP even during shutdown.
+                state.generation = owner;
+                error
+            }
+        }
+    };
+    for delay in [4, 12, 32] {
+        thread::sleep(Duration::from_millis(delay));
+        if !recipient_valid() {
+            return Err(stale("direct_release_target_lost"));
+        }
+        let state = right.lock().unwrap();
+        if state.generation != owner {
+            return Err(stale("direct_release_superseded"));
+        }
+        match up() {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+fn repair_at_origin(
+    down: Point,
+    cursor: Point,
+    original_activity: usize,
+    current_activity: usize,
+) -> Option<usize> {
+    (cursor == down && original_activity == current_activity).then_some(original_activity)
+}
+
+fn submit_pair(
+    right: &Mutex<ButtonStream>,
+    generation: usize,
+    id: usize,
+    trace: usize,
+    events: &[INPUT; 2],
+    repair_move: impl FnOnce() -> Option<usize>,
+    mut send: impl FnMut(&[INPUT]) -> (u32, Option<u32>),
+) -> Result<(), ReplayFailure> {
+    let failure = |stage, inserted, win32, stale| ReplayFailure {
+        id,
+        stage,
+        inserted: Some(inserted),
+        win32,
+        stale,
+    };
+    timing::mark(trace, "send_input_begin");
+    let (count, code) = send(events);
+    timing::mark(trace, "send_input_end");
+    match count {
+        2 => Ok(()),
+        1 => {
+            let activity = repair_move();
+            let repair = {
+                let mut state = right.lock().unwrap();
+                if state.generation != generation {
+                    return Err(failure("partial_superseded", 1, code, true));
+                }
+                state
+                    .tags
+                    .repair(trace, generation, activity)
+                    .ok_or_else(|| failure("partial_repair_capacity", 1, code, false))?
+            };
+            let mut release = mouse_input(MOUSEEVENTF_RIGHTUP, repair);
+            if activity.is_some() {
+                let mut mouse = unsafe { events[1].Anonymous.mi };
+                mouse.dwExtraInfo = repair as usize;
+                release.Anonymous.mi = mouse;
+            }
+            let (sent, repair_error) = send(&[release]);
+            if sent == 1 {
+                timing::mark(trace, "partial_up_inserted");
+                Ok(())
+            } else {
+                right.lock().unwrap().tags.cancel_repair(repair);
+                Err(failure("partial_up_failed", 1, repair_error, false))
+            }
+        }
+        _ => Err(failure("send_input", count, code, false)),
+    }
 }
 
 pub(super) fn start(
@@ -517,13 +545,16 @@ pub(super) fn start(
                 return;
             }
             for click in clicks {
-                if stopping.load(Ordering::Acquire) {
-                    break;
-                }
-                timing::mark(click.id, "replay_start");
-                if !click.deliver(&right, &stopping) {
-                    timing::mark(click.id, "replay_failed");
-                    let _ = notices.try_send(zh!("wheel.runtime.replay").into());
+                if let Err(failure) = click.direct(&right, &stopping) {
+                    timing::mark(
+                        click.trace,
+                        if failure.stale {
+                            "replay_superseded"
+                        } else {
+                            "replay_failed"
+                        },
+                    );
+                    failure.report(&notices);
                 }
             }
         })

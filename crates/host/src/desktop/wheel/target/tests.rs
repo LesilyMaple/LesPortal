@@ -111,8 +111,29 @@ fn cross_process_child_keeps_its_own_input_identity() {
     assert!(target.receiver() == receiver && target.recipient_valid());
     assert_eq!(target.pid, helper.0.id());
 
+    // Capture belongs to A. The unchanged pointer is over a surface in B's
+    // process. When capture is released, only the prechecked B may take over.
+    let capture_a = Window::new(WS_POPUP, null_mut());
+    let a = MouseRecipient::from_window(capture_a.0).unwrap();
+    let b = MouseRecipient::from_window(root).unwrap();
+    assert_ne!(a.root_pid, b.root_pid);
+    let mut captured = Target::pin(a, host_integrity().unwrap(), 0).unwrap();
+    assert!(!captured.native_surface(Some(b), true));
+    captured.capture_hit = captured.pin_hit(b);
+    assert!(captured.native_surface(Some(a), true));
+    assert!(captured.native_surface(Some(b), true));
+    assert!(!captured.native_surface(Some(b), false));
+    // A different child of the same B root is not the surface hit at DOWN.
+    assert!(!captured.native_surface(Some(receiver), true));
+    let unrelated = Window::new(WS_POPUP, null_mut());
+    assert!(!captured.native_surface(MouseRecipient::from_window(unrelated.0), true));
+    if captured.ceiling > 0 {
+        captured.ceiling = 0;
+        assert!(captured.pin_hit(b).is_none());
+    }
+
     for id in [WM_RBUTTONDOWN, WM_RBUTTONUP] {
-        assert!(target.post_button(&ButtonMessage(id, 0, 0)));
+        target.post_button(&ButtonMessage(id, 0, 0)).unwrap();
     }
     for id in [WM_RBUTTONDOWN, WM_RBUTTONUP] {
         assert_ne!(
@@ -128,7 +149,11 @@ fn cross_process_child_keeps_its_own_input_identity() {
     let replacement_root = Window::new(WS_POPUP, null_mut());
     assert_eq!(unsafe { SetParent(child.0, replacement_root.0) }, root);
     assert!(!target.recipient_valid());
-    assert!(!target.post_button(&ButtonMessage(WM_RBUTTONUP, 0, 0)));
+    assert!(
+        target
+            .post_button(&ButtonMessage(WM_RBUTTONUP, 0, 0))
+            .is_err()
+    );
     drop(child);
     assert!(!target.recipient_valid());
     assert_ne!(unsafe { PostThreadMessageW(root_thread, WM_QUIT, 0, 0) }, 0);

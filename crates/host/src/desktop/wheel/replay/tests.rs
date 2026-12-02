@@ -1,550 +1,405 @@
 use super::*;
-use std::{cell::Cell, ptr::null_mut};
 
-const ORIGINAL: MouseRecipient = MouseRecipient {
-    root: 1,
-    root_pid: 3,
-    child: 2,
-    child_pid: 3,
-};
-
-fn no_directed_up() -> Option<fn() -> bool> {
-    Some(|| panic!("unexpected directed UP"))
+fn static_pair(token: u32) -> [INPUT; 2] {
+    Click::native_events(Point(2, 3), Point(2, 3), token).unwrap()
 }
 
 #[test]
-fn stable_click_round_trips_a_32_bit_token_and_preserves_its_trace_id() {
-    let stream = RIGHT.with(Arc::clone);
-    let token = 0xe314_725a;
-    let point = Point(1, 2);
-    let events = Click::native_events(point, point, token).unwrap();
-    let route = |event: &INPUT, down| {
+fn micro_movement_replays_each_physical_endpoint_and_finishes_at_release() {
+    let (x, y, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let down = Point(x, y);
+    let up = Point(x + 1, y + 1);
+    let events = Click::native_events(down, up, 6);
+    if !(2..=65536).contains(&width) || !(2..=65536).contains(&height) {
+        assert!(events.is_none());
+        return;
+    }
+    let position = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    for (input, (point, button)) in events
+        .unwrap()
+        .iter()
+        .zip([(down, MOUSEEVENTF_RIGHTDOWN), (up, MOUSEEVENTF_RIGHTUP)])
+    {
+        let mouse = unsafe { input.Anonymous.mi };
+        assert_eq!(mouse.dwFlags, position | button);
+        assert_eq!(
+            i64::from(x) + i64::from(mouse.dx) * i64::from(width) / 65536,
+            i64::from(point.0)
+        );
+        assert_eq!(
+            i64::from(y) + i64::from(mouse.dy) * i64::from(height) / 65536,
+            i64::from(point.1)
+        );
+    }
+    assert!(Click::native_events(Point(x - 1, y), up, 6).is_none());
+}
+
+#[test]
+fn stationary_click_uses_two_buttons_without_moving_the_pointer() {
+    let mut tags = Tags::default();
+    let token = tags.normal(74);
+    let events = static_pair(token);
+    for (event, flag) in events
+        .iter()
+        .zip([MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP])
+    {
         let mouse = unsafe { event.Anonymous.mi };
-        assert_eq!(
-            mouse.dwFlags,
-            if down {
-                MOUSEEVENTF_RIGHTDOWN
-            } else {
-                MOUSEEVENTF_RIGHTUP
-            }
-        );
-        // The Win10 mouse stack retains just the DWORD from dwExtraInfo.
-        let received = mouse.dwExtraInfo as u32 as usize;
-        assert_eq!(mouse.dwExtraInfo, received);
-        let (wire_token, trace_id) = tagged(received).unwrap();
-        assert_eq!((wire_token, trace_id), (token, 74));
-        assert!(stream.route_native(wire_token, down, Some(ORIGINAL)));
-        if down {
-            stream.acknowledge_down(wire_token, true);
-        }
-    };
-    for inserted in [1, 2] {
-        assert!(stream.insert_pair(
-            token,
-            74,
-            ORIGINAL,
-            &AtomicBool::new(false),
-            || {
-                assert_eq!(tagged(0), None);
-                assert_eq!(tagged(token as usize - 1), None);
-                route(&events[0], true);
-                if inserted == 2 {
-                    route(&events[1], false);
-                }
-                inserted
-            },
-            || {
-                assert_eq!(inserted, 1);
-                route(&repair_release(token), false);
-                true
-            },
-            no_directed_up
-        ));
+        assert_eq!(mouse.dwFlags, flag);
+        assert_eq!(mouse.dwExtraInfo, token as usize);
+        assert_eq!(tags.trace_id(mouse.dwExtraInfo as u32), Some(74));
     }
-    assert_eq!(tagged(token as usize), None);
-}
-
-fn unobserved_pair(token: u32) -> NativePair {
-    NativePair {
-        token,
-        trace_id: token as usize + 100,
-        recipient: ORIGINAL,
-        down: None,
-        forwarded_down: false,
-        up: None,
-    }
+    // Capture can move from a menu to the taskbar, and UP can reenter before
+    // CallNextHookEx returns for DOWN. Ordinary injected events always pass.
+    assert!(tags.allow(token, true, 1));
+    assert!(tags.allow(token, false, 2));
+    assert!(tags.allow(token, true, 3));
+    assert_eq!(tags.trace_id(0), None);
 }
 
 #[test]
-fn missing_callbacks_keep_exact_tokens_and_bound_native_replay() {
-    let stream = ButtonStream::default();
-    let limit = tokens::MAX_OUTSTANDING as u32;
-    {
-        let mut queue = stream.native.lock().unwrap();
-        for token in 1..=limit {
-            assert!(queue.can_insert());
-            queue.active = Some(unobserved_pair(token));
-            queue.retire(2, true, &mut None);
-        }
-    }
-    assert_eq!(
-        stream.native_token(|| panic!("full queue must go directed")),
-        None
+fn normal_click_commits_without_waiting_for_a_hook_receipt() {
+    let right = Mutex::new(ButtonStream::default());
+    let mut calls = 0;
+    let result = submit_pair(
+        &right,
+        0,
+        7,
+        0,
+        &static_pair(80),
+        || None,
+        |events| {
+            calls += 1;
+            assert_eq!(events.len(), 2);
+            // Simulate another hook callback while SendInput is on the stack.
+            right.lock().unwrap().generation += 1;
+            (2, None)
+        },
     );
-    assert!(!stream.route_native(1, true, Some(ORIGINAL)));
-    assert_eq!(stream.native.lock().unwrap().trace_id(1), Some(101));
-    assert!(!stream.route_native(1, false, Some(ORIGINAL)));
-    let mut candidates = [0, 0xff51_5705, 2, 67].into_iter();
-    assert_eq!(stream.native_token(|| candidates.next().unwrap()), Some(67));
-    let queue = stream.native.lock().unwrap();
-    assert_eq!(queue.trace_id(1), None);
-    assert_eq!(queue.trace_id(2), Some(102));
+    assert!(result.is_ok());
+    assert_eq!(calls, 1);
 }
 
 #[test]
-fn partial_insert_reserves_only_endpoints_accepted_by_windows() {
-    let stream = ButtonStream::default();
-    {
-        let mut queue = stream.native.lock().unwrap();
-        queue.active = Some(unobserved_pair(1));
-        queue.retire(0, false, &mut None);
-        assert_eq!(queue.trace_id(1), None);
-        queue.active = Some(unobserved_pair(2));
-        queue.retire(1, false, &mut None);
-    }
-    assert!(!stream.route_native(2, false, Some(ORIGINAL)));
-    assert_eq!(stream.native.lock().unwrap().trace_id(2), Some(102));
-    assert!(!stream.route_native(2, true, Some(ORIGINAL)));
-    assert_eq!(stream.native.lock().unwrap().trace_id(2), None);
-}
-
-#[test]
-fn late_up_belongs_only_to_the_original_receiver_and_owner() {
-    let other = MouseRecipient {
-        child: 9,
-        ..ORIGINAL
-    };
-    for (owner, receiver, allow) in [
-        (RightOwner::Replay(5, ORIGINAL), ORIGINAL, true),
-        (RightOwner::Replay(5, ORIGINAL), other, false),
-        (RightOwner::Native, ORIGINAL, false),
-        (RightOwner::Replay(6, ORIGINAL), ORIGINAL, false),
-    ] {
-        let stream = ButtonStream::default();
-        {
-            let mut queue = stream.native.lock().unwrap();
-            queue.active = Some(NativePair {
-                down: Some(true),
-                forwarded_down: true,
-                ..unobserved_pair(5)
-            });
-            queue.retire(2, true, &mut None);
-        }
-        *stream.owner.lock().unwrap() = owner;
-        assert_eq!(stream.route_native(5, false, Some(receiver)), allow);
-        assert_eq!(stream.native.lock().unwrap().trace_id(5), None);
-    }
-}
-
-#[test]
-fn pending_down_ack_suppresses_early_up_and_repairs_only_confirmed_missing_releases() {
-    for (up_enqueued, forwarded, still_owner) in [
-        (true, true, true),
-        (true, false, true),
-        (false, true, true),
-        (false, false, true),
-        (false, true, false),
-    ] {
-        let stream = ButtonStream::default();
-        let posted = Arc::new(AtomicUsize::new(0));
-        let count = posted.clone();
-        assert!(!stream.insert_pair(
-            9,
-            81,
-            ORIGINAL,
-            &AtomicBool::new(false),
-            || {
-                assert!(stream.route_native(9, true, Some(ORIGINAL)));
-                if up_enqueued { 2 } else { 1 }
-            },
-            || false,
-            || Some(move || {
-                count.fetch_add(1, Ordering::Relaxed);
-                true
-            })
-        ));
-        assert_eq!(stream.native.lock().unwrap().trace_id(9), Some(81));
-        if up_enqueued {
-            // A nested UP reaches the hook before CallNextHookEx returns for DOWN.
-            assert!(!stream.route_native(9, false, Some(ORIGINAL)));
-        }
-        if !still_owner {
-            *stream.owner.lock().unwrap() = RightOwner::Native;
-        }
-        assert_eq!(posted.load(Ordering::Relaxed), 0);
-        stream.acknowledge_down(9, forwarded);
-        stream.acknowledge_down(9, forwarded);
-        assert_eq!(
-            posted.load(Ordering::Relaxed),
-            usize::from(forwarded && still_owner)
-        );
-        assert_eq!(stream.native.lock().unwrap().trace_id(9), None);
-    }
-}
-
-#[test]
-fn native_pair_waits_for_hook_and_rejects_a_new_native_press() {
-    let stream = ButtonStream::default();
-    let stop = AtomicBool::new(false);
-    let (inserted, receive) = mpsc::sync_channel(0);
-    thread::scope(|scope| {
-        let replay = scope.spawn(|| {
-            stream.insert_pair(
-                11,
-                0,
-                ORIGINAL,
-                &stop,
-                || {
-                    inserted.send(()).unwrap();
-                    2
-                },
-                || panic!("duplicate UP"),
-                no_directed_up,
-            )
-        });
-        receive.recv().unwrap();
-        // The worker stays alive across shutdown to receive the hook's decision.
-        stop.store(true, Ordering::Release);
-        assert!(!replay.is_finished());
-        assert!(stream.route_native(11, true, Some(ORIGINAL)));
-        stream.acknowledge_down(11, true);
-        assert!(!stream.route_native(10, false, Some(ORIGINAL)));
-        assert!(stream.route_native(11, false, Some(ORIGINAL)));
-        assert!(replay.join().unwrap());
-    });
-    assert!(!stream.insert_pair(
-        12,
+fn insertion_failure_preserves_the_count_and_error_without_repeating_the_pair() {
+    let right = Mutex::new(ButtonStream::default());
+    let failure = submit_pair(
+        &right,
         0,
-        ORIGINAL,
-        &stop,
-        || panic!("DOWN during shutdown"),
-        || panic!(),
-        no_directed_up
-    ));
-
-    stop.store(false, Ordering::Release);
-    let delivered = stream.insert_pair(
-        13,
+        7,
         0,
-        ORIGINAL,
-        &stop,
-        || {
-            *stream.owner.lock().unwrap() = RightOwner::Native;
-            assert!(!stream.route_native(13, true, Some(ORIGINAL)));
-            assert!(!stream.route_native(13, false, Some(ORIGINAL)));
-            2
+        &static_pair(80),
+        || None,
+        |events| {
+            assert_eq!(events.len(), 2);
+            (0, Some(5))
         },
-        || panic!("both events were already inserted"),
-        no_directed_up,
-    );
-    assert!(!delivered);
-    assert!(*stream.owner.lock().unwrap() == RightOwner::Native);
-}
-
-#[test]
-fn partial_native_pair_retries_only_the_release_and_bounds_failure() {
-    let stream = ButtonStream::default();
-    let stop = AtomicBool::new(false);
-    let attempts = Cell::new(0);
-    let inserted = |id| {
-        assert!(stream.route_native(id, true, Some(ORIGINAL)));
-        stream.acknowledge_down(id, true);
-        1
-    };
-    assert!(stream.insert_pair(
-        21,
-        0,
-        ORIGINAL,
-        &stop,
-        || inserted(21),
-        || {
-            attempts.set(attempts.get() + 1);
-            if attempts.get() == 1 {
-                return false;
-            }
-            assert!(stream.route_native(21, false, Some(ORIGINAL)));
-            true
-        },
-        no_directed_up
-    ));
-    assert_eq!(attempts.get(), 2);
-    assert!(!stream.route_native(21, false, Some(ORIGINAL)));
-    attempts.set(0);
-    assert!(!stream.insert_pair(
-        22,
-        0,
-        ORIGINAL,
-        &stop,
-        || inserted(22),
-        || {
-            attempts.set(attempts.get() + 1);
-            false
-        },
-        || None::<fn() -> bool>
-    ));
-    assert_eq!(attempts.get(), 4);
-    *stream.owner.lock().unwrap() = RightOwner::Native;
-    assert!(!stream.route_native(22, false, Some(ORIGINAL)));
-    assert!(*stream.owner.lock().unwrap() == RightOwner::Native);
-}
-
-#[test]
-fn partial_replay_never_releases_a_different_window_during_shutdown() {
-    let stream = ButtonStream::default();
-    let stop = AtomicBool::new(false);
-    let next_window = MouseRecipient {
-        child: 7,
-        ..ORIGINAL
-    };
-    assert!(!stream.insert_pair(
-        24,
-        0,
-        ORIGINAL,
-        &stop,
-        || {
-            assert!(stream.route_native(24, true, Some(ORIGINAL)));
-            stream.acknowledge_down(24, true);
-            stop.store(true, Ordering::Release);
-            1
-        },
-        || {
-            assert!(!stream.route_native(24, false, Some(next_window)));
-            true
-        },
-        || None::<fn() -> bool>,
-    ));
-    // The only inserted UP was already rejected. A later event with this tag
-    // cannot stand in for it.
-    assert!(!stream.route_native(24, false, Some(ORIGINAL)));
-    assert_eq!(stream.native.lock().unwrap().trace_id(24), None);
-}
-
-fn receiver_queue() -> (
-    MouseRecipient,
-    mpsc::Sender<()>,
-    thread::JoinHandle<Vec<u32>>,
-) {
-    let (ready, receive_hwnd) = mpsc::channel();
-    let (finish, wait) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                windows_sys::w!("STATIC"),
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        assert!(!hwnd.is_null(), "{}", std::io::Error::last_os_error());
-        ready.send(hwnd as usize).unwrap();
-        let _ = wait.recv();
-        let mut messages = Vec::new();
-        let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, hwnd, WM_RBUTTONDOWN, WM_RBUTTONUP, PM_REMOVE) } != 0
-        {
-            messages.push(msg.message);
-        }
-        assert_ne!(unsafe { DestroyWindow(hwnd) }, 0);
-        messages
-    });
-    let hwnd = receive_hwnd.recv().unwrap();
-    (
-        MouseRecipient {
-            root: hwnd,
-            root_pid: std::process::id(),
-            child: hwnd,
-            child_pid: std::process::id(),
-        },
-        finish,
-        worker,
     )
-}
-
-#[test]
-fn rejected_native_up_completes_only_the_original_receiver_queue_even_while_stopping() {
-    let (original, finish_a, queue_a) = receiver_queue();
-    let (other, finish_b, queue_b) = receiver_queue();
-    let post =
-        |target: MouseRecipient, msg| unsafe { PostMessageW(target.child as _, msg, 0, 0) != 0 };
-    let stream = ButtonStream::default();
-    for inserted in [1, 2] {
-        let id = 50 + inserted;
-        let stop = AtomicBool::new(false);
-        let route_up = || {
-            if stream.route_native(id, false, Some(other)) {
-                assert!(post(other, WM_RBUTTONUP));
-            }
-        };
-        assert!(stream.insert_pair(
-            id,
-            0,
-            original,
-            &stop,
-            || {
-                assert!(stream.route_native(id, true, Some(original)));
-                assert!(post(original, WM_RBUTTONDOWN));
-                stream.acknowledge_down(id, true);
-                stop.store(true, Ordering::Release);
-                if inserted == 2 {
-                    route_up();
-                }
-                inserted
-            },
-            || {
-                assert_eq!(inserted, 1);
-                route_up();
-                true
-            },
-            || Some(move || post(original, WM_RBUTTONUP))
-        ));
-        assert!(!stream.route_native(id, false, Some(original)));
-    }
-    finish_a.send(()).unwrap();
-    finish_b.send(()).unwrap();
+    .unwrap_err();
     assert_eq!(
-        queue_a.join().unwrap(),
-        [WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP]
+        (failure.id, failure.stage, failure.inserted, failure.win32),
+        (7, "send_input", Some(0), Some(5))
     );
-    assert!(queue_b.join().unwrap().is_empty());
+    assert!(!failure.stale);
 }
 
 #[test]
-fn missing_acknowledgement_or_new_owner_never_gets_a_directed_release() {
-    let stream = ButtonStream::default();
-    let stop = AtomicBool::new(false);
-    let id = 61;
-    for (token, forwarded) in [(id, true), (id + 2, false)] {
-        assert!(!stream.insert_pair(
-            token,
+fn one_inserted_event_repairs_only_up_once_even_when_it_fails() {
+    for repair_succeeds in [true, false] {
+        let right = Mutex::new(ButtonStream::default());
+        let mut calls = 0;
+        let result = submit_pair(
+            &right,
             0,
-            ORIGINAL,
-            &stop,
-            || {
-                assert!(stream.route_native(token, true, Some(ORIGINAL)));
-                stream.acknowledge_down(token, forwarded);
-                if !forwarded {
-                    assert!(!stream.route_native(token, false, None));
+            8,
+            70,
+            &static_pair(81),
+            || None,
+            |events| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(events.len(), 2);
+                        (1, None)
+                    }
+                    2 => {
+                        assert_eq!(events.len(), 1);
+                        let mouse = unsafe { events[0].Anonymous.mi };
+                        assert_eq!(mouse.dwFlags, MOUSEEVENTF_RIGHTUP);
+                        let token = mouse.dwExtraInfo as u32;
+                        assert_ne!(token, 81);
+                        let mut state = right.lock().unwrap();
+                        assert_eq!(state.tags.trace_id(token), Some(70));
+                        if repair_succeeds {
+                            assert!(state.tags.allow(token, false, 0));
+                            (1, None)
+                        } else {
+                            (0, Some(5))
+                        }
+                    }
+                    _ => panic!("duplicate repair"),
                 }
-                2
             },
-            || panic!("UP was already inserted"),
-            no_directed_up
-        ));
-    }
-    for original_live in [false, true] {
-        assert!(!stream.insert_pair(
-            id + 1,
-            0,
-            ORIGINAL,
-            &stop,
-            || {
-                assert!(stream.route_native(id + 1, true, Some(ORIGINAL)));
-                stream.acknowledge_down(id + 1, true);
-                assert!(!stream.route_native(id + 1, false, None));
-                2
-            },
-            || panic!("UP was already inserted"),
-            || {
-                if original_live {
-                    *stream.owner.lock().unwrap() = RightOwner::Native;
-                }
-                original_live.then_some(|| panic!("new owner got the UP"))
-            }
-        ));
+        );
+        assert_eq!(calls, 2);
+        if repair_succeeds {
+            result.unwrap();
+        } else {
+            let failure = result.unwrap_err();
+            assert_eq!(
+                (failure.stage, failure.inserted, failure.win32),
+                ("partial_up_failed", Some(1), Some(5))
+            );
+        }
     }
 }
 
 #[test]
-fn directed_pair_repairs_the_original_windows_message_queue_while_stopping() {
-    // A message-only window belongs to this test's private thread queue; this never
-    // moves the desktop pointer, installs a system hook, activates a window or sends input.
+fn partial_pair_never_releases_a_new_physical_or_forwarded_owner() {
+    let right = Mutex::new(ButtonStream::default());
+    let result = submit_pair(
+        &right,
+        0,
+        10,
+        0,
+        &static_pair(83),
+        || None,
+        |events| {
+            assert_eq!(events.len(), 2);
+            right.lock().unwrap().generation += 1;
+            (1, None)
+        },
+    );
+    let failure = result.unwrap_err();
+    assert!(failure.stale);
+    assert_eq!(failure.inserted, Some(1));
+
+    let mut tags = Tags::default();
+    let first = tags.repair(4, 2, None).unwrap();
+    let second = tags.repair(6, 3, None).unwrap();
+    assert!(!tags.allow(first, false, 3));
+    assert!(tags.allow(second, false, 3));
+}
+
+#[test]
+fn partial_micro_movement_restores_only_an_unchanged_pointer_and_route() {
+    let down = Point(7, 8);
+    let up = Point(9, 10);
+    for (cursor, activity, same_route, restore) in [
+        (down, 5, true, true),
+        (up, 5, true, false),
+        (Point(8, 8), 5, true, false),
+        (down, 6, true, false),
+        (down, 5, false, false),
+    ] {
+        let state = Mutex::new(ButtonStream::default());
+        let mut events = static_pair(73);
+        let mut original_up = unsafe { events[1].Anonymous.mi };
+        original_up.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        original_up.dx = 893;
+        original_up.dy = 1234;
+        events[1].Anonymous.mi = original_up;
+        let mut calls = 0;
+        submit_pair(
+            &state,
+            0,
+            15,
+            0,
+            &events,
+            || repair_at_origin(down, cursor, 5, activity).filter(|_| same_route),
+            |submitted| {
+                calls += 1;
+                if calls == 1 {
+                    return (1, None);
+                }
+                assert_eq!(submitted.len(), 1);
+                let mouse = unsafe { submitted[0].Anonymous.mi };
+                let token = mouse.dwExtraInfo as u32;
+                let mut state = state.lock().unwrap();
+                if restore {
+                    assert_eq!(
+                        (mouse.dwFlags, mouse.dx, mouse.dy),
+                        (original_up.dwFlags, 893, 1234)
+                    );
+                    assert!(state.tags.allow_move(token, 0, activity));
+                } else {
+                    assert_eq!(
+                        (mouse.dwFlags, mouse.dx, mouse.dy),
+                        (MOUSEEVENTF_RIGHTUP, 0, 0)
+                    );
+                }
+                assert!(state.tags.allow(token, false, 0));
+                (1, None)
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+    }
+}
+
+#[test]
+fn delayed_repair_movement_cannot_override_new_input_even_after_button_up() {
+    for (generation, activity) in [(2, 24), (3, 23)] {
+        let mut tags = Tags::default();
+        let repair = tags.repair(5, 2, Some(23)).unwrap();
+        assert!(tags.allow(repair, false, 2));
+        assert_eq!(tags.trace_id(repair), Some(5));
+        assert!(!tags.allow_move(repair, generation, activity));
+        assert_eq!(tags.trace_id(repair), None);
+    }
+}
+
+#[test]
+fn regular_clicks_keep_working_when_repair_callbacks_are_missing() {
+    let mut tags = Tags::default();
+    let mut waiting = Vec::new();
+    while let Some(repair) = tags.repair(8, 1, None) {
+        waiting.push(repair);
+    }
+    let normal = tags.normal(10);
+    assert!(tags.allow(normal, true, 1) && tags.allow(normal, false, 1));
+    for repair in waiting {
+        assert!(!tags.allow(repair, false, 2));
+    }
+    assert!(tags.repair(12, 2, None).is_some());
+}
+
+#[test]
+fn directed_pair_completes_a_queued_down_during_shutdown_and_blocks_new_work() {
+    // This uses only the calling thread's private message queue.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
             windows_sys::w!("STATIC"),
-            null_mut(),
+            std::ptr::null(),
             0,
             0,
             0,
             0,
             0,
             HWND_MESSAGE,
-            null_mut(),
-            null_mut(),
-            null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
         )
     };
-    assert!(!hwnd.is_null(), "{}", std::io::Error::last_os_error());
-    let stream = ButtonStream::default();
-    let stop = AtomicBool::new(false);
-    let post = |msg| unsafe { PostMessageW(hwnd, msg, 0, 0) != 0 };
-    let attempted = Cell::new(0);
-    assert!(stream.post_pair(
-        &stop,
+    assert!(!hwnd.is_null());
+    let post = |msg| {
+        if unsafe { PostMessageW(hwnd, msg, 0, 0) } != 0 {
+            Ok(())
+        } else {
+            Err(TargetError {
+                stage: "post",
+                win32: Some(unsafe { GetLastError() }),
+                stale: false,
+            })
+        }
+    };
+    let right = Mutex::new(ButtonStream::default());
+    let stopping = Cell::new(false);
+    let attempts = Cell::new(0);
+    post_directed(
+        &right,
+        0,
+        || !stopping.get(),
         Some(|| {
-            stop.store(true, Ordering::Release);
-            post(WM_RBUTTONDOWN)
+            post(WM_RBUTTONDOWN)?;
+            stopping.set(true);
+            Ok(())
         }),
         || {
-            attempted.set(attempted.get() + 1);
-            attempted.get() >= 3 && post(WM_RBUTTONUP)
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                Err(TargetError {
+                    stage: "post_up",
+                    win32: Some(1816),
+                    stale: false,
+                })
+            } else {
+                post(WM_RBUTTONUP)
+            }
         },
-        || unsafe { IsWindow(hwnd) != 0 }
-    ));
-    assert!(!stream.post_pair(
-        &stop,
+        || unsafe { IsWindow(hwnd) != 0 },
+    )
+    .unwrap();
+    let blocked = post_directed(
+        &right,
+        1,
+        || !stopping.get(),
         Some(|| panic!("new DOWN during shutdown")),
         || panic!("unexpected UP"),
-        || true
-    ));
-    let mut messages = Vec::new();
+        || true,
+    )
+    .unwrap_err();
+    assert_eq!((blocked.stale, blocked.stage), (true, "direct_superseded"));
+    let mut observed = Vec::new();
     let mut msg = MSG::default();
     while unsafe { PeekMessageW(&mut msg, hwnd, WM_RBUTTONDOWN, WM_RBUTTONUP, PM_REMOVE) } != 0 {
-        messages.push(msg.message);
+        observed.push(msg.message);
     }
     assert_ne!(unsafe { DestroyWindow(hwnd) }, 0);
-    assert_eq!(messages, [WM_RBUTTONDOWN, WM_RBUTTONUP]);
-    assert_eq!(attempted.get(), 3);
+    assert_eq!(observed, [WM_RBUTTONDOWN, WM_RBUTTONUP]);
+    assert_eq!(attempts.get(), 2);
 }
 
 #[test]
-fn failed_directed_release_never_releases_a_new_owner_or_an_invalid_recipient() {
-    for recipient_valid in [true, false] {
-        let stream = ButtonStream::default();
-        let attempted = Cell::new(0);
-        let stop = AtomicBool::new(false);
-        assert!(!stream.post_pair(
-            &stop,
-            Some(|| true),
+fn directed_repair_preserves_a_new_owner_and_stops_for_a_destroyed_receiver() {
+    for recipient_alive in [true, false] {
+        let state = Mutex::new(ButtonStream::default());
+        let attempts = Cell::new(0);
+        let result = post_directed(
+            &state,
+            0,
+            || true,
+            Some(|| Ok(())),
             || {
-                attempted.set(attempted.get() + 1);
-                false
+                attempts.set(attempts.get() + 1);
+                Err(TargetError {
+                    stage: "post_up",
+                    win32: Some(1816),
+                    stale: false,
+                })
             },
             || {
-                if recipient_valid {
-                    *stream.owner.lock().unwrap() = RightOwner::Native;
+                if recipient_alive {
+                    state.lock().unwrap().generation += 1;
                 }
-                recipient_valid
+                recipient_alive
+            },
+        );
+        let failure = result.unwrap_err();
+        assert!(failure.stale);
+        assert_eq!(
+            failure.stage,
+            if recipient_alive {
+                "direct_release_superseded"
+            } else {
+                "direct_release_target_lost"
             }
-        ));
-        assert_eq!(attempted.get(), 1);
+        );
+        assert_eq!(attempts.get(), 1);
+    }
+}
+
+#[test]
+fn stale_directed_click_never_posts_either_endpoint() {
+    let state = Mutex::new(ButtonStream::default());
+    for (expected_generation, still_current) in [(1, true), (0, false)] {
+        let issue = post_directed(
+            &state,
+            expected_generation,
+            || still_current,
+            Some(|| panic!("stale DOWN")),
+            || panic!("stale UP"),
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!((issue.stage, issue.stale), ("direct_superseded", true));
     }
 }

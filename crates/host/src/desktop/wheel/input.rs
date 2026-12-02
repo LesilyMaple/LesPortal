@@ -3,6 +3,46 @@ use std::cell::Cell;
 
 thread_local! { static TRACE_CLICK: Cell<usize> = const { Cell::new(0) }; }
 
+enum RightRelease {
+    Pass,
+    Consumed,
+    Click {
+        click: replay::Click,
+        worker: mpsc::Sender<replay::Click>,
+        stopping: Arc<AtomicBool>,
+        notices: Notices,
+    },
+}
+
+impl RightRelease {
+    fn consume(self, trace_id: usize) -> bool {
+        match self {
+            Self::Pass => false,
+            Self::Consumed => true,
+            Self::Click {
+                click,
+                worker,
+                stopping,
+                notices,
+            } => {
+                // SendInput can re-enter the hook. The gesture and DRIVER borrow are gone.
+                if let Err(issue) = click.submit(&worker, &stopping) {
+                    timing::mark(
+                        trace_id,
+                        if issue.stale {
+                            "replay_superseded"
+                        } else {
+                            "replay_failed"
+                        },
+                    );
+                    issue.report(&notices);
+                }
+                true
+            }
+        }
+    }
+}
+
 pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && l != 0 {
         let info = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
@@ -15,13 +55,16 @@ pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM)
             None
         };
         if tag.is_none() {
+            replay::note_input_activity();
             crate::desktop::selection::pointer_message(msg);
+        } else if msg == WM_MOUSEMOVE && !replay::allow_tagged_move(info.dwExtraInfo) {
+            return 1;
         }
         if injected {
             if right_button {
                 let down = msg == WM_RBUTTONDOWN;
-                if let Some((token, trace_id)) = tag {
-                    if !replay::route_replay(token, down, Point(info.pt.x, info.pt.y)) {
+                if let Some(trace_id) = tag {
+                    if !replay::allow_tagged(info.dwExtraInfo, down) {
                         return 1;
                     }
                     timing::mouse(
@@ -30,9 +73,6 @@ pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM)
                         info.time,
                     );
                     let result = unsafe { CallNextHookEx(null_mut(), code, w, l) };
-                    if down {
-                        replay::acknowledge_down(token, result == 0);
-                    }
                     timing::mark(
                         trace_id,
                         if down {
@@ -54,6 +94,7 @@ pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM)
             }
             if right_button {
                 let down = msg == WM_RBUTTONDOWN;
+                replay::note_physical_right(down);
                 let id = if down {
                     let id = timing::new_click();
                     TRACE_CLICK.set(id);
@@ -70,14 +111,12 @@ pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM)
                 if id % 2 == 0 {
                     let p = Point(info.pt.x, info.pt.y);
                     let endpoint = replay::Endpoint::capture(p);
-                    let consumed = state(|d| {
-                        if down {
-                            d.begin(endpoint, id)
-                        } else {
-                            d.release(endpoint, info.time, id)
-                        }
-                    })
-                    .unwrap_or(false);
+                    let consumed = if down {
+                        state(|d| d.begin(endpoint, id)).unwrap_or(false)
+                    } else {
+                        state(|d| d.release(endpoint, info.time, id))
+                            .is_some_and(|release| release.consume(id))
+                    };
                     if consumed {
                         timing::mark(id, if down { "down_consumed" } else { "up_consumed" });
                         return 1;
@@ -105,6 +144,7 @@ pub(super) unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM)
 }
 pub(super) unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && l != 0 {
+        replay::note_input_activity();
         let info = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
         if matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
             crate::desktop::hotkey::key_down(info);
@@ -236,11 +276,11 @@ impl DriverState {
         }
         consume
     }
-    fn release(&mut self, release: replay::Endpoint, time: u32, trace_id: usize) -> bool {
+    fn release(&mut self, release: replay::Endpoint, time: u32, trace_id: usize) -> RightRelease {
         let p = release.point;
         self.blocked = None;
         let Some(mut g) = self.session.take() else {
-            return false;
+            return RightRelease::Pass;
         };
         let first_crossing = g.phase.motion(p, g.press.point, g.threshold);
         if g.phase == Phase::Opening {
@@ -249,19 +289,17 @@ impl DriverState {
             if first_crossing {
                 post(OPEN, id);
             }
-            return true;
+            return RightRelease::Consumed;
         }
         match g.phase.release(time, p, g.geometry) {
-            Release::Pass => return false,
+            Release::Pass => return RightRelease::Pass,
             Release::Click => {
-                timing::mark(trace_id, "replay_queued");
-                if self
-                    .replay
-                    .send(replay::Click::new(g.target, g.press, release, trace_id))
-                    .is_err()
-                {
-                    let _ = self.notices.try_send(zh!("wheel.runtime.replay").into());
-                }
+                return RightRelease::Click {
+                    click: replay::Click::new(g.target, g.press, release, g.id, trace_id),
+                    worker: self.replay.clone(),
+                    stopping: self.stopping.clone(),
+                    notices: self.notices.clone(),
+                };
             }
             Release::Cancel => post(HIDE, g.id),
             Release::Slot(slot) => {
@@ -270,7 +308,7 @@ impl DriverState {
                     let _ = self
                         .notices
                         .try_send(zh!("wheel.runtime.targetBlocked").into());
-                    return true;
+                    return RightRelease::Consumed;
                 }
                 if let Some(source) = g.active()
                     && let Some(pick) = &source.slots[slot as usize]
@@ -324,7 +362,7 @@ impl DriverState {
                 }
             }
         }
-        true
+        RightRelease::Consumed
     }
     fn mouse(&mut self, msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
         let at = Point(m.pt.x, m.pt.y);
