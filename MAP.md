@@ -4,6 +4,7 @@
 
 | 任务 | 入口 |
 | --- | --- |
+| 配置或接入 AI 文本生成服务 | [Host 设置与凭据](crates/host/src/catalog/ai.rs)、[能力调用和授权](crates/host/src/library/runtime/ai.rs)、[官方提供者](plugins/ai-provider/README.md)、[SDK 接入与验收](sdk/README.md#使用平台-ai-服务) |
 | 查看日常操作修复顺序和验收方法 | [日常操作问题与修复](07_质量测试与验收/23_日常操作问题与修复.md) |
 | 追踪插件窗口为何没有取得键盘焦点 | [用户入口和前台变化](crates/host/src/desktop/foreground.rs)、[Host 窗口确认和诊断](crates/host/src/session/foreground.rs)、[剪贴板、截图与 SDK 的发行及验收](RUNBOOK.md#插件窗口前台交接-2026-12-01) |
 | 开始协作 | [项目索引](PROJECT_INDEX.md)、[协作约定](AGENTS.md)、[编码输入](AI编码需求输入规则_V2.7.md) |
