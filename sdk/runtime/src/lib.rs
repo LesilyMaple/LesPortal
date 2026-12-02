@@ -112,9 +112,41 @@ impl Wire {
                 self.queued.push_front(Message::Stop);
                 Err(invalid("Host 正在停止插件"))
             }
-            work @ (Message::Invoke { .. } | Message::SetBackground { .. })
-                if self.queued.len() < 32 =>
-            {
+            Message::Cancel { execution_id } => {
+                if let Some(index) = self.queued.iter().position(|m| {
+                    matches!(m, Message::Invoke { execution_id: id, .. } if *id == execution_id)
+                }) {
+                    self.queued.remove(index);
+                    self.send(Message::Cancelled { execution_id })?;
+                }
+                Ok(())
+            }
+            Message::Invoke {
+                execution_id,
+                action_id,
+                parameters,
+            } => {
+                if self.queued.iter().any(
+                    |m| matches!(m, Message::Invoke {execution_id: id, ..} if id == &execution_id),
+                ) {
+                    return Ok(());
+                }
+                if self.queued.len() >= 32 {
+                    return self.error(execution_id.clone(), "BUSY");
+                }
+                self.send(Message::Accepted {
+                    execution_id: execution_id.clone(),
+                })?;
+                self.queued.push_back(Message::Invoke {
+                    execution_id,
+                    action_id,
+                    parameters,
+                });
+                Ok(())
+            }
+            work @ Message::SetBackground { .. } => {
+                self.queued
+                    .retain(|m| !matches!(m, Message::SetBackground { .. }));
                 self.queued.push_back(work);
                 Ok(())
             }
@@ -294,6 +326,7 @@ pub fn serve(bytes: &[u8], mut plugin: impl Plugin) -> io::Result<()> {
             }
             continue;
         }
+        let already_accepted = !wire.queued.is_empty();
         match wire.receive()? {
             Message::Stop => {
                 plugin.set_background(false);
@@ -337,9 +370,11 @@ pub fn serve(bytes: &[u8], mut plugin: impl Plugin) -> io::Result<()> {
                     continue;
                 }
                 action.input.validate(&parameters)?;
-                wire.send(Message::Accepted {
-                    execution_id: execution_id.clone(),
-                })?;
+                if !already_accepted {
+                    wire.send(Message::Accepted {
+                        execution_id: execution_id.clone(),
+                    })?;
+                }
                 completed.push_back((Instant::now(), execution_id.clone()));
                 let mut cx = ActionContext {
                     wire: &mut wire,
