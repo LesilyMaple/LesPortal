@@ -92,8 +92,7 @@ enum Reply {
     #[serde(rename = "en-zh")]
     EnglishToChinese {
         meanings: Vec<Meaning>,
-        #[serde(default)]
-        examples: Vec<Example>,
+        examples: Option<Vec<Example>>,
     },
     #[serde(rename = "zh-en")]
     ChineseToEnglish { alternatives: Vec<Alternative> },
@@ -133,7 +132,10 @@ pub fn parse(
         Reply::EnglishToChinese { meanings, examples }
             if direction != Direction::ChineseToEnglish && !meanings.is_empty() =>
         {
-            Ok(Translation::EnglishToChinese { meanings, examples })
+            Ok(Translation::EnglishToChinese {
+                meanings,
+                examples: examples.unwrap_or_default(),
+            })
         }
         Reply::ChineseToEnglish { alternatives }
             if direction != Direction::EnglishToChinese && !alternatives.is_empty() =>
@@ -193,6 +195,9 @@ mod tests {
         };
         assert_eq!(meanings[0].text, "草稿");
         assert!(examples.is_empty());
+        let sentence =
+            r#"{"direction":"en-zh","meanings":[{"text":"完整句子。"}],"examples":null}"#;
+        assert!(parse(sentence, "stop", Direction::Auto).is_ok());
         assert_eq!(
             parse(reply, "stop", Direction::ChineseToEnglish).unwrap_err(),
             TranslationError::InvalidReply
