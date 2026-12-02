@@ -1,6 +1,6 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-12-01。此处提供 Windows x64 剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
+> 更新于 2026-12-02。此处提供 Windows x64 AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
 
 ## 构建后同步桌面程序
 
@@ -11,6 +11,35 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 ```
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+
+## AI 基础服务 2026-12-02
+
+本机完全退出 LesPortal 后从桌面重新打开。到插件管理导入并启用 [AI 文本服务提供者 0.1.0](target/ai-releases/20261202-win-x64/LesPortal-AI-Provider-0.1.0-win-x64.zip)。从「平台设置 → AI 服务」添加 DeepSeek 或兼容服务，保存地址、模型和自己的 Key，点击「设为默认」。点击「验证模型」会发送一次可能计费的固定短请求。业务插件共用所选的默认连接。
+
+- [独立 SDK 示例 0.1.0](target/ai-releases/20261202-win-x64/LesPortal-AI-SDK-Example-0.1.0-win-x64.zip) 含全文、流式和一次性后台调用的验收动作。只需配置基础服务时可只导入提供者。
+- [离线 SDK](target/ai-releases/20261202-win-x64/LesPortal-SDK-win-x64.zip) 含插件生成器、打包脚本和接入指南。其他电脑可使用[配套空平台 Host](target/ai-releases/20261202-win-x64/LesPortal-Host-win-x64.zip)。
+- 本次采用 SQLite v12。现有设置与离线动作保留。Key 使用当前 Windows 用户的 DPAPI 保护，便携数据移至其他用户后可重新填写。网络适配所用第三方库、锁定版本和维护记录见[提供者依赖说明](plugins/ai-provider/README.md#锁定依赖)。
+
+工作区已通过 Windows x64 Release 离线全目标类型检查并完成构建。四个归档中的程序、清单、脚本和指南均已按文件名和 SHA-256 回读核对。普通与开发模式两个桌面入口指向的 Host SHA-256 均为 `12CCF733E987607B2AADA638C8D625B0B6E8CC14B3DFF4EC4DEE6D2ECC55BEDC`。[发行包 SHA-256](target/ai-releases/20261202-win-x64/SHA256SUMS.txt)
+
+**用户实机验收**
+
+| 操作 | 预期结果 |
+| --- | --- |
+| 分别保存 DeepSeek 和带路径前缀的兼容连接。断网重开，恢复网络后主动验证两个模型 | 配置可离线编辑，各连接分别使用自己的地址、模型和 Key。使用无效 Key 可看到失败原因和执行 ID |
+| 导入 SDK 示例并调用全文、流式。在一次较长的生成中切换默认连接、取消任务，再发起下一次 | 全文有最终结果，流式片段数大于零。在途请求仍归原连接，取消后停止交付，新请求采用新默认值 |
+| 开启示例的常规后台运行，安排一次后台调用。再分别授权和撤销后台 AI 后重复 | 独立授权关闭时显示 `AI_BACKGROUND_DENIED`，授权后显示 `completed`，撤销后新调用再次被拒绝 |
+| 在便携副本中更换已保存连接的服务地址，再停用提供者。用另一 Windows 用户打开该副本 | 更换地址需要重新输入 Key。停用只影响 AI 能力。其他 Windows 用户需要为原连接重填可解密的 Key |
+| 为消费插件开启任务详情留存，用合成文本发起一次调用并检查任务详情、日志及导出诊断 | 可按执行 ID 找到模型调用和失败步骤。任务历史及诊断不含消息、回复正文或 Key |
+| 用亮、暗主题编辑连接，以 Tab 切换各字段，分别查看选中的默认连接和已保存的 Key | 正文、辅助说明、选中态和焦点清晰，已保存的 Key 仅显示配置状态 |
+
+用户可在 Windows x64 MSVC 开发命令行执行以下回归，预期全部通过。真实联网、原生界面与取消效果由用户操作验收。[SDK 验收](sdk/README.md#使用平台-ai-服务) · [上游错误与断流验收](plugins/ai-provider/README.md#用户实机验收)
+
+```bat
+cargo test -p lesportal-host --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo ai_
+cargo test -p lesportal-host --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo switch_and_delete_default_without_forwarding_old_key
+cargo test -p lesportal-ai-provider --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo
+```
 
 ## 插件窗口前台交接 2026-12-01
 
