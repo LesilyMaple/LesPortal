@@ -1,5 +1,6 @@
 {
   "host.ai.title": "AI 服务",
+  "host.ai.internalAction": "此动作用于插件间调用。请前往「平台设置 → AI 服务」管理连接。",
   "host.ai.editConnection": "编辑连接",
   "host.ai.newConnection": "新建连接",
   "host.ai.name": "连接名称",
