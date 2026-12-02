@@ -73,7 +73,7 @@ impl TranslationWindow {
                             .label("翻译")
                             .tooltip("Ctrl+Enter")
                             .tab_stop(true)
-                            .disabled(empty || self.handoff.is_some())
+                            .disabled(empty || self.opening())
                             .on_click(cx.listener(|v, _, _, cx| v.submit(cx))),
                     ),
             )

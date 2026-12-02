@@ -56,6 +56,8 @@ struct Window {
     id: String,
     handoff: Option<Arc<AtomicBool>>,
     confirmed: bool,
+    // Only kept until the first handoff commits; an intervening empty invocation inherits it.
+    prefill: Option<String>,
 }
 
 impl Drop for Window {
@@ -72,6 +74,25 @@ struct Request {
     direction: Direction,
 }
 
+// This short-lived execution only raises the existing window. Its UI and AI still belong to the owner.
+struct Refocus {
+    id: String,
+    handoff: bool,
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for Refocus {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+enum End {
+    Completed(&'static str),
+    Cancelled,
+    Failed(&'static str, Option<u32>),
+}
+
 struct Session<'a> {
     manifest: Manifest,
     runtime: String,
@@ -81,6 +102,7 @@ struct Session<'a> {
     events: &'a Sender<UiEvent>,
     actions: mpsc::Receiver<UiAction>,
     window: Option<Window>,
+    refocus: Option<Refocus>,
     request: Option<Request>,
     sequence: u64,
     completed: VecDeque<String>,
@@ -103,6 +125,7 @@ impl<'a> Session<'a> {
             events,
             actions,
             window: None,
+            refocus: None,
             request: None,
             sequence: 0,
             completed: VecDeque::new(),
@@ -200,8 +223,7 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// A second invocation hands the existing physical window to a fresh foreground execution.
-    /// Its old requests must not publish into the new view, even if cancellation races a reply.
+    /// A new source replaces the owner. A plain reactivation leaves its requests and content intact.
     fn open(
         &mut self,
         id: String,
@@ -209,7 +231,10 @@ impl<'a> Session<'a> {
         parameters: Value,
         handoff: bool,
     ) -> io::Result<()> {
-        if self.completed.contains(&id) || self.window.as_ref().is_some_and(|w| w.id == id) {
+        if self.completed.contains(&id)
+            || self.window.as_ref().is_some_and(|w| w.id == id)
+            || self.refocus.as_ref().is_some_and(|f| f.id == id)
+        {
             return Ok(());
         }
         let valid = self
@@ -228,19 +253,52 @@ impl<'a> Session<'a> {
         self.send(Message::Accepted {
             execution_id: id.clone(),
         })?;
-        if let Some(previous) = self.window.take() {
-            self.cancel_request()?;
-            self.settle(&previous, "reopened")?;
-        }
-        let text = parameters
+        let mut text = parameters
             .get("text")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
+        self.supersede_refocus()?;
+        if text.is_none()
+            && let Some(w) = self.window.as_ref().filter(|w| w.confirmed)
+        {
+            let owner = w.id.clone();
+            let active = Arc::new(AtomicBool::new(true));
+            self.refocus = Some(Refocus {
+                id: id.clone(),
+                handoff,
+                active: active.clone(),
+            });
+            return self.ui(UiEvent::Refocus {
+                owner,
+                execution: id,
+                handoff,
+                active,
+            });
+        }
+        if let Some(mut previous) = self.window.take() {
+            if text.is_none() {
+                text = previous.prefill.take();
+            }
+            self.cancel_request()?;
+            self.settle(
+                &previous.id,
+                if previous.confirmed {
+                    End::Completed("reopened")
+                } else {
+                    End::Cancelled
+                },
+            )?;
+        }
         let handoff = handoff.then(|| Arc::new(AtomicBool::new(true)));
         self.window = Some(Window {
             id: id.clone(),
             confirmed: handoff.is_none(),
+            prefill: if handoff.is_some() {
+                text.clone()
+            } else {
+                None
+            },
             handoff: handoff.clone(),
         });
         self.ui(UiEvent::Open {
@@ -250,27 +308,58 @@ impl<'a> Session<'a> {
         })
     }
 
-    fn settle(&mut self, window: &Window, outcome: &str) -> io::Result<()> {
-        let id = window.id.clone();
-        if window.confirmed {
-            self.send(Message::Result {
-                execution_id: id.clone(),
+    fn settle(&mut self, id: &str, end: End) -> io::Result<()> {
+        match end {
+            End::Completed(outcome) => self.send(Message::Result {
+                execution_id: id.into(),
                 output: json!({"outcome":outcome}),
-            })?;
-        } else {
-            self.send(Message::Cancelled {
-                execution_id: id.clone(),
-            })?;
+            })?,
+            End::Cancelled => self.send(Message::Cancelled {
+                execution_id: id.into(),
+            })?,
+            End::Failed(step, code) => {
+                self.diagnostic(id, None, step, step, code)?;
+                self.error(id.into(), step)?;
+            }
         }
-        self.remember(id);
+        self.remember(id.into());
         Ok(())
     }
 
-    fn close(
-        &mut self,
-        cancelled: bool,
-        failure: Option<(&'static str, Option<u32>)>,
-    ) -> io::Result<()> {
+    fn supersede_refocus(&mut self) -> io::Result<()> {
+        // A plain action.invoke only accepts action.cancelled in response to a Host cancellation.
+        // A superseded foreground handshake, on the other hand, has not successfully presented.
+        if let Some(focus) = &self.refocus {
+            let end = if focus.handoff {
+                End::Cancelled
+            } else {
+                End::Completed("superseded")
+            };
+            self.end_refocus(end)?;
+        }
+        Ok(())
+    }
+
+    fn end_refocus(&mut self, end: End) -> io::Result<()> {
+        let Some(focus) = self.refocus.take() else {
+            return Ok(());
+        };
+        focus.active.store(false, Ordering::Release);
+        let event = if focus.handoff && matches!(end, End::Completed(_)) {
+            UiEvent::ForegroundConfirmed {
+                execution: focus.id.clone(),
+            }
+        } else {
+            UiEvent::EndRefocus {
+                execution: focus.id.clone(),
+            }
+        };
+        self.ui(event)?;
+        self.settle(&focus.id, end)
+    }
+
+    fn close(&mut self, end: End) -> io::Result<()> {
+        self.supersede_refocus()?;
         let Some(window) = self.window.take() else {
             return Ok(());
         };
@@ -282,18 +371,14 @@ impl<'a> Session<'a> {
         self.ui(UiEvent::Close {
             execution: id.clone(),
         })?;
-        match failure {
-            Some((step, system_code)) => {
-                self.diagnostic(id, None, step, step, system_code)?;
-                self.error(id.clone(), step)?;
-            }
-            None if cancelled => self.send(Message::Cancelled {
-                execution_id: id.clone(),
-            })?,
-            None => return self.settle(&window, "closed"),
-        }
-        self.remember(id.clone());
-        Ok(())
+        self.settle(
+            id,
+            if !window.confirmed && matches!(end, End::Completed(_)) {
+                End::Cancelled
+            } else {
+                end
+            },
+        )
     }
 
     fn start_translation(
@@ -393,18 +478,25 @@ impl<'a> Session<'a> {
         })
     }
     fn ui_action(&mut self, action: UiAction) -> io::Result<()> {
-        let Some(window) = self.window.as_ref().filter(|w| w.id == action.execution()) else {
+        let id = action.execution();
+        let refocus = self.refocus.as_ref().filter(|f| f.id == id);
+        let window = self.window.as_ref().filter(|w| w.id == id);
+        if window.is_none() && refocus.is_none() {
             return Ok(());
-        };
+        }
+        let handoff = refocus.is_some_and(|f| f.handoff) || window.is_some_and(|w| !w.confirmed);
         match action {
-            UiAction::ForegroundReady { execution, hwnd } if !window.confirmed => {
+            UiAction::Refocused { .. } if refocus.is_some_and(|f| !f.handoff) => {
+                self.end_refocus(End::Completed("refocused"))
+            }
+            UiAction::ForegroundReady { execution, hwnd } if handoff => {
                 self.send(Message::ForegroundReady {
                     execution_id: execution,
                     window_id: "translation".into(),
                     hwnd,
                 })
             }
-            UiAction::ForegroundAttempted { execution, result } if !window.confirmed => {
+            UiAction::ForegroundAttempted { execution, result } if handoff => {
                 self.send(Message::ForegroundAttempted {
                     execution_id: execution,
                     activated: result.is_ok(),
@@ -416,16 +508,26 @@ impl<'a> Session<'a> {
                 request,
                 source,
                 direction,
-            } if window.confirmed => self.start_translation(execution, request, source, direction),
+            } if window.is_some_and(|w| w.confirmed) => {
+                self.start_translation(execution, request, source, direction)
+            }
             UiAction::CancelRequest { request, .. }
-                if self.request.as_ref().is_some_and(|r| r.ui_id == request) =>
+                if window.is_some()
+                    && self.request.as_ref().is_some_and(|r| r.ui_id == request) =>
             {
                 self.cancel_request()
             }
-            UiAction::Close { .. } => self.close(false, None),
+            UiAction::Close { .. } if window.is_some() => self.close(End::Completed("closed")),
             UiAction::Failed {
                 step, system_code, ..
-            } => self.close(false, Some((step, system_code))),
+            } => {
+                let end = End::Failed(step, system_code);
+                if refocus.is_some() {
+                    self.end_refocus(end)
+                } else {
+                    self.close(end)
+                }
+            }
             UiAction::Report {
                 execution,
                 step,
@@ -439,7 +541,10 @@ impl<'a> Session<'a> {
         let mode = setting("LESPORTAL_START_MODE")?;
         let mut active = mode == "normal";
         loop {
-            while client_has_data(&self.pipe)? {
+            // With no window there is no UI work until the next Host invocation.
+            let mut idle = self.window.is_none();
+            while idle || client_has_data(&self.pipe)? {
+                idle = false;
                 let message = self.receive()?;
                 let handoff = matches!(message, Message::ForegroundInvoke { .. });
                 match message {
@@ -462,9 +567,13 @@ impl<'a> Session<'a> {
                         expected_foreground,
                     } => {
                         if self
-                            .window
+                            .refocus
                             .as_ref()
-                            .is_some_and(|w| w.id == execution_id && !w.confirmed)
+                            .is_some_and(|f| f.id == execution_id && f.handoff)
+                            || self
+                                .window
+                                .as_ref()
+                                .is_some_and(|w| w.id == execution_id && !w.confirmed)
                         {
                             self.ui(UiEvent::ForegroundProceed {
                                 execution: execution_id,
@@ -477,20 +586,30 @@ impl<'a> Session<'a> {
                         status,
                         system_code,
                     } => {
-                        if let Some(w) = self
+                        let end = match status.as_str() {
+                            "activated" => End::Completed("refocused"),
+                            "cancelled" => End::Cancelled,
+                            _ => End::Failed("WINDOW_FOREGROUND_FAILED", system_code),
+                        };
+                        if self
+                            .refocus
+                            .as_ref()
+                            .is_some_and(|f| f.id == execution_id && f.handoff)
+                        {
+                            self.end_refocus(end)?;
+                        } else if let Some(w) = self
                             .window
                             .as_mut()
                             .filter(|w| w.id == execution_id && !w.confirmed)
                         {
-                            if status == "activated" {
+                            if matches!(end, End::Completed(_)) {
                                 w.confirmed = true;
+                                w.prefill = None;
                                 self.ui(UiEvent::ForegroundConfirmed {
                                     execution: execution_id,
                                 })?;
-                            } else if status == "cancelled" {
-                                self.close(true, None)?;
                             } else {
-                                self.close(false, Some(("WINDOW_FOREGROUND_FAILED", system_code)))?;
+                                self.close(end)?;
                             }
                         }
                     }
@@ -501,12 +620,14 @@ impl<'a> Session<'a> {
                         error,
                     } => self.reply(request_id, child, output, error)?,
                     Message::Cancel { execution_id } => {
-                        if self.window.as_ref().is_some_and(|w| w.id == execution_id) {
-                            self.close(true, None)?
+                        if self.refocus.as_ref().is_some_and(|f| f.id == execution_id) {
+                            self.end_refocus(End::Cancelled)?;
+                        } else if self.window.as_ref().is_some_and(|w| w.id == execution_id) {
+                            self.close(End::Cancelled)?
                         }
                     }
                     Message::Ping { sequence } => self.send(Message::Pong { sequence })?,
-                    Message::SetBackground { enabled: false } => {
+                    Message::SetBackground { .. } => {
                         self.send(Message::BackgroundState { enabled: false })?
                     }
                     Message::PrepareUpgrade {
@@ -522,7 +643,7 @@ impl<'a> Session<'a> {
                     }
                     Message::ActivateUpgrade if mode != "upgrade-check" => active = true,
                     Message::Stop => {
-                        self.close(true, None)?;
+                        self.close(End::Completed("closed"))?;
                         return Ok(());
                     }
                     _ => return Err(io::Error::other("翻译会话收到意外消息")),
@@ -537,11 +658,9 @@ impl<'a> Session<'a> {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(if self.window.is_some() {
-                8
-            } else {
-                25
-            }));
+            if self.window.is_some() {
+                thread::sleep(Duration::from_millis(8));
+            }
         }
     }
 }

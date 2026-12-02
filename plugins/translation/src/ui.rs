@@ -22,6 +22,12 @@ use std::{
 type Handoff = Option<Arc<AtomicBool>>;
 type OpenWindow = (AnyWindowHandle, Entity<TranslationWindow>);
 
+struct PendingHandoff {
+    execution: String,
+    active: Arc<AtomicBool>,
+    attempted: bool,
+}
+
 pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -47,17 +53,37 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
                                 {
                                     continue;
                                 }
-                                if let Some((handle, _)) = &open
-                                    && let Ok(hwnd) = handle.update(cx, |_, w, _| {
-                                        lesportal_ui::foreground_window_handle(w)
-                                    })
-                                {
-                                    // Restoring can synchronously deliver native resize messages to GPUI.
-                                    placement::restore_if_minimized(hwnd);
-                                }
+                                let _ = restore_window(open.as_ref(), None, cx);
                                 cx.update(|cx| {
                                     open_for(&mut open, &tx, execution, text, handoff, cx)
                                 });
+                            }
+                            UiEvent::Refocus {
+                                owner,
+                                execution,
+                                handoff,
+                                active,
+                            } => {
+                                if !active.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                let refocused = restore_window(open.as_ref(), Some(&owner), cx)
+                                    .is_some_and(|(handle, view)| {
+                                        handle
+                                            .update(cx, |_, w, cx| {
+                                                view.update(cx, |v, cx| {
+                                                    v.refocus(&execution, handoff, active, w, cx)
+                                                })
+                                            })
+                                            .unwrap_or(false)
+                                    });
+                                if !refocused {
+                                    let _ = tx.send(UiAction::Failed {
+                                        execution,
+                                        step: "WINDOW_REFOCUS_FAILED",
+                                        system_code: None,
+                                    });
+                                }
                             }
                             UiEvent::ForegroundProceed {
                                 execution,
@@ -107,6 +133,23 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
                 .detach();
             });
         });
+}
+
+fn restore_window<'a>(
+    open: Option<&'a OpenWindow>,
+    owner: Option<&str>,
+    cx: &mut AsyncApp,
+) -> Option<&'a OpenWindow> {
+    let window @ (handle, view) = open?;
+    let hwnd = handle
+        .update(cx, |_, w, cx| {
+            let v = view.read(cx);
+            (!v.closing && owner.is_none_or(|owner| v.execution == owner))
+                .then(|| lesportal_ui::foreground_window_handle(w))
+        })
+        .ok()??;
+    // Restoring can synchronously deliver native resize messages to GPUI.
+    placement::restore_if_minimized(hwnd).then_some(window)
 }
 
 fn open_for(
@@ -183,13 +226,36 @@ struct TranslationWindow {
     direction: Direction,
     result: ResultView,
     sequence: u64,
-    handoff: Handoff,
-    attempted: bool,
+    handoff: Option<PendingHandoff>,
     auto_submit: bool,
     closing: bool,
 }
 
 impl TranslationWindow {
+    fn refocus(
+        &mut self,
+        execution: &str,
+        handoff: bool,
+        active: Arc<AtomicBool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.closing || !active.load(Ordering::Acquire) {
+            return false;
+        }
+        // The active translation and its parent remain attached to this window.
+        if handoff {
+            self.prepare_handoff(execution.to_owned(), active, w);
+        } else {
+            w.activate_window();
+            self.input.read(cx).focus_handle(cx).focus(w, cx);
+            let _ = self.tx.send(UiAction::Refocused {
+                execution: execution.to_owned(),
+            });
+        }
+        true
+    }
+
     fn new(tx: Sender<UiAction>, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(w, cx)
@@ -232,7 +298,6 @@ impl TranslationWindow {
             result: ResultView::Idle,
             sequence: 0,
             handoff: None,
-            attempted: false,
             auto_submit: false,
             closing: false,
         }
@@ -251,8 +316,7 @@ impl TranslationWindow {
         }
         self.auto_submit = false;
         self.execution = execution;
-        self.handoff = handoff;
-        self.attempted = false;
+        self.handoff = None;
         if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
             self.invalidate();
             self.input.update(cx, |field, cx| {
@@ -263,17 +327,32 @@ impl TranslationWindow {
             self.source = self.input.read(cx).value();
             self.auto_submit = true;
         }
-        if self.handoff.is_some() {
-            let _ = self.tx.send(UiAction::ForegroundReady {
-                execution: self.execution.clone(),
-                hwnd: lesportal_ui::foreground_window_handle(w),
-            });
+        if let Some(active) = handoff {
+            self.prepare_handoff(self.execution.clone(), active, w);
         } else {
             w.activate_window();
             self.input.read(cx).focus_handle(cx).focus(w, cx);
             self.submit_prefill(cx);
         }
         cx.notify();
+    }
+
+    fn prepare_handoff(&mut self, execution: String, active: Arc<AtomicBool>, w: &Window) {
+        self.handoff = Some(PendingHandoff {
+            execution: execution.clone(),
+            active,
+            attempted: false,
+        });
+        let _ = self.tx.send(UiAction::ForegroundReady {
+            execution,
+            hwnd: lesportal_ui::foreground_window_handle(w),
+        });
+    }
+
+    fn opening(&self) -> bool {
+        self.handoff
+            .as_ref()
+            .is_some_and(|h| h.execution == self.execution)
     }
 
     fn submit_prefill(&mut self, cx: &mut Context<Self>) {
@@ -283,12 +362,15 @@ impl TranslationWindow {
     }
 
     fn take_target(&mut self, execution: &str, w: &Window) -> Option<(u64, Arc<AtomicBool>)> {
-        if self.closing || self.attempted || self.execution != execution {
+        let handoff = self.handoff.as_mut()?;
+        if self.closing || handoff.attempted || handoff.execution != execution {
             return None;
         }
-        let active = self.handoff.clone()?;
-        self.attempted = true;
-        Some((lesportal_ui::foreground_window_handle(w), active))
+        handoff.attempted = true;
+        Some((
+            lesportal_ui::foreground_window_handle(w),
+            handoff.active.clone(),
+        ))
     }
 
     fn receive(&mut self, event: UiEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -296,12 +378,27 @@ impl TranslationWindow {
             return;
         }
         match event {
-            UiEvent::ForegroundConfirmed { execution } if execution == self.execution => {
+            UiEvent::ForegroundConfirmed { execution }
+                if self
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|h| h.execution == execution) =>
+            {
                 self.handoff = None;
                 if placement::is_foreground(w) {
                     self.input.read(cx).focus_handle(cx).focus(w, cx);
                 }
-                self.submit_prefill(cx);
+                if execution == self.execution {
+                    self.submit_prefill(cx);
+                }
+            }
+            UiEvent::EndRefocus { execution }
+                if self
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|h| h.execution == execution) =>
+            {
+                self.handoff = None;
             }
             UiEvent::Translated {
                 execution,
@@ -342,7 +439,7 @@ impl TranslationWindow {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.closing || self.handoff.is_some() {
+        if self.closing || self.opening() {
             return;
         }
         self.sync_source(cx);

@@ -7,6 +7,15 @@ pub enum UiEvent {
         text: Option<String>,
         handoff: Option<Arc<AtomicBool>>,
     },
+    Refocus {
+        owner: String,
+        execution: String,
+        handoff: bool,
+        active: Arc<AtomicBool>,
+    },
+    EndRefocus {
+        execution: String,
+    },
     ForegroundProceed {
         execution: String,
         expected: u64,
@@ -26,6 +35,9 @@ pub enum UiEvent {
 }
 
 pub enum UiAction {
+    Refocused {
+        execution: String,
+    },
     ForegroundReady {
         execution: String,
         hwnd: u64,
@@ -62,7 +74,8 @@ pub enum UiAction {
 impl UiAction {
     pub fn execution(&self) -> &str {
         match self {
-            Self::ForegroundReady { execution, .. }
+            Self::Refocused { execution }
+            | Self::ForegroundReady { execution, .. }
             | Self::ForegroundAttempted { execution, .. }
             | Self::Translate { execution, .. }
             | Self::CancelRequest { execution, .. }
