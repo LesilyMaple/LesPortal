@@ -16,14 +16,24 @@ use lesportal_protocol::{Frame, Manifest, Message, pipe::connect_client, read_fr
 use serde_json::Value;
 
 #[derive(Debug)]
-pub struct ActionError(Cow<'static, str>);
+pub struct ActionError {
+    code: Cow<'static, str>,
+    execution_id: Option<String>,
+}
 impl ActionError {
     pub fn new(code: &'static str) -> Self {
-        Self(Cow::Borrowed(code))
+        Self {
+            code: Cow::Borrowed(code),
+            execution_id: None,
+        }
     }
 
     pub fn code(&self) -> &str {
-        &self.0
+        &self.code
+    }
+
+    pub fn execution_id(&self) -> Option<&str> {
+        self.execution_id.as_deref()
     }
 }
 

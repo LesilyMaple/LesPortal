@@ -65,8 +65,13 @@ impl Plugin for Example {
     }
     fn background_tick(&mut self, cx: &mut ActionContext<'_>) {
         if std::mem::take(&mut self.pending) {
-            self.last_status =
-                Some(request(cx, false).unwrap_or_else(|e| json!({"status": e.code()})));
+            self.last_status = Some(request(cx, false).unwrap_or_else(|error| {
+                let mut result = json!({"status": error.code()});
+                if let Some(id) = error.execution_id() {
+                    result["executionId"] = id.into();
+                }
+                result
+            }));
         }
     }
 }

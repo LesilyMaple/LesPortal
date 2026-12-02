@@ -146,7 +146,10 @@ impl<'c, 'w> AiChat<'c, 'w> {
                                 .bytes()
                                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
                         {
-                            return Err(ActionError(Cow::Owned(code)));
+                            return Err(ActionError {
+                                code: Cow::Owned(code),
+                                execution_id: child,
+                            });
                         }
                         return Err(ActionError::new("AI_REQUEST_FAILED"));
                     }
