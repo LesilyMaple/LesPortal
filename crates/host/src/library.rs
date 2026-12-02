@@ -238,6 +238,7 @@ impl LibraryState {
 pub(crate) struct Connection {
     pub commands: Sender<Command>,
     pub updates: async_channel::Receiver<Arc<LibraryState>>,
+    pub platform_dir: PathBuf,
 }
 
 pub(crate) struct LibraryService {
@@ -247,6 +248,7 @@ pub(crate) struct LibraryService {
 
 impl LibraryService {
     pub fn open(root: PathBuf) -> io::Result<(Self, Connection)> {
+        let platform_dir = root.join("data").join("platform");
         let (commands, requests) = mpsc::channel();
         let (updates, stream) = async_channel::bounded(1);
         let worker = thread::Builder::new()
@@ -292,6 +294,7 @@ impl LibraryService {
         let connection = Connection {
             commands: commands.clone(),
             updates: stream,
+            platform_dir,
         };
         Ok((Self { commands, worker }, connection))
     }

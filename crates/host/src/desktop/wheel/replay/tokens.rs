@@ -8,10 +8,18 @@ const TRACED_CLICKS: usize = 64;
 #[derive(Clone, Copy)]
 struct Repair {
     token: u32,
+    gesture: usize,
     trace: usize,
     generation: usize,
     move_activity: Option<usize>,
     up_seen: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ButtonRoute {
+    Forward,
+    Suppress,
+    Superseded(usize),
 }
 
 pub(super) struct Tags {
@@ -63,6 +71,7 @@ impl Tags {
 
     pub(super) fn repair(
         &mut self,
+        gesture: usize,
         trace: usize,
         generation: usize,
         move_activity: Option<usize>,
@@ -73,6 +82,7 @@ impl Tags {
         let token = self.unused();
         self.repairs.push(Repair {
             token,
+            gesture,
             trace,
             generation,
             move_activity,
@@ -105,20 +115,24 @@ impl Tags {
         allow
     }
 
-    pub(super) fn allow(&mut self, token: u32, down: bool, generation: usize) -> bool {
+    pub(super) fn route(&mut self, token: u32, down: bool, generation: usize) -> ButtonRoute {
         let Some(index) = self.repairs.iter().position(|p| p.token == token) else {
-            return true;
+            return ButtonRoute::Forward;
         };
         let repair = &mut self.repairs[index];
         if down || repair.up_seen {
-            return false;
+            return ButtonRoute::Suppress;
         }
-        let allow = repair.generation == generation;
+        let route = if repair.generation == generation {
+            ButtonRoute::Forward
+        } else {
+            ButtonRoute::Superseded(repair.gesture)
+        };
         repair.up_seen = true;
         if repair.move_activity.is_none() {
             self.repairs.swap_remove(index);
         }
-        allow
+        route
     }
 
     pub(super) fn cancel_repair(&mut self, token: u32) {

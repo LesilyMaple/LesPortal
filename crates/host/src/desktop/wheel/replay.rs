@@ -1,5 +1,5 @@
 use super::{
-    Notices,
+    diagnostics::Reporter,
     geometry::Point,
     target::{Target, TargetError},
     timing,
@@ -27,7 +27,7 @@ const MAX_REDIRECT_AGE: Duration = Duration::from_millis(250);
 static PHYSICAL_PRESSES: AtomicUsize = AtomicUsize::new(0);
 
 mod tokens;
-use tokens::Tags;
+use tokens::{ButtonRoute, Tags};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReplayFailure {
@@ -36,14 +36,6 @@ pub(super) struct ReplayFailure {
     pub(super) inserted: Option<u32>,
     pub(super) win32: Option<u32>,
     pub(super) stale: bool,
-}
-
-impl ReplayFailure {
-    pub(super) fn report(&self, notices: &Notices) {
-        if !self.stale {
-            let _ = notices.try_send(zh!("wheel.runtime.replay").into());
-        }
-    }
 }
 
 #[derive(Default)]
@@ -82,10 +74,40 @@ pub(super) fn tagged(extra: usize) -> Option<usize> {
 
 pub(super) fn allow_tagged(extra: usize, down: bool) -> bool {
     RIGHT.with(|right| {
+        route_button(
+            right,
+            extra as u32,
+            down,
+            super::diagnostics::report_from_hook,
+        )
+    })
+}
+
+fn route_button(
+    right: &Mutex<ButtonStream>,
+    token: u32,
+    down: bool,
+    report: impl FnOnce(&ReplayFailure),
+) -> bool {
+    let route = {
         let mut state = right.lock().unwrap();
         let generation = state.generation;
-        state.tags.allow(extra as u32, down, generation)
-    })
+        state.tags.route(token, down, generation)
+    };
+    match route {
+        ButtonRoute::Forward => true,
+        ButtonRoute::Suppress => false,
+        ButtonRoute::Superseded(id) => {
+            report(&ReplayFailure {
+                id,
+                stage: "partial_superseded",
+                inserted: Some(1),
+                win32: None,
+                stale: true,
+            });
+            false
+        }
+    }
 }
 
 pub(super) fn note_physical_right(down: bool) {
@@ -503,7 +525,7 @@ fn submit_pair(
                 }
                 state
                     .tags
-                    .repair(trace, generation, activity)
+                    .repair(id, trace, generation, activity)
                     .ok_or_else(|| failure("partial_repair_capacity", 1, code, false))?
             };
             let mut release = mouse_input(MOUSEEVENTF_RIGHTUP, repair);
@@ -526,7 +548,7 @@ fn submit_pair(
 }
 
 pub(super) fn start(
-    notices: Notices,
+    reporter: Reporter,
     stopping: Arc<AtomicBool>,
 ) -> Result<(mpsc::Sender<Click>, JoinHandle<()>), String> {
     let (send, clicks) = mpsc::channel::<Click>();
@@ -554,7 +576,7 @@ pub(super) fn start(
                             "replay_failed"
                         },
                     );
-                    failure.report(&notices);
+                    reporter.report(&failure);
                 }
             }
         })

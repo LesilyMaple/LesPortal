@@ -57,9 +57,9 @@ fn stationary_click_uses_two_buttons_without_moving_the_pointer() {
     }
     // Capture can move from a menu to the taskbar, and UP can reenter before
     // CallNextHookEx returns for DOWN. Ordinary injected events always pass.
-    assert!(tags.allow(token, true, 1));
-    assert!(tags.allow(token, false, 2));
-    assert!(tags.allow(token, true, 3));
+    assert_eq!(tags.route(token, true, 1), ButtonRoute::Forward);
+    assert_eq!(tags.route(token, false, 2), ButtonRoute::Forward);
+    assert_eq!(tags.route(token, true, 3), ButtonRoute::Forward);
     assert_eq!(tags.trace_id(0), None);
 }
 
@@ -137,7 +137,7 @@ fn one_inserted_event_repairs_only_up_once_even_when_it_fails() {
                         let mut state = right.lock().unwrap();
                         assert_eq!(state.tags.trace_id(token), Some(70));
                         if repair_succeeds {
-                            assert!(state.tags.allow(token, false, 0));
+                            assert_eq!(state.tags.route(token, false, 0), ButtonRoute::Forward);
                             (1, None)
                         } else {
                             (0, Some(5))
@@ -181,10 +181,10 @@ fn partial_pair_never_releases_a_new_physical_or_forwarded_owner() {
     assert_eq!(failure.inserted, Some(1));
 
     let mut tags = Tags::default();
-    let first = tags.repair(4, 2, None).unwrap();
-    let second = tags.repair(6, 3, None).unwrap();
-    assert!(!tags.allow(first, false, 3));
-    assert!(tags.allow(second, false, 3));
+    let first = tags.repair(300, 4, 2, None).unwrap();
+    let second = tags.repair(300, 6, 3, None).unwrap();
+    assert_eq!(tags.route(first, false, 3), ButtonRoute::Superseded(300));
+    assert_eq!(tags.route(second, false, 3), ButtonRoute::Forward);
 }
 
 #[test]
@@ -234,7 +234,7 @@ fn partial_micro_movement_restores_only_an_unchanged_pointer_and_route() {
                         (MOUSEEVENTF_RIGHTUP, 0, 0)
                     );
                 }
-                assert!(state.tags.allow(token, false, 0));
+                assert_eq!(state.tags.route(token, false, 0), ButtonRoute::Forward);
                 (1, None)
             },
         )
@@ -247,8 +247,8 @@ fn partial_micro_movement_restores_only_an_unchanged_pointer_and_route() {
 fn delayed_repair_movement_cannot_override_new_input_even_after_button_up() {
     for (generation, activity) in [(2, 24), (3, 23)] {
         let mut tags = Tags::default();
-        let repair = tags.repair(5, 2, Some(23)).unwrap();
-        assert!(tags.allow(repair, false, 2));
+        let repair = tags.repair(300, 5, 2, Some(23)).unwrap();
+        assert_eq!(tags.route(repair, false, 2), ButtonRoute::Forward);
         assert_eq!(tags.trace_id(repair), Some(5));
         assert!(!tags.allow_move(repair, generation, activity));
         assert_eq!(tags.trace_id(repair), None);
@@ -259,15 +259,16 @@ fn delayed_repair_movement_cannot_override_new_input_even_after_button_up() {
 fn regular_clicks_keep_working_when_repair_callbacks_are_missing() {
     let mut tags = Tags::default();
     let mut waiting = Vec::new();
-    while let Some(repair) = tags.repair(8, 1, None) {
+    while let Some(repair) = tags.repair(300, 8, 1, None) {
         waiting.push(repair);
     }
     let normal = tags.normal(10);
-    assert!(tags.allow(normal, true, 1) && tags.allow(normal, false, 1));
+    assert_eq!(tags.route(normal, true, 1), ButtonRoute::Forward);
+    assert_eq!(tags.route(normal, false, 1), ButtonRoute::Forward);
     for repair in waiting {
-        assert!(!tags.allow(repair, false, 2));
+        assert_eq!(tags.route(repair, false, 2), ButtonRoute::Superseded(300));
     }
-    assert!(tags.repair(12, 2, None).is_some());
+    assert!(tags.repair(300, 12, 2, None).is_some());
 }
 
 #[test]
@@ -402,4 +403,49 @@ fn stale_directed_click_never_posts_either_endpoint() {
         .unwrap_err();
         assert_eq!((issue.stage, issue.stale), ("direct_superseded", true));
     }
+}
+
+#[test]
+fn a_queued_repair_rejected_by_the_hook_reports_its_gesture_once_after_unlock() {
+    let state = Mutex::new(ButtonStream::default());
+    let mut queued_up = 0;
+    let mut events = static_pair(81);
+    events[1] = mouse_input(
+        MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+        81,
+    );
+    submit_pair(
+        &state,
+        0,
+        912,
+        6,
+        &events,
+        || Some(2),
+        |events| {
+            if events.len() == 1 {
+                queued_up = unsafe { events[0].Anonymous.mi.dwExtraInfo } as u32;
+            }
+            (1, None)
+        },
+    )
+    .unwrap();
+    state.lock().unwrap().generation += 1;
+    let mut observed = Vec::new();
+    let mut report = |issue: &ReplayFailure| {
+        assert!(state.try_lock().is_ok());
+        observed.push(*issue);
+    };
+    // Neither an unrelated DOWN nor a repeated UP owns this diagnosis.
+    assert!(!route_button(&state, queued_up, true, &mut report));
+    assert!(!route_button(&state, queued_up, false, &mut report));
+    assert!(!route_button(&state, queued_up, false, &mut report));
+    let [issue] = observed.as_slice() else {
+        panic!("one rejection expected")
+    };
+    assert_eq!(issue.id, 912);
+    assert_eq!(issue.stage, "partial_superseded");
+    assert_eq!(
+        (issue.inserted, issue.win32, issue.stale),
+        (Some(1), None, true)
+    );
 }

@@ -10,7 +10,6 @@ enum RightRelease {
         click: replay::Click,
         worker: mpsc::Sender<replay::Click>,
         stopping: Arc<AtomicBool>,
-        notices: Notices,
     },
 }
 
@@ -23,7 +22,6 @@ impl RightRelease {
                 click,
                 worker,
                 stopping,
-                notices,
             } => {
                 // SendInput can re-enter the hook. The gesture and DRIVER borrow are gone.
                 if let Err(issue) = click.submit(&worker, &stopping) {
@@ -35,7 +33,7 @@ impl RightRelease {
                             "replay_failed"
                         },
                     );
-                    issue.report(&notices);
+                    diagnostics::report_from_hook(&issue);
                 }
                 true
             }
@@ -298,7 +296,6 @@ impl DriverState {
                     click: replay::Click::new(g.target, g.press, release, g.id, trace_id),
                     worker: self.replay.clone(),
                     stopping: self.stopping.clone(),
-                    notices: self.notices.clone(),
                 };
             }
             Release::Cancel => post(HIDE, g.id),

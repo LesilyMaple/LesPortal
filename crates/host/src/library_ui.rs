@@ -104,6 +104,7 @@ impl LibraryWindow {
             tray_tx,
             open_tx,
             wheel_tx,
+            connection.platform_dir,
         )
         .map(std::rc::Rc::new);
         let desktop_error = desktop

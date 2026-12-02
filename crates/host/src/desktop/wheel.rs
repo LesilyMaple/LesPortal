@@ -1,3 +1,4 @@
+mod diagnostics;
 pub(super) mod geometry;
 mod input;
 mod overlay;
@@ -21,6 +22,7 @@ use shell::{ShellMonitor, ShellState};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::{
         Arc, Mutex,
@@ -68,6 +70,7 @@ impl Driver {
         tray_owner: usize,
         commands: mpsc::Sender<Command>,
         notices: Notices,
+        platform_dir: PathBuf,
     ) -> Result<Self, String> {
         let latest = Latest::default();
         let (ready, rx) = mpsc::sync_channel(1);
@@ -83,6 +86,7 @@ impl Driver {
                     input,
                     commands,
                     notices,
+                    platform_dir,
                     &ready,
                     stop_worker,
                     closed,
@@ -284,12 +288,15 @@ fn run(
     latest: Latest,
     commands: mpsc::Sender<Command>,
     notices: Notices,
+    platform_dir: PathBuf,
     ready: &mpsc::SyncSender<Result<u32, String>>,
     stopping: Arc<AtomicBool>,
     closed: mpsc::Sender<()>,
 ) -> Result<(), String> {
     let dispatch = dispatch_worker(commands, notices.clone())?;
-    let (replay, worker) = replay::start(notices.clone(), stopping.clone())?;
+    let (replay_reporter, log_worker) =
+        diagnostics::Reporter::start(platform_dir, notices.clone()).map_err(|e| e.to_string())?;
+    let (replay, worker) = replay::start(replay_reporter.clone(), stopping.clone())?;
     let integrity = target::host_integrity().ok_or(zh!("wheel.runtime.integrity"))?;
     let shell = ShellMonitor::start(tray_owner)?;
     unsafe {
@@ -331,6 +338,7 @@ fn run(
             DestroyWindow(hwnd);
             return Err(format!(zh!("wheel.runtime.hook"), e));
         }
+        diagnostics::HOOK_REPORTER.set(Some(replay_reporter));
         DRIVER.set(Some(DriverState {
             shell,
             stopping: stopping.clone(),
@@ -382,6 +390,8 @@ fn run(
         super::selection::hooks_running(false);
         UnhookWindowsHookEx(mouse);
         UnhookWindowsHookEx(keyboard);
+        diagnostics::HOOK_REPORTER.take();
+        let _ = log_worker.join();
         drop(closed);
         DestroyWindow(probe);
         DestroyWindow(hwnd);

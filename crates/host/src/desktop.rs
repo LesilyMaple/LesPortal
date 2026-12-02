@@ -19,6 +19,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::mpsc::Sender,
 };
 pub(crate) use wheel::geometry::{Geometry as WheelGeometry, Point as WheelPoint};
@@ -248,6 +249,7 @@ impl Desktop {
         tray_commands: async_channel::Sender<TrayCommand>,
         open_panel: async_channel::Sender<PanelRequest>,
         wheel_notices: async_channel::Sender<String>,
+        platform_dir: PathBuf,
     ) -> Option<Self> {
         let RawWindowHandle::Win32(native) = HasWindowHandle::window_handle(window).ok()?.as_raw()
         else {
@@ -258,17 +260,21 @@ impl Desktop {
             return None;
         }
         let msg: Vec<_> = "TaskbarCreated\0".encode_utf16().collect();
-        let wheel =
-            match wheel::Driver::start(hwnd as usize, commands.clone(), wheel_notices.clone()) {
-                Ok(driver) => Some(driver),
-                Err(reason) => {
-                    let _ = wheel_notices.try_send(format!(
-                        lesportal_ui::zh!("wheel.runtime.unavailable"),
-                        reason
-                    ));
-                    None
-                }
-            };
+        let wheel = match wheel::Driver::start(
+            hwnd as usize,
+            commands.clone(),
+            wheel_notices.clone(),
+            platform_dir,
+        ) {
+            Ok(driver) => Some(driver),
+            Err(reason) => {
+                let _ = wheel_notices.try_send(format!(
+                    lesportal_ui::zh!("wheel.runtime.unavailable"),
+                    reason
+                ));
+                None
+            }
+        };
         let reg = Registration {
             tray: TrayGesture::default(),
             commands,

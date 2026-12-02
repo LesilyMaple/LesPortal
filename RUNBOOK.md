@@ -12,6 +12,12 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 短右键回放 2026-12-02
+
+工作区已通过 Windows x64 Release 全目标类型检查并完成构建。同步后回读「LesPortal」和「LesPortal 开发模式」的启动路径、工作目录与参数，两者实际启动的 Host 与本次构建的 SHA-256 均为 `93BA2FA6BF687E0A526F419A3615D173134A93A60582C003A555C4F9CF145709`。[类型检查](target/m4-build/right-click-check.log) · [构建记录](target/m4-build/right-click-release.log) · [桌面同步记录](target/m4-build/right-click-desktop.log)
+
+新增回归用例已编译，执行结果与原生界面表现待验收。可在托盘菜单仍打开时右键另一图标，核对 Windows 处理第二次点击时是否出现 LesPortal 告警。短右键回放的失败或过期记录保存在便携目录的 `data/platform/wheel-errors.log`。[验收步骤与预期](RISKS.md#短右键的系统分发与定向补发2026-12-02)
+
 ## AI 基础服务 2026-12-02
 
 本机完全退出 LesPortal 后从桌面重新打开。到插件管理导入并启用 [AI 文本服务提供者 0.1.0](target/ai-releases/20261202-win-x64/LesPortal-AI-Provider-0.1.0-win-x64.zip)。从「平台设置 → AI 服务」添加 DeepSeek 或兼容服务，保存地址、模型和自己的 Key，点击「设为默认」。点击「验证模型」会发送一次可能计费的固定短请求。业务插件共用所选的默认连接。

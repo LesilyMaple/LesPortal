@@ -76,6 +76,26 @@ AI 服务待用户在 Win10/11 验收两家真实服务的流式和完整回答�
 
 Win10 的现场证据由用户填写，Win11 单列待验。[操作、预期与证据清单](07_质量测试与验收/21_M4_鼠标轮盘_Win10统一验收.md)
 
+## 短右键的系统分发与定向补发（2026-12-02）
+
+以下为 Windows 10/11 桌面的待验收行为。菜单在外部右键时可能只收起，也可能直接切换到新菜单。用同一对图标在退出 LesPortal 时的表现作为对照。[输入分发决策](DECISIONS.md#d-0021-普通短右键由-windows-分发2026-12-02)
+
+| 用户操作 | 预期结果 |
+| --- | --- |
+| 右键打开托盘图标 A 的菜单，保持菜单打开，直接右键 B。在可见托盘和折叠区分别操作，包含 LesPortal 自己的图标和两个其他应用的图标。 | A 菜单的收起、B 菜单是否打开均与系统对照一致。每次点击只处理一次，轮盘保持关闭，正常菜单切换没有失败提示。 |
+| 在桌面图标和普通应用上原地短按右键，再试一次右键拖过阈值并在圆心松手。 | 短按由相应目标处理一次。越阈显示轮盘，圆心松手取消，原应用没有额外右键菜单。 |
+| 在同一控件内轻微移动后松开右键，再在相邻控件边缘从 A 向 B 微移一次，两次均未过阈值。在可区分修饰键的应用中，再试按下与松开右键时 Shift 状态不同。 | 同一控件内仍按普通右键处理。跨控件或修饰键变化时，起手控件接收各端点对应的坐标及修饰键。若目标已经失效或后续输入使此次定向投递过时，其他控件不会收到迟到的点击。 |
+
+正常启动后，发生短按投递异常可直接查看便携程序目录下的 `data/platform/wheel-errors.log`。按同一次点击核对失败步骤与可取得的系统错误码。因后续输入、目标变化或超时而放弃的旧点击只记诊断，界面不提示投递失败。
+
+以下回归可由用户在 VS x64 命令环境运行，分别检查短按分发与配对、跨进程子窗口、常规诊断日志。
+
+```bat
+cargo test --offline --locked --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host desktop::wheel::replay
+cargo test --offline --locked --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host desktop::wheel::target::tests::cross_process_child_keeps_its_own_input_identity
+cargo test --offline --locked --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host desktop::wheel::diagnostics::tests
+```
+
 ## 短右键补发与跨进程窗口（2026-11-28，待用户验收）
 
 用户反馈打开 LesPortal 后第一次短按桌面即提示「Windows 未能将短右键送达原应用」，桌面菜单没有出现。本机 Win10 22H2 的鼠标补发路径只保留 `dwExtraInfo` 的低 32 位，旧 Host 把点击编号放在高 32 位。在嵌入其他进程子窗口的应用中，旧 Host 还会把顶层窗口与子窗口的进程 ID 混用。以下验收分别覆盖这两个问题。
@@ -85,14 +105,8 @@ Win10 的现场证据由用户填写，Win11 单列待验。[操作、预期与�
 | 正常启动 LesPortal，短按桌面空白处，按 Esc 关闭菜单，再连续操作数次 | 第一次和后续每次点击都只弹出一个原生菜单，无补发失败提示。 |
 | 在桌面按住右键拖过触发距离，再按 Esc | 轮盘出现一次并可取消，桌面菜单不弹出。 |
 | 从主窗口完全退出后运行 [Trace-RightClick.cmd](scripts/Trace-RightClick.cmd)，在同一个桌面位置短按两次，每次按 Esc 关闭菜单，最后完全退出 | 两次均出现菜单。`%TEMP%\LesPortal-right-click.log` 中 `click=1` 走系统直通，`click=2` 的 `physical_down`、`physical_up`、`injected_down`、`injected_up` 都在同一编号下，且无 `replay_failed`。 |
-| 在 VS x64 命令环境按下方命令运行右键回归 | 两组用例通过。补发仅归还对应点击的松开；两个进程分别创建顶层窗口和子窗口时，子窗口只收到一对按下和松开，改挂或销毁后不再收到旧点击。 |
 
-若同时积有 16 笔已被系统接收、回调仍未收齐的点击，后续短按会暂时改向原窗口投递按键消息。已有记录收齐后即可恢复原生补发。诊断日志中的 `direct_click_begin` 表示本次走了定向投递，`send_input_begin` 表示走了原生补发。
-
-```bat
-cargo test --offline --locked --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host desktop::wheel::replay::tests
-cargo test --offline --locked --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host desktop::wheel::target::tests
-```
+11 月 28 日版本曾对未收齐回调的点击保留至多 16 个编号，并按回调决定是否转为定向投递。当前分发规则和回归命令见[12 月 2 日验收](#短右键的系统分发与定向补发2026-12-02)。
 
 ## 桌面右键响应（2026-11-24，待实机复核）
 
