@@ -1,0 +1,62 @@
+{
+  "manifestVersion": { "major": 1, "minor": 0 },
+  "pluginId": "lesportal.ai.provider",
+  "name": "AI 文本服务提供者",
+  "version": "0.1.0",
+  "publisher": { "name": "LesPortal" },
+  "description": "按用户配置连接 DeepSeek 或兼容的 HTTPS 服务，为已授权的插件生成文本。",
+  "license": "NOASSERTION",
+  "entrypoint": "lesportal-ai-provider.exe",
+  "target": { "os": "windows", "arch": "x86_64" },
+  "hostApi": { "minInclusive": "0.1.0", "maxExclusive": "0.2.0" },
+  "wireProtocol": { "major": 1, "minMinor": 0, "maxMinor": 0 },
+  "requiredFeatures": ["actions.invoke", "actions.cancel", "runtime.control", "ai.provider", "diagnostics.events"],
+  "optionalFeatures": [],
+  "roles": ["actions", "capabilities"],
+  "requestedPermissions": ["ai.provider"],
+  "capabilities": [{
+    "capabilityId": "ai.chat", "version": "1.0.0", "actionId": "ai.provider.chat", "features": ["text", "stream"]
+  }],
+  "actions": [
+    {
+      "actionId": "ai.provider.chat", "contractVersion": "1.0.0", "titleKey": "chat", "visibility": "public",
+      "input": { "type": "object", "properties": {
+        "messages": { "type": "array", "required": true, "sensitive": true, "items": {
+          "type": "object", "properties": {
+            "role": { "type": "string", "required": true, "enum": ["system", "user", "assistant"] },
+            "content": { "type": "string", "required": true }
+          }
+        }},
+        "stream": { "type": "boolean", "required": true }
+      }},
+      "defaults": { "stream": false },
+      "output": { "type": "object", "sensitive": true, "properties": {
+        "text": { "type": "string", "required": true }, "finishReason": { "type": "string", "required": true },
+        "usage": { "type": "object", "additionalProperties": "allow" }
+      }},
+      "risk": "privileged", "concurrency": "parallel", "maxParallel": 8,
+      "cancellation": "cooperative", "retrySafety": "notDeclared"
+    },
+    {
+      "actionId": "ai.provider.models", "contractVersion": "1.0.0", "titleKey": "models", "visibility": "private",
+      "input": { "type": "object" }, "defaults": {},
+      "output": { "type": "object", "properties": {
+        "models": { "type": "array", "required": true, "items": { "type": "string" } }
+      }},
+      "risk": "privileged", "concurrency": "rejectDuplicate", "cancellation": "cooperative", "retrySafety": "idempotent"
+    },
+    {
+      "actionId": "ai.provider.verify", "contractVersion": "1.0.0", "titleKey": "verify", "visibility": "private",
+      "input": { "type": "object" }, "defaults": {},
+      "output": { "type": "object", "sensitive": true, "properties": {
+        "text": { "type": "string", "required": true }, "finishReason": { "type": "string", "required": true },
+        "usage": { "type": "object", "additionalProperties": "allow" }
+      }},
+      "risk": "privileged", "concurrency": "rejectDuplicate", "cancellation": "cooperative", "retrySafety": "notDeclared"
+    }
+  ],
+  "windows": [],
+  "resources": { "zh-CN": { "chat": "生成 AI 文本", "models": "获取模型列表", "verify": "验证 AI 服务" } },
+  "dependencies": [],
+  "dataSchemaVersion": 0
+}

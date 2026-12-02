@@ -3359,6 +3359,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
+name = "lesportal-ai-provider"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "lesportal-protocol",
+ "serde_json",
+ "tokio",
+ "tower-service",
+ "url",
+]
+
+[[package]]
 name = "lesportal-clipboard"
 version = "1.0.1"
 dependencies = [
@@ -3401,6 +3416,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "url",
  "uuid",
  "windows 0.62.2",
  "windows-sys 0.61.2",
@@ -3447,6 +3463,14 @@ dependencies = [
 
 [[package]]
 name = "lesportal-sdk-action"
+version = "0.1.0"
+dependencies = [
+ "lesportal-sdk-runtime",
+ "serde_json",
+]
+
+[[package]]
+name = "lesportal-sdk-ai"
 version = "0.1.0"
 dependencies = [
  "lesportal-sdk-runtime",
