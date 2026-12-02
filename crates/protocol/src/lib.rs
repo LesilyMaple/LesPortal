@@ -18,7 +18,17 @@ pub use schema::Schema;
 
 pub const HOST_API: &str = "0.1.0";
 pub const FOREGROUND_HANDOFF: &str = "windows.foregroundHandoff";
+pub const AI_CAPABILITY: &str = "ai.chat";
+pub const AI_STREAM: &str = "ai.chat.stream";
+pub const AI_PROVIDER_FEATURE: &str = "ai.provider";
+pub const AI_PROVIDER: &str = "lesportal.ai.provider";
+pub const AI_CHAT_ACTION: &str = "ai.provider.chat";
+pub const AI_MODELS_ACTION: &str = "ai.provider.models";
+pub const AI_VERIFY_ACTION: &str = "ai.provider.verify";
 pub const FEATURES: &[&str] = &[
+    AI_CAPABILITY,
+    AI_STREAM,
+    AI_PROVIDER_FEATURE,
     "actions.invoke",
     "windows.open",
     FOREGROUND_HANDOFF,
@@ -90,9 +100,60 @@ impl Frame {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl std::fmt::Debug for AiMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AiMessage { .. }")
+    }
+}
+
+pub fn valid_ai_messages(messages: &[AiMessage]) -> bool {
+    (1..=128).contains(&messages.len())
+        && messages.iter().all(|m| {
+            matches!(m.role.as_str(), "system" | "user" | "assistant") && !m.content.is_empty()
+        })
+        && messages.iter().map(|m| m.content.len()).sum::<usize>() <= 256 * 1024
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Message {
+    #[serde(rename = "ai.chat.start")]
+    AiChatStart {
+        request_id: String,
+        parent: Option<String>,
+        messages: Vec<AiMessage>,
+        stream: bool,
+    },
+    #[serde(rename = "ai.chat.delta")]
+    AiChatDelta { request_id: String, text: String },
+    #[serde(rename = "ai.chat.result")]
+    AiChatResult {
+        request_id: String,
+        child: Option<String>,
+        output: Option<Value>,
+        error: Option<String>,
+    },
+    #[serde(rename = "ai.chat.cancel")]
+    AiChatCancel { request_id: String },
+    #[serde(rename = "ai.provider.open")]
+    AiProviderOpen { execution_id: String },
+    #[serde(rename = "ai.provider.config")]
+    AiProviderConfig {
+        execution_id: String,
+        base_url: Option<String>,
+        api_key: Option<String>,
+        model: Option<String>,
+        error: Option<String>,
+    },
+    #[serde(rename = "ai.provider.delta")]
+    AiProviderDelta { execution_id: String, text: String },
     #[serde(rename = "diagnostics.event")]
     Diagnostic {
         level: String,
