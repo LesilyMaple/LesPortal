@@ -1,6 +1,6 @@
 //! Minimal runtime for short synchronous actions and Host-authorized background work.
 mod ai;
-pub use ai::{AiCancellation, AiChat, AiReply};
+pub use ai::{AiCancellation, AiChat, AiReply, ai_chat_start};
 pub use lesportal_protocol::AiMessage;
 
 use std::{

@@ -1,6 +1,7 @@
 use super::{ActionContext, ActionError};
 use lesportal_protocol::{
-    AI_CAPABILITY, AI_STREAM, AiMessage, Message, pipe::client_has_data, valid_ai_messages,
+    AI_CAPABILITY, AI_STREAM, AiMessage, Manifest, Message, pipe::client_has_data,
+    valid_ai_messages,
 };
 use serde_json::Value;
 use std::{
@@ -30,6 +31,83 @@ pub struct AiReply {
     pub finish_reason: String,
     pub usage: Option<Value>,
     pub execution_id: String,
+}
+
+/// Build a request for a window plugin that multiplexes AI and UI events on its IPC thread.
+/// Use a new request ID for every submission and retain it until dispatching the reply.
+pub fn ai_chat_start(
+    manifest: &Manifest,
+    features: &[String],
+    request_id: String,
+    parent: Option<&str>,
+    messages: Vec<AiMessage>,
+    stream: bool,
+) -> Result<Message, ActionError> {
+    let supports = |name| features.iter().any(|f| f == name);
+    if !supports(AI_CAPABILITY)
+        || (stream && !supports(AI_STREAM))
+        || !manifest
+            .requested_permissions
+            .iter()
+            .any(|p| p == AI_CAPABILITY)
+        || !manifest
+            .dependencies
+            .iter()
+            .any(|d| d.kind == "capability" && d.target_id == AI_CAPABILITY)
+    {
+        return Err(ActionError::new("AI_CAPABILITY_UNAVAILABLE"));
+    }
+    if !valid_ai_messages(&messages) {
+        return Err(ActionError::new("AI_INPUT_INVALID"));
+    }
+    Ok(Message::AiChatStart {
+        request_id,
+        parent: parent.map(str::to_owned),
+        messages,
+        stream,
+    })
+}
+
+impl AiReply {
+    /// Decode the fields of a matching `Message::AiChatResult`.
+    pub fn from_result(
+        child: Option<String>,
+        output: Option<Value>,
+        error: Option<String>,
+    ) -> Result<Self, ActionError> {
+        if let Some(code) = error {
+            if code.len() <= 64
+                && !code.is_empty()
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err(ActionError {
+                    code: Cow::Owned(code),
+                    execution_id: child,
+                });
+            }
+            return Err(ActionError::new("AI_REQUEST_FAILED"));
+        }
+        let invalid = || ActionError {
+            code: Cow::Borrowed("AI_RESPONSE_INVALID"),
+            execution_id: child.clone(),
+        };
+        let mut result = output.ok_or_else(invalid)?;
+        let mut string = |key: &str| match result.get_mut(key).map(Value::take) {
+            Some(Value::String(s)) => Ok(s),
+            _ => Err(invalid()),
+        };
+        Ok(Self {
+            text: string("text")?,
+            finish_reason: string("finishReason")?,
+            usage: result
+                .get_mut("usage")
+                .map(Value::take)
+                .filter(|v| !v.is_null()),
+            execution_id: child.ok_or_else(|| ActionError::new("AI_RESPONSE_INVALID"))?,
+        })
+    }
 }
 
 pub struct AiChat<'c, 'w> {
@@ -79,33 +157,17 @@ impl<'c, 'w> AiChat<'c, 'w> {
         if cx.cancelled || cancelled() {
             return Err(ActionError::new("AI_CANCELLED"));
         }
-        if !wire.feature(AI_CAPABILITY)
-            || (stream && !wire.feature(AI_STREAM))
-            || !cx
-                .manifest
-                .requested_permissions
-                .iter()
-                .any(|p| p == AI_CAPABILITY)
-            || !cx
-                .manifest
-                .dependencies
-                .iter()
-                .any(|d| d.kind == "capability" && d.target_id == AI_CAPABILITY)
-        {
-            return Err(ActionError::new("AI_CAPABILITY_UNAVAILABLE"));
-        }
-        if !valid_ai_messages(&messages) {
-            return Err(ActionError::new("AI_INPUT_INVALID"));
-        }
         let io_error = |_| ActionError::new("AI_IPC_ERROR");
         let request_id = wire.request_id();
-        wire.send(Message::AiChatStart {
-            request_id: request_id.clone(),
-            parent: cx.execution.map(str::to_owned),
+        let start = ai_chat_start(
+            cx.manifest,
+            &wire.features,
+            request_id.clone(),
+            cx.execution,
             messages,
             stream,
-        })
-        .map_err(io_error)?;
+        )?;
+        wire.send(start).map_err(io_error)?;
         let mut stopping = false;
         let mut cancel_sent = false;
         loop {
@@ -139,35 +201,7 @@ impl<'c, 'w> AiChat<'c, 'w> {
                     if stopping {
                         return Err(ActionError::new("AI_CANCELLED"));
                     }
-                    if let Some(code) = error {
-                        if code.len() <= 64
-                            && !code.is_empty()
-                            && code
-                                .bytes()
-                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                        {
-                            return Err(ActionError {
-                                code: Cow::Owned(code),
-                                execution_id: child,
-                            });
-                        }
-                        return Err(ActionError::new("AI_REQUEST_FAILED"));
-                    }
-                    let invalid = || ActionError::new("AI_RESPONSE_INVALID");
-                    let mut result = output.ok_or_else(invalid)?;
-                    let mut string = |key: &str| match result.get_mut(key).map(Value::take) {
-                        Some(Value::String(s)) => Ok(s),
-                        _ => Err(invalid()),
-                    };
-                    return Ok(AiReply {
-                        text: string("text")?,
-                        finish_reason: string("finishReason")?,
-                        usage: result
-                            .get_mut("usage")
-                            .map(Value::take)
-                            .filter(|v| !v.is_null()),
-                        execution_id: child.ok_or_else(invalid)?,
-                    });
+                    return AiReply::from_result(child, output, error);
                 }
                 Message::Cancel { execution_id } if Some(execution_id.as_str()) == cx.execution => {
                     cx.cancelled = true;
