@@ -1,0 +1,49 @@
+{
+  "manifestVersion": {"major": 1, "minor": 0},
+  "pluginId": "org.lesportal.translation",
+  "version": "0.1.0",
+  "name": "翻译",
+  "publisher": {"name": "LesPortal"},
+  "description": "通过平台默认 AI 连接翻译中英文。可从命令面板传入原文、翻译选中文字，或在窗口中输入。",
+  "license": "NOASSERTION",
+  "entrypoint": "lesportal-translation.exe",
+  "target": {"os": "windows", "arch": "x86_64"},
+  "hostApi": {"minInclusive": "0.1.0", "maxExclusive": "0.2.0"},
+  "wireProtocol": {"major": 1, "minMinor": 0, "maxMinor": 0},
+  "requiredFeatures": ["actions.invoke", "windows.open", "actions.cancel", "runtime.control", "ai.chat"],
+  "optionalFeatures": ["diagnostics.events", "windows.foregroundHandoff", "palette.textInput"],
+  "extensions": {
+    "windows.foregroundHandoff": {"translation.open": {"windowId": "translation", "mode": "normal"}},
+    "palette.textInput": {"translation.open": {"field": "text", "match": "nonEmptyText"}}
+  },
+  "roles": ["actions", "windows"],
+  "runtime": {"mode": "onDemand"},
+  "actions": [{
+    "actionId": "translation.open",
+    "contractVersion": "1.0.0",
+    "titleKey": "action.open",
+    "visibility": "public",
+    "input": {"type": "object", "properties": {"text": {"type": "string"}}},
+    "contextInputs": {"selection": "text"},
+    "defaults": {},
+    "output": {"type": "object", "properties": {"outcome": {"type": "string", "required": true}}},
+    "feedback": "task",
+    "risk": "privileged",
+    "concurrency": "parallel",
+    "maxParallel": 2,
+    "cancellation": "cooperative",
+    "retrySafety": "notDeclared"
+  }],
+  "windows": [{"windowId": "translation", "titleKey": "window.translation"}],
+  "requestedPermissions": ["context.selection", "ai.chat"],
+  "dependencies": [{
+    "dependencyId": "ai-provider",
+    "kind": "capability",
+    "targetId": "ai.chat",
+    "versionRange": {"minInclusive": "1.0.0", "maxExclusive": "2.0.0"},
+    "required": true,
+    "affectedActionIds": ["translation.open"]
+  }],
+  "resources": {"zh-CN": {"action.open": "翻译文本", "window.translation": "翻译"}},
+  "dataSchemaVersion": 0
+}
