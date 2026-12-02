@@ -484,6 +484,9 @@ pub(super) fn drive(
     let mut ai_request_ids = std::collections::BTreeSet::<String>::new();
     let mut recent_ai_ids = std::collections::BTreeSet::<String>::new();
     let mut ai_expiry = VecDeque::<(Instant, String)>::new();
+    let handles_ai = features
+        .iter()
+        .any(|f| matches!(f.as_str(), "ai.chat" | "ai.provider"));
     let mut final_lookup_deadline = None;
     let mut write_drain = None;
     // Submission checks this snapshot under the same lock both before and after persistence.
@@ -522,6 +525,15 @@ pub(super) fn drive(
         }
         let mut frames = 0;
         while frames < 16 && now.elapsed() < POLL && !stop.load(Ordering::Acquire) {
+            // This thread is the only producer. Reserve one slot before reading
+            // a frame, so even a control request can be delivered without loss.
+            // While waiting for the manager, keep sending replies and cancellations.
+            if handles_ai
+                && write_drain.is_none()
+                && stopping.ai_requests.lock().unwrap().len() >= 128
+            {
+                break;
+            }
             let deadline = write_drain
                 .as_ref()
                 .map_or_else(|| Instant::now() + ACK, |(at, _)| *at);
@@ -660,21 +672,9 @@ pub(super) fn drive(
                         _ => unreachable!(),
                     }
                     let mut queue = stopping.ai_requests.lock().unwrap();
-                    if let Message::AiProviderDelta { execution_id, text } = &message
-                        && let Some(Message::AiProviderDelta {
-                            execution_id: last,
-                            text: buffer,
-                        }) = queue.back_mut()
-                        && execution_id == last
-                        && buffer.len() + text.len() <= 128 * 1024
-                    {
-                        buffer.push_str(text);
-                        continue;
+                    if !merge_ai_delta(&mut queue, &message) {
+                        queue.push_back(message);
                     }
-                    if queue.len() >= 128 {
-                        return Err(invalid("AI 消息等待队列已满"));
-                    }
-                    queue.push_back(message);
                 }
                 Message::Diagnostic {
                     level,
@@ -1237,6 +1237,42 @@ pub(super) fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_interleaved_streams_preserve_text_order_across_control_messages() {
+        fn enqueue(queue: &mut VecDeque<Message>, id: usize, text: String) {
+            let delta = Message::AiProviderDelta {
+                execution_id: id.to_string(),
+                text,
+            };
+            if !merge_ai_delta(queue, &delta) {
+                queue.push_back(delta);
+            }
+        }
+        let mut queue = VecDeque::new();
+        for part in 0..64 {
+            for id in 0..8 {
+                enqueue(&mut queue, id, format!("{part},"));
+            }
+        }
+        assert_eq!(queue.len(), 8);
+        let expected = (0..64).map(|i| format!("{i},")).collect::<String>();
+        for (i, msg) in queue.iter().enumerate() {
+            assert!(matches!(msg,Message::AiProviderDelta {execution_id,text}
+                if execution_id == &i.to_string() && text == &expected));
+        }
+        queue.push_back(Message::AiProviderOpen {
+            execution_id: "0".into(),
+        });
+        enqueue(&mut queue, 0, "after".into());
+        assert!(
+            matches!(queue.back(), Some(Message::AiProviderDelta { text, .. }) if text == "after")
+        );
+        enqueue(&mut queue, 0, "x".repeat(128 * 1024));
+        enqueue(&mut queue, 0, "last".into());
+        assert_eq!(queue.len(), 12);
+        assert!(matches!(queue.back(),Some(Message::AiProviderDelta{text,..}) if text=="last"));
+    }
 
     #[test]
     fn replayed_paste_receipt_does_not_issue_another_notification() {

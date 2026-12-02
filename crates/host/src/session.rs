@@ -310,6 +310,45 @@ pub(crate) struct InvocationOrigin {
     pub foreground: Option<Arc<crate::desktop::foreground::Source>>,
 }
 
+// Chunks from separate requests can interleave on one pipe. A control message
+// is a fence: never move text before an authorization, cancellation or result.
+fn merge_ai_delta(queue: &mut VecDeque<Message>, incoming: &Message) -> bool {
+    for queued in queue.iter_mut().rev() {
+        let (previous, buffer, current, text) = match (queued, incoming) {
+            (
+                Message::AiProviderDelta {
+                    execution_id: previous,
+                    text: buffer,
+                },
+                Message::AiProviderDelta {
+                    execution_id: current,
+                    text,
+                },
+            ) => (previous, buffer, current, text),
+            (
+                Message::AiChatDelta {
+                    request_id: previous,
+                    text: buffer,
+                },
+                Message::AiChatDelta {
+                    request_id: current,
+                    text,
+                },
+            ) => (previous, buffer, current, text),
+            _ => break,
+        };
+        if previous != current {
+            continue;
+        }
+        if buffer.len() + text.len() > 128 * 1024 {
+            break;
+        }
+        buffer.push_str(text);
+        return true;
+    }
+    false
+}
+
 struct Invocation {
     origin: InvocationOrigin,
     foreground: Option<foreground::Launch>,
@@ -905,23 +944,17 @@ impl Session {
     }
     pub(crate) fn send_ai_delta(&self, request_id: &str, text: String) -> bool {
         let mut replies = self.stopping.public_replies.lock().unwrap();
-        if let Some(Message::AiChatDelta {
-            request_id: last,
-            text: buffer,
-        }) = replies.back_mut()
-            && last == request_id
-            && buffer.len() + text.len() <= 128 * 1024
-        {
-            buffer.push_str(&text);
+        let incoming = Message::AiChatDelta {
+            request_id: request_id.into(),
+            text,
+        };
+        if merge_ai_delta(&mut replies, &incoming) {
             return true;
         }
         if replies.len() >= 32 {
             return false;
         }
-        replies.push_back(Message::AiChatDelta {
-            request_id: request_id.into(),
-            text,
-        });
+        replies.push_back(incoming);
         true
     }
 
