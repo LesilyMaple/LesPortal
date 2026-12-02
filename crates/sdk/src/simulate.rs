@@ -291,6 +291,19 @@ pub(super) fn run(
                         providers: Vec::new(),
                     }
                 }
+                Message::AiChatStart {
+                    request_id,
+                    parent: Some(parent),
+                    ..
+                } if parent == execution && features.iter().any(|f| f == "ai.chat") => {
+                    writeln!(log, "event=ai_unconfigured execution_id={execution}")?;
+                    Message::AiChatResult {
+                        request_id,
+                        child: None,
+                        output: None,
+                        error: Some("AI_NOT_CONFIGURED".into()),
+                    }
+                }
                 Message::ReadSecret { request_id, key }
                     if !request_id.is_empty()
                         && request_id.len() <= 128

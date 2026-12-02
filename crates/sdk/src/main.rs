@@ -22,7 +22,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, MoveFileW,
 };
 
-const USAGE: &str = "lesportal-sdk new <action|background|window> <pluginId> <新工程目录>\nlesportal-sdk check <manifest.json>\nlesportal-sdk package <manifest.json> <编译后的 EXE> <新插件目录>\nlesportal-sdk simulate <插件目录> <公开动作 ID> <合成输入 JSON 文件> <日志父目录> [--interrupt-after-accept]";
+const USAGE: &str = "lesportal-sdk new <action|ai|background|window> <pluginId> <新工程目录>\nlesportal-sdk check <manifest.json>\nlesportal-sdk package <manifest.json> <编译后的 EXE> <新插件目录>\nlesportal-sdk simulate <插件目录> <公开动作 ID> <合成输入 JSON 文件> <日志父目录> [--interrupt-after-accept]";
 pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }

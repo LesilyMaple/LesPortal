@@ -1,5 +1,10 @@
 //! Minimal runtime for short synchronous actions and Host-authorized background work.
+mod ai;
+pub use ai::{AiCancellation, AiChat, AiReply};
+pub use lesportal_protocol::AiMessage;
+
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     env,
     fs::File,
@@ -10,10 +15,15 @@ use std::{
 use lesportal_protocol::{Frame, Manifest, Message, pipe::connect_client, read_frame, write_frame};
 use serde_json::Value;
 
-pub struct ActionError(&'static str);
+#[derive(Debug)]
+pub struct ActionError(Cow<'static, str>);
 impl ActionError {
     pub fn new(code: &'static str) -> Self {
-        Self(code)
+        Self(Cow::Borrowed(code))
+    }
+
+    pub fn code(&self) -> &str {
+        &self.0
     }
 }
 
@@ -25,6 +35,13 @@ pub trait Plugin {
         cx: &mut ActionContext<'_>,
     ) -> Result<Value, ActionError>;
     fn set_background(&mut self, _enabled: bool) {}
+
+    /// Called on the IPC thread only while Host background execution is enabled.
+    /// Return an interval to process queued background work with an ActionContext.
+    fn background_interval(&self) -> Option<Duration> {
+        None
+    }
+    fn background_tick(&mut self, _cx: &mut ActionContext<'_>) {}
 }
 
 fn invalid(text: &str) -> io::Error {
@@ -73,21 +90,25 @@ impl Wire {
             if expected(&message) {
                 return Ok(message);
             }
-            match message {
-                Message::Ping { sequence } if self.feature("runtime.control") => {
-                    self.send(Message::Pong { sequence })?
-                }
-                Message::Stop => {
-                    self.queued.push_front(Message::Stop);
-                    return Err(invalid("Host 正在停止插件"));
-                }
-                work @ (Message::Invoke { .. } | Message::SetBackground { .. })
-                    if self.queued.len() < 32 =>
-                {
-                    self.queued.push_back(work);
-                }
-                _ => return Err(invalid("Host 应答与请求或当前时序不符")),
+            self.defer(message)?;
+        }
+    }
+    fn defer(&mut self, message: Message) -> io::Result<()> {
+        match message {
+            Message::Ping { sequence } if self.feature("runtime.control") => {
+                self.send(Message::Pong { sequence })
             }
+            Message::Stop => {
+                self.queued.push_front(Message::Stop);
+                Err(invalid("Host 正在停止插件"))
+            }
+            work @ (Message::Invoke { .. } | Message::SetBackground { .. })
+                if self.queued.len() < 32 =>
+            {
+                self.queued.push_back(work);
+                Ok(())
+            }
+            _ => Err(invalid("Host 应答与请求或当前时序不符")),
         }
     }
     fn send(&mut self, message: Message) -> io::Result<()> {
@@ -115,9 +136,14 @@ pub struct ActionContext<'a> {
     wire: &'a mut Wire,
     manifest: &'a Manifest,
     settings: &'a Value,
+    execution: Option<&'a str>,
+    cancelled: bool,
 }
 
-impl ActionContext<'_> {
+impl<'a> ActionContext<'a> {
+    pub fn ai(&mut self) -> AiChat<'_, 'a> {
+        AiChat::new(self)
+    }
     pub fn setting(&self, key: &str) -> Option<&Value> {
         let definition = self
             .manifest
@@ -237,7 +263,27 @@ pub fn serve(bytes: &[u8], mut plugin: impl Plugin) -> io::Result<()> {
         features: wire.features.clone(),
     })?;
     let mut completed = VecDeque::<(Instant, String)>::new();
+    let mut next_background: Option<Instant> = None;
     loop {
+        if let Some(next) = next_background
+            && wire.queued.is_empty()
+            && !lesportal_protocol::pipe::client_has_data(&wire.pipe)?
+        {
+            let remaining = next.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                plugin.background_tick(&mut ActionContext {
+                    wire: &mut wire,
+                    manifest: &manifest,
+                    settings: &settings,
+                    execution: None,
+                    cancelled: false,
+                });
+                next_background = background_deadline(&plugin);
+            } else {
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            continue;
+        }
         match wire.receive()? {
             Message::Stop => {
                 plugin.set_background(false);
@@ -247,6 +293,11 @@ pub fn serve(bytes: &[u8], mut plugin: impl Plugin) -> io::Result<()> {
             Message::SetBackground { enabled } if control => {
                 plugin.set_background(enabled);
                 wire.send(Message::BackgroundState { enabled })?;
+                next_background = if enabled {
+                    background_deadline(&plugin)
+                } else {
+                    None
+                };
             }
             Message::Invoke {
                 execution_id,
@@ -284,8 +335,12 @@ pub fn serve(bytes: &[u8], mut plugin: impl Plugin) -> io::Result<()> {
                     wire: &mut wire,
                     manifest: &manifest,
                     settings: &settings,
+                    execution: Some(&execution_id),
+                    cancelled: false,
                 };
-                match plugin.invoke(&action_id, parameters, &mut cx) {
+                let outcome = plugin.invoke(&action_id, parameters, &mut cx);
+                match outcome {
+                    _ if cx.cancelled => wire.send(Message::Cancelled { execution_id })?,
                     Ok(output) if action.output.validate(&output).is_ok() => {
                         wire.send(Message::Result {
                             execution_id,
@@ -293,10 +348,16 @@ pub fn serve(bytes: &[u8], mut plugin: impl Plugin) -> io::Result<()> {
                         })?
                     }
                     Ok(_) => wire.error(execution_id, "OUTPUT_INVALID")?,
-                    Err(error) => wire.error(execution_id, error.0)?,
+                    Err(error) => wire.error(execution_id, error.code())?,
                 }
             }
+            Message::Cancel { execution_id }
+                if completed.iter().any(|(_, id)| id == &execution_id) => {}
             _ => return Err(invalid("模板未声明该会话能力或当前时序不接受此消息")),
         }
     }
+}
+
+fn background_deadline(plugin: &impl Plugin) -> Option<Instant> {
+    Instant::now().checked_add(plugin.background_interval()?.max(Duration::from_millis(50)))
 }

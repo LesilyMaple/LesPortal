@@ -6,10 +6,11 @@ const FILES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/template_fil
 
 pub(super) fn create(kind: &str, id: &str, destination: &Path) -> io::Result<()> {
     let prefix = match kind {
+        "ai" => "sdk/examples/ai/",
         "action" => "sdk/examples/action/",
         "background" => "sdk/examples/background/",
         "window" => "examples/process-plugin/",
-        _ => return Err(invalid("种类须为 action、background 或 window")),
+        _ => return Err(invalid("种类须为 action、ai、background 或 window")),
     };
     let mut members = vec!["plugin", "crates/protocol"];
     if kind == "window" {

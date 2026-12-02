@@ -9,6 +9,34 @@ SDK 包包含 `lesportal-sdk.exe`、`Package-Plugin.ps1` 和本指南。生成�
 | `action` | `echo` 回显合成文字。`settings-summary` 显示设置状态，`confirm-receipt` 演示高风险策略，`providers` 和 `require-timer` 查询能力 | `LesPortal-Action-M3-win-x64.zip` |
 | `background` | `status` 提供 `sdk.timer` 能力，返回后台授权状态与活动秒数。收到 Host 后台授权后开始计时，撤销授权后停止累积 | `LesPortal-Background-M3-win-x64.zip` |
 | `window` | 回显、打开独立 GPUI 窗口、读取已获准的原选区、生成合成文件链接 | `LesPortal-Example-M3-win-x64.zip` |
+| `ai` | 用一条固定文本演示全文、流式与单次后台调用，结果显示字符数、片段数和执行 ID | 单独导入 AI SDK 示例包 |
+
+### 使用平台 AI 服务
+
+先在 Host 导入并启用官方 AI 文本服务提供者，从「平台设置 → AI 服务」添加 DeepSeek 或兼容连接，设置自己的 Key、模型和默认连接。模型名可以手填。「获取模型」请求服务端列表，「验证模型」发送一条可能计费的短文本。更换默认连接对下一次请求生效。
+
+运行 `lesportal-sdk new ai org.example.ai-consumer <新目录>` 可以生成可编译的消费插件。清单声明 `ai.chat` 权限和同名会话特性，并依赖标准能力 `ai.chat` 的 `[1.0.0, 2.0.0)` 版本。流式消费插件同时协商会话特性 `ai.chat.stream`，在能力依赖的 `requiredFeatures` 声明 `stream`。将依赖的 `affectedActionIds` 限定为实际发送文本的动作。SDK 和 Host 支持 `system`、`user`、`assistant` 三种文本消息，一次最多 128 条，内容合计最多 256 KiB。
+
+```rust
+use lesportal_sdk_runtime::{ActionContext, ActionError, AiMessage};
+use std::ops::ControlFlow;
+
+fn generate(cx: &mut ActionContext<'_>, prompt: String) -> Result<String, ActionError> {
+    let messages = vec![AiMessage { role: "user".into(), content: prompt }];
+    let reply = cx.ai().stream(messages, |chunk| {
+        // 在这里将增量文本发送给插件自己的界面。
+        let _ = chunk;
+        ControlFlow::Continue(())
+    })?;
+    Ok(reply.text)
+}
+```
+
+全文调用使用 `cx.ai().complete(messages)?`。成功时 `AiReply` 提供最终全文、`finish_reason`、可选的上游用量和子执行 ID。流式回调返回 `ControlFlow::Break(())` 即可停止；要在首段返回前取消，向 `with_cancellation` 传入可跨线程复制的 `AiCancellation`，需要停止时调用 `cancel()`。中断和失败返回 `ActionError`，可读取 `code()` 并通过任务中心核对执行记录。消费插件应按用户选择显示或保存回复，保持正文及 Key 不进入自身诊断。
+
+在 Host 中执行示例的「完整文本调用」和「流式文本调用」。两者应返回字符数、结束原因和子执行 ID；流式结果的 `chunks` 应大于零。打开任务中心，在生成时取消，请检查父子执行终态。SDK 隔离模拟器没有正式连接，调用会得到 `AI_NOT_CONFIGURED`。
+
+需要后台 AI 的插件额外声明 `backgroundServices` 和 `runtime.control`。SDK 在 Host 开启常规后台服务后，按 `Plugin::background_interval` 调用 `background_tick`，该上下文发起的请求由 Host 核对独立的后台 AI 授权。验收时先开启示例的常规后台服务，执行「安排一次后台 AI 调用」再「查看后台调用结果」，未授权应为 `AI_BACKGROUND_DENIED`。到「平台设置 → AI 服务」给该插件授权后重复操作，应得到 `completed`，撤销后下一次再次被拦截。示例每次只在用户安排后发送一条固定消息。[完整可编译示例](examples/ai/src/main.rs)
 
 以上示例分别解压并从 Host 的“导入本地插件”选择清单所在目录。用户启用后可从插件库执行相应动作。窗口关闭后可继续调用插件。后台示例通过平台的后台授权开关启停，并可再次执行 `status` 查看结果。
 

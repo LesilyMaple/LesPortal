@@ -1,0 +1,217 @@
+{
+  "manifestVersion": {
+    "major": 1,
+    "minor": 0
+  },
+  "pluginId": "org.lesportal.sdk.ai",
+  "name": "AI 能力 SDK 示例",
+  "version": "0.1.0",
+  "publisher": {
+    "name": "LesPortal 开发示例"
+  },
+  "description": "使用固定合成文本验收前台、流式和后台调用。",
+  "license": "LicenseRef-Development-Sample",
+  "entrypoint": "lesportal-sdk-ai.exe",
+  "target": {
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "hostApi": {
+    "minInclusive": "0.1.0",
+    "maxExclusive": "0.2.0"
+  },
+  "wireProtocol": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "requiredFeatures": [
+    "actions.invoke",
+    "runtime.control",
+    "actions.cancel",
+    "ai.chat",
+    "ai.chat.stream"
+  ],
+  "optionalFeatures": [],
+  "roles": [
+    "actions",
+    "backgroundServices"
+  ],
+  "runtime": {
+    "mode": "onDemand"
+  },
+  "actions": [
+    {
+      "actionId": "complete",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.complete",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "required": true
+          },
+          "characters": {
+            "type": "integer"
+          },
+          "chunks": {
+            "type": "integer"
+          },
+          "finishReason": {
+            "type": "string"
+          },
+          "executionId": {
+            "type": "string"
+          }
+        }
+      },
+      "risk": "privileged",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "cooperative",
+      "retrySafety": "notDeclared"
+    },
+    {
+      "actionId": "stream",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.stream",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "required": true
+          },
+          "characters": {
+            "type": "integer"
+          },
+          "chunks": {
+            "type": "integer"
+          },
+          "finishReason": {
+            "type": "string"
+          },
+          "executionId": {
+            "type": "string"
+          }
+        }
+      },
+      "risk": "privileged",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "cooperative",
+      "retrySafety": "notDeclared"
+    },
+    {
+      "actionId": "schedule-once",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.schedule-once",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "required": true
+          },
+          "characters": {
+            "type": "integer"
+          },
+          "chunks": {
+            "type": "integer"
+          },
+          "finishReason": {
+            "type": "string"
+          },
+          "executionId": {
+            "type": "string"
+          }
+        }
+      },
+      "risk": "privileged",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "cooperative",
+      "retrySafety": "notDeclared"
+    },
+    {
+      "actionId": "status",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.status",
+      "visibility": "public",
+      "input": {
+        "type": "object"
+      },
+      "defaults": {},
+      "output": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "required": true
+          },
+          "characters": {
+            "type": "integer"
+          },
+          "chunks": {
+            "type": "integer"
+          },
+          "finishReason": {
+            "type": "string"
+          },
+          "executionId": {
+            "type": "string"
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "notDeclared"
+    }
+  ],
+  "dependencies": [
+    {
+      "dependencyId": "ai-provider",
+      "kind": "capability",
+      "targetId": "ai.chat",
+      "versionRange": {
+        "minInclusive": "1.0.0",
+        "maxExclusive": "2.0.0"
+      },
+      "required": true,
+      "affectedActionIds": [
+        "complete",
+        "stream",
+        "schedule-once"
+      ],
+      "requiredFeatures": [
+        "stream"
+      ]
+    }
+  ],
+  "requestedPermissions": [
+    "ai.chat"
+  ],
+  "dataSchemaVersion": 0,
+  "resources": {
+    "zh-CN": {
+      "action.complete": "完整文本调用",
+      "action.stream": "流式文本调用",
+      "action.schedule-once": "安排一次后台 AI 调用",
+      "action.status": "查看后台调用结果"
+    }
+  }
+}
