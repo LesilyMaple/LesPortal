@@ -11,7 +11,7 @@
   "hostApi": {"minInclusive": "0.1.0", "maxExclusive": "0.2.0"},
   "wireProtocol": {"major": 1, "minMinor": 0, "maxMinor": 0},
   "requiredFeatures": ["actions.invoke", "windows.open", "actions.cancel", "runtime.control"],
-  "optionalFeatures": ["windows.foregroundHandoff", "diagnostics.events"],
+  "optionalFeatures": ["windows.foregroundHandoff", "diagnostics.events", "upgrade.prepare"],
   "extensions": {"windows.foregroundHandoff": {"volume.mixer": {"windowId": "mixer", "mode": "normal"}}},
   "roles": ["actions", "windows"],
   "runtime": {"mode": "onDemand"},
