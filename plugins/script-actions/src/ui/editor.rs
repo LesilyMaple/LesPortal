@@ -411,12 +411,20 @@ impl Editor {
             return;
         }
         let interpreter = self.fields.interpreter;
-        let profile = (interpreter == Interpreter::Custom).then(|| self.fields.profile(cx));
+        // A slow path lookup may outlive the window. Only send executable information to it.
+        let profile = (interpreter == Interpreter::Custom).then(|| Profile {
+            executable: self.fields.executable.read(cx).value().trim().into(),
+            ..Default::default()
+        });
         let executable = profile
             .as_ref()
             .map(|p| p.executable.clone())
             .unwrap_or_default();
-        let script = self.fields.script(cx);
+        let script = Script {
+            interpreter,
+            interpreter_path: self.fields.binding(cx),
+            ..Default::default()
+        };
         let task = cx.background_executor().spawn(async move {
             let result = if script.interpreter_path.is_some() {
                 crate::runner::selected_interpreter(&script)
