@@ -12,6 +12,12 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 中英翻译 0.3.0
+
+在「插件管理」导入[翻译插件 0.3.0（Windows x64）](target/translation-releases/0.3.0/LesPortal-Translation-0.3.0-win-x64.zip)。面板、轮盘和原快捷键都打开同一个窗口。勾选「平台 AI」和「有道词典」后输入原文并按 `Ctrl+Enter`，预期同窗分别显示两路结果。单独取消、重试及记住选择的操作见[实机验收](plugins/translation/README.md#用户实机验收)。两种来源的接入条件沿用插件说明。
+
+构建沿用下方 Windows x64 离线 Release 命令，仅重新打包插件。[归档校验和](target/translation-releases/0.3.0/SHA256SUMS.txt)
+
 ## 中英翻译 0.2.0
 
 在「插件管理」导入或升级[中英翻译 0.2.0（Windows x64）](target/translation-releases/0.2.0/LesPortal-Translation-0.2.0-win-x64.zip)。已使用 0.1.0 配套 Host 的桌面可直接导入，有道动作独立于 AI 设置。原 AI 快捷键和轮盘绑定沿用旧动作 ID。
