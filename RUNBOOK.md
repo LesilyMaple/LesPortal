@@ -12,6 +12,20 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 浏览器操作 1.0.0
+
+从本批桌面入口启动 Host，在插件管理中导入并启用[浏览器操作 ZIP（Windows x64）](target/browser-releases/1.0.0/LesPortal-Browser-1.0.0-win-x64.zip)。插件 ID 为 `org.lesportal.browser`，ZIP 的 SHA-256 为 `710E0658A7011E382BFDCE2D6B787C928F3EE4EF5248EE013CA56DF783328FE5`。包内的 `manifest.json`、`lesportal-browser.exe` 已与源码清单及 Release 产物逐项比对。旧 Host 的导入兼容提示会列出缺少的 `input.foregroundChord`。
+
+已回读桌面「LesPortal」的 `target\x86_64-pc-windows-msvc\release\lesportal-desktop.exe` 和「LesPortal 开发模式」的 `target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-host.exe`，两者与最终构建产物的 SHA-256 均为 `EEBDA293E867385C38557783A3A6F641C04D8C625695651BA1393264434A5AA7`。开发模式参数指向同一构建目录的 `lesportal-example.exe`。功能及原生界面待用户验收。
+
+在项目根目录的 MSVC x64 环境执行以下命令可离线复建。打包时指定新的输出路径。[八项动作、三个入口与切窗验收](plugins/browser/README.md#用户实机验收)
+
+```bat
+cargo build -p lesportal-browser -p lesportal-host -p lesportal-sdk -p lesportal-example --bin lesportal-browser --bin lesportal-host --bin lesportal-sdk --bin lesportal-example --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -j 6
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Plugin.ps1 -Manifest plugins\browser\package\manifest.json -Executable target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-browser.exe -OutputZip target\browser-releases\rebuild\LesPortal-Browser-1.0.0-win-x64.zip -Sdk target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-sdk.exe
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Update-Desktop.ps1 -BuildDirectory target\m4-build\cargo\x86_64-pc-windows-msvc\release
+```
+
 ## 中英翻译 0.3.0
 
 在「插件管理」导入[翻译插件 0.3.0（Windows x64）](target/translation-releases/0.3.0/LesPortal-Translation-0.3.0-win-x64.zip)。面板、轮盘和原快捷键都打开同一个窗口。勾选「平台 AI」和「有道词典」后输入原文并按 `Ctrl+Enter`，预期同窗分别显示两路结果。单独取消、重试及记住选择的操作见[实机验收](plugins/translation/README.md#用户实机验收)。两种来源的接入条件沿用插件说明。
