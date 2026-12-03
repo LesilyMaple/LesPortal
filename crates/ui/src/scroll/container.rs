@@ -4,7 +4,7 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
-use super::{WheelState, input_region::InputRegion};
+use super::{WheelPacket, WheelState, input_region::InputRegion, wheel_input};
 
 /// A viewport using the project's wheel animation and native precise scrolling.
 /// Give each viewport a stable ID and constrain its size in the scrolling direction.
@@ -121,6 +121,17 @@ impl ScrollContainer {
     /// Interrupt a pending wheel animation before navigation or programmatic scrolling.
     pub fn cancel(window: &Window, cx: &mut App) {
         WheelState::cancel_window(window, cx);
+    }
+
+    /// Read vertical wheel notches for a control inside this window's scroll container.
+    /// Windows line/page preferences affect viewport scrolling, but not a control's step.
+    /// Precise touchpad scrolling and horizontal gestures remain available to the viewport.
+    pub fn vertical_wheel_ticks(event: &gpui_kit::ScrollEvent, window: &Window) -> Option<f32> {
+        let packet = WheelPacket::from_event(event, window)?;
+        if packet.axis != Axis::Vertical {
+            return None;
+        }
+        Some(wheel_input::raw_delta(window).map_or(packet.direction.signum(), |(_, ticks)| ticks))
     }
 }
 
