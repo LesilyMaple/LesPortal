@@ -1,4 +1,5 @@
 mod ai;
+mod scripts;
 #[cfg(test)]
 mod tests;
 
@@ -122,6 +123,7 @@ struct Link {
 #[derive(Default)]
 pub(super) struct Coordinator {
     ai: ai::Routes,
+    scripts: scripts::ScriptRoutes,
     attempts: BTreeMap<String, VecDeque<Instant>>,
     recovery_retries: BTreeMap<String, RecoveryRetry>,
     links: Vec<Link>,
@@ -204,6 +206,16 @@ impl Library {
         config: Option<&str>,
         windows: crate::desktop::WindowTargets,
     ) -> Result<String, String> {
+        let script =
+            id == lesportal_protocol::SCRIPT_PLUGIN && action == lesportal_protocol::SCRIPT_RUN;
+        if script {
+            let target = TargetId {
+                plugin: id.into(),
+                action: action.into(),
+                config: config.map(str::to_owned),
+            };
+            self.validate_script_run(&target, &input)?;
+        }
         if self.state.upgrade_blocks(id)
             || self.state.pending_disables.contains(id)
             || self.state.pending_uninstalls.contains_key(id)
@@ -313,6 +325,12 @@ impl Library {
                 return Err(error);
             }
         };
+        if script && let Some(script_id) = config {
+            self.runtime
+                .scripts
+                .active
+                .insert(script_id.into(), execution.clone());
+        }
         self.awaiting_feedback.insert(execution.clone());
         let usage = Arc::make_mut(&mut self.state.usage);
         let target = TargetId {
@@ -458,6 +476,7 @@ impl Library {
         let mut failed = Vec::new();
         let mut blocked_plugins = None;
         let mut changed = self.advance_ai(catalog);
+        changed |= self.advance_scripts(catalog);
         for (id, s) in &self.live {
             self.diagnostics.collect(id, s, 16);
             // An accepted action can still need its existing grants while draining.

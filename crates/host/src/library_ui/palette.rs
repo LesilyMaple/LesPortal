@@ -761,21 +761,21 @@ impl Palette {
             )];
         }
         let e = &c.entry;
-        let mut ops = vec![
-            (
-                MenuAction::Favorite,
-                if self.state.favorites.contains(&e.target) {
-                    lesportal_ui::zh!("palette.unfavorite")
-                } else {
-                    lesportal_ui::zh!("palette.favorite")
-                },
-            ),
-            (
+        let mut ops = vec![(
+            MenuAction::Favorite,
+            if self.state.favorites.contains(&e.target) {
+                lesportal_ui::zh!("palette.unfavorite")
+            } else {
+                lesportal_ui::zh!("palette.favorite")
+            },
+        )];
+        if !e.target.is_script() {
+            ops.push((
                 MenuAction::Parameters,
                 lesportal_ui::zh!("palette.parameters"),
-            ),
-        ];
-        if e.target.config.is_some() {
+            ));
+        }
+        if e.target.config.is_some() && !e.target.is_script() {
             ops.push((MenuAction::Rename, lesportal_ui::zh!("palette.rename")));
         }
         ops.push((MenuAction::Bind, lesportal_ui::zh!("palette.bind")));

@@ -17,6 +17,11 @@ pub use manifest::{
 pub use schema::Schema;
 
 pub const HOST_API: &str = "0.1.0";
+pub const SCRIPT_CATALOG: &str = "scriptActions.catalog";
+pub const SCRIPT_PLUGIN: &str = "org.lesportal.script-actions";
+pub const SCRIPT_RUN: &str = "script-actions.run";
+pub const SCRIPT_MANAGE: &str = "script-actions.manage";
+pub const MAX_SCRIPT_ITEMS: usize = 1024;
 pub const FOREGROUND_HANDOFF: &str = "windows.foregroundHandoff";
 pub const FOREGROUND_CHORD: &str = "input.foregroundChord";
 pub const PALETTE_TEXT_INPUT: &str = "palette.textInput";
@@ -28,6 +33,7 @@ pub const AI_CHAT_ACTION: &str = "ai.provider.chat";
 pub const AI_MODELS_ACTION: &str = "ai.provider.models";
 pub const AI_VERIFY_ACTION: &str = "ai.provider.verify";
 pub const FEATURES: &[&str] = &[
+    SCRIPT_CATALOG,
     AI_CAPABILITY,
     AI_STREAM,
     AI_PROVIDER_FEATURE,
@@ -126,8 +132,35 @@ pub fn valid_ai_messages(messages: &[AiMessage]) -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScriptCatalogItem {
+    pub script_id: String,
+    pub name: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Message {
+    #[serde(rename = "scriptActions.catalog.sync")]
+    ScriptCatalogSync {
+        request_id: String,
+        items: Vec<ScriptCatalogItem>,
+    },
+    #[serde(rename = "scriptActions.run.request")]
+    ScriptRunRequest {
+        request_id: String,
+        management_execution_id: String,
+        script_id: String,
+        revision: u64,
+    },
+    #[serde(rename = "scriptActions.host.result")]
+    ScriptHostResult {
+        request_id: String,
+        status: String,
+        execution_id: Option<String>,
+        error: Option<String>,
+    },
     #[serde(rename = "ai.chat.start")]
     AiChatStart {
         request_id: String,

@@ -1,5 +1,5 @@
 use super::{Catalog, CatalogResult, upgrade};
-use lesportal_protocol::{ActionDefinition, Manifest};
+use lesportal_protocol::{ActionDefinition, Manifest, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalogItem};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +15,10 @@ pub(crate) struct TargetId {
 }
 
 impl TargetId {
+    pub(crate) fn is_script(&self) -> bool {
+        self.plugin == SCRIPT_PLUGIN && self.action == SCRIPT_RUN
+    }
+
     pub(crate) fn action(plugin: &str, action: &str) -> Self {
         Self {
             plugin: plugin.into(),
@@ -141,7 +145,87 @@ pub(super) fn protect_named_inputs(db: &Connection, m: &Manifest) -> CatalogResu
 }
 
 impl Catalog {
+    /// Replace only the owning plugin's action references, within one transaction.
+    pub(crate) fn sync_script_configs(
+        &self,
+        package: &super::InstalledPackage,
+        items: &[ScriptCatalogItem],
+    ) -> CatalogResult<()> {
+        let manifest = &package.manifest;
+        let action = manifest
+            .actions
+            .iter()
+            .find(|action| action.action_id == SCRIPT_RUN)
+            .ok_or("SCRIPT_ACTION_MISSING")?;
+        let mut ids = BTreeSet::new();
+        let mut entries = Vec::with_capacity(items.len());
+        for item in items {
+            let valid_id = uuid::Uuid::parse_str(&item.script_id)
+                .is_ok_and(|id| id.to_string() == item.script_id);
+            if !valid_id || item.revision == 0 || !ids.insert(item.script_id.as_str()) {
+                return Err("SCRIPT_CATALOG_INVALID".into());
+            }
+            let name = config_name(&item.name)?;
+            let input = serde_json::json!({"scriptId":item.script_id, "revision":item.revision});
+            action.input.validate(&input)?;
+            entries.push((&item.script_id, name, input.to_string()));
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upgrade::require_idle(&tx, SCRIPT_PLUGIN)?;
+        let installed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM installations WHERE plugin_id=?1 AND content_hash=?2
+             AND source=?3 AND state='installed' AND enabled=1)",
+            params![SCRIPT_PLUGIN, package.content_hash, package.source],
+            |row| row.get(0),
+        )?;
+        if !installed {
+            return Err("SCRIPT_CATALOG_UNAVAILABLE".into());
+        }
+        let mut existing =
+            tx.prepare("SELECT id FROM named_configs WHERE plugin_id=?1 AND action_id=?2")?;
+        let old = existing
+            .query_map(params![SCRIPT_PLUGIN, SCRIPT_RUN], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(existing);
+        for (id, name, parameters) in entries {
+            let changed = tx.execute(
+                "INSERT INTO named_configs(id,plugin_id,action_id,name,parameters,contract_version)
+                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET
+                 name=excluded.name, parameters=excluded.parameters, sealed=NULL, contract_version=excluded.contract_version
+                 WHERE named_configs.plugin_id=excluded.plugin_id AND named_configs.action_id=excluded.action_id",
+                params![id, SCRIPT_PLUGIN, SCRIPT_RUN, name, parameters, action.contract_version],
+            )?;
+            if changed != 1 {
+                return Err("SCRIPT_ID_CONFLICT".into());
+            }
+        }
+        for id in old.iter().filter(|id| !ids.contains(id.as_str())) {
+            let owner = params![SCRIPT_PLUGIN, SCRIPT_RUN, id];
+            tx.execute(
+                "DELETE FROM named_configs WHERE plugin_id=?1 AND action_id=?2 AND id=?3",
+                owner,
+            )?;
+            tx.execute(
+                "DELETE FROM action_bindings WHERE plugin_id=?1 AND action_id=?2 AND config_id=?3",
+                owner,
+            )?;
+            tx.execute(
+                "DELETE FROM favorites WHERE plugin_id=?1 AND action_id=?2 AND config_id=?3",
+                owner,
+            )?;
+            // Wheel slots retain the unavailable identity, as for uninstalled actions.
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn rename_config(&self, target: &TargetId, name: &str) -> CatalogResult<()> {
+        if target.is_script() {
+            return Err("请在脚本管理窗口中修改名称。".into());
+        }
         let name = config_name(name)?;
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

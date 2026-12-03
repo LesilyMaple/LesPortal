@@ -633,6 +633,9 @@ impl Catalog {
             )
             .optional()?
             .ok_or("插件未安装或正在卸载")?;
+        if id == lesportal_protocol::SCRIPT_PLUGIN && action_id == lesportal_protocol::SCRIPT_RUN {
+            return Err("请在脚本管理窗口中保存脚本。".into());
+        }
         let manifest = Manifest::parse(&bytes)?;
         if manifest.plugin_id != id {
             return Err("插件登记身份与 Manifest 不一致".into());

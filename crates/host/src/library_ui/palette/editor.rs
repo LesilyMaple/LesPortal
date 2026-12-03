@@ -280,6 +280,11 @@ impl Palette {
             return;
         };
         let choice = c.choice();
+        if choice.id.is_script() && matches!(mode, EditMode::Rename | EditMode::Parameters) {
+            self.error = Some("请在脚本管理窗口中编辑此脚本。".into());
+            cx.notify();
+            return;
+        }
         let e = &c.entry;
         let Some(action) = self
             .state

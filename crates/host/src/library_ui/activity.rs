@@ -386,7 +386,7 @@ impl LibraryWindow {
                     .child(Label::new(format!(
                         "{} / {} · {}",
                         p.plugin,
-                        p.action,
+                        p.action_label(&self.state),
                         p.scope()
                     )))
                     .child(

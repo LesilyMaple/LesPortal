@@ -674,6 +674,31 @@ impl Manifest {
         self.check_foreground_windows()?;
         self.check_foreground_chords()?;
         self.check_palette_text()?;
+        if self.plugin_id == crate::SCRIPT_PLUGIN {
+            let declared = self
+                .required_features
+                .iter()
+                .any(|f| f == crate::SCRIPT_CATALOG)
+                && self
+                    .requested_permissions
+                    .iter()
+                    .any(|p| p == crate::SCRIPT_CATALOG);
+            let manager = self
+                .actions
+                .iter()
+                .any(|a| a.action_id == crate::SCRIPT_MANAGE && a.risk == "write");
+            let run = self.actions.iter().any(|a| {
+                a.action_id == crate::SCRIPT_RUN
+                    && a.risk == "privileged"
+                    && a.cancellation == "cooperative"
+            });
+            if !declared || !manager || !run {
+                return Err(at(
+                    "/actions",
+                    "脚本插件须声明目录权限、管理动作和可取消的高风险运行动作",
+                ));
+            }
+        }
         ids.clear();
         for cap in &self.capabilities {
             if !valid_id(&cap.capability_id)

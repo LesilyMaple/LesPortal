@@ -55,6 +55,15 @@ pub(super) fn run(
         if let Some(reason) = manifest.platform_issue() {
             return Err(invalid(format!("VERSION_INCOMPATIBLE · {reason}")));
         }
+        if manifest
+            .required_features
+            .iter()
+            .any(|f| f == lesportal_protocol::SCRIPT_CATALOG)
+        {
+            return Err(invalid(
+                "SCRIPT_CATALOG_UNAVAILABLE · SDK 模拟目录没有 Host 脚本库和交互授权，请从已启用的插件运行已保存脚本",
+            ));
+        }
         let def = manifest
             .actions
             .iter()
@@ -150,7 +159,11 @@ pub(super) fn run(
             &mut pipe.until(deadline, &stopping),
             &send(Message::Hello {
                 host_api: HOST_API.to_owned(),
-                features: FEATURES.iter().map(|x| x.to_string()).collect(),
+                features: FEATURES
+                    .iter()
+                    .filter(|x| **x != lesportal_protocol::SCRIPT_CATALOG)
+                    .map(|x| x.to_string())
+                    .collect(),
             }),
         )?;
         let receive = |deadline| -> io::Result<Message> {
@@ -384,6 +397,7 @@ fn validate_registration(m: &Manifest, reply: Message) -> io::Result<Vec<String>
         || !m.required_features.iter().all(|f| features.contains(f))
         || features.iter().any(|f| {
             !seen.insert(f)
+                || f == lesportal_protocol::SCRIPT_CATALOG
                 || !FEATURES.contains(&f.as_str())
                 || !(m.required_features.contains(f) || m.optional_features.contains(f))
         })

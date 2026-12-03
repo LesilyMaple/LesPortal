@@ -328,6 +328,12 @@ impl LibraryState {
             for a in &pkg.manifest.actions {
                 if published.contains(&(plugin.clone(), a.action_id.clone())) {
                     available.insert(a.action_id.as_str(), a);
+                    // The management action is the empty-library entry; expose only named runs.
+                    if plugin == lesportal_protocol::SCRIPT_PLUGIN
+                        && a.action_id == lesportal_protocol::SCRIPT_RUN
+                    {
+                        continue;
+                    }
                     entries.push(self.panel_entry(
                         pkg,
                         a,

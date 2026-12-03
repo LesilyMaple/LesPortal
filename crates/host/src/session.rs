@@ -290,6 +290,7 @@ struct StopSignal {
     desired_background: AtomicBool,
     public_calls: Mutex<VecDeque<PublicCall>>,
     ai_requests: Mutex<VecDeque<Message>>,
+    script_requests: Mutex<VecDeque<Message>>,
     capability_queries: Mutex<VecDeque<(String, String)>>,
     diagnostics: Mutex<VecDeque<(String, String, Option<String>)>>,
     process_exit: Mutex<Option<ProcessExitDiagnostic>>,
@@ -912,6 +913,15 @@ impl Session {
             .drain(..)
             .collect()
     }
+    pub(crate) fn take_script_requests(&self) -> Vec<Message> {
+        self.stopping
+            .script_requests
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
+
     pub(crate) fn take_ai_requests(&self) -> Vec<Message> {
         self.stopping
             .ai_requests

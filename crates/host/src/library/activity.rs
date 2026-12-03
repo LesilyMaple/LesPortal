@@ -278,6 +278,19 @@ impl RiskPrompt {
         self.from_panel
     }
 
+    pub(crate) fn action_label<'a>(&'a self, state: &'a LibraryState) -> &'a str {
+        let name = self.config.as_ref().and_then(|id| {
+            state
+                .packages
+                .iter()
+                .find(|p| p.manifest.plugin_id == self.plugin)?
+                .named_configs
+                .iter()
+                .find(|config| &config.id == id && config.action == self.action)
+        });
+        name.map_or(&self.action, |config| config.name.as_str())
+    }
+
     pub(crate) fn scope(&self) -> &str {
         self.ai_notice.as_deref().unwrap_or(&self.source)
     }
@@ -555,6 +568,13 @@ impl Library {
         from_panel: bool,
         mut windows: crate::desktop::WindowTargets,
     ) -> Result<PanelReceipt, String> {
+        if target.is_script() {
+            if target.config.is_none() && input.as_object().is_some_and(|v| v.is_empty()) {
+                let manager = TargetId::action(&target.plugin, lesportal_protocol::SCRIPT_MANAGE);
+                return self.request_target(c, manager, input, from_panel, windows);
+            }
+            self.validate_script_run(&target, &input)?;
+        }
         let TargetId {
             plugin,
             action,
@@ -649,8 +669,15 @@ impl Library {
         c: &Catalog,
         token: &str,
     ) -> Result<PanelReceipt, String> {
+        let result = self.confirm_request_inner(c, token);
+        self.finish_script_confirmation(token, &result);
+        result
+    }
+
+    fn confirm_request_inner(&mut self, c: &Catalog, token: &str) -> Result<PanelReceipt, String> {
         self.check_prompt(token)?;
         let p = self.state.activity.prompt.take().ok_or("原确认已失效。")?;
+        self.check_script_confirmation(token)?;
         if let Some(result) = self.confirm_ai(c, token) {
             return result.map(PanelReceipt::Submitted);
         }

@@ -388,6 +388,16 @@ fn receive(
         }
         Message::Cancelled { .. } if call.interaction.used => ExecutionState::InteractionDismissed,
         Message::Cancelled { .. } if call.cancelling => ExecutionState::Cancelled,
+        Message::Cancelled { .. }
+            if call.accepted
+                && identity.plugin_id == lesportal_protocol::SCRIPT_PLUGIN
+                && call.action == lesportal_protocol::SCRIPT_RUN
+                && negotiated
+                    .iter()
+                    .any(|f| f == lesportal_protocol::SCRIPT_CATALOG) =>
+        {
+            ExecutionState::InteractionDismissed
+        }
         Message::Cancelled { .. } if matches!(&call.interaction.chord_reply, Some(Message::ForegroundChordResult { status, .. }) if status == "cancelled") => {
             ExecutionState::InteractionDismissed
         }
@@ -555,6 +565,8 @@ pub(super) fn drive(
     let handles_ai = features
         .iter()
         .any(|f| matches!(f.as_str(), "ai.chat" | "ai.provider"));
+    // Ignore replayed recent run requests within this negotiated session.
+    let mut recent_script_runs = VecDeque::<String>::new();
     let mut final_lookup_deadline = None;
     let mut write_drain = None;
     // Submission checks this snapshot under the same lock both before and after persistence.
@@ -633,6 +645,81 @@ pub(super) fn drive(
                 }
             }
             match frame {
+                message
+                @ (Message::ScriptCatalogSync { .. } | Message::ScriptRunRequest { .. }) => {
+                    use lesportal_protocol::{SCRIPT_CATALOG, SCRIPT_MANAGE, SCRIPT_PLUGIN};
+                    let (request_id, valid, management) = match &message {
+                        Message::ScriptCatalogSync { request_id, items } => (
+                            request_id,
+                            items.len() <= lesportal_protocol::MAX_SCRIPT_ITEMS,
+                            None,
+                        ),
+                        Message::ScriptRunRequest {
+                            request_id,
+                            management_execution_id,
+                            script_id,
+                            revision,
+                        } => (
+                            request_id,
+                            script_id.len() == 36 && *revision > 0,
+                            Some(management_execution_id),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let allowed = identity.plugin_id == SCRIPT_PLUGIN
+                        && identity.probe_from.is_none()
+                        && (!identity.standby || stopping.published.load(Ordering::Acquire))
+                        && !stopping.app_draining.load(Ordering::Acquire)
+                        && !stopping.wait_for_exit.load(Ordering::Acquire)
+                        && features.iter().any(|f| f == SCRIPT_CATALOG)
+                        && manifest
+                            .requested_permissions
+                            .iter()
+                            .any(|p| p == SCRIPT_CATALOG);
+                    let error = if !allowed
+                        || management.is_some_and(|id| {
+                            !pending.get(id).is_some_and(|p| {
+                                p.accepted && !p.cancelling && p.action == SCRIPT_MANAGE
+                            })
+                        }) {
+                        Some("PERMISSION_DENIED")
+                    } else if !valid
+                        || request_id.is_empty()
+                        || request_id.len() > 128
+                        || !request_id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    {
+                        Some("INPUT_INVALID")
+                    } else if management.is_some() && recent_script_runs.contains(request_id) {
+                        Some("DUPLICATE_REQUEST")
+                    } else if stopping.script_requests.lock().unwrap().len() >= 8 {
+                        Some("QUEUE_FULL")
+                    } else {
+                        None
+                    };
+                    if let Some(code) = error {
+                        if write_failed(
+                            sent(Message::ScriptHostResult {
+                                request_id: request_id.chars().take(128).collect(),
+                                status: "failed".into(),
+                                execution_id: None,
+                                error: Some(code.into()),
+                            }),
+                            &mut write_drain,
+                        ) {
+                            continue 'drive;
+                        }
+                    } else {
+                        if management.is_some() {
+                            recent_script_runs.push_back(request_id.clone());
+                            if recent_script_runs.len() > 1024 {
+                                recent_script_runs.pop_front();
+                            }
+                        }
+                        stopping.script_requests.lock().unwrap().push_back(message);
+                    }
+                }
                 message @ (Message::AiChatStart { .. }
                 | Message::AiChatCancel { .. }
                 | Message::AiProviderOpen { .. }
