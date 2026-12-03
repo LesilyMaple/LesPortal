@@ -3459,6 +3459,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lesportal-script-actions"
+version = "1.0.0"
+dependencies = [
+ "async-channel",
+ "gpui-kit",
+ "lesportal-protocol",
+ "lesportal-ui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lesportal-sdk"
 version = "0.1.0"
 dependencies = [

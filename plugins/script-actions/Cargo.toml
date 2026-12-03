@@ -1,0 +1,22 @@
+[package]
+name = "lesportal-script-actions"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-channel = "=2.5.0"
+gpui-kit = "=0.10.0"
+lesportal-protocol = { path = "../../crates/protocol" }
+lesportal-ui = { path = "../../crates/ui" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tempfile = "=3.27.0"
+uuid = { version = "=1.29.3", features = ["v4"] }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO",
+    "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading",
+    "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }

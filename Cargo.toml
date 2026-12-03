@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/host", "crates/protocol", "crates/ui", "crates/sdk", "plugins/screenshot", "plugins/clipboard", "plugins/ai-provider", "plugins/translation", "plugins/browser", "plugins/volume", "examples/process-plugin", "sdk/runtime", "sdk/examples/action", "sdk/examples/ai", "sdk/examples/background"]
+members = ["crates/host", "crates/protocol", "crates/ui", "crates/sdk", "plugins/screenshot", "plugins/clipboard", "plugins/ai-provider", "plugins/translation", "plugins/browser", "plugins/volume", "plugins/script-actions", "examples/process-plugin", "sdk/runtime", "sdk/examples/action", "sdk/examples/ai", "sdk/examples/background"]
 default-members = ["crates/host"]
 resolver = "3"
 
