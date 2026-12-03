@@ -1,0 +1,398 @@
+use super::{Result, RunError, RunResult, capture, io_error, prepare};
+use crate::model::{Interpreter, Passing, RunMode, Script, Source};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    env,
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, Read, Write},
+    os::windows::{
+        ffi::OsStringExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    ptr::{null, null_mut},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use windows_sys::Win32::{
+    Foundation::*,
+    Storage::FileSystem::*,
+    System::{Com::*, Console::*, Pipes::*, Threading::*},
+    UI::{
+        Shell::*,
+        WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow},
+    },
+};
+
+const FLAG: &str = "--lesportal-script-worker";
+const LIMIT: usize = 8 * 1024 * 1024;
+const POLL: Duration = Duration::from_millis(25);
+
+#[derive(Deserialize, Serialize)]
+struct Request {
+    script: Script,
+    temp: PathBuf,
+    home: PathBuf,
+}
+
+fn send<T: Serialize>(file: &mut File, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "执行消息过长"));
+    }
+    file.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    file.write_all(&bytes)
+}
+fn receive<T: DeserializeOwned>(file: &mut File) -> io::Result<T> {
+    let mut size = [0; 4];
+    file.read_exact(&mut size)?;
+    let size = u32::from_le_bytes(size) as usize;
+    if size > LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "执行消息过长"));
+    }
+    let mut bytes = vec![0; size];
+    file.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn pipe_name(id: Uuid) -> String {
+    format!(r"\\.\pipe\LesPortal.Script.{}", id.simple())
+}
+
+fn available(pipe: &File) -> io::Result<u32> {
+    let mut bytes = 0;
+    if unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut bytes,
+            null_mut(),
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(bytes)
+    }
+}
+
+struct ComApartment(bool);
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn launch(id: Uuid, elevated: bool) -> Result<OwnedHandle> {
+    let exe = env::current_exe().map_err(io_error("WORKER_PATH"))?;
+    let pid = std::process::id().to_string();
+    if !elevated {
+        let child = Command::new(exe)
+            .args([FLAG, &pid, &id.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(io_error("START_WORKER"))?;
+        return Ok(child.into());
+    }
+    let com = unsafe {
+        CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    if com < 0 && com != RPC_E_CHANGED_MODE {
+        return Err(RunError {
+            system_code: Some(com),
+            ..RunError::message("ELEVATION_COM", "无法初始化系统提权对话框。")
+        });
+    }
+    let _com = ComApartment(com >= 0);
+    let file = capture::wide(exe.as_os_str());
+    let verb = capture::wide(OsStr::new("runas"));
+    let arguments = capture::wide(OsStr::new(&format!("{FLAG} {pid} {id}")));
+    let mut info = SHELLEXECUTEINFOW::default();
+    info.cbSize = size_of_val(&info) as u32;
+    info.lpFile = file.as_ptr();
+    info.lpVerb = verb.as_ptr();
+    info.lpParameters = arguments.as_ptr();
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.nShow = SW_HIDE;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Err(RunError {
+                system_code: err.raw_os_error(),
+                ..RunError::cancelled()
+            });
+        }
+        return Err(io_error("REQUEST_ELEVATION")(err));
+    }
+    if info.hProcess.is_null() {
+        return Err(RunError::message(
+            "START_WORKER",
+            "未取得执行助手的进程句柄。",
+        ));
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })
+}
+
+pub(super) fn dispatch(script: &Script, temp: &Path, cancel: &AtomicBool) -> Result<RunResult> {
+    let id = Uuid::new_v4();
+    let name = capture::wide(OsStr::new(&pipe_name(id)));
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            65536,
+            65536,
+            0,
+            null(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io_error("WORKER_PIPE")(io::Error::last_os_error()));
+    }
+    let mut pipe = unsafe { File::from_raw_handle(handle) };
+    let process = launch(id, script.elevated)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut peer = 0;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(RunError::cancelled());
+        }
+        if unsafe { ConnectNamedPipe(handle, null_mut()) } == 0 {
+            let e = io::Error::last_os_error();
+            if !matches!(e.raw_os_error(), Some(v) if v==ERROR_PIPE_CONNECTED as i32 || v==ERROR_PIPE_LISTENING as i32)
+            {
+                return Err(io_error("CONNECT_WORKER")(e));
+            }
+        }
+        if unsafe { GetNamedPipeClientProcessId(handle, &mut peer) } != 0 && peer != 0 {
+            break;
+        }
+        if Instant::now() >= deadline
+            || unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0
+        {
+            return Err(RunError::message(
+                "WORKER_HANDSHAKE",
+                "执行助手未完成连接。",
+            ));
+        }
+        thread::sleep(POLL);
+    }
+    if peer != unsafe { GetProcessId(process.as_raw_handle()) } {
+        return Err(RunError::message("WORKER_IDENTITY", "执行助手身份不匹配。"));
+    }
+    if unsafe { SetNamedPipeHandleState(handle, &PIPE_WAIT, null(), null()) } == 0 {
+        return Err(io_error("WORKER_PIPE_MODE")(io::Error::last_os_error()));
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(RunError::cancelled());
+    }
+    send(
+        &mut pipe,
+        &Request {
+            script: script.clone(),
+            temp: temp.to_owned(),
+            home: prepare::home()?,
+        },
+    )
+    .map_err(io_error("WORKER_SEND"))?;
+    let mut notified = false;
+    loop {
+        if available(&pipe).map_err(io_error("WORKER_RESULT"))? != 0 {
+            return receive(&mut pipe).map_err(io_error("WORKER_RESULT"))?;
+        }
+        thread::sleep(POLL);
+        if cancel.load(Ordering::Acquire) && !notified {
+            // The worker owns the privileged process. Cooperative cancellation
+            // doesn't require a lower-integrity process to terminate it.
+            notified = true;
+            if let Err(e) = pipe.write_all(&[1]) {
+                return Err(io_error("WORKER_CANCEL")(e));
+            }
+        }
+    }
+}
+
+fn verify_parent(pipe: &File, pid: u32) -> io::Result<()> {
+    let mut actual = 0;
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut actual) } == 0
+        || actual != pid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "调用进程不匹配",
+        ));
+    }
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut buffer = vec![0u16; 32768];
+    let mut len = buffer.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut len)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let parent = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize]));
+    if fs::canonicalize(parent)? != fs::canonicalize(env::current_exe()?)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "调用进程与执行助手不属于同一程序",
+        ));
+    }
+    Ok(())
+}
+
+fn console_file(name: &str, write: bool) -> io::Result<File> {
+    OpenOptions::new().read(!write).write(write).open(name)
+}
+fn console_line(line: &str) {
+    if let Ok(output) = console_file("CONOUT$", true) {
+        let chars: Vec<_> = line.encode_utf16().collect();
+        let mut written = 0;
+        unsafe {
+            WriteConsoleW(
+                output.as_raw_handle(),
+                chars.as_ptr(),
+                chars.len() as u32,
+                &mut written,
+                null(),
+            );
+        }
+    }
+}
+
+fn execute(request: Request, pipe: &mut File, cancel: &AtomicBool) -> Result<()> {
+    let s = request.script;
+    let materialize = s.source == Source::Inline
+        && !matches!(
+            s.interpreter,
+            Interpreter::WindowsPowerShell | Interpreter::PowerShell7
+        )
+        && !(s.interpreter == Interpreter::Custom
+            && s.profile
+                .as_ref()
+                .is_some_and(|p| p.passing == Passing::Text));
+    let protected = (s.elevated && materialize)
+        .then(super::elevated_temp::ElevatedTemp::new)
+        .transpose()?;
+    let temp = protected.as_ref().map(|t| &t.path).unwrap_or(&request.temp);
+    let spec = prepare::prepare(&s, temp, &request.home)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(RunError::cancelled());
+    }
+    if s.mode == RunMode::Silent {
+        let outcome = capture::run(&spec, cancel);
+        return send(pipe, &outcome).map_err(io_error("WORKER_REPLY"));
+    }
+    let mut cmd = spec.command();
+    if s.mode == RunMode::Terminal {
+        if unsafe { AllocConsole() } == 0 {
+            return Err(io_error("ALLOCATE_CONSOLE")(io::Error::last_os_error()));
+        }
+        unsafe {
+            SetConsoleTitleW(capture::wide(OsStr::new(&s.name)).as_ptr());
+            let window = GetConsoleWindow();
+            if !window.is_null() {
+                ShowWindow(window, SW_SHOW);
+            }
+        }
+        cmd.stdin(console_file("CONIN$", false).map_err(io_error("CONSOLE_INPUT"))?)
+            .stdout(console_file("CONOUT$", true).map_err(io_error("CONSOLE_OUTPUT"))?)
+            .stderr(console_file("CONOUT$", true).map_err(io_error("CONSOLE_OUTPUT"))?);
+    } else {
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(RunError::cancelled());
+    }
+    let mut child = cmd.spawn().map_err(io_error("START_PROCESS"))?;
+    // The actual target process exists now. Terminal sessions and launched
+    // applications continue after the original invocation, or the Host, exits.
+    let reply =
+        send(pipe, &Ok::<_, RunError>(RunResult::default())).map_err(io_error("WORKER_REPLY"));
+    if s.mode == RunMode::Terminal {
+        let code = child.wait().map_err(io_error("WAIT_PROCESS"))?.code();
+        console_line(&format!(
+            "\r\n进程已结束，退出码 {}。按 Enter 关闭此窗口。\r\n",
+            code.map_or_else(|| "未知".into(), |n| n.to_string())
+        ));
+        if let Ok(input) = console_file("CONIN$", false) {
+            let _ = io::BufReader::new(input).read_until(b'\n', &mut vec![]);
+        }
+    } else if spec.temp.is_some() {
+        // Inline files must stay alive until their interpreter has read them.
+        child.wait().map_err(io_error("WAIT_PROCESS"))?;
+    }
+    reply
+}
+
+fn worker(pid: u32, id: Uuid) -> io::Result<()> {
+    // Explicit anonymous impersonation level: the lower-integrity pipe
+    // server must never be able to impersonate an elevated client token.
+    let mut pipe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(SECURITY_ANONYMOUS)
+        .open(pipe_name(id))?;
+    verify_parent(&pipe, pid)?;
+    let request: Request = receive(&mut pipe)?;
+    let control = pipe.try_clone()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    thread::spawn(move || {
+        // Polling leaves the synchronous duplex pipe available to write the
+        // launch receipt while an interactive terminal is still open.
+        while matches!(available(&control), Ok(0)) {
+            thread::sleep(POLL);
+        }
+        flag.store(true, Ordering::Release);
+    });
+    if let Err(error) = execute(request, &mut pipe, &cancel) {
+        send(&mut pipe, &Err::<RunResult, _>(error))?;
+    }
+    Ok(())
+}
+
+pub fn helper_entry() -> Option<i32> {
+    let mut args = env::args_os().skip(1);
+    if args.next()?.as_os_str() != OsStr::new(FLAG) {
+        return None;
+    }
+    let code = (|| {
+        let pid = args.next()?.to_str()?.parse::<u32>().ok()?;
+        let id = Uuid::parse_str(args.next()?.to_str()?).ok()?;
+        if args.next().is_some() {
+            return None;
+        }
+        worker(pid, id).ok()?;
+        Some(0)
+    })()
+    .unwrap_or(1);
+    Some(code)
+}
