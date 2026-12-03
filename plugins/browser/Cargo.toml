@@ -1,0 +1,10 @@
+[package]
+name = "lesportal-browser"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+lesportal-sdk-runtime = { path = "../../sdk/runtime" }
+serde_json = "=1.0.154"

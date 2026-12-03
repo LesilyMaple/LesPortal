@@ -3374,6 +3374,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lesportal-browser"
+version = "1.0.0"
+dependencies = [
+ "lesportal-sdk-runtime",
+ "serde_json",
+]
+
+[[package]]
 name = "lesportal-clipboard"
 version = "1.0.1"
 dependencies = [
