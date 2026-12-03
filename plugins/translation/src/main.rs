@@ -4,6 +4,7 @@ mod bridge;
 mod session;
 mod translation;
 mod ui;
+mod youdao;
 
 fn main() {
     let (events, receive_events) = async_channel::unbounded();

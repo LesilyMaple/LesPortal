@@ -1,9 +1,26 @@
 use crate::translation::{Direction, Translation};
 use std::sync::{Arc, atomic::AtomicBool};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Ai,
+    Youdao,
+}
+
+impl Source {
+    pub(crate) fn for_action(id: &str) -> Option<Self> {
+        match id {
+            "translation.open" => Some(Self::Ai),
+            "translation.youdao" => Some(Self::Youdao),
+            _ => None,
+        }
+    }
+}
+
 pub enum UiEvent {
     Open {
         execution: String,
+        source: Source,
         text: Option<String>,
         handoff: Option<Arc<AtomicBool>>,
     },
@@ -27,6 +44,11 @@ pub enum UiEvent {
         execution: String,
         request: u64,
         result: Result<Translation, String>,
+    },
+    LookedUp {
+        execution: String,
+        request: u64,
+        result: Result<crate::youdao::LookupResult, String>,
     },
     Close {
         execution: String,

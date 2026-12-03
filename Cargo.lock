@@ -3495,15 +3495,22 @@ dependencies = [
 
 [[package]]
 name = "lesportal-translation"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
+ "bytes",
  "gpui-kit",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
  "lesportal-protocol",
  "lesportal-sdk-runtime",
  "lesportal-ui",
  "serde",
  "serde_json",
+ "tokio",
+ "tower-service",
+ "url",
  "windows-sys 0.61.2",
 ]
 

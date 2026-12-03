@@ -1,9 +1,11 @@
+mod actions;
 mod placement;
 mod presentation;
 
 use crate::{
-    bridge::{UiAction, UiEvent},
+    bridge::{Source, UiAction, UiEvent},
     translation::{Direction, MAX_INPUT_UTF16, Translation},
+    youdao::{Entry, LookupResult},
 };
 use gpui_kit::{
     component::input::{InputEvent, TextareaState},
@@ -44,6 +46,7 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
                             UiEvent::Quit => break,
                             UiEvent::Open {
                                 execution,
+                                source,
                                 text,
                                 handoff,
                             } => {
@@ -55,7 +58,7 @@ pub fn run(rx: async_channel::Receiver<UiEvent>, tx: Sender<UiAction>) {
                                 }
                                 let _ = restore_window(open.as_ref(), None, cx);
                                 cx.update(|cx| {
-                                    open_for(&mut open, &tx, execution, text, handoff, cx)
+                                    open_for(&mut open, &tx, execution, source, text, handoff, cx)
                                 });
                             }
                             UiEvent::Refocus {
@@ -156,6 +159,7 @@ fn open_for(
     open: &mut Option<OpenWindow>,
     tx: &Sender<UiAction>,
     execution: String,
+    provider: Source,
     text: Option<String>,
     handoff: Handoff,
     cx: &mut App,
@@ -171,7 +175,14 @@ fn open_for(
         && handle
             .update(cx, |_, w, cx| {
                 view.update(cx, |v, cx| {
-                    v.begin_open(execution.clone(), text.as_deref(), handoff.clone(), w, cx);
+                    v.begin_open(
+                        execution.clone(),
+                        provider,
+                        text.as_deref(),
+                        handoff.clone(),
+                        w,
+                        cx,
+                    );
                 });
             })
             .is_ok()
@@ -191,7 +202,7 @@ fn open_for(
     let result = result.and_then(|(handle, view)| {
         handle.update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
-                v.begin_open(execution.clone(), text.as_deref(), handoff, w, cx)
+                v.begin_open(execution.clone(), provider, text.as_deref(), handoff, w, cx)
             });
         })?;
         Ok((handle, view))
@@ -215,16 +226,34 @@ enum ResultView {
     Idle,
     Loading(u64),
     Ready(Translation),
+    Entry(Entry),
+    NotFound,
+    NoTranslation,
     Error(String),
+}
+
+struct OperationNotice {
+    message: &'static str,
+    failed: bool,
+}
+
+fn entry_has_dictionary_data(entry: &Entry) -> bool {
+    !entry.meanings.is_empty()
+        || !entry.examples.is_empty()
+        || entry.uk_phonetic.is_some()
+        || entry.us_phonetic.is_some()
+        || entry.phonetic.is_some()
 }
 
 struct TranslationWindow {
     tx: Sender<UiAction>,
     execution: String,
+    provider: Source,
     input: Entity<TextareaState>,
     source: SharedString,
     direction: Direction,
     result: ResultView,
+    operation_notice: Option<OperationNotice>,
     sequence: u64,
     handoff: Option<PendingHandoff>,
     auto_submit: bool,
@@ -292,10 +321,12 @@ impl TranslationWindow {
         Self {
             tx,
             execution: String::new(),
+            provider: Source::Ai,
             input,
             source: SharedString::default(),
             direction: Direction::Auto,
             result: ResultView::Idle,
+            operation_notice: None,
             sequence: 0,
             handoff: None,
             auto_submit: false,
@@ -306,16 +337,20 @@ impl TranslationWindow {
     fn begin_open(
         &mut self,
         execution: String,
+        provider: Source,
         text: Option<&str>,
         handoff: Handoff,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.execution != execution && matches!(self.result, ResultView::Loading(_)) {
+        if self.provider != provider
+            || (self.execution != execution && matches!(self.result, ResultView::Loading(_)))
+        {
             self.invalidate();
         }
         self.auto_submit = false;
         self.execution = execution;
+        self.provider = provider;
         self.handoff = None;
         if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
             self.invalidate();
@@ -404,11 +439,35 @@ impl TranslationWindow {
                 execution,
                 request,
                 result,
-            } if execution == self.execution
+            } if self.provider == Source::Ai
+                && execution == self.execution
                 && matches!(self.result, ResultView::Loading(n) if n == request) =>
             {
+                if self.sync_source(cx) {
+                    cx.notify();
+                    return;
+                }
                 self.result = match result {
                     Ok(value) => ResultView::Ready(value),
+                    Err(message) => ResultView::Error(message),
+                };
+            }
+            UiEvent::LookedUp {
+                execution,
+                request,
+                result,
+            } if self.provider == Source::Youdao
+                && execution == self.execution
+                && matches!(self.result, ResultView::Loading(n) if n == request) =>
+            {
+                if self.sync_source(cx) {
+                    cx.notify();
+                    return;
+                }
+                self.result = match result {
+                    Ok(LookupResult::Entry(entry)) => ResultView::Entry(entry),
+                    Ok(LookupResult::NoTranslation) => ResultView::NoTranslation,
+                    Ok(LookupResult::NotFound) => ResultView::NotFound,
                     Err(message) => ResultView::Error(message),
                 };
             }
@@ -425,7 +484,16 @@ impl TranslationWindow {
             });
         }
         self.auto_submit = false;
+        self.operation_notice = None;
         self.result = ResultView::Idle;
+    }
+
+    fn can_recover_lookup(&self) -> bool {
+        self.provider == Source::Youdao
+            && matches!(
+                self.result,
+                ResultView::NotFound | ResultView::NoTranslation | ResultView::Error(_)
+            )
     }
 
     fn sync_source(&mut self, cx: &App) -> bool {
