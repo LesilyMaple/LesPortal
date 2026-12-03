@@ -32,7 +32,7 @@ pub(super) fn install(
     cx: &mut Context<LibraryWindow>,
 ) {
     let (tx, rx) = async_channel::unbounded::<foreground::HintCommand>();
-    let observer = foreground::connect_hint(tx);
+    let observer = foreground::connect_hint(&desktop, tx);
     if observer.is_none() {
         crate::plugin_process::host_log(format_args!(
             "event=foreground_observer_install_failed system_error={:?}",

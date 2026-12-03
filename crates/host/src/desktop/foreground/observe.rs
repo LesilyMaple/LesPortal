@@ -20,6 +20,9 @@ use windows_sys::Win32::{
     },
 };
 
+mod marker;
+pub(crate) use marker::sync_chord_history;
+
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static EVENTS: LazyLock<Mutex<VecDeque<Event>>> = LazyLock::new(Default::default);
@@ -52,9 +55,12 @@ impl Event {
     }
 }
 
-pub(crate) struct Observer(HWINEVENTHOOK);
+pub(crate) struct Observer {
+    foreground: HWINEVENTHOOK,
+    _marker: Option<marker::Hook>,
+}
 impl Observer {
-    pub(crate) fn start() -> Option<Self> {
+    pub(crate) fn start(host: usize) -> Option<Self> {
         let hook = unsafe {
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -70,14 +76,17 @@ impl Observer {
             return None;
         }
         INSTALLED.store(true, Ordering::Release);
-        Some(Self(hook))
+        Some(Self {
+            foreground: hook,
+            _marker: marker::Hook::install(host),
+        })
     }
 }
 impl Drop for Observer {
     fn drop(&mut self) {
         INSTALLED.store(false, Ordering::Release);
         unsafe {
-            UnhookWinEvent(self.0);
+            UnhookWinEvent(self.foreground);
         }
         EVENTS.lock().unwrap().clear();
     }
@@ -87,14 +96,18 @@ pub(super) fn installed() -> bool {
 }
 
 unsafe extern "system" fn changed(
-    _: HWINEVENTHOOK,
-    _: u32,
+    hook: HWINEVENTHOOK,
+    event: u32,
     hwnd: HWND,
-    _: i32,
-    _: i32,
+    object: i32,
+    child: i32,
     _: u32,
     time: u32,
 ) {
+    if event != EVENT_SYSTEM_FOREGROUND {
+        marker::acknowledge(hook, event, hwnd, object, child);
+        return;
+    }
     if hwnd.is_null() {
         return;
     }

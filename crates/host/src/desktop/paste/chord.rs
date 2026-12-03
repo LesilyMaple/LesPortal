@@ -290,7 +290,12 @@ impl Target {
             Err((step, code)) => return ("cancelled", step, code),
         };
         let mut expected = 0;
-        let mut result = if !running() {
+        // An A -> B -> A round trip may still be queued on the foreground
+        // observer's UI thread even though GetForegroundWindow already reads A.
+        let mut result = if let Err((step, code)) = crate::desktop::foreground::sync_chord_history()
+        {
+            ("cancelled", step, code)
+        } else if !running() {
             ("cancelled", "EXECUTION_INACTIVE", None)
         } else if let Err((step, code)) = batch.verify() {
             ("cancelled", step, code)

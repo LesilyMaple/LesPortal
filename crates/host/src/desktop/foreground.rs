@@ -5,6 +5,7 @@ mod hint;
 mod observe;
 pub(crate) use chord::ChordOrigin;
 pub(crate) use hint::{HintCommand, cancel_hint, connect_hint, install_hint, retire_hint};
+pub(crate) use observe::sync_chord_history;
 
 use super::interaction::Origin;
 use observe::Stamp;

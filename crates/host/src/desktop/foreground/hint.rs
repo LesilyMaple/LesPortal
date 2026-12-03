@@ -60,7 +60,10 @@ impl HintCommand {
         None
     }
 }
-pub(crate) fn connect_hint(commands: async_channel::Sender<HintCommand>) -> Option<Observer> {
+pub(crate) fn connect_hint(
+    desktop: &crate::desktop::Desktop,
+    commands: async_channel::Sender<HintCommand>,
+) -> Option<Observer> {
     let thread = unsafe { GetCurrentThreadId() };
     *HINT.lock().unwrap() = Some(Hint {
         hwnd: 0,
@@ -68,7 +71,7 @@ pub(crate) fn connect_hint(commands: async_channel::Sender<HintCommand>) -> Opti
         commands,
         owner: None,
     });
-    Observer::start()
+    Observer::start(desktop.window)
 }
 pub(crate) fn install_hint(hwnd: usize) {
     if let Some(hint) = HINT.lock().unwrap().as_mut()
