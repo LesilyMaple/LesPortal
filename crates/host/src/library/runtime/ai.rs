@@ -374,7 +374,7 @@ impl Library {
             request.input,
             parent,
             None,
-            None,
+            Default::default(),
         )?;
         let provider_runtime = self.live[AI_PROVIDER].snapshot().runtime_id;
         let caller = match &request.destination {

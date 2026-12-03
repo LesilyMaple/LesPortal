@@ -186,6 +186,10 @@ impl DriverState {
         let Some(inputs) = inputs.filter(|s| s.enabled) else {
             return false;
         };
+        // A gesture can begin over a different window from the one with keyboard focus.
+        let chord = inputs
+            .has_chords
+            .then(crate::desktop::foreground::ChordOrigin::capture);
         let revision = crate::desktop::selection::revision();
         // Pin the original input receiver before doing any gesture preparation.
         let original = target::Target::at(p, self.integrity, trace_id);
@@ -220,6 +224,7 @@ impl DriverState {
         };
         self.serial = self.serial.wrapping_add(1);
         self.session = Some(Gesture {
+            chord,
             press_was_foreground: unsafe { GetForegroundWindow() } == target.hwnd(),
             id: self.serial,
             phase: Phase::Pending,
@@ -330,16 +335,19 @@ impl DriverState {
                                 },
                                 shell_check: self.shell.request(g.tray_point),
                                 context: TargetContext {
-                                    paste: (pick.fields.paste
-                                        && g.press_was_foreground
-                                        && g.tray_point.is_none())
-                                    .then(|| {
-                                        crate::desktop::paste::Target::pin(
-                                            g.target.hwnd() as usize,
-                                            g.target.pid,
-                                        )
-                                    })
-                                    .flatten(),
+                                    windows: crate::desktop::WindowTargets {
+                                        chord: g.chord.clone().filter(|_| pick.fields.chord),
+                                        paste: (pick.fields.paste
+                                            && g.press_was_foreground
+                                            && g.tray_point.is_none())
+                                        .then(|| {
+                                            crate::desktop::paste::Target::pin(
+                                                g.target.hwnd() as usize,
+                                                g.target.pid,
+                                            )
+                                        })
+                                        .flatten(),
+                                    },
                                     application: pick
                                         .fields
                                         .app

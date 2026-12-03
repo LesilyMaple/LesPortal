@@ -148,7 +148,7 @@ pub(crate) enum ActivityCommand {
 }
 #[derive(Clone)]
 pub(crate) struct RiskPrompt {
-    paste: Option<crate::desktop::paste::Target>,
+    pub(crate) windows: crate::desktop::WindowTargets,
     pub token: String,
     pub plugin: String,
     pub action: String,
@@ -267,7 +267,7 @@ impl RiskPrompt {
             source,
             ai_connection: None,
             ai_notice: None,
-            paste: None,
+            windows: Default::default(),
             hash: String::new(),
             input: Value::Null,
             config: None,
@@ -543,7 +543,7 @@ impl Library {
         if super::panel::selection_contract(package, definition) != contract {
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
-        self.request_target(c, target, input, false, None)
+        self.request_target(c, target, input, false, Default::default())
             .map(|r| r.notice())
     }
 
@@ -553,7 +553,7 @@ impl Library {
         target: TargetId,
         input: Value,
         from_panel: bool,
-        paste: Option<crate::desktop::paste::Target>,
+        mut windows: crate::desktop::WindowTargets,
     ) -> Result<PanelReceipt, String> {
         let TargetId {
             plugin,
@@ -583,7 +583,12 @@ impl Library {
             .find(|a| a.action_id == action)
             .ok_or("动作不可用")?;
         a.input.validate(&input).map_err(|e| e.to_string())?;
-        let paste = paste.filter(|_| pkg.manifest.permits_clipboard_paste(a));
+        windows.paste = windows
+            .paste
+            .filter(|_| pkg.manifest.permits_clipboard_paste(a));
+        windows.chord = windows
+            .chord
+            .filter(|_| pkg.manifest.foreground_chord(&a.action_id).is_some());
         match self.state.activity.risk_policy(pkg, a) {
             "deny" => {
                 self.diagnostics.host(&plugin, "RISK_DENIED");
@@ -601,7 +606,7 @@ impl Library {
                         && self.state.action_uses_ai(&plugin, &action)
                 });
                 self.state.activity.prompt = Some(RiskPrompt {
-                    paste,
+                    windows,
                     token: token.clone(),
                     from_panel,
                     config,
@@ -621,7 +626,7 @@ impl Library {
                 return Ok(PanelReceipt::Confirmation(token));
             }
         }
-        self.invoke_runtime(c, &plugin, &action, input, config.as_deref(), paste)
+        self.invoke_runtime(c, &plugin, &action, input, config.as_deref(), windows)
             .map(PanelReceipt::Submitted)
     }
 
@@ -668,7 +673,7 @@ impl Library {
             &target.action,
             p.input,
             target.config.as_deref(),
-            p.paste,
+            p.windows,
         )?;
         if let Some(profile) = p.ai_connection {
             self.remember_ai_consent(execution.clone(), profile);

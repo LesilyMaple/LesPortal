@@ -74,6 +74,7 @@ impl LibraryWindow {
             && state.packages.iter().any(|p| {
                 p.manifest.plugin_id == prompt.plugin
                     && (p.manifest.foreground_window(&prompt.action).is_some()
+                        || p.manifest.foreground_chord(&prompt.action).is_some()
                         || p.manifest
                             .required_features
                             .iter()
@@ -81,7 +82,10 @@ impl LibraryWindow {
                             .any(|f| f == "desktop.interaction"))
             })
         {
-            self.prompt_presentation = Some((prompt.token.clone(), desktop.before_prompt()));
+            self.prompt_presentation = Some((
+                prompt.token.clone(),
+                desktop.before_prompt(prompt.windows.chord.clone()),
+            ));
         }
     }
 

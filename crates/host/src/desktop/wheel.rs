@@ -52,6 +52,7 @@ struct Inputs {
     enabled: bool,
     threshold: Option<u16>,
     selection_sources: Arc<BTreeSet<String>>,
+    has_chords: bool,
     slots: Arc<BTreeMap<WheelBinding, Slot>>,
     colors: overlay::Colors,
     appearance: Appearance,
@@ -131,6 +132,7 @@ impl Driver {
                 (Arc::new(slots), Arc::new(selection_sources))
             });
         let inputs = Arc::new(Inputs {
+            has_chords: slots.values().any(|s| s.fields.chord),
             slots,
             layout: state.wheel.clone(),
             enabled: state.writable && !state.activity.closing,
@@ -431,6 +433,7 @@ struct Blocked {
     reason: Option<String>,
 }
 struct Gesture {
+    chord: Option<super::foreground::ChordOrigin>,
     id: usize,
     phase: Phase,
     press: replay::Endpoint,

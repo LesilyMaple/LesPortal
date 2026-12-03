@@ -14,6 +14,7 @@ pub(crate) struct PanelEntry {
     selection: ContextInput,
     app: ContextInput,
     paste: bool,
+    chord: bool,
     handoff: bool,
 }
 
@@ -46,6 +47,7 @@ pub(crate) struct ContextFields {
     pub app: bool,
     pub selection: bool,
     pub paste: bool,
+    pub chord: bool,
     pub handoff: bool,
 }
 
@@ -74,6 +76,7 @@ impl ContextFields {
             app: needs("app", "context.app"),
             selection: needs("selection", "context.selection"),
             paste: pkg.manifest.permits_clipboard_paste(a),
+            chord: pkg.manifest.foreground_chord(&a.action_id).is_some(),
             handoff: pkg.manifest.foreground_window(&a.action_id).is_some(),
         }
     }
@@ -85,6 +88,7 @@ impl PanelEntry {
             app: self.app != ContextInput::Unused,
             selection: self.selection != ContextInput::Unused,
             paste: self.paste,
+            chord: self.chord,
             handoff: self.handoff,
         }
     }
@@ -112,7 +116,7 @@ impl PanelEntry {
 #[derive(Clone, Default, Debug)]
 pub(crate) struct PanelContext {
     pub palette_text: Option<String>,
-    pub paste: Option<crate::desktop::paste::Target>,
+    pub windows: crate::desktop::WindowTargets,
     pub app: Option<String>,
     pub selection: Option<String>,
     pub unavailable: Option<String>,
@@ -297,7 +301,8 @@ impl LibraryState {
                 fields.app |= needed.app;
                 fields.selection |= needed.selection;
                 fields.paste |= needed.paste;
-                if fields.app && fields.selection && fields.paste {
+                fields.chord |= needed.chord;
+                if fields.app && fields.selection && fields.paste && fields.chord {
                     return fields;
                 }
             }
@@ -394,6 +399,7 @@ impl LibraryState {
             selection,
             app,
             paste: fields.paste,
+            chord: fields.chord,
             handoff: fields.handoff && self.activity.risk_policy(pkg, a) == "allow",
         }
     }
@@ -475,7 +481,7 @@ impl Library {
             explicit,
             from_panel && target.config.is_none(),
         )?;
-        self.request_target(c, target, input, from_panel, context.paste)
+        self.request_target(c, target, input, from_panel, context.windows)
     }
 
     pub(super) fn panel_command(

@@ -185,14 +185,14 @@ impl Library {
         action: &str,
         input: Value,
         config: Option<&str>,
-        paste: Option<crate::desktop::paste::Target>,
+        windows: crate::desktop::WindowTargets,
     ) -> Result<String, String> {
         if id == lesportal_protocol::AI_PROVIDER {
             return Err(
                 "AI_CONNECTION_REQUIRED · 请从 AI 服务设置或已授权的 AI 动作发起调用。".into(),
             );
         }
-        self.invoke_traced(catalog, id, action, input, None, config, paste)
+        self.invoke_traced(catalog, id, action, input, None, config, windows)
     }
     pub(super) fn invoke_traced(
         &mut self,
@@ -202,7 +202,7 @@ impl Library {
         input: Value,
         parent: Option<(String, String)>,
         config: Option<&str>,
-        paste: Option<crate::desktop::paste::Target>,
+        windows: crate::desktop::WindowTargets,
     ) -> Result<String, String> {
         if self.state.upgrade_blocks(id)
             || self.state.pending_disables.contains(id)
@@ -277,7 +277,8 @@ impl Library {
             crate::session::InvocationOrigin {
                 foreground,
                 surface: self.entry_surface.clone(),
-                paste,
+                paste: windows.paste,
+                chord: windows.chord,
             },
             queued,
             &self.awaiting_feedback,
@@ -605,7 +606,7 @@ impl Library {
                     call.input,
                     Some((call.parent.clone(), root)),
                     None,
-                    None,
+                    Default::default(),
                 )
             })();
             match result {

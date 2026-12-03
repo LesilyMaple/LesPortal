@@ -20,7 +20,7 @@ use lesportal_ui::ScrollContainer;
 impl LibraryWindow {
     pub(super) fn activate_palette(
         &self,
-        paste: impl FnOnce() -> Option<crate::desktop::paste::Target>,
+        targets: impl FnOnce() -> crate::desktop::WindowTargets,
         cx: &mut Context<Self>,
     ) -> bool {
         self.palette.as_ref().is_some_and(|(handle, view)| {
@@ -28,7 +28,12 @@ impl LibraryWindow {
                 .update(cx, |_, window, app| {
                     if !window.is_window_active() {
                         let _ = view.update(app, |palette, _| {
-                            palette.context.paste = paste();
+                            palette.context.windows = targets();
+                            if let Some(chord) = &palette.context.windows.chord {
+                                chord.present(
+                                    crate::desktop::interaction::Origin::new(window).hwnd(),
+                                );
+                            }
                             palette.previous = Previous::current();
                         });
                     }
@@ -60,7 +65,7 @@ impl LibraryWindow {
             return;
         }
         if matches!(start, PaletteStart::Normal)
-            && self.activate_palette(|| context.paste.clone(), cx)
+            && self.activate_palette(|| context.windows.clone(), cx)
         {
             return;
         }
@@ -396,6 +401,9 @@ impl Palette {
             });
         });
         let info = context.unavailable.clone();
+        if let Some(chord) = &context.windows.chord {
+            chord.present(crate::desktop::interaction::Origin::new(w).hwnd());
+        }
         let mut p = Self {
             previous,
             handoff: None,
@@ -670,7 +678,14 @@ impl Palette {
                             }
                         }
                         Ok(PanelReceipt::Submitted(_execution)) => {
+                            let chord = p.context.windows.chord.as_ref();
+                            if let Some(chord) = chord {
+                                chord.release(origin.hwnd());
+                            }
                             origin.hide_transient();
+                            if let Some(chord) = chord {
+                                chord.retire();
+                            }
                             w.remove_window();
                         }
                         Ok(PanelReceipt::Confirmation(token)) => {

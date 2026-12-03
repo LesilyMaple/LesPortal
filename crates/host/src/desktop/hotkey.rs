@@ -43,17 +43,30 @@ struct Press {
     registration: i32,
     time: u32,
     target: Option<Target>,
+    chord: Option<super::foreground::ChordOrigin>,
 }
 
 struct Registered {
     chords: BTreeMap<(u32, u32), i32>,
+    chord_targets: BTreeSet<i32>,
     last: Option<Press>,
 }
 
 static REGISTERED: Mutex<Registered> = Mutex::new(Registered {
     chords: BTreeMap::new(),
+    chord_targets: BTreeSet::new(),
     last: None,
 });
+
+pub(super) fn set_chord_targets(ids: BTreeSet<i32>) {
+    REGISTERED.lock().unwrap().chord_targets = ids;
+}
+
+pub(super) fn registered_chord(modifiers: u32, vk: u16) -> bool {
+    REGISTERED.try_lock().map_or(true, |keys| {
+        keys.chords.contains_key(&(u32::from(vk), modifiers))
+    })
+}
 
 pub(super) fn register(id: i32, modifiers: u32, vk: u32) {
     REGISTERED
@@ -106,6 +119,8 @@ pub(super) fn key_down(info: &KBDLLHOOKSTRUCT) {
         .last
         .as_ref()
         .is_some_and(|p| p.registration == registration && p.time == info.time);
+    let chord = (!ambiguous && keys.chord_targets.contains(&registration))
+        .then(super::foreground::ChordOrigin::capture);
     let target = if ambiguous {
         None
     } else {
@@ -120,19 +135,21 @@ pub(super) fn key_down(info: &KBDLLHOOKSTRUCT) {
         registration,
         time: info.time,
         target,
+        chord,
     });
 }
 
-pub(super) fn take(id: i32, time: u32) -> Option<Target> {
+pub(super) fn take(id: i32, time: u32) -> (Option<Target>, Option<super::foreground::ChordOrigin>) {
     let mut keys = REGISTERED.lock().unwrap();
     if keys
         .last
         .as_ref()
         .is_some_and(|p| p.registration == id && p.time == time)
     {
-        keys.last.take()?.target
+        let press = keys.last.take().unwrap();
+        (press.target, press.chord)
     } else {
-        None
+        (None, None)
     }
 }
 

@@ -1,7 +1,9 @@
 //! A user gesture permits at most one plugin window to request the foreground.
 //! Clipboard destinations have their own independent window identity.
+mod chord;
 mod hint;
 mod observe;
+pub(crate) use chord::ChordOrigin;
 pub(crate) use hint::{HintCommand, cancel_hint, connect_hint, install_hint, retire_hint};
 
 use super::interaction::Origin;
@@ -64,7 +66,7 @@ fn thread_pid(hwnd: usize) -> (u32, u32) {
     let thread = unsafe { GetWindowThreadProcessId(hwnd as _, &mut pid) };
     (thread, pid)
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Previous {
     hwnd: usize,
     thread: u32,

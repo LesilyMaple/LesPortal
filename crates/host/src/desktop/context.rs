@@ -18,7 +18,11 @@ use windows_sys::Win32::{
 #[cfg(test)]
 mod tests;
 
-thread_local! { static PANEL_FIELDS:Cell<ContextFields> = const {Cell::new(ContextFields {app:false, selection:false, paste:false, handoff:false})}; }
+thread_local! { static PANEL_FIELDS:Cell<ContextFields> = const {Cell::new(ContextFields {app:false, selection:false, paste:false, handoff:false, chord:false})}; }
+
+pub(super) fn needs_chord() -> bool {
+    PANEL_FIELDS.get().chord
+}
 
 pub(super) fn needs_selection() -> bool {
     PANEL_FIELDS.get().selection
@@ -29,8 +33,14 @@ pub(super) fn set_panel_fields(fields: ContextFields) {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TargetContext {
+pub(crate) struct WindowTargets {
     pub paste: Option<super::paste::Target>,
+    pub chord: Option<super::foreground::ChordOrigin>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TargetContext {
+    pub windows: WindowTargets,
     pub application: Option<String>,
     pub selected_text: Option<String>,
     pub unavailable: Option<String>,
@@ -39,7 +49,7 @@ impl From<TargetContext> for PanelContext {
     fn from(c: TargetContext) -> Self {
         Self {
             palette_text: None,
-            paste: c.paste,
+            windows: c.windows,
             app: c.application,
             selection: c.selected_text,
             unavailable: c.unavailable,
@@ -55,26 +65,43 @@ pub(crate) struct PanelRequest {
     open_menu_by: Option<Instant>,
     application: Option<String>,
     tray_selection: Option<TraySource>,
-    paste: Option<super::paste::Target>,
+    windows: WindowTargets,
 }
 
 impl PanelRequest {
-    pub(crate) fn paste_target(&self) -> Option<super::paste::Target> {
-        if !self.fields.paste || !PANEL_FIELDS.get().paste {
-            return None;
+    pub(super) fn open_tray(&self, hwnd: usize) {
+        if let Some(chord) = &self.windows.chord {
+            chord.open_tray(hwnd);
         }
-        if self.open_menu_by.is_some() {
-            return self.paste.clone();
-        }
-        let target = self
-            .target
-            .filter(|t| t.captured.elapsed() < CAPTURE_BUDGET)?;
-        super::paste::Target::pin(target.window, target.pid)
     }
 
-    pub(super) fn pinned(target: Option<hotkey::Target>) -> Self {
+    pub(crate) fn window_targets(&self) -> WindowTargets {
+        let current = PANEL_FIELDS.get();
+        let paste = if !self.fields.paste || !current.paste {
+            None
+        } else if self.open_menu_by.is_some() {
+            self.windows.paste.clone()
+        } else {
+            self.target
+                .filter(|t| t.captured.elapsed() < CAPTURE_BUDGET)
+                .and_then(|t| super::paste::Target::pin(t.window, t.pid))
+        };
+        WindowTargets {
+            paste,
+            chord: self
+                .windows
+                .chord
+                .clone()
+                .filter(|_| self.fields.chord && current.chord),
+        }
+    }
+
+    pub(super) fn pinned(
+        target: Option<hotkey::Target>,
+        chord: Option<super::foreground::ChordOrigin>,
+    ) -> Self {
         Self {
-            paste: None,
+            windows: WindowTargets { paste: None, chord },
             fields: PANEL_FIELDS.get(),
             target,
             open_menu_by: None,
@@ -85,8 +112,9 @@ impl PanelRequest {
 
     pub(super) fn tray() -> Self {
         let open_menu_by = Instant::now() + TRAY_OPEN_TIMEOUT;
-        let target = hotkey::Target::foreground();
         let fields = PANEL_FIELDS.get();
+        let chord = fields.chord.then(super::foreground::ChordOrigin::capture);
+        let target = hotkey::Target::foreground();
         let tray_selection = target
             .filter(|_| fields.selection)
             .and_then(|t| TraySource::pin(t.stamp?, t.captured, open_menu_by));
@@ -96,9 +124,12 @@ impl PanelRequest {
             None
         };
         Self {
-            paste: target
-                .filter(|_| fields.paste)
-                .and_then(|t| super::paste::Target::pin(t.window, t.pid)),
+            windows: WindowTargets {
+                chord,
+                paste: target
+                    .filter(|_| fields.paste)
+                    .and_then(|t| super::paste::Target::pin(t.window, t.pid)),
+            },
             fields,
             target,
             open_menu_by: Some(open_menu_by),
@@ -123,6 +154,7 @@ impl PanelRequest {
         let current = PANEL_FIELDS.get();
         let fields = ContextFields {
             handoff: false,
+            chord: self.fields.chord && current.chord,
             app: self.fields.app && current.app,
             selection: self.fields.selection && current.selection,
             paste: self.fields.paste && current.paste,
@@ -131,7 +163,10 @@ impl PanelRequest {
         let authority = SelectionAuthority::new(commands, SelectionTrigger::Panel);
         if self.open_menu_by.is_some() {
             let mut snapshot = TargetContext {
-                paste: self.paste.filter(|_| fields.paste),
+                windows: WindowTargets {
+                    paste: self.windows.paste.filter(|_| fields.paste),
+                    chord: self.windows.chord.filter(|_| fields.chord),
+                },
                 ..Default::default()
             };
             if fields.app {
@@ -154,7 +189,8 @@ impl PanelRequest {
                 },
             );
         } else {
-            TargetContext::at_trigger(fields, self.target, authority, move |result| {
+            TargetContext::at_trigger(fields, self.target, authority, move |mut result| {
+                result.windows.chord = self.windows.chord.filter(|_| fields.chord);
                 let _ = tx.try_send(result);
             });
         }
@@ -173,9 +209,12 @@ impl TargetContext {
         done: impl FnOnce(Self) + Send + 'static,
     ) {
         let mut snapshot = Self {
-            paste: target
-                .filter(|t| fields.paste && t.captured.elapsed() < CAPTURE_BUDGET)
-                .and_then(|t| super::paste::Target::pin(t.window, t.pid)),
+            windows: WindowTargets {
+                paste: target
+                    .filter(|t| fields.paste && t.captured.elapsed() < CAPTURE_BUDGET)
+                    .and_then(|t| super::paste::Target::pin(t.window, t.pid)),
+                chord: None,
+            },
             ..Default::default()
         };
         if !fields.app && !fields.selection {

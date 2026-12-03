@@ -305,6 +305,7 @@ struct StopSignal {
 
 #[derive(Default)]
 pub(crate) struct InvocationOrigin {
+    pub chord: Option<crate::desktop::foreground::ChordOrigin>,
     pub surface: std::sync::Weak<crate::desktop::interaction::Origin>,
     pub paste: Option<crate::desktop::paste::Target>,
     pub foreground: Option<Arc<crate::desktop::foreground::Source>>,

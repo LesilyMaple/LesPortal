@@ -142,7 +142,7 @@ impl LibraryWindow {
                     match cx.update(|_, app| {
                         view.update(app, |v, cx| {
                             v.state.activity.closing
-                                || v.activate_palette(|| request.paste_target(), cx)
+                                || v.activate_palette(|| request.window_targets(), cx)
                         })
                     }) {
                         Ok(Ok(true)) => continue,

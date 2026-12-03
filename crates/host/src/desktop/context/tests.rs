@@ -203,7 +203,7 @@ fn tray_worker_releases_missing_and_dismissed_menus_but_keeps_an_open_menu() {
     let menu = PanelRequest {
         fields: ContextFields::default(),
         target: None,
-        paste: None,
+        windows: Default::default(),
         open_menu_by: Some(opens_by),
         application: None,
         tray_selection: Some(open_source),
@@ -261,7 +261,7 @@ fn queued_menu_messages_cannot_consume_a_later_gesture_after_cancel_or_replaceme
     let mut gesture = TrayGesture::default();
     let context = |name: &str| PanelRequest {
         application: Some(name.into()),
-        ..PanelRequest::pinned(None)
+        ..PanelRequest::pinned(None, None)
     };
     let post = |gesture: &mut TrayGesture, x| {
         let sequence = gesture.queue(POINT { x, y: 0 }).unwrap();

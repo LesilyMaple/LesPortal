@@ -10,7 +10,7 @@ mod wheel;
 use crate::catalog::activity::Binding;
 use crate::library::{ActivityCommand, Command, ContextFields, LibraryState, SelectionTrigger};
 pub(crate) use clipboard::{CopyError, copy_result};
-pub(crate) use context::{PanelRequest, TargetContext};
+pub(crate) use context::{PanelRequest, TargetContext, WindowTargets};
 pub(crate) use preferences::{
     Change, CloseMode, HomeOrder, Navigation, Preferences, load_preferences, migrate,
     probe_system_chord, save_change,
@@ -223,6 +223,7 @@ impl PromptWindow {
 }
 
 pub(crate) struct PromptPresentation {
+    chord: Option<foreground::ChordOrigin>,
     previous: PromptWindow,
     above: PromptWindow,
     hidden: bool,
@@ -396,10 +397,17 @@ impl Desktop {
         }
         available
     }
-    pub(crate) fn before_prompt(&self) -> PromptPresentation {
+    pub(crate) fn before_prompt(
+        &self,
+        chord: Option<foreground::ChordOrigin>,
+    ) -> PromptPresentation {
         let hwnd = self.window as HWND;
+        if let Some(chord) = &chord {
+            chord.present(self.window);
+        }
         unsafe {
             PromptPresentation {
+                chord,
                 previous: PromptWindow::capture(GetForegroundWindow()),
                 above: PromptWindow::capture(GetWindow(hwnd, GW_HWNDPREV)),
                 hidden: IsWindowVisible(hwnd) == 0,
@@ -410,6 +418,9 @@ impl Desktop {
 
     pub(crate) fn dismiss_prompt(&self, previous: PromptPresentation) {
         let hwnd = self.window as HWND;
+        if let Some(chord) = &previous.chord {
+            chord.release(self.window);
+        }
         unsafe {
             let owns_focus = GetForegroundWindow() == hwnd;
             if previous.hidden {
@@ -441,6 +452,9 @@ impl Desktop {
             {
                 SetForegroundWindow(before);
             }
+        }
+        if let Some(chord) = &previous.chord {
+            chord.retire();
         }
     }
 
@@ -543,6 +557,18 @@ impl Registration {
                 );
             }
         }
+        hotkey::set_chord_targets(
+            self.keys
+                .iter()
+                .filter_map(|(id, key)| {
+                    let required = match &key.destination {
+                        Destination::Panel => context::needs_chord(),
+                        Destination::Action(_, _, fields) => fields.chord,
+                    };
+                    required.then_some(*id)
+                })
+                .collect(),
+        );
         let mut errors = self.key_errors.clone();
         errors.extend(transient_errors);
         errors
@@ -677,7 +703,8 @@ unsafe extern "system" fn window_proc(
         if let Some((point, context, open_panel, commands)) = route {
             let context = context
                 .menu_opened()
-                .unwrap_or_else(|| PanelRequest::pinned(None));
+                .unwrap_or_else(|| PanelRequest::pinned(None, None));
+            context.open_tray(key);
             match track_tray_menu(hwnd, point.x, point.y) {
                 TRAY_LIBRARY => {
                     let _ = commands.try_send(TrayCommand::Manage);
@@ -709,10 +736,10 @@ unsafe extern "system" fn window_proc(
             })
         });
         if let Some((route, open, commands)) = route {
-            let target = hotkey::take(w as i32, time);
+            let (target, chord) = hotkey::take(w as i32, time);
             match route {
                 Destination::Panel => {
-                    let _ = open.try_send(PanelRequest::pinned(target));
+                    let _ = open.try_send(PanelRequest::pinned(target, chord));
                 }
                 Destination::Action(binding, contract, mut fields) => {
                     let previous = target.map_or_else(foreground::Previous::current, |t| {
@@ -741,8 +768,9 @@ unsafe extern "system" fn window_proc(
                         SelectionTrigger::Hotkey(binding.clone(), contract.clone()),
                     );
                     TargetContext::at_trigger(fields, target, authority, move |mut target| {
+                        target.windows.chord = chord.filter(|_| fields.chord);
                         if pinned.is_some() {
-                            target.paste = pinned;
+                            target.windows.paste = pinned;
                         }
                         // Actions that also request selection must finish reading the original
                         // control before any cold-start UI changes its accessibility focus.
