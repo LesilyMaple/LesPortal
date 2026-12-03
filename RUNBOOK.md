@@ -12,6 +12,14 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 中英翻译 0.2.0
+
+在「插件管理」导入或升级[中英翻译 0.2.0（Windows x64）](target/translation-releases/0.2.0/LesPortal-Translation-0.2.0-win-x64.zip)。已使用 0.1.0 配套 Host 的桌面可直接导入，有道动作独立于 AI 设置。原 AI 快捷键和轮盘绑定沿用旧动作 ID。
+
+在面板输入 `take off`，选择「有道查词（使用面板输入的文字）」查询短语。使用前请核实有道对该接入方式的授权。双向整句、未收录、网络故障和切换来源均待用户按[翻译插件验收表](plugins/translation/README.md#用户实机验收)核对。
+
+本次仅构建翻译插件。命令为 `cargo build -p lesportal-translation --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target/m4-build/cargo`。SDK 打包时已校验清单、动作契约和可执行文件，归档中的两个成员均与本次产物逐项核对 SHA-256。[归档校验和](target/translation-releases/0.2.0/SHA256SUMS.txt)
+
 ## 中英翻译 0.1.0
 
 从桌面重新打开本次 Host，在插件管理里导入并启用[翻译插件 0.1.0](target/translation-releases/0.1.0/LesPortal-Translation-0.1.0-win-x64.zip)。已配置平台 AI 的用户可直接使用。首次配置时，先导入并启用[官方 AI 文本服务提供者](target/ai-releases/20261202-win-x64/LesPortal-AI-Provider-0.1.0-win-x64.zip)，再在「平台设置 → AI 服务」保存连接、模型和 Key 并设为默认。其他机器可使用[配套空平台 Host](target/translation-releases/0.1.0/LesPortal-Host-win-x64.zip)。
