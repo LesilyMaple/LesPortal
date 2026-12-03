@@ -12,6 +12,17 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
 
+## 音量混音器 1.0.0
+
+在 LesPortal 的「插件管理」导入[音量混音器 Windows x64 ZIP](target/volume-releases/1.0.0/LesPortal-Volume-1.0.0-win-x64.zip)，启用后可将 `volume.mixer` 绑定到轮盘和全局快捷键。ZIP 的 SHA-256 为 `6395C378BABA531696BE90D08E595F842FBDF1BF564877381F2F50BA3FDB6248`。包内清单和可执行文件已分别与源码清单和 Windows x64 Release 产物核对 SHA-256。[实机操作与预期结果](plugins/volume/README.md#用户实机验收)
+
+本次仅构建插件。使用已有离线 SDK 时，可在项目根目录的 MSVC x64 环境执行以下命令复建。为每次打包指定新的 ZIP 路径。
+
+```bat
+cargo build -p lesportal-volume --bin lesportal-volume --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -j 6
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Plugin.ps1 -Manifest plugins\volume\package\manifest.json -Executable target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-volume.exe -OutputZip target\volume-releases\rebuild\LesPortal-Volume-1.0.0-win-x64.zip -Sdk target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-sdk.exe
+```
+
 ## 浏览器操作 1.0.0
 
 从本批桌面入口启动 Host，在插件管理中导入并启用[浏览器操作 ZIP（Windows x64）](target/browser-releases/1.0.0/LesPortal-Browser-1.0.0-win-x64.zip)。插件 ID 为 `org.lesportal.browser`，ZIP 的 SHA-256 为 `710E0658A7011E382BFDCE2D6B787C928F3EE4EF5248EE013CA56DF783328FE5`。包内的 `manifest.json`、`lesportal-browser.exe` 已与源码清单及 Release 产物逐项比对。旧 Host 的导入兼容提示会列出缺少的 `input.foregroundChord`。
