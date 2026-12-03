@@ -135,21 +135,27 @@ fn entry_text(entry: &Entry) -> String {
 }
 
 impl TranslationWindow {
-    pub(super) fn same_lookup(&mut self, sequence: u64, cx: &mut Context<Self>) -> bool {
+    pub(super) fn same_result(
+        &mut self,
+        provider: Source,
+        sequence: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.sync_source(cx) {
             cx.notify();
             return false;
         }
-        !self.closing && self.provider == Source::Youdao && self.sequence == sequence
+        !self.closing && self.selected(provider) && self.panel(provider).request == sequence
     }
 
     fn show_operation(
         &mut self,
+        provider: Source,
         result: Result<(), Failure>,
         success: &'static str,
         cx: &mut Context<Self>,
     ) {
-        self.operation_notice = Some(match result {
+        let notice = match result {
             Ok(()) => OperationNotice {
                 message: success,
                 failed: false,
@@ -165,8 +171,32 @@ impl TranslationWindow {
                     failed: true,
                 }
             }
-        });
+        };
+        self.panel_mut(provider).notice = Some(notice);
         cx.notify();
+    }
+
+    pub(super) fn copy_ai(&mut self, request: u64, window: &Window, cx: &mut Context<Self>) {
+        if !self.same_result(Source::Ai, request, cx) {
+            return;
+        }
+        let ResultView::Ready(translation) = &self.ai.result else {
+            return;
+        };
+        let parts: Vec<&str> = match translation {
+            Translation::EnglishToChinese { meanings, .. } => {
+                meanings.iter().map(|row| row.text.as_str()).collect()
+            }
+            Translation::ChineseToEnglish { alternatives } => {
+                alternatives.iter().map(|row| row.text.as_str()).collect()
+            }
+        };
+        self.show_operation(
+            Source::Ai,
+            copy_text(window, &parts.join("\r\n")),
+            "AI 译文已复制。",
+            cx,
+        );
     }
 
     pub(super) fn copy_entry(
@@ -176,10 +206,10 @@ impl TranslationWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.same_lookup(sequence, cx) {
+        if !self.same_result(Source::Youdao, sequence, cx) {
             return;
         }
-        let ResultView::Entry(entry) = &self.result else {
+        let ResultView::Entry(entry) = &self.youdao.result else {
             return;
         };
         let copied = if sentence {
@@ -191,6 +221,7 @@ impl TranslationWindow {
             copy_text(window, &entry_text(entry))
         };
         self.show_operation(
+            Source::Youdao,
             copied,
             if sentence {
                 "译文已复制。"
@@ -202,21 +233,28 @@ impl TranslationWindow {
     }
 
     pub(super) fn copy_and_open(&mut self, sequence: u64, window: &Window, cx: &mut Context<Self>) {
-        if !self.same_lookup(sequence, cx) || !self.can_recover_lookup() {
+        if !self.same_result(Source::Youdao, sequence, cx) || !self.can_retry(Source::Youdao) {
             return;
         }
         if let Err(failure) = copy_text(window, self.source.as_ref()) {
-            self.show_operation(Err(failure), "", cx);
+            self.show_operation(Source::Youdao, Err(failure), "", cx);
             return;
         }
-        let generation = self.sequence;
         let owner = self.execution.clone();
         let task = cx.background_executor().spawn(async { open_website() });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |v, cx| {
-                if v.execution == owner && v.sequence == generation && v.can_recover_lookup() {
-                    v.show_operation(result, "已复制原文并打开有道翻译，可在网页中粘贴。", cx);
+                if v.execution == owner
+                    && v.youdao.request == sequence
+                    && v.can_retry(Source::Youdao)
+                {
+                    v.show_operation(
+                        Source::Youdao,
+                        result,
+                        "已复制原文并打开有道翻译，可在网页中粘贴。",
+                        cx,
+                    );
                 } else if let Err(f) = result {
                     let _ = v.tx.send(UiAction::Report {
                         execution: owner,

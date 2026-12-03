@@ -2,6 +2,7 @@ use super::*;
 use gpui_kit::component::{
     ActiveTheme, Disableable,
     button::{Button, ButtonVariants},
+    checkbox::Checkbox,
     input::Textarea,
     label::Label,
     radio::RadioGroup,
@@ -41,71 +42,86 @@ fn body(text: impl Into<SharedString>) -> Label {
 
 impl TranslationWindow {
     fn source_card(&self, cx: &mut Context<Self>) -> Div {
-        let ai = self.provider == Source::Ai;
-        let directions = [
-            Direction::Auto,
-            Direction::EnglishToChinese,
-            Direction::ChineseToEnglish,
-        ];
-        let selected = directions.iter().position(|d| *d == self.direction);
-        let options = RadioGroup::horizontal("translation-direction")
-            .children(["自动识别", "英译中", "中译英"])
-            .selected_index(selected)
-            .on_change(cx.listener(move |v, index: &usize, _, cx| {
-                let next = directions[*index];
-                if v.direction != next {
-                    v.direction = next;
-                    v.invalidate();
-                    cx.notify();
-                }
-            }));
-        let empty = self.source.trim().is_empty();
+        let sources = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(16.))
+            .child(secondary("翻译来源", cx))
+            .child(
+                Checkbox::new("enable-ai")
+                    .tab_stop(true)
+                    .label("平台 AI")
+                    .checked(self.selected.ai)
+                    .on_change(cx.listener(|v, on, _, cx| v.set_selected(Source::Ai, *on, cx))),
+            )
+            .child(
+                Checkbox::new("enable-youdao")
+                    .tab_stop(true)
+                    .label("有道词典")
+                    .checked(self.selected.youdao)
+                    .on_change(cx.listener(|v, on, _, cx| v.set_selected(Source::Youdao, *on, cx))),
+            );
+        let enabled = self.selected.ai || self.selected.youdao;
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .flex_wrap()
+            .when(self.selected.ai, |row| {
+                let directions = [
+                    Direction::Auto,
+                    Direction::EnglishToChinese,
+                    Direction::ChineseToEnglish,
+                ];
+                let options = RadioGroup::horizontal("translation-direction")
+                    .children(["自动识别", "英译中", "中译英"])
+                    .selected_index(directions.iter().position(|d| *d == self.direction))
+                    .on_change(cx.listener(move |v, index: &usize, _, cx| {
+                        if let Some(&direction) = directions.get(*index)
+                            && v.direction != direction
+                        {
+                            v.direction = direction;
+                            v.invalidate(Source::Ai);
+                            cx.notify();
+                        }
+                    }));
+                row.child(secondary("AI 方向", cx)).child(options)
+            })
+            .child(
+                Button::new("translate")
+                    .primary()
+                    .label("翻译")
+                    .tooltip("Ctrl+Enter")
+                    .tab_stop(true)
+                    .disabled(!enabled || self.source.trim().is_empty() || self.opening())
+                    .on_click(cx.listener(|v, _, _, cx| v.submit(cx))),
+            );
         card(cx)
             .flex_shrink_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(heading("原文"))
-                    .child(secondary(if ai { "平台 AI" } else { "有道词典" }, cx)),
-            )
+            .child(heading("原文"))
             .child(Textarea::new(&self.input).aria_label("翻译原文"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .flex_wrap()
-                    .when(ai, |row| row.child(options))
-                    .when(!ai, |row| row.child(secondary("自动中英互译", cx)))
-                    .child(
-                        Button::new("translate")
-                            .primary()
-                            .label(if ai { "翻译" } else { "查询" })
-                            .tooltip("Ctrl+Enter")
-                            .tab_stop(true)
-                            .disabled(empty || self.opening())
-                            .on_click(cx.listener(|v, _, _, cx| v.submit(cx))),
-                    ),
-            )
+            .child(sources)
+            .when_some(self.preference_notice, |card, notice| {
+                card.child(secondary(notice, cx).text_color(cx.theme().danger))
+            })
+            .child(controls)
     }
 
-    fn result_content(&self, cx: &App) -> Div {
+    fn result_content(&self, provider: Source, cx: &App) -> Div {
         let content = div().flex().flex_col().min_w_0().gap(px(8.));
-        match &self.result {
+        match &self.panel(provider).result {
             ResultView::Idle => {
-                let hint = match (self.provider, self.source.trim().is_empty()) {
+                let hint = match (provider, self.source.trim().is_empty()) {
                     (Source::Ai, true) => "输入中文或英文后开始翻译。",
                     (Source::Ai, false) => "点击「翻译」或按 Ctrl+Enter。",
                     (Source::Youdao, true) => "输入单词、短语或句子后查询有道。",
-                    (Source::Youdao, false) => "点击「查询」或按 Ctrl+Enter。",
+                    (Source::Youdao, false) => "点击「翻译」或按 Ctrl+Enter。",
                 };
                 content.child(secondary(hint, cx))
             }
-            ResultView::Loading(_) => content.child(secondary(
-                match self.provider {
+            ResultView::Loading => content.child(secondary(
+                match provider {
                     Source::Ai => "正在翻译…",
                     Source::Youdao => "正在查询有道…",
                 },
@@ -224,31 +240,30 @@ fn dictionary(entry: &Entry, cx: &App) -> Div {
     content
 }
 
-impl Render for TranslationWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let input = self.source_card(cx);
-        let sequence = self.sequence;
-        let can_recover = self.can_recover_lookup();
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(8.))
-            .child(heading(if self.provider == Source::Ai {
-                "翻译结果"
-            } else {
-                "查询结果"
-            }))
-            .when_some(
-                match &self.result {
-                    ResultView::Entry(entry) => Some(entry),
-                    _ => None,
-                },
-                |row, entry| {
-                    let mut buttons = div().flex().items_center().flex_wrap().gap(px(6.));
-                    if entry_has_dictionary_data(entry) {
-                        buttons = buttons.child(
+impl TranslationWindow {
+    fn result_card(
+        &self,
+        provider: Source,
+        scroll_inside: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let panel = self.panel(provider);
+        let sequence = panel.request;
+        let mut actions = div().flex().items_center().flex_wrap().gap(px(6.));
+        match &panel.result {
+            ResultView::Ready(_) => {
+                actions = actions.child(
+                    Button::new("copy-ai")
+                        .outline()
+                        .label("复制译文")
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |v, _, w, cx| v.copy_ai(sequence, w, cx))),
+                );
+            }
+            ResultView::Entry(entry) => {
+                if entry_has_dictionary_data(entry) {
+                    actions =
+                        actions.child(
                             Button::new("copy-entry")
                                 .outline()
                                 .label("复制词条")
@@ -257,49 +272,61 @@ impl Render for TranslationWindow {
                                     v.copy_entry(sequence, false, w, cx)
                                 })),
                         );
-                    }
-                    if entry.translation.is_some() {
-                        buttons = buttons.child(
-                            Button::new("copy-translation")
+                }
+                if entry.translation.is_some() {
+                    actions = actions.child(
+                        Button::new("copy-translation")
+                            .outline()
+                            .label("复制译文")
+                            .tab_stop(true)
+                            .on_click(
+                                cx.listener(move |v, _, w, cx| v.copy_entry(sequence, true, w, cx)),
+                            ),
+                    );
+                }
+            }
+            _ => {}
+        }
+        let (title, region, viewport) = match provider {
+            Source::Ai => ("平台 AI", "ai-result", "ai-viewport"),
+            Source::Youdao => ("有道词典", "youdao-result", "youdao-viewport"),
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(heading(title))
+            .child(actions);
+        let content = div()
+            .id((viewport, sequence))
+            .min_w_0()
+            .child(self.result_content(provider, cx))
+            .when(self.can_retry(provider), |result| {
+                result.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .mt_2()
+                        .child(
+                            Button::new("retry")
                                 .outline()
-                                .label("复制译文")
+                                .label("重试")
                                 .tab_stop(true)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.copy_entry(sequence, true, w, cx)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if v.same_result(provider, sequence, cx)
+                                        && v.can_retry(provider)
+                                    {
+                                        v.submit_to(provider);
+                                        cx.notify();
+                                    }
                                 })),
-                        );
-                    }
-                    row.child(buttons)
-                },
-            );
-        // A fresh result starts at the top even if the previous translation was scrolled.
-        let results =
-            div()
-                .id(("translation-results", self.sequence))
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .child(self.result_content(cx))
-                .when(can_recover, |result| {
-                    result.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .mt_2()
-                            .child(
-                                Button::new("retry-lookup")
-                                    .outline()
-                                    .label("重试")
-                                    .tab_stop(true)
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        if v.same_lookup(sequence, cx) && v.can_recover_lookup() {
-                                            v.submit(cx);
-                                        }
-                                    })),
-                            )
-                            .child(
+                        )
+                        .when(provider == Source::Youdao, |row| {
+                            row.child(
                                 Button::new("open-youdao")
                                     .ghost()
                                     .label("复制原文并打开有道原站")
@@ -307,10 +334,58 @@ impl Render for TranslationWindow {
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         v.copy_and_open(sequence, w, cx)
                                     })),
-                            ),
-                    )
+                            )
+                        }),
+                )
+            });
+        let card =
+            card(cx)
+                .id(region)
+                .child(header)
+                .when_some(panel.notice.as_ref(), |card, notice| {
+                    let label = secondary(notice.message, cx);
+                    card.child(if notice.failed {
+                        label.text_color(cx.theme().danger)
+                    } else {
+                        label
+                    })
                 });
-        div()
+        if scroll_inside {
+            card.flex_1()
+                .min_h_0()
+                .child(ScrollContainer::vertical(content.flex_1().min_h_0()))
+        } else {
+            card.child(content)
+        }
+    }
+}
+
+impl Render for TranslationWindow {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = w.viewport_size();
+        let columns = self.selected.ai && self.selected.youdao && size.width >= px(620.);
+        // Short or narrow windows scroll as a page, so the editor cannot squeeze out a result.
+        let page_scroll = size.height < px(460.) || size.width < px(620.);
+        let mut panels = div()
+            .min_w_0()
+            .flex()
+            .gap(px(12.))
+            .when(!columns, |group| group.flex_col())
+            .when(page_scroll, |group| group.flex_shrink_0())
+            .when(!page_scroll, |group| group.flex_1().min_h_0());
+        for provider in [Source::Ai, Source::Youdao] {
+            if self.selected(provider) {
+                panels = panels.child(
+                    self.result_card(provider, !page_scroll, cx)
+                        .when(page_scroll && columns, |card| card.flex_1())
+                        .when(page_scroll && !columns, |card| {
+                            card.w_full().flex_shrink_0()
+                        }),
+                );
+            }
+        }
+        let page = div()
+            .id("translation-page")
             .size_full()
             .flex()
             .flex_col()
@@ -319,21 +394,16 @@ impl Render for TranslationWindow {
             .gap(px(12.))
             .p(px(12.))
             .text_color(cx.theme().foreground)
-            .child(input)
-            .child(
-                card(cx)
-                    .flex_1()
-                    .min_h_0()
-                    .child(header)
-                    .when_some(self.operation_notice.as_ref(), |card, notice| {
-                        let label = secondary(notice.message, cx);
-                        card.child(if notice.failed {
-                            label.text_color(cx.theme().danger)
-                        } else {
-                            label
-                        })
-                    })
-                    .child(ScrollContainer::vertical(results)),
-            )
+            .child(self.source_card(cx))
+            .child(if self.selected.ai || self.selected.youdao {
+                panels
+            } else {
+                div().child(secondary("请勾选至少一个翻译来源。", cx))
+            });
+        if page_scroll {
+            ScrollContainer::vertical(page).into_any_element()
+        } else {
+            page.into_any_element()
+        }
     }
 }

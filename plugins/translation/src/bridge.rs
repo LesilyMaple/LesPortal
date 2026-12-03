@@ -70,12 +70,14 @@ pub enum UiAction {
     },
     Translate {
         execution: String,
+        provider: Source,
         request: u64,
         source: String,
         direction: Direction,
     },
     CancelRequest {
         execution: String,
+        provider: Source,
         request: u64,
     },
     Close {

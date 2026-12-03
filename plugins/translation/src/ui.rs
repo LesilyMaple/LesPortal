@@ -4,6 +4,7 @@ mod presentation;
 
 use crate::{
     bridge::{Source, UiAction, UiEvent},
+    preferences::{self, Sources},
     translation::{Direction, MAX_INPUT_UTF16, Translation},
     youdao::{Entry, LookupResult},
 };
@@ -175,14 +176,7 @@ fn open_for(
         && handle
             .update(cx, |_, w, cx| {
                 view.update(cx, |v, cx| {
-                    v.begin_open(
-                        execution.clone(),
-                        provider,
-                        text.as_deref(),
-                        handoff.clone(),
-                        w,
-                        cx,
-                    );
+                    v.begin_open(execution.clone(), text.as_deref(), handoff.clone(), w, cx);
                 });
             })
             .is_ok()
@@ -197,12 +191,12 @@ fn open_for(
     };
     let result = lesportal_ui::open_window("翻译", options, cx, |w, cx| {
         placement::center_on_pointer_display(w);
-        cx.new(|cx| TranslationWindow::new(tx.clone(), w, cx))
+        cx.new(|cx| TranslationWindow::new(tx.clone(), &execution, provider, w, cx))
     });
     let result = result.and_then(|(handle, view)| {
         handle.update(cx, |_, w, cx| {
             view.update(cx, |v, cx| {
-                v.begin_open(execution.clone(), provider, text.as_deref(), handoff, w, cx)
+                v.begin_open(execution.clone(), text.as_deref(), handoff, w, cx)
             });
         })?;
         Ok((handle, view))
@@ -222,9 +216,11 @@ fn open_for(
     }
 }
 
+#[derive(Default)]
 enum ResultView {
+    #[default]
     Idle,
-    Loading(u64),
+    Loading,
     Ready(Translation),
     Entry(Entry),
     NotFound,
@@ -235,6 +231,13 @@ enum ResultView {
 struct OperationNotice {
     message: &'static str,
     failed: bool,
+}
+
+#[derive(Default)]
+struct ResultPanel {
+    result: ResultView,
+    request: u64,
+    notice: Option<OperationNotice>,
 }
 
 fn entry_has_dictionary_data(entry: &Entry) -> bool {
@@ -248,15 +251,15 @@ fn entry_has_dictionary_data(entry: &Entry) -> bool {
 struct TranslationWindow {
     tx: Sender<UiAction>,
     execution: String,
-    provider: Source,
+    selected: Sources,
+    preference_notice: Option<&'static str>,
     input: Entity<TextareaState>,
     source: SharedString,
     direction: Direction,
-    result: ResultView,
-    operation_notice: Option<OperationNotice>,
-    sequence: u64,
+    ai: ResultPanel,
+    youdao: ResultPanel,
     handoff: Option<PendingHandoff>,
-    auto_submit: bool,
+    prefill: Option<Sources>,
     closing: bool,
 }
 
@@ -285,7 +288,13 @@ impl TranslationWindow {
         true
     }
 
-    fn new(tx: Sender<UiAction>, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        tx: Sender<UiAction>,
+        execution: &str,
+        entry: Source,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .auto_grow(1, 5)
@@ -318,18 +327,39 @@ impl TranslationWindow {
             let _ = view.update(cx, |v, _| v.close());
             true
         });
+        let fallback = Sources {
+            ai: entry == Source::Ai,
+            youdao: entry == Source::Youdao,
+        };
+        let (selected, preference_notice) = match preferences::load() {
+            Ok(saved) => (saved.unwrap_or(fallback), None),
+            Err(error) => {
+                let _ = tx.send(UiAction::Report {
+                    execution: execution.into(),
+                    step: "PREFS_READ_FAILED",
+                    system_code: error.raw_os_error().map(|n| n as u32),
+                });
+                (
+                    Sources {
+                        ai: false,
+                        youdao: false,
+                    },
+                    Some("来源偏好读取失败，请重新勾选翻译来源。"),
+                )
+            }
+        };
         Self {
             tx,
             execution: String::new(),
-            provider: Source::Ai,
+            selected,
+            preference_notice,
             input,
             source: SharedString::default(),
             direction: Direction::Auto,
-            result: ResultView::Idle,
-            operation_notice: None,
-            sequence: 0,
+            ai: ResultPanel::default(),
+            youdao: ResultPanel::default(),
             handoff: None,
-            auto_submit: false,
+            prefill: None,
             closing: false,
         }
     }
@@ -337,30 +367,26 @@ impl TranslationWindow {
     fn begin_open(
         &mut self,
         execution: String,
-        provider: Source,
         text: Option<&str>,
         handoff: Handoff,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.provider != provider
-            || (self.execution != execution && matches!(self.result, ResultView::Loading(_)))
-        {
-            self.invalidate();
+        let text = text.filter(|s| !s.trim().is_empty());
+        if self.execution != execution || text.is_some() {
+            self.invalidate_all();
         }
-        self.auto_submit = false;
+        self.prefill = None;
         self.execution = execution;
-        self.provider = provider;
         self.handoff = None;
-        if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
-            self.invalidate();
+        if let Some(text) = text {
             self.input.update(cx, |field, cx| {
                 field.set_value(text.to_owned(), w, cx);
                 let end = field.text().len();
                 field.set_selected_range(end..end, cx);
             });
             self.source = self.input.read(cx).value();
-            self.auto_submit = true;
+            self.prefill = Some(self.selected);
         }
         if let Some(active) = handoff {
             self.prepare_handoff(self.execution.clone(), active, w);
@@ -391,8 +417,8 @@ impl TranslationWindow {
     }
 
     fn submit_prefill(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.auto_submit) {
-            self.submit(cx);
+        if let Some(sources) = self.prefill.take() {
+            self.submit_selected(sources, cx);
         }
     }
 
@@ -439,15 +465,12 @@ impl TranslationWindow {
                 execution,
                 request,
                 result,
-            } if self.provider == Source::Ai
-                && execution == self.execution
-                && matches!(self.result, ResultView::Loading(n) if n == request) =>
-            {
+            } if self.accepts(Source::Ai, &execution, request) => {
                 if self.sync_source(cx) {
                     cx.notify();
                     return;
                 }
-                self.result = match result {
+                self.ai.result = match result {
                     Ok(value) => ResultView::Ready(value),
                     Err(message) => ResultView::Error(message),
                 };
@@ -456,15 +479,12 @@ impl TranslationWindow {
                 execution,
                 request,
                 result,
-            } if self.provider == Source::Youdao
-                && execution == self.execution
-                && matches!(self.result, ResultView::Loading(n) if n == request) =>
-            {
+            } if self.accepts(Source::Youdao, &execution, request) => {
                 if self.sync_source(cx) {
                     cx.notify();
                     return;
                 }
-                self.result = match result {
+                self.youdao.result = match result {
                     Ok(LookupResult::Entry(entry)) => ResultView::Entry(entry),
                     Ok(LookupResult::NoTranslation) => ResultView::NoTranslation,
                     Ok(LookupResult::NotFound) => ResultView::NotFound,
@@ -476,22 +496,89 @@ impl TranslationWindow {
         cx.notify();
     }
 
-    fn invalidate(&mut self) {
-        if let ResultView::Loading(request) = self.result {
-            let _ = self.tx.send(UiAction::CancelRequest {
-                execution: self.execution.clone(),
-                request,
-            });
+    fn panel(&self, provider: Source) -> &ResultPanel {
+        match provider {
+            Source::Ai => &self.ai,
+            Source::Youdao => &self.youdao,
         }
-        self.auto_submit = false;
-        self.operation_notice = None;
-        self.result = ResultView::Idle;
     }
 
-    fn can_recover_lookup(&self) -> bool {
-        self.provider == Source::Youdao
+    fn panel_mut(&mut self, provider: Source) -> &mut ResultPanel {
+        match provider {
+            Source::Ai => &mut self.ai,
+            Source::Youdao => &mut self.youdao,
+        }
+    }
+
+    fn selected(&self, provider: Source) -> bool {
+        match provider {
+            Source::Ai => self.selected.ai,
+            Source::Youdao => self.selected.youdao,
+        }
+    }
+
+    fn accepts(&self, provider: Source, execution: &str, request: u64) -> bool {
+        let panel = self.panel(provider);
+        self.execution == execution
+            && self.selected(provider)
+            && panel.request == request
+            && matches!(panel.result, ResultView::Loading)
+    }
+
+    fn set_selected(&mut self, provider: Source, on: bool, cx: &mut Context<Self>) {
+        if self.selected(provider) == on {
+            return;
+        }
+        match provider {
+            Source::Ai => self.selected.ai = on,
+            Source::Youdao => self.selected.youdao = on,
+        }
+        self.invalidate(provider);
+        self.preference_notice = match preferences::save(self.selected) {
+            Ok(()) => None,
+            Err(error) => {
+                let _ = self.tx.send(UiAction::Report {
+                    execution: self.execution.clone(),
+                    step: "PREFS_WRITE_FAILED",
+                    system_code: error.raw_os_error().map(|n| n as u32),
+                });
+                Some("本次选择已生效，但未能保存为下次的来源。")
+            }
+        };
+        cx.notify();
+    }
+
+    fn invalidate_all(&mut self) {
+        self.prefill = None;
+        self.invalidate(Source::Ai);
+        self.invalidate(Source::Youdao);
+    }
+
+    fn invalidate(&mut self, provider: Source) {
+        if let Some(pending) = self.prefill.as_mut() {
+            match provider {
+                Source::Ai => pending.ai = false,
+                Source::Youdao => pending.youdao = false,
+            }
+        }
+        let panel = self.panel(provider);
+        if matches!(panel.result, ResultView::Loading) {
+            let _ = self.tx.send(UiAction::CancelRequest {
+                execution: self.execution.clone(),
+                provider,
+                request: panel.request,
+            });
+        }
+        let panel = self.panel_mut(provider);
+        panel.request = panel.request.wrapping_add(1);
+        panel.notice = None;
+        panel.result = ResultView::Idle;
+    }
+
+    fn can_retry(&self, provider: Source) -> bool {
+        self.selected(provider)
             && matches!(
-                self.result,
+                self.panel(provider).result,
                 ResultView::NotFound | ResultView::NoTranslation | ResultView::Error(_)
             )
     }
@@ -502,54 +589,65 @@ impl TranslationWindow {
             return false;
         }
         self.source = value;
-        self.invalidate();
+        self.invalidate_all();
         true
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        self.submit_selected(self.selected, cx);
+    }
+
+    fn submit_selected(&mut self, sources: Sources, cx: &mut Context<Self>) {
         if self.closing || self.opening() {
             return;
         }
         self.sync_source(cx);
-        let source = self.source.clone();
-        if source.trim().is_empty() {
+        if sources.ai && self.selected.ai {
+            self.submit_to(Source::Ai);
+        }
+        if sources.youdao && self.selected.youdao {
+            self.submit_to(Source::Youdao);
+        }
+        cx.notify();
+    }
+
+    fn submit_to(&mut self, provider: Source) {
+        if self.source.trim().is_empty() {
             return;
         }
-        self.invalidate();
-        if source.encode_utf16().count() > MAX_INPUT_UTF16 {
-            self.result = ResultView::Error(format!(
-                "待翻译文本最多可包含 {MAX_INPUT_UTF16} 个 UTF-16 代码单元，请缩短后重试。"
-            ));
+        self.invalidate(provider);
+        let request = self.panel(provider).request;
+        let result = if self.source.encode_utf16().count() > MAX_INPUT_UTF16 {
             let _ = self.tx.send(UiAction::Report {
                 execution: self.execution.clone(),
                 step: "INPUT_TOO_LONG",
                 system_code: None,
             });
+            ResultView::Error(format!(
+                "待翻译文本最多可包含 {MAX_INPUT_UTF16} 个 UTF-16 代码单元，请缩短后重试。"
+            ))
+        } else if self
+            .tx
+            .send(UiAction::Translate {
+                execution: self.execution.clone(),
+                request,
+                provider,
+                source: self.source.to_string(),
+                direction: self.direction,
+            })
+            .is_ok()
+        {
+            ResultView::Loading
         } else {
-            self.sequence = self.sequence.wrapping_add(1);
-            let request = self.sequence;
-            self.result = if self
-                .tx
-                .send(UiAction::Translate {
-                    execution: self.execution.clone(),
-                    request,
-                    source: source.to_string(),
-                    direction: self.direction,
-                })
-                .is_ok()
-            {
-                ResultView::Loading(request)
-            } else {
-                ResultView::Error("插件连接已关闭，请重新打开翻译窗口。".into())
-            };
-        }
-        cx.notify();
+            ResultView::Error("插件连接已关闭，请重新打开翻译窗口。".into())
+        };
+        self.panel_mut(provider).result = result;
     }
 
     fn close(&mut self) {
         if !self.closing {
             self.closing = true;
-            self.invalidate();
+            self.invalidate_all();
             let _ = self.tx.send(UiAction::Close {
                 execution: self.execution.clone(),
             });

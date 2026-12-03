@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod bridge;
+mod preferences;
 mod session;
 mod translation;
 mod ui;

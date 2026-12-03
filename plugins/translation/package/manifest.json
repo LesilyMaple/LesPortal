@@ -1,10 +1,10 @@
 {
   "manifestVersion": {"major": 1, "minor": 0},
   "pluginId": "org.lesportal.translation",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "name": "翻译",
   "publisher": {"name": "LesPortal"},
-  "description": "有道中英查词与平台 AI 翻译。可从命令面板传入原文、翻译选中文字，或在窗口中输入。",
+  "description": "在同一个窗口选择平台 AI、有道或同时使用两者翻译中英文。支持面板原文、外部选区和手动输入。",
   "license": "NOASSERTION",
   "entrypoint": "lesportal-translation.exe",
   "target": {"os": "windows", "arch": "x86_64"},
@@ -62,8 +62,7 @@
     "kind": "capability",
     "targetId": "ai.chat",
     "versionRange": {"minInclusive": "1.0.0", "maxExclusive": "2.0.0"},
-    "required": true,
-    "affectedActionIds": ["translation.open"]
+    "required": false
   }],
   "resources": {"zh-CN": {"action.open": "AI 翻译", "action.youdao": "有道查词", "window.translation": "翻译"}},
   "dataSchemaVersion": 0

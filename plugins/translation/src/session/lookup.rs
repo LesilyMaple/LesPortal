@@ -1,4 +1,4 @@
-use super::{Request, Session, Work};
+use super::{LookupRequest, Session};
 use crate::{bridge::UiEvent, youdao};
 use std::{
     future::Future,
@@ -39,19 +39,15 @@ impl Session<'_> {
             },
         };
         let task = runtime.spawn(async move { youdao::lookup(&source).await });
-        self.request = Some(Request {
+        self.lookup_request = Some(LookupRequest {
             ui_id: request,
-            work: Work::Youdao(task),
+            task,
         });
         Ok(())
     }
 
     pub(super) fn advance_lookup(&mut self) -> io::Result<()> {
-        let Some(Request {
-            ui_id,
-            work: Work::Youdao(task),
-        }) = &mut self.request
-        else {
+        let Some(LookupRequest { ui_id, task }) = &mut self.lookup_request else {
             return Ok(());
         };
         // The IPC loop polls pending work while its window is open.
@@ -60,7 +56,7 @@ impl Session<'_> {
             return Ok(());
         };
         let request = *ui_id;
-        self.request = None;
+        self.lookup_request = None;
         let Some(execution) = self.window.as_ref().map(|w| w.id.clone()) else {
             return Ok(());
         };

@@ -57,11 +57,8 @@ pub fn run(events: &Sender<UiEvent>, actions: mpsc::Receiver<UiAction>) -> io::R
 
 struct Window {
     id: String,
-    source: Source,
     handoff: Option<Arc<AtomicBool>>,
     confirmed: bool,
-    // A replacement handoff for the same source may inherit its pending text.
-    prefill: Option<String>,
 }
 
 impl Drop for Window {
@@ -72,17 +69,15 @@ impl Drop for Window {
     }
 }
 
-struct Request {
+struct AiRequest {
     ui_id: u64,
-    work: Work,
+    wire_id: String,
+    direction: Direction,
 }
 
-enum Work {
-    Ai {
-        wire_id: String,
-        direction: Direction,
-    },
-    Youdao(JoinHandle<Result<youdao::LookupResult, youdao::LookupError>>),
+struct LookupRequest {
+    ui_id: u64,
+    task: JoinHandle<Result<youdao::LookupResult, youdao::LookupError>>,
 }
 
 // This execution only raises the existing window. Ongoing work stays with its owner.
@@ -114,7 +109,8 @@ struct Session<'a> {
     actions: mpsc::Receiver<UiAction>,
     window: Option<Window>,
     refocus: Option<Refocus>,
-    request: Option<Request>,
+    ai_request: Option<AiRequest>,
+    lookup_request: Option<LookupRequest>,
     lookup_runtime: Option<Runtime>,
     sequence: u64,
     completed: VecDeque<String>,
@@ -138,7 +134,8 @@ impl<'a> Session<'a> {
             actions,
             window: None,
             refocus: None,
-            request: None,
+            ai_request: None,
+            lookup_request: None,
             lookup_runtime: None,
             sequence: 0,
             completed: VecDeque::new(),
@@ -227,21 +224,36 @@ impl<'a> Session<'a> {
             message: None,
         })
     }
-    fn cancel_request(&mut self) -> io::Result<()> {
-        if let Some(request) = self.request.take() {
-            match request.work {
-                Work::Ai { wire_id, .. } => {
+    fn cancel_request(&mut self, provider: Source, ui_id: Option<u64>) -> io::Result<()> {
+        match provider {
+            Source::Ai => {
+                if let Some(active) = self
+                    .ai_request
+                    .take_if(|active| ui_id.is_none_or(|id| id == active.ui_id))
+                {
                     self.send(Message::AiChatCancel {
-                        request_id: wire_id,
+                        request_id: active.wire_id,
                     })?;
                 }
-                Work::Youdao(task) => task.abort(),
+            }
+            Source::Youdao => {
+                if let Some(active) = self
+                    .lookup_request
+                    .take_if(|active| ui_id.is_none_or(|id| id == active.ui_id))
+                {
+                    active.task.abort();
+                }
             }
         }
         Ok(())
     }
 
-    /// A new source replaces the owner. A plain reactivation leaves its requests and content intact.
+    fn cancel_all(&mut self) -> io::Result<()> {
+        self.cancel_request(Source::Youdao, None)?;
+        self.cancel_request(Source::Ai, None)
+    }
+
+    /// New text replaces the owner. Empty invocations only raise its window.
     fn open(
         &mut self,
         id: String,
@@ -270,37 +282,22 @@ impl<'a> Session<'a> {
         self.send(Message::Accepted {
             execution_id: id.clone(),
         })?;
-        let mut text = parameters
+        let text = parameters
             .get("text")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
         self.supersede_refocus()?;
-        if text.is_none()
-            && let Some(w) = self
-                .window
-                .as_ref()
-                .filter(|w| w.confirmed && w.source == source)
-        {
-            let owner = w.id.clone();
-            let active = Arc::new(AtomicBool::new(true));
+        if text.is_none() && self.window.is_some() {
             self.refocus = Some(Refocus {
-                id: id.clone(),
+                id,
                 handoff,
-                active: active.clone(),
+                active: Arc::new(AtomicBool::new(true)),
             });
-            return self.ui(UiEvent::Refocus {
-                owner,
-                execution: id,
-                handoff,
-                active,
-            });
+            return self.present_refocus();
         }
-        if let Some(mut previous) = self.window.take() {
-            if previous.source == source && text.is_none() {
-                text = previous.prefill.take();
-            }
-            self.cancel_request()?;
+        if let Some(previous) = self.window.take() {
+            self.cancel_all()?;
             self.settle(
                 &previous.id,
                 if previous.confirmed {
@@ -313,13 +310,7 @@ impl<'a> Session<'a> {
         let handoff = handoff.then(|| Arc::new(AtomicBool::new(true)));
         self.window = Some(Window {
             id: id.clone(),
-            source,
             confirmed: handoff.is_none(),
-            prefill: if handoff.is_some() {
-                text.clone()
-            } else {
-                None
-            },
             handoff: handoff.clone(),
         });
         self.ui(UiEvent::Open {
@@ -328,6 +319,22 @@ impl<'a> Session<'a> {
             text,
             handoff,
         })
+    }
+
+    fn present_refocus(&self) -> io::Result<()> {
+        // Finish presenting the owner's initial text before handing focus to a later invocation.
+        let Some(owner) = self.window.as_ref().filter(|w| w.confirmed) else {
+            return Ok(());
+        };
+        if let Some(focus) = &self.refocus {
+            self.ui(UiEvent::Refocus {
+                owner: owner.id.clone(),
+                execution: focus.id.clone(),
+                handoff: focus.handoff,
+                active: focus.active.clone(),
+            })?;
+        }
+        Ok(())
     }
 
     fn settle(&mut self, id: &str, end: End) -> io::Result<()> {
@@ -389,7 +396,7 @@ impl<'a> Session<'a> {
         if let Some(active) = &window.handoff {
             active.store(false, Ordering::Release);
         }
-        self.cancel_request()?;
+        self.cancel_all()?;
         self.ui(UiEvent::Close {
             execution: id.clone(),
         })?;
@@ -433,9 +440,10 @@ impl<'a> Session<'a> {
         match start {
             Ok(message) => {
                 self.send(message)?;
-                self.request = Some(Request {
+                self.ai_request = Some(AiRequest {
                     ui_id: number,
-                    work: Work::Ai { wire_id, direction },
+                    wire_id,
+                    direction,
                 });
             }
             Err((code, text)) => {
@@ -457,15 +465,9 @@ impl<'a> Session<'a> {
         output: Option<Value>,
         error: Option<String>,
     ) -> io::Result<()> {
-        if !self.request.as_ref().is_some_and(
-            |r| matches!(&r.work, Work::Ai { wire_id: active, .. } if active == &wire_id),
-        ) {
-            return Ok(());
-        }
-        let Some(Request {
-            ui_id,
-            work: Work::Ai { direction, .. },
-        }) = self.request.take()
+        let Some(AiRequest {
+            ui_id, direction, ..
+        }) = self.ai_request.take_if(|r| r.wire_id == wire_id)
         else {
             return Ok(());
         };
@@ -529,25 +531,20 @@ impl<'a> Session<'a> {
             }
             UiAction::Translate {
                 execution,
+                provider,
                 request,
                 source,
                 direction,
-            } => {
-                let Some(engine) = window.filter(|w| w.confirmed).map(|w| w.source) else {
-                    return Ok(());
-                };
-                self.cancel_request()?;
-                match engine {
+            } if window.is_some_and(|w| w.confirmed) => {
+                self.cancel_request(provider, None)?;
+                match provider {
                     Source::Ai => self.start_ai(execution, request, source, direction),
                     Source::Youdao => self.start_lookup(execution, request, source),
                 }
             }
-            UiAction::CancelRequest { request, .. }
-                if window.is_some()
-                    && self.request.as_ref().is_some_and(|r| r.ui_id == request) =>
-            {
-                self.cancel_request()
-            }
+            UiAction::CancelRequest {
+                provider, request, ..
+            } if window.is_some() => self.cancel_request(provider, Some(request)),
             UiAction::Close { .. } if window.is_some() => self.close(End::Completed("closed")),
             UiAction::Failed {
                 step, system_code, ..
@@ -635,10 +632,10 @@ impl<'a> Session<'a> {
                         {
                             if matches!(end, End::Completed(_)) {
                                 w.confirmed = true;
-                                w.prefill = None;
                                 self.ui(UiEvent::ForegroundConfirmed {
                                     execution: execution_id,
                                 })?;
+                                self.present_refocus()?;
                             } else {
                                 self.close(end)?;
                             }
