@@ -1,0 +1,229 @@
+mod editor;
+mod fields;
+mod presentation;
+
+use crate::model::{Profile, Script};
+use editor::Editor;
+use gpui_kit::{prelude::*, *};
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::Sender,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: String,
+    pub revision: u64,
+    pub script: Script,
+}
+
+pub enum Event {
+    Open {
+        execution: String,
+        active: Arc<AtomicBool>,
+        handoff: bool,
+        entries: Vec<Entry>,
+        profiles: Vec<Profile>,
+    },
+    Proceed {
+        execution: String,
+        expected: u64,
+    },
+    Confirmed(String),
+    Close(String),
+    Library {
+        entries: Vec<Entry>,
+        profiles: Vec<Profile>,
+        selected: Option<String>,
+        notice: String,
+    },
+    Notice(String),
+    EditFailed(String),
+    Run {
+        id: String,
+        execution: String,
+        active: bool,
+        summary: String,
+        stdout: String,
+        stderr: String,
+    },
+    Quit,
+}
+
+pub enum Action {
+    Ready(String, u64),
+    Attempted(String, Result<(), Option<u32>>),
+    Opened(String),
+    Closed(String),
+    Failed(String, &'static str, Option<u32>),
+    Report(String, &'static str, Option<u32>),
+    Save {
+        owner: String,
+        id: Option<String>,
+        revision: u64,
+        script: Script,
+        run: bool,
+    },
+    Delete {
+        owner: String,
+        id: String,
+        revision: u64,
+    },
+    Stop(String),
+}
+
+type OpenWindow = (AnyWindowHandle, Entity<Editor>);
+
+fn show(
+    open: &mut Option<OpenWindow>,
+    execution: &str,
+    active: Arc<AtomicBool>,
+    handoff: bool,
+    entries: Vec<Entry>,
+    profiles: Vec<Profile>,
+    tx: &Sender<Action>,
+    cx: &mut AsyncApp,
+) -> gpui_kit::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWNOACTIVATE, ShowWindow};
+    if !active.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let existing = open.as_ref().and_then(|(handle, view)| {
+        handle
+            .update(cx, |_, w, cx| {
+                (!view.read(cx).closed).then(|| lesportal_ui::foreground_window_handle(w))
+            })
+            .ok()
+            .flatten()
+    });
+    if let Some(hwnd) = existing {
+        // Restoring the HWND can synchronously send resize messages. Leave the GPUI update first.
+        unsafe {
+            if IsIconic(hwnd as _) != 0 {
+                ShowWindow(hwnd as _, SW_SHOWNOACTIVATE);
+            }
+        }
+    } else {
+        *open = Some(cx.update(|cx| {
+            let options = WindowOptions {
+                focus: !handoff,
+                window_bounds: Some(WindowBounds::centered(size(px(900.), px(660.)), cx)),
+                window_min_size: Some(size(px(560.), px(380.))),
+                ..Default::default()
+            };
+            lesportal_ui::open_window("脚本动作", options, cx, |w, cx| {
+                cx.new(|cx| Editor::new(tx.clone(), w, cx))
+            })
+        })?);
+    }
+    if let Some((handle, view)) = open.as_ref() {
+        handle.update(cx, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.open(
+                    execution.to_owned(),
+                    active,
+                    handoff,
+                    entries,
+                    profiles,
+                    w,
+                    cx,
+                );
+            })
+        })?;
+    }
+    Ok(())
+}
+
+fn deliver(open: &mut Option<OpenWindow>, event: Event, tx: &Sender<Action>, cx: &mut AsyncApp) {
+    match event {
+        Event::Open {
+            execution,
+            active,
+            handoff,
+            entries,
+            profiles,
+        } => {
+            if let Err(e) = show(open, &execution, active, handoff, entries, profiles, tx, cx) {
+                let code = e
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|e| e.raw_os_error());
+                let _ = tx.send(Action::Failed(
+                    execution,
+                    "WINDOW_OPEN_FAILED",
+                    code.map(|c| c as u32),
+                ));
+            }
+        }
+        Event::Proceed {
+            execution,
+            expected,
+        } => {
+            let target = open.as_ref().and_then(|(handle, view)| {
+                handle
+                    .update(cx, |_, w, cx| {
+                        view.update(cx, |v, _| v.foreground_target(&execution, w))
+                    })
+                    .ok()
+                    .flatten()
+            });
+            if let Some(hwnd) = target {
+                let result = lesportal_ui::request_window_foreground(hwnd, expected);
+                let _ = tx.send(Action::Attempted(execution, result));
+            }
+        }
+        Event::Close(execution) => {
+            let matches = open
+                .as_ref()
+                .is_some_and(|(_, view)| cx.update(|cx| view.read(cx).execution == execution));
+            if matches && let Some((handle, view)) = open.take() {
+                let _ = handle.update(cx, |_, w, cx| {
+                    view.update(cx, |v, cx| v.receive(Event::Close(execution), w, cx));
+                });
+            }
+        }
+        event => {
+            if let Some((handle, view)) = open.as_ref() {
+                let _ = handle.update(cx, |_, w, cx| {
+                    view.update(cx, |v, cx| {
+                        v.receive(event, w, cx);
+                    })
+                });
+            }
+        }
+    }
+}
+
+pub fn run(rx: async_channel::Receiver<Event>, tx: Sender<Action>) {
+    // Registration, direct script invocations and SDK inspection do not need a GPUI application.
+    let first = loop {
+        match rx.recv_blocking() {
+            Ok(event @ Event::Open { .. }) => break event,
+            Err(_) | Ok(Event::Quit) => return,
+            Ok(_) => {}
+        }
+    };
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
+            let appearance = std::env::var_os("LESPORTAL_APPEARANCE_FILE").map(Into::into);
+            lesportal_ui::when_appearance_ready(appearance, cx, move |cx| {
+                cx.spawn(async move |cx| {
+                    let mut open = None;
+                    deliver(&mut open, first, &tx, cx);
+                    while let Ok(event) = rx.recv().await {
+                        if matches!(event, Event::Quit) {
+                            break;
+                        }
+                        deliver(&mut open, event, &tx, cx);
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        });
+}
