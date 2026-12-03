@@ -1,4 +1,5 @@
-//! A trigger owns an exact external window for the lifetime of its paste panel.
+//! Pin an external foreground window across plugin dispatch and transient UI.
+mod chord;
 use std::{
     sync::Arc,
     thread,
@@ -32,30 +33,33 @@ impl Drop for WindowMark {
 
 impl WindowMark {
     fn current(&self) -> bool {
+        self.verify().is_ok()
+    }
+
+    fn verify(&self) -> Result<(), (&'static str, Option<u32>)> {
         let window = self.window as HWND;
         let mut pid = 0;
         unsafe {
-            GetWindowThreadProcessId(window, &mut pid) != 0
-                && self.pid == pid
-                && !GetPropW(window, self.property.as_ptr()).is_null()
+            SetLastError(0);
+            if GetWindowThreadProcessId(window, &mut pid) == 0 {
+                return Err(("VERIFY_WINDOW_OWNER", last_code()));
+            }
+            if self.pid != pid {
+                return Err(("TARGET_CHANGED", None));
+            }
+            SetLastError(0);
+            if GetPropW(window, self.property.as_ptr()).is_null() {
+                return Err(("VERIFY_WINDOW_MARK", last_code()));
+            }
         }
+        Ok(())
     }
 }
 
 impl Target {
     pub(crate) fn pin(window: usize, pid: u32) -> Option<Self> {
         let hwnd = window as HWND;
-        let mut observed = 0;
-        if hwnd.is_null()
-            || pid == std::process::id()
-            || unsafe {
-                GetForegroundWindow() != hwnd
-                    || GetWindowThreadProcessId(hwnd, &mut observed) == 0
-                    || GetShellWindow() == hwnd
-                    || GetDesktopWindow() == hwnd
-            }
-            || observed != pid
-        {
+        if hwnd.is_null() || unsafe { GetShellWindow() == hwnd || GetDesktopWindow() == hwnd } {
             return None;
         }
         let mut class = [0; 64];
@@ -66,19 +70,43 @@ impl Target {
         ) {
             return None;
         }
-        let property: Vec<_> = format!("LesPortal.Paste.{}", uuid::Uuid::new_v4())
+        Self::pin_chord(window, pid).ok()
+    }
+
+    pub(crate) fn pin_chord(window: usize, pid: u32) -> Result<Self, (&'static str, Option<u32>)> {
+        let hwnd = window as HWND;
+        if hwnd.is_null() || pid == 0 || pid == std::process::id() {
+            return Err(("PIN_EXTERNAL_WINDOW", None));
+        }
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return Err(("TARGET_CHANGED", None));
+        }
+        let mut observed = 0;
+        unsafe { SetLastError(0) };
+        if unsafe { GetWindowThreadProcessId(hwnd, &mut observed) } == 0 {
+            return Err(("PIN_WINDOW_OWNER", last_code()));
+        }
+        if observed != pid {
+            return Err(("TARGET_CHANGED", None));
+        }
+        let property: Vec<_> = format!("LesPortal.Target.{}", uuid::Uuid::new_v4())
             .encode_utf16()
             .chain(Some(0))
             .collect();
+        unsafe { SetLastError(0) };
         if unsafe { SetPropW(hwnd, property.as_ptr(), 1usize as _) } == 0 {
-            return None;
+            return Err(("PIN_WINDOW_MARK", last_code()));
         }
         let mark = Arc::new(WindowMark {
             window,
             pid,
             property,
         });
-        (mark.current() && unsafe { GetForegroundWindow() } == hwnd).then_some(Self(mark))
+        mark.verify()?;
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return Err(("TARGET_CHANGED", None));
+        }
+        Ok(Self(mark))
     }
 
     pub(crate) fn paste(
