@@ -3539,6 +3539,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lesportal-volume"
+version = "1.0.0"
+dependencies = [
+ "async-channel",
+ "gpui-kit",
+ "image",
+ "lesportal-protocol",
+ "lesportal-ui",
+ "serde_json",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

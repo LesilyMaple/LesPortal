@@ -1,0 +1,27 @@
+[package]
+name = "lesportal-volume"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lesportal-volume"
+path = "src/main.rs"
+
+[dependencies]
+async-channel = "=2.5.0"
+gpui-kit = "=0.10.0"
+image = { version = "=0.25.10", default-features = false }
+lesportal-protocol = { path = "../../crates/protocol" }
+lesportal-ui = { path = "../../crates/ui" }
+serde_json = "=1.0.154"
+windows = { version = "=0.62.2", features = [
+    "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem",
+    "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
