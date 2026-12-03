@@ -1,6 +1,6 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-12-03。此处提供 Windows x64 中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
+> 更新于 2026-12-03。此处提供 Windows x64 脚本动作、中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
 
 ## 构建后同步桌面程序
 
@@ -11,6 +11,18 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 ```
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+
+## 脚本动作 1.0.0
+
+本机桌面两个 LesPortal 入口均已同步配套 Host，目标文件和构建产物的 SHA-256 均为 `46BA2E8F89FF54584BF9970032AA41B814E49821F3A7B59355216A558E22D337`。完全退出并重新打开 LesPortal 后，在「插件管理」导入[脚本动作 Windows x64 ZIP](target/script-actions-releases/1.0.0/LesPortal-Script-Actions-1.0.0-win-x64.zip)，信任并启用，然后搜索「管理脚本动作」。其他机器可使用[配套 Host ZIP](target/script-actions-releases/1.0.0/LesPortal-Host-win-x64.zip)。[发行包校验和](target/script-actions-releases/1.0.0/SHA256SUMS.txt) · [操作与用户实机验收](plugins/script-actions/README.md#用户实机验收)
+
+在 MSVC x64 构建环境用以下命令复建，并按本页「构建后同步桌面程序」更新桌面入口。打包脚本要求新的 ZIP 路径。
+
+```bat
+cargo build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host -p lesportal-sdk -p lesportal-example --bins -j 6
+cargo build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-script-actions --bin lesportal-script-actions -j 6
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Plugin.ps1 -Manifest plugins\script-actions\package\manifest.json -Executable target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-script-actions.exe -OutputZip target\script-actions-releases\rebuild\LesPortal-Script-Actions-1.0.0-win-x64.zip -Sdk target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-sdk.exe
+```
 
 ## 音量混音器 1.0.0
 

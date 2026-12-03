@@ -5,6 +5,7 @@
 | 任务 | 入口 |
 | --- | --- |
 | 迁移或验收音量混音器，排查切换输出设备后的会话控制 | [安装与实机验收](plugins/volume/README.md)、[Core Audio 设备与会话](plugins/volume/src/audio.rs)、[浮窗与前台交接](plugins/volume/src/window.rs) |
+| 编写、运行或排查脚本动作 | [安装和使用](plugins/script-actions/README.md)、[静默运行与终端助手](plugins/script-actions/src/runner.rs)、[动作索引与用户授权](crates/host/src/library/runtime/scripts.rs) |
 | 迁移或验收浏览器操作，排查原窗口收键 | [八个公开动作与实机验收](plugins/browser/README.md)、[前台按键 SDK](sdk/README.md#向触发时的前台窗口发送组合键)、[前台变化核对](crates/host/src/desktop/foreground/chord.rs)、[按键提交](crates/host/src/desktop/paste/chord.rs) |
 | 开发或使用有道查词和 AI 翻译、从命令面板传入原文 | [插件说明与实机验收](plugins/translation/README.md)、[有道查询与解析](plugins/translation/src/youdao.rs)、[面板正文声明](sdk/README.md#用命令面板输入原文)、[AI 翻译提示词](plugins/translation/src/translation.rs) |
 | 配置或接入 AI 文本生成服务 | [Host 设置与凭据](crates/host/src/catalog/ai.rs)、[能力调用和授权](crates/host/src/library/runtime/ai.rs)、[官方提供者](plugins/ai-provider/README.md)、[SDK 接入与验收](sdk/README.md#使用平台-ai-服务) |
