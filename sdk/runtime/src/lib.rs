@@ -183,6 +183,63 @@ pub struct ActionContext<'a> {
 }
 
 impl<'a> ActionContext<'a> {
+    /// Send the shortcut declared for this action to its original interactive target.
+    pub fn send_foreground_chord(&mut self) -> Result<(), ActionError> {
+        let id = self
+            .execution
+            .ok_or(ActionError::new("CHORD_NO_EXECUTION"))?;
+        if !self.wire.feature(lesportal_protocol::FOREGROUND_CHORD) {
+            return Err(ActionError::new("CHORD_NOT_DECLARED"));
+        }
+        let request_failed = |_| ActionError::new("CHORD_REQUEST_FAILED");
+        self.wire
+            .send(Message::ForegroundChordRequest {
+                execution_id: id.to_owned(),
+            })
+            .map_err(request_failed)?;
+        let reply = self
+            .wire
+            .reply(|message| {
+                matches!(message,
+                    Message::ForegroundChordResult { execution_id, .. } if execution_id == id
+                )
+            })
+            .map_err(request_failed)?;
+        let Message::ForegroundChordResult {
+            status,
+            step,
+            system_code,
+            ..
+        } = reply
+        else {
+            unreachable!()
+        };
+        if status == "sent" {
+            return Ok(());
+        }
+        // Only Host operation names and numeric Win32 errors enter local diagnostics.
+        if self.wire.feature("diagnostics.events") {
+            let mut report = |code: String| {
+                self.wire
+                    .send(Message::Diagnostic {
+                        execution_id: Some(id.to_owned()),
+                        level: "warn".into(),
+                        code,
+                    })
+                    .map_err(request_failed)
+            };
+            report(format!("CHORD_{step}"))?;
+            if let Some(code) = system_code {
+                report(format!("WIN32_{code:08X}"))?;
+            }
+        }
+        self.cancelled = status == "cancelled";
+        Err(ActionError {
+            code: Cow::Owned(format!("CHORD_{step}")),
+            execution_id: Some(id.to_owned()),
+        })
+    }
+
     pub fn ai(&mut self) -> AiChat<'_, 'a> {
         AiChat::new(self)
     }

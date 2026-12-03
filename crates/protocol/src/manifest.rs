@@ -14,6 +14,26 @@ pub enum ForegroundMode {
     Capture,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum ForegroundChord {
+    #[serde(rename = "Ctrl+Home")]
+    CtrlHome,
+    #[serde(rename = "Ctrl+End")]
+    CtrlEnd,
+    #[serde(rename = "Ctrl+Shift+Tab")]
+    CtrlShiftTab,
+    #[serde(rename = "Ctrl+Tab")]
+    CtrlTab,
+    #[serde(rename = "Ctrl+R")]
+    CtrlR,
+    #[serde(rename = "Ctrl+Shift+T")]
+    CtrlShiftT,
+    #[serde(rename = "Ctrl+T")]
+    CtrlT,
+    #[serde(rename = "Ctrl+W")]
+    CtrlW,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ForegroundWindow {
@@ -42,6 +62,11 @@ struct Extensions {
         skip_serializing_if = "Option::is_none"
     )]
     foreground: Option<BTreeMap<String, ForegroundWindow>>,
+    #[serde(
+        rename = "input.foregroundChord",
+        skip_serializing_if = "Option::is_none"
+    )]
+    chords: Option<BTreeMap<String, ForegroundChord>>,
     #[serde(rename = "palette.textInput", skip_serializing_if = "Option::is_none")]
     palette_text: Option<BTreeMap<String, PaletteTextInput>>,
     #[serde(flatten)]
@@ -281,6 +306,45 @@ fn distinct(list: &[String], field: &str) -> io::Result<()> {
 }
 
 impl Manifest {
+    pub fn foreground_chord(&self, action: &str) -> Option<ForegroundChord> {
+        self.extensions.chords.as_ref()?.get(action).copied()
+    }
+
+    fn check_foreground_chords(&self) -> io::Result<()> {
+        let Some(bindings) = &self.extensions.chords else {
+            return Ok(());
+        };
+        let field = "/extensions/input.foregroundChord";
+        if bindings.is_empty()
+            || !self
+                .required_features
+                .iter()
+                .any(|f| f == crate::FOREGROUND_CHORD)
+            || !self
+                .requested_permissions
+                .iter()
+                .any(|p| p == crate::FOREGROUND_CHORD)
+        {
+            return Err(at(field, "需要声明前台组合键权限、必需特性和动作绑定"));
+        }
+        for id in bindings.keys() {
+            if self.foreground_window(id).is_some()
+                || !self.actions.iter().any(|a| {
+                    &a.action_id == id
+                        && a.visibility == "public"
+                        && a.risk == "privileged"
+                        && a.cancellation == "cooperative"
+                })
+            {
+                return Err(at(
+                    field,
+                    "需要可取消的高风险公开动作，且不能同时声明插件窗口前台交接",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn foreground_window(&self, action: &str) -> Option<ForegroundWindow> {
         self.extensions.foreground.as_ref()?.get(action).cloned()
     }
@@ -608,6 +672,7 @@ impl Manifest {
             text_field(&window.title_key, &format!("/windows/{i}/titleKey"))?;
         }
         self.check_foreground_windows()?;
+        self.check_foreground_chords()?;
         self.check_palette_text()?;
         ids.clear();
         for cap in &self.capabilities {

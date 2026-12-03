@@ -11,13 +11,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use manifest::{
-    ActionDefinition, Capability, Dependency, ForegroundMode, ForegroundWindow, Manifest,
-    PluginSetting, Publisher, WindowDefinition,
+    ActionDefinition, Capability, Dependency, ForegroundChord, ForegroundMode, ForegroundWindow,
+    Manifest, PluginSetting, Publisher, WindowDefinition,
 };
 pub use schema::Schema;
 
 pub const HOST_API: &str = "0.1.0";
 pub const FOREGROUND_HANDOFF: &str = "windows.foregroundHandoff";
+pub const FOREGROUND_CHORD: &str = "input.foregroundChord";
 pub const PALETTE_TEXT_INPUT: &str = "palette.textInput";
 pub const AI_CAPABILITY: &str = "ai.chat";
 pub const AI_STREAM: &str = "ai.chat.stream";
@@ -33,6 +34,7 @@ pub const FEATURES: &[&str] = &[
     "actions.invoke",
     "windows.open",
     FOREGROUND_HANDOFF,
+    FOREGROUND_CHORD,
     PALETTE_TEXT_INPUT,
     "upgrade.prepare",
     "runtime.control",
@@ -246,6 +248,16 @@ pub enum Message {
     },
     #[serde(rename = "desktop.interaction.end")]
     EndInteraction { execution_id: String },
+    #[serde(rename = "input.foregroundChord.request")]
+    ForegroundChordRequest { execution_id: String },
+    #[serde(rename = "input.foregroundChord.result")]
+    ForegroundChordResult {
+        execution_id: String,
+        status: String,
+        step: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_code: Option<u32>,
+    },
     #[serde(rename = "clipboard.paste.request")]
     ClipboardPasteRequest {
         execution_id: String,

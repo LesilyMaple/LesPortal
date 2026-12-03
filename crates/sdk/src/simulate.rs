@@ -241,6 +241,21 @@ pub(super) fn run(
                         error: Some("INTERACTION_UNAVAILABLE".into()),
                     }
                 }
+                Message::ForegroundChordRequest { execution_id }
+                    if execution_id == execution && manifest.foreground_chord(action).is_some() =>
+                {
+                    Message::ForegroundChordResult {
+                        execution_id,
+                        status: "cancelled".into(),
+                        step: "NO_DESKTOP".into(),
+                        system_code: None,
+                    }
+                }
+                Message::Cancelled { execution_id }
+                    if execution_id == execution && manifest.foreground_chord(action).is_some() =>
+                {
+                    break Err(invalid("ACTION_CANCELLED · 模拟器没有本次触发的前台窗口"));
+                }
                 Message::ClipboardPasteRequest { execution_id, .. }
                     if execution_id == execution && manifest.permits_clipboard_paste(def) =>
                 {

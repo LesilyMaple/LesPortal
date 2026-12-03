@@ -178,6 +178,14 @@ Host 以实际前台窗口确认成功。收到 `windows.foreground.result` 的 
 
 SDK 模拟器完成注册后，会对已协商的前台窗口动作返回 `NO_INTERACTIVE_DESKTOP`，在日志写入 `status=noDesktop`。实际前台、键盘焦点和多屏截图在 Host 的桌面入口验收。[模拟器](../crates/sdk/src/simulate.rs)
 
+## 向触发时的前台窗口发送组合键
+
+把 `input.foregroundChord` 同时声明为必需特性和权限，在 `extensions.input.foregroundChord` 中将每个公开动作 ID 映射到一个固定组合键。动作须使用 `privileged` 和 `cooperative`，并声明必需特性 `actions.cancel`。当前支持的八种组合见[浏览器操作清单](../plugins/browser/package/manifest.json)。
+
+动作处理函数调用 `cx.send_foreground_chord()?`。SDK 请求仅携带执行 ID。Host 从本次执行的清单和触发快照取得按键及目标，并对重复请求返回同一份回执。命令面板收起、轮盘松手或用户松开呼出快捷键后，原窗口的身份及前台变化记录必须仍能核实。中途切换窗口、来源缺失或输入条件失效会取消发送。SDK 模拟器返回 `NO_DESKTOP`。
+
+同时声明 `diagnostics.events` 可在本地诊断查看该执行的 `CHORD_*` 步骤，以及 Windows 提供的 `WIN32_*` 十六进制系统错误码。输入被部分接受时按失败处理，调用方应保留该次终态，避免重复提交按键。
+
 ## 剪贴板回贴与独立历史目录
 
 独立窗口动作可在清单中声明 `clipboard.paste` 权限及同名必需特性，使用 `privileged` 风险和协作取消。动作保持在途直至用户选用或收起浮窗，复用原有授权策略。从前台插件窗口将内容写入系统剪贴板后，允许 Host 恢复前台，向 Host 发送 `clipboard.paste.request`，携带本次 `executionId`、Windows 剪贴板 `sequence` 和插件自己的 `panelWindow`。目标身份由 Host 在触发时保存。应用名、窗口标题及插件指定的目标句柄都不能代替原窗口。
