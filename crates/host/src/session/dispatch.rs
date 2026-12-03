@@ -18,9 +18,54 @@ struct Interaction {
     paste_panel: bool,
     paste: Option<crate::desktop::paste::Target>,
     paste_reply: Option<Message>,
+    chord_origin: Option<crate::desktop::foreground::ChordOrigin>,
+    chord_reply: Option<Message>,
 }
 
 impl Interaction {
+    fn chord_once(
+        &mut self,
+        id: &str,
+        chord: lesportal_protocol::ForegroundChord,
+        state: &Shared,
+        stopping: &StopSignal,
+        runtime: &str,
+    ) -> Message {
+        if let Some(reply) = &self.chord_reply {
+            return reply.clone();
+        }
+        let policy = stopping.risk.lock().unwrap();
+        let running = || {
+            state_of(state, id) == Some(ExecutionState::Running)
+                && !stopping.requested.load(Ordering::Acquire)
+                && !stopping.wait_for_exit.load(Ordering::Acquire)
+        };
+        let (status, step, system_code) = match self.chord_origin.take() {
+            _ if !self.risk.is_some_and(|r| policy.valid(r)) => ("cancelled", "PERMISSION", None),
+            _ if !running() => ("cancelled", "EXECUTION_STOPPED", None),
+            None => ("cancelled", "NO_TRIGGER_TARGET", None),
+            Some(origin) => match origin.target() {
+                Ok(target) => {
+                    let route = origin.clone();
+                    target.send_chord(chord, move || route.guard(), running)
+                }
+                Err((step, code)) => ("cancelled", step, code),
+            },
+        };
+        drop(policy);
+        host_log(format_args!(
+            "event=foreground_chord runtime_id={runtime} execution_id={id} status={status} step={step} system_code={system_code:?}"
+        ));
+        let reply = Message::ForegroundChordResult {
+            execution_id: id.to_owned(),
+            status: status.to_owned(),
+            step: step.to_owned(),
+            system_code,
+        };
+        self.chord_reply = Some(reply.clone());
+        reply
+    }
+
     fn foreground_allowed(&self, stopping: &StopSignal, policy: &DispatchRisk) -> bool {
         self.risk.is_none_or(|r| policy.valid(r))
             && !stopping.requested.load(Ordering::Acquire)
@@ -170,6 +215,7 @@ fn receive(
         | Message::BeginInteraction { execution_id }
         | Message::ForegroundReady { execution_id, .. }
         | Message::ForegroundAttempted { execution_id, .. }
+        | Message::ForegroundChordRequest { execution_id }
         | Message::ClipboardPasteRequest { execution_id, .. }
         | Message::EndInteraction { execution_id } => execution_id.clone(),
         Message::OpenBackgroundSettings { execution_id } => execution_id.clone(),
@@ -195,7 +241,11 @@ fn receive(
         Message::Result { output, .. } if call.accepted => {
             let action = find_action(&manifest.actions, &call.action)
                 .ok_or_else(|| invalid("动作契约缺失"))?;
-            if !call.interaction.presentation_complete() {
+            if manifest.foreground_chord(&call.action).is_some()
+                && !matches!(&call.interaction.chord_reply, Some(Message::ForegroundChordResult { status, .. }) if status == "sent")
+            {
+                ExecutionState::platform_error("CHORD_NOT_SENT", "未确认向原目标窗口发出按键")
+            } else if !call.interaction.presentation_complete() {
                 ExecutionState::platform_error("WINDOW_NOT_FOREGROUND", "窗口未确认在前台")
             } else if action.output.validate(&output).is_ok() {
                 ExecutionState::Succeeded(Arc::new(output))
@@ -248,6 +298,21 @@ fn receive(
                 call.interaction.lease.take();
                 stopping.public_replies.lock().unwrap().push_back(reply);
             }
+            return Ok(());
+        }
+        Message::ForegroundChordRequest { .. }
+            if call.accepted
+                && negotiated
+                    .iter()
+                    .any(|f| f == lesportal_protocol::FOREGROUND_CHORD) =>
+        {
+            let chord = manifest
+                .foreground_chord(&call.action)
+                .ok_or_else(|| invalid("当前动作未声明前台组合键"))?;
+            let reply =
+                call.interaction
+                    .chord_once(&id, chord, state, stopping, &identity.runtime_id);
+            stopping.public_replies.lock().unwrap().push_back(reply);
             return Ok(());
         }
         Message::ClipboardPasteRequest {
@@ -323,6 +388,9 @@ fn receive(
         }
         Message::Cancelled { .. } if call.interaction.used => ExecutionState::InteractionDismissed,
         Message::Cancelled { .. } if call.cancelling => ExecutionState::Cancelled,
+        Message::Cancelled { .. } if matches!(&call.interaction.chord_reply, Some(Message::ForegroundChordResult { status, .. }) if status == "cancelled") => {
+            ExecutionState::InteractionDismissed
+        }
         Message::Cancelled { .. } if call.accepted && call.interaction.foreground.is_some() => {
             ExecutionState::InteractionDismissed
         }
@@ -1214,6 +1282,7 @@ pub(super) fn drive(
                         foreground,
                         origin: request.origin.surface,
                         paste: request.origin.paste,
+                        chord_origin: request.origin.chord,
                         paste_panel,
                         risk: request.risk,
                         ..Default::default()
