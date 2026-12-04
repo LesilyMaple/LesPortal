@@ -155,10 +155,15 @@ impl ImportPanel {
     }
 }
 
-fn disposition(choice: ImportDisposition) -> &'static str {
+fn disposition(choice: ImportDisposition, row: &ImportRow) -> &'static str {
     match choice {
         ImportDisposition::Add => "新增",
         ImportDisposition::Skip => "跳过",
+        ImportDisposition::Update
+            if row.kind == ImportKind::Identical && row.can_adopt_attachment =>
+        {
+            "改用包内副本"
+        }
         ImportDisposition::Update => "更新",
         ImportDisposition::Copy => "另存副本",
     }
@@ -170,10 +175,11 @@ fn kind_label(kind: ImportKind) -> &'static str {
         ImportKind::Conflict => "与本机有差异",
     }
 }
-fn options(kind: ImportKind) -> &'static [ImportDisposition] {
+fn options(row: &ImportRow) -> &'static [ImportDisposition] {
     use ImportDisposition::*;
-    match kind {
+    match row.kind {
         ImportKind::New => &[Add, Skip],
+        ImportKind::Identical if row.can_adopt_attachment => &[Skip, Update, Copy],
         ImportKind::Identical => &[Skip, Copy],
         ImportKind::Conflict => &[Skip, Update, Copy],
     }
@@ -357,7 +363,7 @@ impl Editor {
         let item = &p.rows[p.index];
         let choice = &p.choices[p.index];
         let script = &item.proposed;
-        let choices = options(item.kind);
+        let choices = options(item);
         let mut detail = column()
             .p(px(12.))
             .gap(px(12.))
@@ -389,13 +395,14 @@ impl Editor {
                 cx,
             ))
             .child(
-                row()
-                    .flex_wrap()
-                    .child(Label::new("导入方式"))
-                    .child(self.choose(
+                row().flex_wrap().child(Label::new("导入方式")).child(
+                    self.choose(
                         "import-disposition",
-                        disposition(choice.disposition),
-                        choices.iter().map(|c| disposition(*c).to_owned()).collect(),
+                        disposition(choice.disposition, item),
+                        choices
+                            .iter()
+                            .map(|c| disposition(*c, item).to_owned())
+                            .collect(),
                         choices.iter().position(|c| *c == choice.disposition),
                         cx,
                         move |v, i, _, _| {
@@ -405,7 +412,8 @@ impl Editor {
                                 p.choices[p.index].disposition = choices[i];
                             }
                         },
-                    )),
+                    ),
+                ),
             );
         if let Some(file) = &item.attachment {
             detail = detail.child(hint(
@@ -415,7 +423,12 @@ impl Editor {
                 ),
                 cx,
             ));
-            if item.kind == ImportKind::Conflict {
+            if item.kind == ImportKind::Identical && item.can_adopt_attachment {
+                detail = detail.child(hint(
+                    "选择「改用包内副本」只会切换当前动作的文件引用，原脚本文件会保留。",
+                    cx,
+                ));
+            } else if item.kind == ImportKind::Conflict {
                 detail = detail.child(hint("更新只切换动作引用，原脚本文件会保留。", cx));
             }
         } else if script.source != Source::Inline {
@@ -639,7 +652,7 @@ impl Editor {
                     let status = format!(
                         "{} · {}{}",
                         kind_label(item.kind),
-                        disposition(state.disposition),
+                        disposition(state.disposition, item),
                         if item.issues.is_empty() && !item.needs_shell_choice {
                             ""
                         } else {
