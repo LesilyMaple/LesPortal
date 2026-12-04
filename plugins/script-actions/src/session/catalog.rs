@@ -7,6 +7,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub(super) enum Pending {
     Refresh,
+    Import {
+        owner: String,
+        summary: String,
+    },
+    Retry {
+        owner: String,
+    },
     Edit {
         owner: String,
         saved: Option<(String, u64)>,
@@ -28,11 +35,12 @@ impl Session<'_> {
             request_id: request_id.clone(),
             items: store.catalog(),
         })?;
+        self.latest_catalog_request = Some(request_id.clone());
         self.pending.insert(request_id, pending);
         Ok(())
     }
 
-    fn edit_owner(&self) -> Option<String> {
+    pub(super) fn edit_owner(&self) -> Option<String> {
         self.window
             .as_ref()
             .filter(|w| w.ready)
@@ -40,9 +48,13 @@ impl Session<'_> {
     }
 
     pub(super) fn editing(&self) -> bool {
-        self.pending
-            .values()
-            .any(|p| matches!(p, Pending::Edit { .. }))
+        self.transfer.busy()
+            || self.pending.values().any(|p| {
+                matches!(
+                    p,
+                    Pending::Edit { .. } | Pending::Import { .. } | Pending::Retry { .. }
+                )
+            })
     }
 
     pub(super) fn save(
@@ -51,57 +63,46 @@ impl Session<'_> {
         revision: u64,
         script: Script,
         run: bool,
+        shell_confirmed: bool,
     ) -> io::Result<()> {
         let Some(owner) = self.edit_owner() else {
             return Ok(());
         };
-        if self.editing() {
-            return self.ui(Event::EditFailed(
-                "正在同步上一项修改，请稍候再保存。".into(),
-            ));
-        }
-        let Some(store) = self.store.as_mut().ok() else {
-            return self.ui(Event::EditFailed("无法读取脚本库。".into()));
-        };
-        match store.save(id, revision, script) {
-            Ok(saved) => self.sync_catalog(Pending::Edit {
-                owner,
+        self.start_work(owner, transfer::WorkKind::Save, move |mut store| {
+            let saved = store.save_configured(id, revision, script, shell_confirmed)?;
+            Ok(transfer::Outcome::Edit {
+                store,
                 saved: Some(saved),
+                deleted: None,
                 run,
-            }),
-            Err(e) => {
-                diagnostics::record(Some(&owner), "SAVE_SCRIPT", e.raw_os_error(), None, None);
-                self.ui(Event::EditFailed(format!("保存失败。{e}")))
-            }
-        }
+            })
+        })
     }
 
     pub(super) fn delete(&mut self, id: &str, revision: u64) -> io::Result<()> {
         let Some(owner) = self.edit_owner() else {
             return Ok(());
         };
+        let id = id.to_owned();
+        self.start_work(owner, transfer::WorkKind::Delete, move |mut store| {
+            store.delete(&id, revision)?;
+            Ok(transfer::Outcome::Edit {
+                store,
+                saved: None,
+                deleted: Some(id),
+                run: false,
+            })
+        })
+    }
+
+    pub(super) fn retry_sync(&mut self, owner: String) -> io::Result<()> {
         if self.editing() {
-            return self.ui(Event::EditFailed(
-                "正在同步上一项修改，请稍候再删除。".into(),
-            ));
+            return self.ui(Event::TransferError {
+                owner,
+                message: "正在处理上一项修改，请稍后重试同步。".into(),
+            });
         }
-        let Some(store) = self.store.as_mut().ok() else {
-            return self.ui(Event::EditFailed("无法读取脚本库。".into()));
-        };
-        match store.delete(id, revision) {
-            Ok(()) => {
-                self.previews.retain(|p| p.script_id != id);
-                self.sync_catalog(Pending::Edit {
-                    owner,
-                    saved: None,
-                    run: false,
-                })
-            }
-            Err(e) => {
-                diagnostics::record(Some(&owner), "DELETE_SCRIPT", e.raw_os_error(), None, None);
-                self.ui(Event::EditFailed(format!("删除失败。{e}")))
-            }
-        }
+        self.sync_catalog(Pending::Retry { owner })
     }
 
     pub(super) fn host_result(
@@ -114,7 +115,47 @@ impl Session<'_> {
             return Ok(());
         };
         let reason = error.as_deref().unwrap_or("HOST_UNAVAILABLE");
+        if self.latest_catalog_request.as_deref() == Some(&id) {
+            self.latest_catalog_request = None;
+            if let Some(window) = &self.window {
+                self.ui(Event::SyncState {
+                    owner: window.id.clone(),
+                    needed: status != "synced",
+                })?;
+            }
+        }
         match pending {
+            Pending::Import { owner, .. } | Pending::Retry { owner } if !self.manager(&owner) => {
+                Ok(())
+            }
+            Pending::Import { owner, summary } => {
+                let notice = if status == "synced" {
+                    format!("{summary}。入口已同步。")
+                } else {
+                    diagnostics::record(Some(&owner), "SYNC_SCRIPT_INDEX", None, None, None);
+                    format!("{summary}。已保存到本机，入口未同步，请点「重试同步」。{reason}")
+                };
+                let store = self
+                    .store
+                    .as_ref()
+                    .map_err(|_| io::Error::other("无法读取脚本库"))?;
+                self.ui(Event::Imported {
+                    owner,
+                    entries: store.entries(),
+                    profiles: store.profiles(),
+                    notice,
+                })
+            }
+            Pending::Retry { owner } => {
+                if status != "synced" {
+                    diagnostics::record(Some(&owner), "SYNC_SCRIPT_INDEX", None, None, None);
+                }
+                self.ui(Event::Notice(if status == "synced" {
+                    "入口已同步。".into()
+                } else {
+                    format!("入口未同步，可再次重试。{reason}")
+                }))
+            }
             Pending::Refresh if status != "synced" => {
                 diagnostics::record(
                     self.window.as_ref().map(|w| w.id.as_str()),
@@ -124,7 +165,7 @@ impl Session<'_> {
                     None,
                 );
                 self.ui(Event::Notice(format!(
-                    "入口未同步。请重新打开管理窗口重试。{reason}"
+                    "入口未同步，请点「重试同步」。{reason}"
                 )))
             }
             Pending::Refresh => Ok(()),
@@ -141,7 +182,7 @@ impl Session<'_> {
                     .as_ref()
                     .map_err(|_| io::Error::other("无法读取脚本库"))?;
                 let notice = if !synced {
-                    format!("本地修改已保存，入口未同步。请重新打开管理窗口重试。{reason}")
+                    format!("本地修改已保存，入口未同步。请点「重试同步」。{reason}")
                 } else if saved.is_some() {
                     "动作已保存。".into()
                 } else {

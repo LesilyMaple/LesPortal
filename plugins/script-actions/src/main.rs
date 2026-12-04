@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod diagnostics;
+mod exchange;
 mod model;
 mod runner;
 mod session;

@@ -85,14 +85,20 @@ impl Session<'_> {
                 );
             }
         };
-        let Some(script) = store.resolve(script_id, revision).cloned() else {
-            self.sync_catalog(Pending::Refresh)?;
-            return self.fail(
-                id,
-                "SCRIPT_VERSION_MISSING",
-                None,
-                "脚本已修改或删除，请重新选择。",
-            );
+        let script = match store.for_execution(script_id, revision) {
+            Ok(Some(script)) => script,
+            Ok(None) => {
+                self.sync_catalog(Pending::Refresh)?;
+                return self.fail(
+                    id,
+                    "SCRIPT_VERSION_MISSING",
+                    None,
+                    "脚本已修改或删除，请重新选择。",
+                );
+            }
+            Err(reason) => {
+                return self.fail(id, "SCRIPT_CONFIGURATION_REQUIRED", None, &reason);
+            }
         };
         if self.jobs.values().any(|job| job.script_id == script_id) {
             return self.fail(id, "SCRIPT_ALREADY_RUNNING", None, "这条脚本正在运行。");

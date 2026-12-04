@@ -1,17 +1,20 @@
 [package]
 name = "lesportal-script-actions"
-version = "1.0.0"
+version = "1.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
 async-channel = "=2.5.0"
+crc32fast = "=1.5.5"
+flate2 = "=1.1.11"
 gpui-kit = "=0.10.0"
 lesportal-protocol = { path = "../../crates/protocol" }
 lesportal-ui = { path = "../../crates/ui" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
+sha2 = "=0.10.9"
 tempfile = "=3.27.0"
 uuid = { version = "=1.29.3", features = ["v4"] }
 windows-sys = { version = "=0.61.2", features = [

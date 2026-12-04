@@ -1,5 +1,6 @@
 mod catalog;
 mod execution;
+mod transfer;
 mod wire;
 
 use crate::{
@@ -23,6 +24,7 @@ use std::{
     },
     time::Duration,
 };
+use transfer::Transfer;
 use wire::{Wire, setting};
 
 struct Window {
@@ -44,6 +46,8 @@ struct Session<'a> {
     events: &'a Sender<Event>,
     window: Option<Window>,
     pending: HashMap<String, Pending>,
+    latest_catalog_request: Option<String>,
+    transfer: Transfer,
     jobs: HashMap<String, Job>,
     done: mpsc::Sender<Completed>,
     recent: VecDeque<String>,
@@ -62,6 +66,8 @@ pub fn run(events: &Sender<Event>, actions: mpsc::Receiver<Action>) -> io::Resul
         events,
         window: None,
         pending: HashMap::new(),
+        latest_catalog_request: None,
+        transfer: Transfer::default(),
         jobs: HashMap::new(),
         done,
         recent: VecDeque::new(),
@@ -150,14 +156,14 @@ impl Session<'_> {
     }
 
     fn open(&mut self, id: String, handoff: bool) -> io::Result<()> {
-        if self.window.as_ref().is_some_and(|window| {
-            !window.ready
-                || self.editing()
-                || self
-                    .pending
-                    .values()
-                    .any(|request| matches!(request, Pending::Run {owner} if *owner == window.id))
-        }) {
+        if self.editing()
+            || self.window.as_ref().is_some_and(|window| {
+                !window.ready
+                    || self.pending.values().any(
+                        |request| matches!(request, Pending::Run {owner} if *owner == window.id),
+                    )
+            })
+        {
             return self.fail(
                 id,
                 "SCRIPT_EDIT_PENDING",
@@ -229,6 +235,7 @@ impl Session<'_> {
 
     fn close_window(&mut self, id: String, cancelled: bool) -> io::Result<()> {
         self.window.take();
+        self.transfer.discard();
         self.ui(Event::Close(id.clone()))?;
         if cancelled {
             self.cancel(id)
@@ -260,6 +267,7 @@ impl Session<'_> {
             Action::Closed(id) if self.manager(&id) => self.close_window(id, false),
             Action::Failed(id, step, system) if self.manager(&id) => {
                 self.window.take();
+                self.transfer.discard();
                 self.ui(Event::Close(id.clone()))?;
                 self.fail(id, step, system.map(|c| c as i32), "脚本管理窗口打开失败。")
             }
@@ -273,12 +281,40 @@ impl Session<'_> {
                 revision,
                 script,
                 run,
-            } if self.manager(&owner) => self.save(id, revision, script, run),
+                shell_confirmed,
+            } if self.manager(&owner) => self.save(id, revision, script, run, shell_confirmed),
             Action::Delete {
                 owner,
                 id,
                 revision,
             } if self.manager(&owner) => self.delete(&id, revision),
+            Action::PreviewImport { owner, paths }
+                if self.edit_owner().as_deref() == Some(&owner) =>
+            {
+                self.preview_import(owner, paths)
+            }
+            Action::ApplyImport {
+                owner,
+                token,
+                choices,
+            } if self.edit_owner().as_deref() == Some(&owner) => {
+                self.apply_import(owner, token, choices)
+            }
+            Action::DiscardPreview { owner, token } if self.manager(&owner) => {
+                self.transfer.discard_token(&token);
+                Ok(())
+            }
+            Action::Export {
+                owner,
+                destination,
+                items,
+                plain,
+            } if self.edit_owner().as_deref() == Some(&owner) => {
+                self.export_scripts(owner, destination, items, plain)
+            }
+            Action::RetrySync { owner } if self.edit_owner().as_deref() == Some(&owner) => {
+                self.retry_sync(owner)
+            }
             Action::Stop(id) if self.window.as_ref().is_some_and(|w| w.ready) => {
                 if let Some(job) = self.jobs.get(&id) {
                     job.cancel.store(true, Ordering::Release);
@@ -300,7 +336,8 @@ impl Session<'_> {
             self.sync_catalog(Pending::Refresh)?;
         }
         loop {
-            let idle = self.window.is_none() && self.jobs.is_empty();
+            self.poll_transfer()?;
+            let idle = self.window.is_none() && self.jobs.is_empty() && !self.transfer.busy();
             if idle || self.wire.available()? {
                 let message = self.wire.read()?;
                 let handoff = matches!(message, Message::ForegroundInvoke { .. });
@@ -331,6 +368,7 @@ impl Session<'_> {
                         "cancelled" => self.close_window(execution_id, true)?,
                         _ => {
                             self.window.take();
+                            self.transfer.discard();
                             self.ui(Event::Close(execution_id.clone()))?;
                             self.fail(
                                 execution_id,
@@ -359,11 +397,11 @@ impl Session<'_> {
                         .wire
                         .send(Message::BackgroundState { enabled: false })?,
                     Message::PrepareUpgrade {
-                        from_schema: 0 | 1,
-                        to_schema: 1,
+                        from_schema: 1 | 2,
+                        to_schema: 2,
                     } if mode == "upgrade-check" && self.store.is_ok() => {
                         self.wire.send(Message::UpgradePrepared {
-                            data_schema_version: 1,
+                            data_schema_version: 2,
                         })?
                     }
                     Message::PrepareUpgrade { .. } if mode == "upgrade-check" => {

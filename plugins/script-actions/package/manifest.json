@@ -1,16 +1,16 @@
 {
   "manifestVersion": {"major": 1, "minor": 0},
   "pluginId": "org.lesportal.script-actions",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "name": "脚本动作",
   "publisher": {"name": "LesPortal"},
-  "description": "将本机命令、脚本文件和应用保存为可从命令面板、轮盘或快捷键调用的动作。可以打开交互终端，也可按动作申请管理员权限。",
+  "description": "将本机命令、脚本文件和应用保存为动作，从面板、轮盘或快捷键调用。支持分享和迁移动作包、导入普通脚本文件及另存脚本。",
   "license": "NOASSERTION",
   "entrypoint": "lesportal-script-actions.exe",
   "target": {"os": "windows", "arch": "x86_64"},
   "hostApi": {"minInclusive": "0.1.0", "maxExclusive": "0.2.0"},
   "wireProtocol": {"major": 1, "minMinor": 0, "maxMinor": 0},
-  "requiredFeatures": ["actions.invoke", "actions.cancel", "windows.open", "runtime.control", "scriptActions.catalog"],
+  "requiredFeatures": ["actions.invoke", "actions.cancel", "windows.open", "runtime.control", "scriptActions.catalog", "upgrade.prepare"],
   "optionalFeatures": ["windows.foregroundHandoff", "diagnostics.events"],
   "extensions": {"windows.foregroundHandoff": {"script-actions.manage": {"windowId": "scripts", "mode": "normal"}}},
   "roles": ["actions", "windows"],
@@ -36,5 +36,6 @@
   "windows": [{"windowId": "scripts", "titleKey": "window.scripts"}],
   "requestedPermissions": ["scriptActions.catalog"], "dependencies": [],
   "resources": {"zh-CN": {"action.manage": "管理脚本动作", "action.run": "运行脚本动作", "window.scripts": "脚本动作"}},
-  "dataSchemaVersion": 1
+  "dataSchemaVersion": 2,
+  "dataMigrationsFrom": [1]
 }
