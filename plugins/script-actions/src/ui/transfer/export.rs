@@ -1,0 +1,248 @@
+use super::*;
+use crate::{exchange, model::Source, ui::Entry};
+use gpui_kit::component::checkbox::Checkbox;
+use lesportal_ui::ScrollContainer;
+
+struct Item {
+    id: String,
+    revision: u64,
+    name: String,
+    source: Source,
+    path: String,
+    plain_name: Option<String>,
+    selected: bool,
+    attach: bool,
+}
+
+pub(in crate::ui) struct ExportPanel {
+    items: Vec<Item>,
+    plain: bool,
+    pub(super) busy: bool,
+    scroll: UniformListScrollHandle,
+}
+
+impl ExportPanel {
+    pub(super) fn new(selected: Option<&String>, entries: &[Entry]) -> Self {
+        let items = entries
+            .iter()
+            .map(|e| Item {
+                id: e.id.clone(),
+                revision: e.revision,
+                name: e.script.name.clone(),
+                source: e.script.source,
+                path: e.script.path.clone(),
+                plain_name: exchange::native_filename(&e.script),
+                selected: selected == Some(&e.id) || (selected.is_none() && entries.len() == 1),
+                attach: e.script.source == Source::File,
+            })
+            .collect();
+        Self {
+            items,
+            plain: false,
+            busy: false,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn plain_filename(&self) -> Option<&str> {
+        let mut rows = self.items.iter().filter(|i| i.selected);
+        let first = rows.next()?;
+        if rows.next().is_some() {
+            return None;
+        }
+        first.plain_name.as_deref()
+    }
+
+    fn selection_changed(&mut self) {
+        if self.plain_filename().is_none() {
+            self.plain = false;
+        }
+    }
+}
+
+impl Editor {
+    pub(super) fn export_page(&self, panel: &ExportPanel, cx: &mut Context<Self>) -> Div {
+        let count = panel.items.iter().filter(|i| i.selected).count();
+        let all = count == panel.items.len();
+        let locked = panel.busy || self.picking;
+        let header = column()
+            .p(px(16.))
+            .when(self.dirty(cx), |h| {
+                h.child(hint("当前草稿有未保存的修改，本次导出使用已保存版本。", cx))
+            })
+            .child(
+                Label::new("导出脚本动作")
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        Button::new("export-bundle")
+                            .outline()
+                            .label("动作包 .lescripts")
+                            .toggled(!panel.plain)
+                            .tab_stop(true)
+                            .disabled(locked)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Transfer::Export(p) = &mut v.transfer {
+                                    p.plain = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("export-plain")
+                            .outline()
+                            .label("普通脚本文件")
+                            .toggled(panel.plain)
+                            .tab_stop(true)
+                            .disabled(locked || panel.plain_filename().is_none())
+                            .tooltip("仅支持单条内联脚本或脚本文件，导出脚本正文。")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Transfer::Export(p) = &mut v.transfer
+                                    && p.plain_filename().is_some()
+                                {
+                                    p.plain = true;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(hint(
+                if panel.plain {
+                    "仅保存脚本正文。动作名称、运行参数和管理员设置保留在本机。"
+                } else {
+                    "动作包包含所选动作的运行设置。可逐项附带主脚本；程序和其他依赖保留路径引用。"
+                },
+                cx,
+            ))
+            .child(
+                row()
+                    .justify_between()
+                    .child(hint(format!("已选 {count} / {}", panel.items.len()), cx))
+                    .child(
+                        Button::new("select-export-all")
+                            .ghost()
+                            .small()
+                            .label(if all { "清除选择" } else { "全选" })
+                            .tab_stop(true)
+                            .disabled(locked)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if let Transfer::Export(p) = &mut v.transfer {
+                                    for item in &mut p.items {
+                                        item.selected = !all;
+                                    }
+                                    p.selection_changed();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        let render = cx.processor(|v, range: std::ops::Range<usize>, _, cx| {
+            let Transfer::Export(p) = &v.transfer else {
+                return Vec::new();
+            };
+            range
+                .filter_map(|i| {
+                    let item = p.items.get(i)?;
+                    let locked = p.busy || v.picking;
+                    let detail = if item.source == Source::Inline {
+                        "内联脚本".to_owned()
+                    } else {
+                        format!("{} · {}", item.source.label(), item.path)
+                    };
+                    Some(
+                        row()
+                            .h(px(64.))
+                            .px(px(16.))
+                            .min_w_0()
+                            .justify_between()
+                            .child(
+                                column()
+                                    .gap_0()
+                                    .flex_1()
+                                    .child(
+                                        Checkbox::new(("export-item", i))
+                                            .label(item.name.clone())
+                                            .checked(item.selected)
+                                            .disabled(locked)
+                                            .tab_stop(true)
+                                            .on_change(cx.listener(move |v, on, _, cx| {
+                                                if let Transfer::Export(p) = &mut v.transfer
+                                                    && let Some(item) = p.items.get_mut(i)
+                                                {
+                                                    item.selected = *on;
+                                                    p.selection_changed();
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(hint(detail, cx).truncate()),
+                            )
+                            .when(!p.plain && item.source == Source::File, |r| {
+                                r.child(
+                                    Checkbox::new(("export-attach", i))
+                                        .label("附带主脚本")
+                                        .checked(item.attach)
+                                        .disabled(locked || !item.selected)
+                                        .tab_stop(true)
+                                        .on_change(cx.listener(move |v, on, _, cx| {
+                                            if let Transfer::Export(p) = &mut v.transfer
+                                                && let Some(item) = p.items.get_mut(i)
+                                            {
+                                                item.attach = *on;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let primary = Button::new("export-confirm")
+            .primary()
+            .label(if panel.busy {
+                "正在导出…".into()
+            } else {
+                format!("另存为…（{count} 项）")
+            })
+            .tab_stop(true)
+            .disabled(locked || count == 0)
+            .on_click(cx.listener(|v, _, w, cx| {
+                let Transfer::Export(p) = &v.transfer else {
+                    return;
+                };
+                let name = if p.plain {
+                    let Some(s) = p.plain_filename() else {
+                        return;
+                    };
+                    s.to_owned()
+                } else {
+                    "脚本动作.lescripts".to_owned()
+                };
+                let items = p
+                    .items
+                    .iter()
+                    .filter(|i| i.selected)
+                    .map(|i| (i.id.clone(), i.revision, i.attach && !p.plain))
+                    .collect();
+                v.save_destination(name, items, p.plain, w, cx);
+            }));
+        column()
+            .size_full()
+            .min_h_0()
+            .gap_0()
+            .child(header)
+            .child(ScrollContainer::uniform_list(
+                uniform_list("export-items", panel.items.len(), render)
+                    .w_full()
+                    .flex_1()
+                    .min_h_0(),
+                &panel.scroll,
+            ))
+            .child(self.transfer_footer(primary, cx))
+    }
+}

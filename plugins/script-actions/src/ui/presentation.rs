@@ -19,13 +19,13 @@ use gpui_kit::{
 use lesportal_ui::{Input, SECONDARY_TEXT_SIZE, ScrollContainer};
 use std::rc::Rc;
 
-fn column() -> Div {
+pub(super) fn column() -> Div {
     div().flex().flex_col().min_w_0().gap(px(8.))
 }
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().flex().items_center().gap(px(8.)).min_w_0()
 }
-fn hint(text: impl Into<SharedString>, cx: &App) -> Label {
+pub(super) fn hint(text: impl Into<SharedString>, cx: &App) -> Label {
     Label::new(text)
         .text_size(SECONDARY_TEXT_SIZE)
         .text_color(cx.theme().muted_foreground)
@@ -41,9 +41,9 @@ fn input(state: &Line, label: &'static str, disabled: bool) -> Input {
 }
 
 impl Editor {
-    fn choose(
+    pub(super) fn choose(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         current: impl Into<SharedString>,
         items: Vec<String>,
         index: Option<usize>,
@@ -57,7 +57,7 @@ impl Editor {
             .label(current)
             .dropdown_caret(true)
             .tab_stop(true)
-            .disabled(self.pending)
+            .disabled(self.pending || self.transfer.busy())
             .dropdown_menu(move |mut menu, _, _| {
                 for (i, label) in items.iter().enumerate() {
                     let weak = weak.clone();
@@ -85,7 +85,11 @@ impl Editor {
                 .filter_map(|index| {
                     let entry = v.entries.get(index)?;
                     let id = entry.id.clone();
-                    let title = entry.script.name.clone();
+                    let title = if entry.pending.is_empty() {
+                        entry.script.name.clone()
+                    } else {
+                        format!("{} · 待配置", entry.script.name)
+                    };
                     let selected = v.selected.as_ref() == Some(&id);
                     Some(
                         div().h(px(38.)).px(px(6.)).w_full().child(
@@ -133,6 +137,16 @@ impl Editor {
                         })),
                 ),
             )
+            .child(
+                row()
+                    .px(px(8.))
+                    .flex_wrap()
+                    .child(self.import_button(cx))
+                    .child(self.export_button(cx)),
+            )
+            .when(self.needs_sync, |side| {
+                side.child(div().px(px(8.)).child(self.retry_sync_button(cx)))
+            })
             .child(ScrollContainer::uniform_list(
                 uniform_list("script-list", self.entries.len(), render)
                     .flex_1()
@@ -282,6 +296,8 @@ impl Editor {
             move |v, i, w, cx| {
                 v.fields.environment_chosen = true;
                 if let Some(&interpreter) = preset.get(i) {
+                    v.shell_confirmed =
+                        matches!(interpreter, Interpreter::GitBash | Interpreter::Wsl);
                     if v.fields.interpreter != interpreter {
                         v.fields.interpreter_path = None;
                     }
@@ -529,6 +545,18 @@ impl Editor {
         let sources = [Source::Inline, Source::File, Source::Program];
         let mut form = column()
             .gap(px(16.))
+            .when_some(
+                self.selected
+                    .as_ref()
+                    .and_then(|id| self.entries.iter().find(|e| &e.id == id))
+                    .filter(|e| !e.pending.is_empty()),
+                |form, entry| {
+                    form.child(
+                        hint(format!("待配置 · {}", entry.pending.join("；")), cx)
+                            .text_color(cx.theme().danger),
+                    )
+                },
+            )
             .child(field("动作名称", input(&f.name, "动作名称", self.pending)))
             .child(field(
                 "内容来源",
@@ -719,6 +747,9 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(transfer) = self.transfer_page(w, cx) {
+            return transfer;
+        }
         let mut page = div()
             .size_full()
             .flex()
@@ -762,6 +793,10 @@ impl Render for Editor {
                                     })),
                             ),
                     )
+                    .child(self.import_button(cx))
+                    .when(self.needs_sync, |slot| {
+                        slot.child(self.retry_sync_button(cx))
+                    })
                     .when(!self.notice.is_empty(), |c| {
                         c.child(hint(self.notice.clone(), cx))
                     }),

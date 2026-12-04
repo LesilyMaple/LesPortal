@@ -1,11 +1,14 @@
 mod editor;
 mod fields;
 mod presentation;
+mod transfer;
 
 use crate::model::{Profile, Script};
+use crate::store::imports::{ImportDecision, ImportRow};
 use editor::Editor;
 use gpui_kit::{prelude::*, *};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -17,6 +20,8 @@ pub struct Entry {
     pub id: String,
     pub revision: u64,
     pub script: Script,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<String>,
 }
 
 pub enum Event {
@@ -41,6 +46,29 @@ pub enum Event {
     },
     Notice(String),
     EditFailed(String),
+    ImportPreview {
+        owner: String,
+        token: String,
+        rows: Vec<ImportRow>,
+    },
+    Imported {
+        owner: String,
+        entries: Vec<Entry>,
+        profiles: Vec<Profile>,
+        notice: String,
+    },
+    SyncState {
+        owner: String,
+        needed: bool,
+    },
+    TransferError {
+        owner: String,
+        message: String,
+    },
+    Exported {
+        owner: String,
+        message: String,
+    },
     Run {
         id: String,
         execution: String,
@@ -65,6 +93,7 @@ pub enum Action {
         revision: u64,
         script: Script,
         run: bool,
+        shell_confirmed: bool,
     },
     Delete {
         owner: String,
@@ -72,6 +101,28 @@ pub enum Action {
         revision: u64,
     },
     Stop(String),
+    PreviewImport {
+        owner: String,
+        paths: Vec<PathBuf>,
+    },
+    ApplyImport {
+        owner: String,
+        token: String,
+        choices: Vec<ImportDecision>,
+    },
+    DiscardPreview {
+        owner: String,
+        token: String,
+    },
+    Export {
+        owner: String,
+        destination: PathBuf,
+        items: Vec<(String, u64, bool)>,
+        plain: bool,
+    },
+    RetrySync {
+        owner: String,
+    },
 }
 
 type OpenWindow = (AnyWindowHandle, Entity<Editor>);

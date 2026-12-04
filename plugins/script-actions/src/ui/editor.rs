@@ -1,4 +1,4 @@
-use super::{Action, Entry, Event, fields::Fields};
+use super::{Action, Entry, Event, fields::Fields, transfer::Transfer};
 use crate::model::{Interpreter, Profile, RunMode, Script, Source};
 use gpui_kit::{prelude::*, *};
 use std::{
@@ -51,6 +51,9 @@ pub(super) struct Editor {
     pub availability: Option<(Interpreter, String, Result<PathBuf, String>)>,
     pub distributions: Vec<String>,
     pub closed: bool,
+    pub transfer: Transfer,
+    pub needs_sync: bool,
+    pub shell_confirmed: bool,
     baseline: Script,
     revision: u64,
     active: Arc<AtomicBool>,
@@ -58,7 +61,7 @@ pub(super) struct Editor {
     attempted: bool,
     generation: u64,
     probe: u64,
-    picking: bool,
+    pub(super) picking: bool,
 }
 
 impl Editor {
@@ -66,8 +69,12 @@ impl Editor {
         let view = cx.weak_entity();
         w.on_window_should_close(cx, move |_, cx| {
             view.update(cx, |v, cx| {
+                if v.transfer.busy() {
+                    return false;
+                }
                 if v.pending || v.dirty(cx) {
                     if !v.pending {
+                        v.end_transfer();
                         v.confirmation = Some(Navigation::Close);
                     }
                     cx.notify();
@@ -96,6 +103,9 @@ impl Editor {
             availability: None,
             distributions: Vec::new(),
             closed: false,
+            transfer: Transfer::None,
+            needs_sync: false,
+            shell_confirmed: false,
             baseline: blank,
             revision: 0,
             active: Arc::new(AtomicBool::new(false)),
@@ -155,12 +165,15 @@ impl Editor {
         Some(lesportal_ui::foreground_window_handle(w))
     }
 
-    fn live(&self) -> bool {
+    pub(super) fn live(&self) -> bool {
         !self.closed && self.active.load(Ordering::Acquire)
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.live() && !self.handoff
     }
 
     fn opened(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.editing {
+        if self.editing && matches!(self.transfer, Transfer::None) {
             self.fields.name.focus_handle(cx).focus(w, cx);
         }
         let _ = self.tx.send(Action::Opened(self.execution.clone()));
@@ -178,6 +191,56 @@ impl Editor {
             return;
         }
         match event {
+            Event::ImportPreview { owner, token, rows } if owner == self.execution => {
+                self.import_preview(token, rows, w, cx)
+            }
+            Event::Imported {
+                owner,
+                entries,
+                profiles,
+                notice,
+            } if owner == self.execution => {
+                self.transfer = Transfer::None;
+                let preserve = self.dirty(cx);
+                self.entries = entries;
+                self.profiles = profiles;
+                self.notice = notice.clone();
+                if preserve {
+                    if let Some(id) = &self.selected
+                        && !self
+                            .entries
+                            .iter()
+                            .any(|e| e.id == *id && e.revision == self.revision)
+                    {
+                        self.selected = None;
+                        self.revision = 0;
+                        self.baseline = Script::default();
+                        self.notice
+                            .push_str(" 当前动作已更新；原编辑草稿仍在，点保存将另存为新动作。");
+                    }
+                } else if self.selected.is_some() || !self.editing {
+                    let entry = self
+                        .selected
+                        .as_ref()
+                        .and_then(|id| self.entries.iter().find(|e| &e.id == id))
+                        .or_else(|| self.entries.first())
+                        .cloned();
+                    if let Some(entry) = entry {
+                        self.edit(Some(entry), Script::default(), w, cx);
+                    }
+                    self.notice = notice;
+                }
+            }
+            Event::SyncState { owner, needed } if owner == self.execution => {
+                self.needs_sync = needed
+            }
+            Event::TransferError { owner, message } if owner == self.execution => {
+                self.transfer_error(message)
+            }
+            Event::Exported { owner, message } if owner == self.execution => {
+                self.transfer = Transfer::None;
+                self.notice = message;
+            }
             Event::Confirmed(id) if id == self.execution && self.handoff && self.live() => {
                 self.handoff = false;
                 self.opened(w, cx);
@@ -250,7 +313,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn dirty(&self, cx: &App) -> bool {
+    pub(super) fn dirty(&self, cx: &App) -> bool {
         self.editing && self.fields.script(cx) != self.baseline
     }
 
@@ -270,6 +333,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.revision = entry.as_ref().map_or(0, |e| e.revision);
+        self.shell_confirmed = false;
         self.selected = entry.as_ref().map(|e| e.id.clone());
         if let Some(index) = self
             .selected
@@ -373,6 +437,7 @@ impl Editor {
                 revision: self.revision,
                 script,
                 run,
+                shell_confirmed: self.shell_confirmed,
             }),
             Err(message) => self.notice = message,
         }
