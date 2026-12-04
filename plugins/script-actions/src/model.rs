@@ -81,6 +81,14 @@ pub struct Script {
 
 impl Script {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_definition(false)
+    }
+
+    pub(crate) fn validate_portable(&self) -> Result<(), String> {
+        self.validate_definition(true)
+    }
+
+    fn validate_definition(&self, allow_missing_profile: bool) -> Result<(), String> {
         if self.interpreter_path.as_deref().is_some_and(|p| {
             !p.is_empty()
                 && (p.contains('\0')
@@ -105,10 +113,11 @@ impl Script {
             _ => {}
         }
         if self.source != Source::Program && self.interpreter == Interpreter::Custom {
-            self.profile
-                .as_ref()
-                .ok_or("请选择自定义解释器。")?
-                .validate()?;
+            if let Some(profile) = &self.profile {
+                profile.validate()?;
+            } else if !allow_missing_profile {
+                return Err("请选择自定义解释器。".into());
+            }
         }
         if self.source != Source::Program
             && self.interpreter == Interpreter::Cmd

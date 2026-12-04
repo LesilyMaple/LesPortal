@@ -1,21 +1,59 @@
+mod assets;
+pub mod imports;
+
 use crate::model::{Profile, Script};
 use crate::ui::Entry;
+use assets::ManagedFile;
 use lesportal_protocol::{MAX_SCRIPT_ITEMS, ScriptCatalogItem};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs::File, io, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::File,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImportOrigin {
+    portable_id: String,
+    fingerprint: Option<String>,
+    name: String,
+    path: String,
+    working_directory: String,
+    #[serde(default)]
+    shell_unset: bool,
+    #[serde(default)]
+    target_unset: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approved_paths: Vec<String>,
+    #[serde(default)]
+    managed: Option<ManagedFile>,
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Library {
     scripts: Vec<Entry>,
     profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    origins: BTreeMap<String, ImportOrigin>,
 }
 
+#[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
-    library: Library,
+    library: Arc<Library>,
+    // Read workers plan on snapshots. Only the latest writer may replace the library.
+    generation: u64,
+    current: Arc<Mutex<u64>>,
+}
+
+fn valid_id(s: &str) -> bool {
+    Uuid::try_parse(s).is_ok_and(|id| id.to_string() == s)
 }
 
 impl Store {
@@ -26,17 +64,44 @@ impl Store {
             Err(error) => return Err(error),
         };
         let mut ids = HashSet::new();
-        if library.scripts.len() > MAX_SCRIPT_ITEMS
-            || library.scripts.iter().any(|entry| {
-                entry.revision == 0
-                    || !Uuid::try_parse(&entry.id).is_ok_and(|id| id.to_string() == entry.id)
-                    || !ids.insert(&entry.id)
-                    || entry.script.validate().is_err()
-            })
-        {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "脚本库格式错误"));
+        let mut origins = HashSet::new();
+        if library.scripts.len() > MAX_SCRIPT_ITEMS {
+            return Err(io::Error::other("脚本库超过动作数量上限。"));
         }
-        Ok(Self { directory, library })
+        for entry in &library.scripts {
+            let origin = library.origins.get(&entry.id);
+            let portable = origin.map_or(&entry.id, |o| &o.portable_id);
+            if entry.revision == 0
+                || !valid_id(&entry.id)
+                || !ids.insert(&entry.id)
+                || !valid_id(portable)
+                || !origins.insert(portable)
+                || origin
+                    .and_then(|o| o.managed.as_ref())
+                    .is_some_and(|m| !m.valid())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "脚本库身份或文件引用无效。",
+                ));
+            }
+            imports::validate_definition(
+                &entry.script,
+                origin.is_some() && !entry.pending.is_empty(),
+            )?;
+        }
+        if library.origins.keys().any(|id| !ids.contains(id)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "脚本来源与动作目录不一致。",
+            ));
+        }
+        Ok(Self {
+            directory,
+            library: Arc::new(library),
+            generation: 0,
+            current: Arc::default(),
+        })
     }
 
     pub fn catalog(&self) -> Vec<ScriptCatalogItem> {
@@ -51,60 +116,171 @@ impl Store {
             .collect()
     }
 
+    fn materialize(&self, entry: &Entry) -> Entry {
+        let mut out = entry.clone();
+        if let Some(file) = self
+            .library
+            .origins
+            .get(&entry.id)
+            .and_then(|o| o.managed.as_ref())
+        {
+            out.script.path = file.path(&self.directory).to_string_lossy().into_owned();
+        }
+        out
+    }
+
     pub fn entries(&self) -> Vec<Entry> {
-        self.library.scripts.clone()
+        self.library
+            .scripts
+            .iter()
+            .map(|entry| self.materialize(entry))
+            .collect()
     }
 
     pub fn profiles(&self) -> Vec<Profile> {
         self.library.profiles.clone()
     }
 
-    pub fn resolve(&self, id: &str, revision: u64) -> Option<&Script> {
-        self.library
+    pub fn for_execution(&self, id: &str, revision: u64) -> Result<Option<Script>, String> {
+        let Some(entry) = self
+            .library
             .scripts
             .iter()
             .find(|e| e.id == id && e.revision == revision)
-            .map(|e| &e.script)
+        else {
+            return Ok(None);
+        };
+        if !entry.pending.is_empty() {
+            return Err("此动作待配置，请在脚本管理窗口中补全本机运行环境或路径。".into());
+        }
+        Ok(Some(self.materialize(entry).script))
     }
 
     fn commit(&mut self, library: Library) -> io::Result<()> {
+        let mut current = self
+            .current
+            .lock()
+            .map_err(|_| io::Error::other("脚本库写入状态异常。"))?;
+        if *current != self.generation {
+            return Err(io::Error::other("脚本库已修改，请重新打开预览。"));
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("脚本库版本号已用尽。"))?;
         let mut file = NamedTempFile::new_in(&self.directory)?;
         serde_json::to_writer(file.as_file_mut(), &library)?;
         file.as_file().sync_all()?;
         file.persist(self.directory.join("scripts-v1.json"))?;
-        self.library = library;
+        self.library = Arc::new(library);
+        self.generation = generation;
+        *current = generation;
         Ok(())
     }
 
-    pub fn save(
+    pub fn save_configured(
         &mut self,
         id: Option<String>,
         revision: u64,
         mut script: Script,
+        shell_confirmed: bool,
     ) -> io::Result<(String, u64)> {
         script.name = script.name.trim().to_owned();
-        script.validate().map_err(io::Error::other)?;
-        crate::runner::pin_interpreter(&mut script);
-        let mut next = self.library.clone();
-        if let Some(profile) = &script.profile {
-            next.profiles.retain(|p| p.name != profile.name);
-            next.profiles.push(profile.clone());
-        }
-        let saved = if let Some(id) = id {
+        let mut next = (*self.library).clone();
+        let (saved_id, rev) = if let Some(id) = id {
             let entry = next
                 .scripts
                 .iter_mut()
                 .find(|e| e.id == id && e.revision == revision)
                 .ok_or_else(|| io::Error::other("动作已修改或删除，请重新选择动作。"))?;
-            if entry.script == script {
+            let mut pending = Vec::new();
+            if let Some(origin) = next.origins.get_mut(&id) {
+                if script.interpreter == crate::model::Interpreter::Custom
+                    && let Some(profile) = script.profile.as_mut()
+                {
+                    imports::choose_profile(profile, &mut next.profiles);
+                }
+                if entry.script.path != script.path || script.source != crate::model::Source::File {
+                    origin.target_unset = false;
+                }
+                for (old, new) in [
+                    (&entry.script.path, &script.path),
+                    (&entry.script.working_directory, &script.working_directory),
+                    (
+                        &entry.script.interpreter_path.clone().unwrap_or_default(),
+                        &script.interpreter_path.clone().unwrap_or_default(),
+                    ),
+                ] {
+                    if old != new
+                        && imports::needs_explicit_probe(std::path::Path::new(new))
+                        && !origin.approved_paths.contains(new)
+                    {
+                        origin.approved_paths.push(new.clone());
+                    }
+                }
+                if (shell_confirmed
+                    && matches!(
+                        script.interpreter,
+                        crate::model::Interpreter::GitBash | crate::model::Interpreter::Wsl
+                    ))
+                    || script.source != crate::model::Source::File
+                {
+                    origin.shell_unset = false;
+                }
+                if let Some(managed) = &origin.managed {
+                    if script.source == crate::model::Source::File
+                        && PathBuf::from(&script.path) == managed.path(&self.directory)
+                    {
+                        script.path.clone_from(&managed.filename);
+                    } else {
+                        origin.managed = None;
+                    }
+                }
+                // Names, local paths, chosen executables and working folders are local bindings.
+                // A changed command, its arguments or its privilege level must still conflict.
+                if script.source != entry.script.source
+                    || script.body != entry.script.body
+                    || script.arguments != entry.script.arguments
+                    || script.elevated != entry.script.elevated
+                    || script.mode != entry.script.mode
+                    || (entry.pending.is_empty() && script.interpreter != entry.script.interpreter)
+                    || (entry.pending.is_empty()
+                        && script
+                            .profile
+                            .as_ref()
+                            .map(|p| (&p.arguments, &p.passing, &p.extension))
+                            != entry
+                                .script
+                                .profile
+                                .as_ref()
+                                .map(|p| (&p.arguments, &p.passing, &p.extension)))
+                {
+                    origin.fingerprint = None;
+                }
+                imports::validate_definition(&script, true)?;
+                pending = imports::requirements(
+                    &mut script,
+                    origin.managed.is_some(),
+                    origin.shell_unset,
+                    origin.target_unset,
+                    &origin.approved_paths,
+                );
+            } else {
+                script.validate().map_err(io::Error::other)?;
+                crate::runner::pin_interpreter(&mut script);
+            }
+            if entry.script == script && entry.pending == pending {
                 return Ok((id, revision));
             }
             entry.revision = revision
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("版本号已用尽。"))?;
-            entry.script = script;
+            entry.script = script.clone();
+            entry.pending = pending;
             (id, entry.revision)
         } else {
+            script.validate().map_err(io::Error::other)?;
+            crate::runner::pin_interpreter(&mut script);
             if next.scripts.len() >= MAX_SCRIPT_ITEMS {
                 return Err(io::Error::other(format!(
                     "最多可保存 {MAX_SCRIPT_ITEMS} 条脚本动作。"
@@ -114,22 +290,28 @@ impl Store {
             next.scripts.push(Entry {
                 id: id.clone(),
                 revision: 1,
-                script,
+                script: script.clone(),
+                pending: vec![],
             });
             (id, 1)
         };
+        if let Some(profile) = &script.profile {
+            next.profiles.retain(|p| p.name != profile.name);
+            next.profiles.push(profile.clone());
+        }
         self.commit(next)?;
-        Ok(saved)
+        Ok((saved_id, rev))
     }
 
     pub fn delete(&mut self, id: &str, revision: u64) -> io::Result<()> {
-        let mut next = self.library.clone();
+        let mut next = (*self.library).clone();
         let index = next
             .scripts
             .iter()
             .position(|e| e.id == id && e.revision == revision)
             .ok_or_else(|| io::Error::other("动作已修改或删除，请重新选择动作。"))?;
         next.scripts.remove(index);
+        next.origins.remove(id);
         self.commit(next)
     }
 }
