@@ -159,8 +159,8 @@ fn disposition(choice: ImportDisposition) -> &'static str {
     match choice {
         ImportDisposition::Add => "新增",
         ImportDisposition::Skip => "跳过",
-        ImportDisposition::Update => "更新本机动作",
-        ImportDisposition::Copy => "另存为副本",
+        ImportDisposition::Update => "更新",
+        ImportDisposition::Copy => "另存副本",
     }
 }
 fn kind_label(kind: ImportKind) -> &'static str {

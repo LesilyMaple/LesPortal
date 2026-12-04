@@ -270,10 +270,43 @@ impl Editor {
                     || self.entries.is_empty(),
             )
             .on_click(cx.listener(|v, _, _, cx| {
-                v.transfer = Transfer::Export(ExportPanel::new(v.selected.as_ref(), &v.entries));
-                v.notice.clear();
-                cx.notify();
+                v.open_export(false, cx);
             }))
+    }
+
+    fn open_export(&mut self, plain: bool, cx: &mut Context<Self>) {
+        if self.picking || self.pending || self.transfer.busy() || self.confirmation.is_some() {
+            return;
+        }
+        self.transfer = Transfer::Export(ExportPanel::new(
+            self.selected.as_ref(),
+            &self.entries,
+            plain,
+        ));
+        self.notice.clear();
+        cx.notify();
+    }
+
+    pub(super) fn action_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut items = vec!["导出动作包…".into()];
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| Some(&e.id) == self.selected.as_ref())
+            && crate::exchange::native_filename(&entry.script).is_some()
+        {
+            items.push("另存为普通脚本…".into());
+        }
+        self.choose(
+            "saved-action-menu",
+            "更多",
+            items,
+            None,
+            cx,
+            |v, index, _, cx| {
+                v.open_export(index == 1, cx);
+            },
+        )
     }
 
     pub(super) fn retry_sync_button(&self, cx: &mut Context<Self>) -> Button {

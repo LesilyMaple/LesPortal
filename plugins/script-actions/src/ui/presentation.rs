@@ -710,8 +710,8 @@ impl Editor {
             row()
                 .justify_between()
                 .flex_wrap()
-                .child(div().when(self.selected.is_some(), |slot| {
-                    slot.child(
+                .child(row().when(self.selected.is_some(), |slot| {
+                    slot.child(self.action_menu(cx)).child(
                         Button::new("delete")
                             .ghost()
                             .label("删除")

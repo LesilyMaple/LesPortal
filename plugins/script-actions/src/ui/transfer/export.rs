@@ -22,7 +22,7 @@ pub(in crate::ui) struct ExportPanel {
 }
 
 impl ExportPanel {
-    pub(super) fn new(selected: Option<&String>, entries: &[Entry]) -> Self {
+    pub(super) fn new(selected: Option<&String>, entries: &[Entry], plain: bool) -> Self {
         let items = entries
             .iter()
             .map(|e| Item {
@@ -38,7 +38,7 @@ impl ExportPanel {
             .collect();
         Self {
             items,
-            plain: false,
+            plain,
             busy: false,
             scroll: UniformListScrollHandle::new(),
         }
