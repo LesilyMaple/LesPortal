@@ -199,6 +199,15 @@ fn encode_cmd(body: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(crate) fn inline_file_bytes(s: &Script) -> Result<Vec<u8>> {
+    Ok(match s.interpreter {
+        Interpreter::WindowsPowerShell => [b"\xef\xbb\xbf".as_slice(), s.body.as_bytes()].concat(),
+        Interpreter::Cmd => encode_cmd(&s.body)?,
+        Interpreter::GitBash | Interpreter::Wsl => s.body.replace("\r\n", "\n").into_bytes(),
+        _ => s.body.as_bytes().to_owned(),
+    })
+}
+
 fn script_file(s: &Script, temp: &Path) -> Result<ScriptFile> {
     let ext = match s.interpreter {
         Interpreter::Cmd => "cmd",
@@ -213,12 +222,7 @@ fn script_file(s: &Script, temp: &Path) -> Result<ScriptFile> {
             .extension
             .trim_start_matches('.'),
     };
-    let bytes = match s.interpreter {
-        Interpreter::WindowsPowerShell => [b"\xef\xbb\xbf".as_slice(), s.body.as_bytes()].concat(),
-        Interpreter::Cmd => encode_cmd(&s.body)?,
-        Interpreter::GitBash | Interpreter::Wsl => s.body.replace("\r\n", "\n").into_bytes(),
-        _ => s.body.as_bytes().to_owned(),
-    };
+    let bytes = inline_file_bytes(s)?;
     fs::create_dir_all(temp).map_err(io_error("TEMP_DIRECTORY"))?;
     let path = temp.join(format!("lesportal-{}.{}", Uuid::new_v4(), ext));
     let mut file = fs::File::create_new(&path).map_err(io_error("TEMP_CREATE"))?;

@@ -15,6 +15,7 @@ use std::{
 pub use environments::wsl_distributions;
 pub use helper::helper_entry;
 pub use prepare::{availability, pin_interpreter, selected_interpreter};
+pub(crate) use prepare::inline_file_bytes;
 type Result<T> = std::result::Result<T, RunError>;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
