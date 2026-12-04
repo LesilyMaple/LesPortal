@@ -1,6 +1,6 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-12-03。此处提供 Windows x64 脚本动作、中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
+> 更新于 2026-12-04。此处提供 Windows x64 脚本动作、中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
 
 ## 构建后同步桌面程序
 
@@ -11,6 +11,19 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 ```
 
 脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+
+## 脚本动作 1.1.0
+
+已安装 1.0.0 的用户在「插件管理」为脚本动作选择升级，选取 [1.1.0 Windows x64 ZIP](target/script-actions-releases/1.1.0/LesPortal-Script-Actions-1.1.0-win-x64.zip)。首次安装可直接导入该 ZIP，信任并启用插件。继续使用 [1.0.0 配套 Host](#脚本动作-100)。在命令面板打开「管理脚本动作」，用「导入…」「导出…」交换动作包或普通脚本文件。[发行包 SHA-256](target/script-actions-releases/1.1.0/SHA256SUMS.txt) · [导入导出说明](plugins/script-actions/README.md#分享迁移和导入脚本) · [逐项实机验收](plugins/script-actions/README.md#用户实机验收)
+
+本次插件 ZIP 的 SHA-256 为 `317CAF4027CC1F02F88C03D6804697015BD44F31B26B0F3D12CDE36E5EE81F1B`。包内清单与仓库清单一致，可执行文件与 Windows x64 Release 产物一致。升级与导入导出的实际运行结果待用户验收。
+
+在项目根目录的 MSVC x64 环境使用已有 SDK 复建。打包时指定新的 ZIP 路径。
+
+```bat
+cargo build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-script-actions --bin lesportal-script-actions -j 6
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Plugin.ps1 -Manifest plugins\script-actions\package\manifest.json -Executable target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-script-actions.exe -OutputZip target\script-actions-releases\rebuild\LesPortal-Script-Actions-1.1.0-win-x64.zip -Sdk target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-sdk.exe
+```
 
 ## 脚本动作 1.0.0
 
