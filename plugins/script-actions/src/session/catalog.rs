@@ -10,6 +10,7 @@ pub(super) enum Pending {
     Import {
         owner: String,
         summary: String,
+        selected: Option<String>,
     },
     Retry {
         owner: String,
@@ -128,7 +129,11 @@ impl Session<'_> {
             Pending::Import { owner, .. } | Pending::Retry { owner } if !self.manager(&owner) => {
                 Ok(())
             }
-            Pending::Import { owner, summary } => {
+            Pending::Import {
+                owner,
+                summary,
+                selected,
+            } => {
                 let notice = if status == "synced" {
                     format!("{summary}。入口已同步。")
                 } else {
@@ -141,6 +146,7 @@ impl Session<'_> {
                     .map_err(|_| io::Error::other("无法读取脚本库"))?;
                 self.ui(Event::Imported {
                     owner,
+                    selected,
                     entries: store.entries(),
                     profiles: store.profiles(),
                     notice,

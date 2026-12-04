@@ -198,13 +198,13 @@ impl Editor {
                 owner,
                 entries,
                 profiles,
-                notice,
+                selected,
+                mut notice,
             } if owner == self.execution => {
                 self.transfer = Transfer::None;
                 let preserve = self.dirty(cx);
                 self.entries = entries;
                 self.profiles = profiles;
-                self.notice = notice.clone();
                 if preserve {
                     if let Some(id) = &self.selected
                         && !self
@@ -215,21 +215,16 @@ impl Editor {
                         self.selected = None;
                         self.revision = 0;
                         self.baseline = Script::default();
-                        self.notice
-                            .push_str(" 当前动作已更新；原编辑草稿仍在，点保存将另存为新动作。");
+                        notice.push_str(" 当前动作已更新；原编辑草稿仍在，点保存将另存为新动作。");
                     }
-                } else if self.selected.is_some() || !self.editing {
-                    let entry = self
-                        .selected
-                        .as_ref()
-                        .and_then(|id| self.entries.iter().find(|e| &e.id == id))
-                        .or_else(|| self.entries.first())
-                        .cloned();
-                    if let Some(entry) = entry {
-                        self.edit(Some(entry), Script::default(), w, cx);
-                    }
-                    self.notice = notice;
+                } else if let Some(id) = selected.as_ref().or(self.selected.as_ref())
+                    && let Some(entry) = self.entries.iter().find(|e| &e.id == id)
+                    && (self.selected.as_ref() != Some(id) || self.revision != entry.revision)
+                {
+                    self.edit(Some(entry.clone()), Script::default(), w, cx);
+                    self.fields.name.focus_handle(cx).focus(w, cx);
                 }
+                self.notice = notice;
             }
             Event::SyncState { owner, needed } if owner == self.execution => {
                 self.needs_sync = needed

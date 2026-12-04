@@ -244,7 +244,11 @@ impl Session<'_> {
                     "新增 {} 个，更新 {} 个，跳过 {} 个，待配置 {} 个",
                     counts.added, counts.updated, counts.skipped, counts.pending
                 );
-                self.sync_catalog(Pending::Import { owner, summary })
+                self.sync_catalog(Pending::Import {
+                    owner,
+                    summary,
+                    selected: counts.selected,
+                })
             }
             Outcome::Edit {
                 store,

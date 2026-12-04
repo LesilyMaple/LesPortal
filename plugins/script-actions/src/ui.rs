@@ -55,6 +55,7 @@ pub enum Event {
         owner: String,
         entries: Vec<Entry>,
         profiles: Vec<Profile>,
+        selected: Option<String>,
         notice: String,
     },
     SyncState {
