@@ -241,7 +241,7 @@ pub(super) fn dispatch(
     }
 }
 
-fn verify_parent(pipe: &File, pid: u32) -> io::Result<()> {
+fn verify_parent(pipe: &File, pid: u32) -> io::Result<OwnedHandle> {
     let mut actual = 0;
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut actual) } == 0
         || actual != pid
@@ -271,7 +271,7 @@ fn verify_parent(pipe: &File, pid: u32) -> io::Result<()> {
             "调用进程与执行助手不属于同一程序",
         ));
     }
-    Ok(())
+    Ok(process)
 }
 
 fn console_file(name: &str, write: bool) -> io::Result<File> {
@@ -293,8 +293,15 @@ fn console_line(line: &str) {
     }
 }
 
-fn execute(request: Request, pipe: &mut File, cancel: &AtomicBool) -> Result<()> {
-    let leases = AssetLeases::accept(&request.leases).map_err(io_error("ACQUIRE_SCRIPT_ASSETS"))?;
+fn execute(
+    request: Request,
+    pipe: &mut File,
+    cancel: &AtomicBool,
+    parent: OwnedHandle,
+) -> Result<()> {
+    let leases =
+        AssetLeases::accept(&request.leases, &parent).map_err(io_error("ACQUIRE_SCRIPT_ASSETS"))?;
+    drop(parent);
     let s = request.script;
     let materialize = s.source == Source::Inline
         && !matches!(
@@ -389,7 +396,7 @@ fn worker(pid: u32, id: Uuid) -> io::Result<()> {
         .write(true)
         .security_qos_flags(SECURITY_ANONYMOUS)
         .open(pipe_name(id))?;
-    verify_parent(&pipe, pid)?;
+    let parent = verify_parent(&pipe, pid)?;
     let request: Request = receive(&mut pipe)?;
     let control = pipe.try_clone()?;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -402,7 +409,7 @@ fn worker(pid: u32, id: Uuid) -> io::Result<()> {
         }
         flag.store(true, Ordering::Release);
     });
-    if let Err(error) = execute(request, &mut pipe, &cancel) {
+    if let Err(error) = execute(request, &mut pipe, &cancel, parent) {
         send(&mut pipe, &Err::<RunResult, _>(error))?;
     }
     Ok(())
