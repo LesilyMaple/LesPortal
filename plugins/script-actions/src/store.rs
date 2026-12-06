@@ -1,5 +1,7 @@
 mod assets;
+mod collection;
 pub mod imports;
+mod references;
 
 use crate::model::{Profile, Script};
 use crate::ui::Entry;
@@ -41,12 +43,19 @@ struct Library {
     profiles: Vec<Profile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     origins: BTreeMap<String, ImportOrigin>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired: BTreeMap<String, ManagedFile>,
 }
 
 #[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
+    // The Host may pass a path below a user-selected junction. Pin its initial physical location.
+    collection_root: Option<PathBuf>,
     library: Arc<Library>,
+    references: Arc<references::References>,
+    // Content mismatches are reconsidered after a user edit, never on a lock-retry timer.
+    preserved: Arc<HashSet<String>>,
     // Read workers plan on snapshots. Only the latest writer may replace the library.
     generation: u64,
     current: Arc<Mutex<u64>>,
@@ -96,8 +105,24 @@ impl Store {
                 "脚本来源与动作目录不一致。",
             ));
         }
+        if library
+            .retired
+            .iter()
+            .any(|(slot, f)| !f.generated() || slot != &f.slot)
+        {
+            return Err(io::Error::other("脚本库的旧副本登记无效。"));
+        }
+        let references = Arc::new(references::References::new(&library));
+        let collection_root = collection::physical_root(&directory)
+            .inspect_err(|e| {
+                crate::diagnostics::record(None, "ASSET_GC_ROOT_OPEN", e.raw_os_error(), None, None)
+            })
+            .ok();
         Ok(Self {
             directory,
+            collection_root,
+            references,
+            preserved: Arc::default(),
             library: Arc::new(library),
             generation: 0,
             current: Arc::default(),
@@ -156,11 +181,37 @@ impl Store {
         Ok(Some(self.materialize(entry).script))
     }
 
-    fn commit(&mut self, library: Library) -> io::Result<()> {
-        let mut current = self
-            .current
+    fn commit(&mut self, mut library: Library) -> io::Result<()> {
+        // A provenance record is committed in the same replacement that removes its last owner.
+        // Historical directories without an index record can never enter this collection.
+        let live: HashSet<_> = library
+            .origins
+            .values()
+            .filter_map(|o| o.managed.as_ref().map(|f| &f.slot))
+            .collect();
+        for old in self
+            .library
+            .origins
+            .values()
+            .filter_map(|o| o.managed.as_ref())
+        {
+            if old.generated() && !live.contains(&old.slot) {
+                library
+                    .retired
+                    .entry(old.slot.clone())
+                    .or_insert_with(|| old.clone());
+            }
+        }
+        let lock = Arc::clone(&self.current);
+        let mut current = lock
             .lock()
             .map_err(|_| io::Error::other("脚本库写入状态异常。"))?;
+        self.publish(library, &mut current)?;
+        self.preserved = Arc::default();
+        Ok(())
+    }
+
+    fn publish(&mut self, library: Library, current: &mut u64) -> io::Result<()> {
         if *current != self.generation {
             return Err(io::Error::other("脚本库已修改，请重新打开预览。"));
         }
@@ -172,6 +223,7 @@ impl Store {
         serde_json::to_writer(file.as_file_mut(), &library)?;
         file.as_file().sync_all()?;
         file.persist(self.directory.join("scripts-v1.json"))?;
+        self.references = Arc::new(references::References::new(&library));
         self.library = Arc::new(library);
         self.generation = generation;
         *current = generation;

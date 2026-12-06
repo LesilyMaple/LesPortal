@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ManagedFile {
-    slot: String,
+    pub(super) slot: String,
     pub(super) filename: String,
     pub(super) digest: String,
 }
@@ -29,6 +29,13 @@ impl ManagedFile {
             && self.digest.len() == 64
             && self.digest.bytes().all(|b| b.is_ascii_hexdigit())
     }
+    pub(super) fn generated(&self) -> bool {
+        self.valid()
+            && self.slot.strip_prefix("asset-").is_some_and(|suffix| {
+                suffix.len() == 18 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    }
+
     pub(super) fn path(&self, dir: &Path) -> PathBuf {
         dir.join("managed-scripts")
             .join(&self.slot)
