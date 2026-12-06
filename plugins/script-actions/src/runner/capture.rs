@@ -1,5 +1,5 @@
 use super::{
-    Result, RunError, RunResult, io_error,
+    AssetLeases, Result, RunError, RunResult, io_error,
     prepare::{Spec, internal},
 };
 use std::{
@@ -249,11 +249,9 @@ fn decode(bytes: &[u8], clipped: bool) -> String {
     }
 }
 
-fn kill_on_close(job: &OwnedHandle, enabled: bool) -> io::Result<()> {
+fn job_limits(job: &OwnedHandle, flags: u32) -> io::Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    if enabled {
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    }
+    limits.BasicLimitInformation.LimitFlags = flags;
     win(unsafe {
         SetInformationJobObject(
             job.as_raw_handle(),
@@ -264,15 +262,14 @@ fn kill_on_close(job: &OwnedHandle, enabled: bool) -> io::Result<()> {
     })
 }
 
-pub(super) fn run(spec: &Spec, cancel: &AtomicBool) -> Result<RunResult> {
-    let (mut out, ow) = Pipe::new().map_err(io_error("OUTPUT_PIPE"))?;
-    let (mut err, ew) = Pipe::new().map_err(io_error("OUTPUT_PIPE"))?;
-    let input = File::open("NUL").map_err(io_error("INPUT_HANDLE"))?;
-    let handles = [
-        input.as_raw_handle(),
-        ow.as_raw_handle(),
-        ew.as_raw_handle(),
-    ];
+fn spawn_in_job(
+    spec: &Spec,
+    handles: [HANDLE; 3],
+    cancel: &AtomicBool,
+    leases: &AssetLeases,
+    flags: u32,
+    job_flags: u32,
+) -> Result<(OwnedHandle, OwnedHandle)> {
     for h in handles {
         win(unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })
             .map_err(io_error("STDIO_HANDLES"))?;
@@ -282,7 +279,8 @@ pub(super) fn run(spec: &Spec, cancel: &AtomicBool) -> Result<RunResult> {
         return Err(io_error("CREATE_JOB")(io::Error::last_os_error()));
     }
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-    kill_on_close(&job, true).map_err(io_error("CONFIGURE_JOB"))?;
+    job_limits(&job, job_flags | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        .map_err(io_error("CONFIGURE_JOB"))?;
     let jobs = [job.as_raw_handle()];
     let mut attrs = Attributes::new(&handles, &jobs).map_err(io_error("PROCESS_ATTRIBUTES"))?;
     let mut si: STARTUPINFOEXW = unsafe { zeroed() };
@@ -307,7 +305,14 @@ pub(super) fn run(spec: &Spec, cancel: &AtomicBool) -> Result<RunResult> {
             null(),
             null(),
             1,
-            CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            flags
+                | EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT
+                | if leases.is_empty() {
+                    0
+                } else {
+                    CREATE_SUSPENDED
+                },
             args.as_ptr().cast(),
             wide(spec.cwd.as_os_str()).as_ptr(),
             &si.StartupInfo,
@@ -317,8 +322,53 @@ pub(super) fn run(spec: &Spec, cancel: &AtomicBool) -> Result<RunResult> {
     .map_err(io_error("START_PROCESS"))?;
     let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess) };
     let thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread) };
-    drop((ow, ew, input, attrs));
-    drop(thread);
+    if !leases.is_empty() {
+        // Job assignment was atomic with process creation. Closing this job
+        // also cleans up a partially initialized suspended target on failure.
+        leases
+            .keep_in(&process)
+            .map_err(io_error("PASS_SCRIPT_ASSETS"))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(RunError::cancelled());
+        }
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            return Err(io_error("RESUME_PROCESS")(io::Error::last_os_error()));
+        }
+    }
+    Ok((process, job))
+}
+
+pub(super) fn spawn_with_assets(
+    spec: &Spec,
+    stdio: &[File; 3],
+    cancel: &AtomicBool,
+    leases: &AssetLeases,
+    terminal: bool,
+) -> Result<OwnedHandle> {
+    let flags = if terminal { 0 } else { CREATE_NO_WINDOW };
+    let (target, guard) = spawn_in_job(
+        spec,
+        stdio.each_ref().map(AsRawHandle::as_raw_handle),
+        cancel,
+        leases,
+        flags,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    )?;
+    job_limits(&guard, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK).map_err(io_error("RELEASE_JOB"))?;
+    Ok(target)
+}
+
+pub(super) fn run(spec: &Spec, cancel: &AtomicBool, leases: &AssetLeases) -> Result<RunResult> {
+    let (mut out, ow) = Pipe::new().map_err(io_error("OUTPUT_PIPE"))?;
+    let (mut err, ew) = Pipe::new().map_err(io_error("OUTPUT_PIPE"))?;
+    let input = File::open("NUL").map_err(io_error("INPUT_HANDLE"))?;
+    let handles = [
+        input.as_raw_handle(),
+        ow.as_raw_handle(),
+        ew.as_raw_handle(),
+    ];
+    let (process, job) = spawn_in_job(spec, handles, cancel, leases, CREATE_NO_WINDOW, 0)?;
+    drop((ow, ew, input));
     let mut wait_ms = 0;
     loop {
         let status = unsafe { WaitForSingleObject(process.as_raw_handle(), wait_ms) };
@@ -339,7 +389,7 @@ pub(super) fn run(spec: &Spec, cancel: &AtomicBool) -> Result<RunResult> {
     }
     // Scripts frequently start a GUI application and exit. Their successful
     // completion hands the application over to the desktop.
-    kill_on_close(&job, false).map_err(io_error("RELEASE_JOB"))?;
+    job_limits(&job, 0).map_err(io_error("RELEASE_JOB"))?;
     let mut code = 0;
     win(unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) })
         .map_err(io_error("EXIT_CODE"))?;

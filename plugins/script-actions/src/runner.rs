@@ -2,6 +2,7 @@ mod capture;
 mod elevated_temp;
 mod environments;
 mod helper;
+mod leases;
 mod prepare;
 
 use crate::model::{RunMode, Script};
@@ -14,6 +15,7 @@ use std::{
 
 pub use environments::wsl_distributions;
 pub use helper::helper_entry;
+pub use leases::AssetLeases;
 pub(crate) use prepare::inline_file_bytes;
 pub use prepare::{availability, pin_interpreter, selected_interpreter};
 type Result<T> = std::result::Result<T, RunError>;
@@ -60,7 +62,12 @@ fn io_error(step: &'static str) -> impl FnOnce(io::Error) -> RunError {
     }
 }
 
-pub fn run(script: &Script, temp_dir: &Path, cancel: &AtomicBool) -> Result<RunResult> {
+pub fn run(
+    script: &Script,
+    temp_dir: &Path,
+    cancel: &AtomicBool,
+    leases: AssetLeases,
+) -> Result<RunResult> {
     script
         .validate()
         .map_err(|m| RunError::message("INVALID_SCRIPT", m))?;
@@ -68,9 +75,9 @@ pub fn run(script: &Script, temp_dir: &Path, cancel: &AtomicBool) -> Result<RunR
         return Err(RunError::cancelled());
     }
     if script.elevated || script.mode != RunMode::Silent {
-        helper::dispatch(script, temp_dir, cancel)
+        helper::dispatch(script, temp_dir, cancel, &leases)
     } else {
         let spec = prepare::prepare(script, temp_dir, &prepare::home()?)?;
-        capture::run(&spec, cancel)
+        capture::run(&spec, cancel, &leases)
     }
 }

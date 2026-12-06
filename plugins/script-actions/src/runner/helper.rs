@@ -1,4 +1,6 @@
-use super::{Result, RunError, RunResult, capture, io_error, prepare};
+use super::{
+    AssetLeases, Result, RunError, RunResult, capture, io_error, leases::LeaseFile, prepare,
+};
 use crate::model::{Interpreter, Passing, RunMode, Script, Source};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -42,6 +44,7 @@ struct Request {
     script: Script,
     temp: PathBuf,
     home: PathBuf,
+    leases: Vec<LeaseFile>,
 }
 
 fn send<T: Serialize>(file: &mut File, value: &T) -> io::Result<()> {
@@ -151,7 +154,12 @@ fn launch(id: Uuid, elevated: bool) -> Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })
 }
 
-pub(super) fn dispatch(script: &Script, temp: &Path, cancel: &AtomicBool) -> Result<RunResult> {
+pub(super) fn dispatch(
+    script: &Script,
+    temp: &Path,
+    cancel: &AtomicBool,
+    leases: &AssetLeases,
+) -> Result<RunResult> {
     let id = Uuid::new_v4();
     let name = capture::wide(OsStr::new(&pipe_name(id)));
     let handle = unsafe {
@@ -212,6 +220,7 @@ pub(super) fn dispatch(script: &Script, temp: &Path, cancel: &AtomicBool) -> Res
             script: script.clone(),
             temp: temp.to_owned(),
             home: prepare::home()?,
+            leases: leases.handoff(),
         },
     )
     .map_err(io_error("WORKER_SEND"))?;
@@ -285,6 +294,7 @@ fn console_line(line: &str) {
 }
 
 fn execute(request: Request, pipe: &mut File, cancel: &AtomicBool) -> Result<()> {
+    let leases = AssetLeases::accept(&request.leases).map_err(io_error("ACQUIRE_SCRIPT_ASSETS"))?;
     let s = request.script;
     let materialize = s.source == Source::Inline
         && !matches!(
@@ -304,11 +314,11 @@ fn execute(request: Request, pipe: &mut File, cancel: &AtomicBool) -> Result<()>
         return Err(RunError::cancelled());
     }
     if s.mode == RunMode::Silent {
-        let outcome = capture::run(&spec, cancel);
+        let outcome = capture::run(&spec, cancel, &leases);
         return send(pipe, &outcome).map_err(io_error("WORKER_REPLY"));
     }
-    let mut cmd = spec.command();
-    if s.mode == RunMode::Terminal {
+    let terminal = s.mode == RunMode::Terminal;
+    if terminal {
         if unsafe { AllocConsole() } == 0 {
             return Err(io_error("ALLOCATE_CONSOLE")(io::Error::last_os_error()));
         }
@@ -319,35 +329,54 @@ fn execute(request: Request, pipe: &mut File, cancel: &AtomicBool) -> Result<()>
                 ShowWindow(window, SW_SHOW);
             }
         }
-        cmd.stdin(console_file("CONIN$", false).map_err(io_error("CONSOLE_INPUT"))?)
-            .stdout(console_file("CONOUT$", true).map_err(io_error("CONSOLE_OUTPUT"))?)
-            .stderr(console_file("CONOUT$", true).map_err(io_error("CONSOLE_OUTPUT"))?);
-    } else {
-        cmd.creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
     }
+    let input = if terminal { "CONIN$" } else { "NUL" };
+    let output = if terminal { "CONOUT$" } else { "NUL" };
+    let stdio = [
+        console_file(input, false).map_err(io_error("INPUT_HANDLE"))?,
+        console_file(output, true).map_err(io_error("OUTPUT_HANDLE"))?,
+        console_file(output, true).map_err(io_error("OUTPUT_HANDLE"))?,
+    ];
     if cancel.load(Ordering::Acquire) {
         return Err(RunError::cancelled());
     }
-    let mut child = cmd.spawn().map_err(io_error("START_PROCESS"))?;
+    let target: OwnedHandle = if leases.is_empty() {
+        let mut cmd = spec.command();
+        if !terminal {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let [input, out, err] = stdio;
+        cmd.stdin(input)
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .map_err(io_error("START_PROCESS"))?
+            .into()
+    } else {
+        capture::spawn_with_assets(&spec, &stdio, cancel, &leases, terminal)?
+    };
     // The actual target process exists now. Terminal sessions and launched
     // applications continue after the original invocation, or the Host, exits.
     let reply =
         send(pipe, &Ok::<_, RunError>(RunResult::default())).map_err(io_error("WORKER_REPLY"));
-    if s.mode == RunMode::Terminal {
-        let code = child.wait().map_err(io_error("WAIT_PROCESS"))?.code();
+    if terminal || spec.temp.is_some() || !leases.is_empty() {
+        if unsafe { WaitForSingleObject(target.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+            return Err(io_error("WAIT_PROCESS")(io::Error::last_os_error()));
+        }
+    }
+    drop((leases, spec, protected));
+    if terminal {
+        let mut code = 0;
+        if unsafe { GetExitCodeProcess(target.as_raw_handle(), &mut code) } == 0 {
+            return Err(io_error("EXIT_CODE")(io::Error::last_os_error()));
+        }
         console_line(&format!(
             "\r\n进程已结束，退出码 {}。按 Enter 关闭此窗口。\r\n",
-            code.map_or_else(|| "未知".into(), |n| n.to_string())
+            code as i32
         ));
         if let Ok(input) = console_file("CONIN$", false) {
             let _ = io::BufReader::new(input).read_until(b'\n', &mut vec![]);
         }
-    } else if spec.temp.is_some() {
-        // Inline files must stay alive until their interpreter has read them.
-        child.wait().map_err(io_error("WAIT_PROCESS"))?;
     }
     reply
 }
