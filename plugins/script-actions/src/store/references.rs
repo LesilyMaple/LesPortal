@@ -87,6 +87,13 @@ impl Resolver<'_> {
         }
         for (i, _) in lower.match_indices("managed-scripts") {
             let tail = &lower[i + "managed-scripts".len()..];
+            // A similarly named directory such as "managed-scripts-backup" is a separate path.
+            let name_char = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+            if lower[..i].chars().next_back().is_some_and(name_char)
+                || tail.chars().next().is_some_and(name_char)
+            {
+                continue;
+            }
             let next = tail.trim_start_matches(['\\', '/']);
             if !next.starts_with("asset-")
                 || !next
