@@ -1,5 +1,7 @@
 mod assets;
 mod collection;
+#[cfg(all(windows, test))]
+mod collection_tests;
 pub mod imports;
 mod references;
 
