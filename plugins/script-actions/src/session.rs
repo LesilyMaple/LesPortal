@@ -1,4 +1,5 @@
 mod catalog;
+mod cleanup;
 mod execution;
 mod transfer;
 mod wire;
@@ -10,6 +11,7 @@ use crate::{
 };
 use async_channel::Sender;
 use catalog::Pending;
+use cleanup::Cleanup;
 use execution::{Completed, Job, Preview};
 use lesportal_protocol::{Message, SCRIPT_MANAGE, SCRIPT_RUN};
 use serde_json::{Value, json};
@@ -48,6 +50,7 @@ struct Session<'a> {
     pending: HashMap<String, Pending>,
     latest_catalog_request: Option<String>,
     transfer: Transfer,
+    cleanup: Cleanup,
     jobs: HashMap<String, Job>,
     done: mpsc::Sender<Completed>,
     recent: VecDeque<String>,
@@ -68,6 +71,7 @@ pub fn run(events: &Sender<Event>, actions: mpsc::Receiver<Action>) -> io::Resul
         pending: HashMap::new(),
         latest_catalog_request: None,
         transfer: Transfer::default(),
+        cleanup: Cleanup::default(),
         jobs: HashMap::new(),
         done,
         recent: VecDeque::new(),
@@ -235,7 +239,7 @@ impl Session<'_> {
 
     fn close_window(&mut self, id: String, cancelled: bool) -> io::Result<()> {
         self.window.take();
-        self.transfer.discard();
+        self.transfer.close_manager();
         self.ui(Event::Close(id.clone()))?;
         if cancelled {
             self.cancel(id)
@@ -267,7 +271,7 @@ impl Session<'_> {
             Action::Closed(id) if self.manager(&id) => self.close_window(id, false),
             Action::Failed(id, step, system) if self.manager(&id) => {
                 self.window.take();
-                self.transfer.discard();
+                self.transfer.close_manager();
                 self.ui(Event::Close(id.clone()))?;
                 self.fail(id, step, system.map(|c| c as i32), "脚本管理窗口打开失败。")
             }
@@ -334,11 +338,14 @@ impl Session<'_> {
         let mut active = mode == "normal";
         if active && self.store.is_ok() {
             self.sync_catalog(Pending::Refresh)?;
+            self.schedule_cleanup(None);
         }
         loop {
             self.poll_transfer()?;
-            let idle = self.window.is_none() && self.jobs.is_empty() && !self.transfer.busy();
-            if idle || self.wire.available()? {
+            self.poll_cleanup()?;
+            let quiet = self.window.is_none() && self.jobs.is_empty() && !self.transfer.busy();
+            let wait_for_host = quiet && !self.cleanup.pending();
+            if wait_for_host || self.wire.available()? {
                 let message = self.wire.read()?;
                 let handoff = matches!(message, Message::ForegroundInvoke { .. });
                 match message {
@@ -368,7 +375,7 @@ impl Session<'_> {
                         "cancelled" => self.close_window(execution_id, true)?,
                         _ => {
                             self.window.take();
-                            self.transfer.discard();
+                            self.transfer.close_manager();
                             self.ui(Event::Close(execution_id.clone()))?;
                             self.fail(
                                 execution_id,
@@ -397,11 +404,11 @@ impl Session<'_> {
                         .wire
                         .send(Message::BackgroundState { enabled: false })?,
                     Message::PrepareUpgrade {
-                        from_schema: 1 | 2,
-                        to_schema: 2,
+                        from_schema: 1..=3,
+                        to_schema: 3,
                     } if mode == "upgrade-check" && self.store.is_ok() => {
                         self.wire.send(Message::UpgradePrepared {
-                            data_schema_version: 2,
+                            data_schema_version: 3,
                         })?
                     }
                     Message::PrepareUpgrade { .. } if mode == "upgrade-check" => {
@@ -413,6 +420,7 @@ impl Session<'_> {
                         active = true;
                         if self.store.is_ok() {
                             self.sync_catalog(Pending::Refresh)?;
+                            self.schedule_cleanup(None);
                         }
                     }
                     Message::Stop => return Ok(()),
@@ -425,8 +433,8 @@ impl Session<'_> {
             for result in finished.try_iter().take(32) {
                 self.finish_job(result)?;
             }
-            if !idle {
-                std::thread::sleep(Duration::from_millis(8));
+            if !wait_for_host {
+                std::thread::sleep(Duration::from_millis(if quiet { 80 } else { 8 }));
             }
         }
     }

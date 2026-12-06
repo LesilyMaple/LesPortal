@@ -52,18 +52,31 @@ struct Work {
     result: mpsc::Receiver<io::Result<Outcome>>,
 }
 
+type LibraryTask = Box<dyn FnOnce(Store) -> io::Result<Outcome> + Send>;
+
+struct QueuedWork {
+    owner: String,
+    kind: WorkKind,
+    task: LibraryTask,
+}
+
 #[derive(Default)]
 pub(super) struct Transfer {
     work: Option<Work>,
+    queued: Option<QueuedWork>,
     preview: Option<(String, Arc<ImportPlan>)>,
 }
 
 impl Transfer {
     pub fn busy(&self) -> bool {
-        self.work.is_some()
+        self.work.is_some() || self.queued.is_some()
     }
     pub fn discard(&mut self) {
         self.preview = None;
+    }
+    pub fn close_manager(&mut self) {
+        self.discard();
+        self.queued = None;
     }
     pub fn discard_token(&mut self, token: &str) {
         if self
@@ -111,6 +124,31 @@ impl Session<'_> {
                 io::Error::other("正在处理上一项操作，请稍后再试。"),
             );
         }
+        if self.cleanup.running() {
+            self.cleanup.prioritize_edit();
+            self.transfer.queued = Some(QueuedWork {
+                owner,
+                kind,
+                task: Box::new(work),
+            });
+            return Ok(());
+        }
+        self.spawn_library_work(owner, kind, work)
+    }
+
+    pub(super) fn resume_library_work(&mut self) -> io::Result<()> {
+        if let Some(queued) = self.transfer.queued.take() {
+            self.spawn_library_work(queued.owner, queued.kind, queued.task)?;
+        }
+        Ok(())
+    }
+
+    fn spawn_library_work(
+        &mut self,
+        owner: String,
+        kind: WorkKind,
+        work: impl FnOnce(Store) -> io::Result<Outcome> + Send + 'static,
+    ) -> io::Result<()> {
         let Ok(store) = &self.store else {
             return self.work_failed(kind, owner, io::Error::other("无法读取本地脚本库。"));
         };
@@ -239,6 +277,7 @@ impl Session<'_> {
             }
             Outcome::Imported(store, counts) => {
                 self.store = Ok(store);
+                self.schedule_cleanup(Some(&owner));
                 self.transfer.discard();
                 let summary = format!(
                     "新增 {} 个，更新 {} 个，跳过 {} 个，待配置 {} 个",
@@ -257,6 +296,7 @@ impl Session<'_> {
                 run,
             } => {
                 self.store = Ok(store);
+                self.schedule_cleanup(Some(&owner));
                 if let Some(id) = deleted {
                     self.previews.retain(|p| p.script_id != id);
                 }

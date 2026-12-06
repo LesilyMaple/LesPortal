@@ -1,7 +1,7 @@
 {
   "manifestVersion": {"major": 1, "minor": 0},
   "pluginId": "org.lesportal.script-actions",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "name": "脚本动作",
   "publisher": {"name": "LesPortal"},
   "description": "将本机命令、脚本文件和应用保存为动作，从面板、轮盘或快捷键调用。支持分享和迁移动作包、导入普通脚本文件及另存脚本。",
@@ -36,6 +36,6 @@
   "windows": [{"windowId": "scripts", "titleKey": "window.scripts"}],
   "requestedPermissions": ["scriptActions.catalog"], "dependencies": [],
   "resources": {"zh-CN": {"action.manage": "管理脚本动作", "action.run": "运行脚本动作", "window.scripts": "脚本动作"}},
-  "dataSchemaVersion": 2,
-  "dataMigrationsFrom": [1]
+  "dataSchemaVersion": 3,
+  "dataMigrationsFrom": [1, 2]
 }

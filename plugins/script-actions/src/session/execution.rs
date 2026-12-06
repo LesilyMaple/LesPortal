@@ -103,6 +103,18 @@ impl Session<'_> {
         if self.jobs.values().any(|job| job.script_id == script_id) {
             return self.fail(id, "SCRIPT_ALREADY_RUNNING", None, "这条脚本正在运行。");
         }
+        // Pin this revision before the worker can race with an update or deletion.
+        let leases = match runner::AssetLeases::acquire(&store.execution_assets(script_id)) {
+            Ok(leases) => leases,
+            Err(error) => {
+                return self.fail(
+                    id,
+                    "PIN_SCRIPT_FILES",
+                    error.raw_os_error(),
+                    "无法打开本次运行使用的脚本副本，请检查文件是否可访问。",
+                );
+            }
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let mode = script.mode;
         let worker_cancel = cancel.clone();
@@ -112,7 +124,7 @@ impl Session<'_> {
         let worker = std::thread::Builder::new()
             .name("script-action".into())
             .spawn(move || {
-                let outcome = runner::run(&script, &temp, &worker_cancel);
+                let outcome = runner::run(&script, &temp, &worker_cancel, leases);
                 let _ = done.send(Completed {
                     id: worker_id,
                     outcome,
