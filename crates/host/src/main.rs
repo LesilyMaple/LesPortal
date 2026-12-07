@@ -4,6 +4,7 @@ mod catalog;
 mod desktop;
 mod library;
 mod library_ui;
+mod main_style;
 mod plugin_process;
 mod private_data;
 mod session;
@@ -17,7 +18,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use gpui_kit::{App, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui_kit::{
+    App, Bounds, DisplayId, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size,
+};
 
 use library::{Connection, LibraryService};
 use library_ui::LibraryWindow;
@@ -27,6 +30,50 @@ use ui::{DevExample, MainWindow};
 enum Launch {
     Development(DevExample),
     Platform(Connection),
+}
+
+#[cfg(windows)]
+fn launch_display() -> Option<DisplayId> {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
+        UI::WindowsAndMessaging::GetCursorPos,
+    };
+
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return None;
+    }
+    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+    // GPUI's Windows backend identifies displays by their HMONITOR.
+    (!monitor.is_null()).then(|| DisplayId::from(monitor as usize as u64))
+}
+
+#[cfg(not(windows))]
+fn launch_display() -> Option<DisplayId> {
+    None
+}
+
+fn main_window_options(cx: &App) -> WindowOptions {
+    let preferred = size(px(1080.), px(720.));
+    let display = launch_display()
+        .and_then(|id| cx.find_display(id))
+        .or_else(|| cx.primary_display());
+    let bounds = display.as_ref().map_or_else(
+        || WindowBounds::centered(preferred, cx),
+        |display| {
+            let work = display.visible_bounds();
+            let limit = size(work.size.width * 0.9, work.size.height * 0.9);
+            WindowBounds::Windowed(Bounds::centered_at(work.center(), preferred.min(&limit)))
+        },
+    );
+
+    WindowOptions {
+        display_id: display.map(|display| display.id()),
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(440.), px(320.))),
+        ..Default::default()
+    }
 }
 
 fn development_path() -> io::Result<Option<PathBuf>> {
@@ -89,11 +136,7 @@ fn run() -> io::Result<()> {
         gpui_kit::init(cx);
         gpui_kit::component::set_locale("zh-CN");
         library_ui::feedback::init_theme(settings, cx, move |cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(800.), px(600.)), cx)),
-                window_min_size: Some(size(px(440.), px(320.))),
-                ..Default::default()
-            };
+            let options = main_window_options(cx);
             let opened = match launch {
                 Launch::Development(example) => lesportal_ui::open_window(
                     "LesPortal 开发模式",

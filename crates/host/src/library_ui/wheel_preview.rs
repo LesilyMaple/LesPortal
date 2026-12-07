@@ -1,6 +1,7 @@
 use super::wheel_editor::{entry_title, position, scope_name, unavailable_title};
 use super::*;
 use crate::desktop::{WheelGeometry, WheelPoint};
+use crate::main_style;
 use gpui_kit::component::{Selectable, Sizable};
 use gpui_kit::{Div, px};
 use lesportal_ui::zh;
@@ -23,7 +24,7 @@ impl LibraryWindow {
         ) {
             let name = scope.to_owned();
             sources = sources.child(
-                Button::new(format!("wheel-source-{scope}"))
+                main_style::button(format!("wheel-source-{scope}"))
                     .outline()
                     .small()
                     .selected(scope == self.preview_scope)
@@ -119,17 +120,17 @@ impl LibraryWindow {
             );
             if selected {
                 detail = detail
-                    .child(Label::new(position(slot)).text_lg())
+                    .child(Label::new(position(slot)).text_size(main_style::CARD_TITLE))
                     .child(Label::new(name))
                     .child(
                         Label::new(origin)
-                            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                            .text_size(main_style::AUXILIARY)
                             .text_color(cx.theme().muted_foreground),
                     );
                 if let Some(reason) = failure {
                     detail = detail.child(
                         Label::new(reason)
-                            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                            .text_size(main_style::AUXILIARY)
                             .text_color(cx.theme().danger),
                     );
                 }
@@ -148,7 +149,7 @@ impl LibraryWindow {
             )
             .child(
                 Label::new(zh!("host.shell.wheelHelp"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(main_style::AUXILIARY)
                     .text_color(cx.theme().muted_foreground),
             )
     }

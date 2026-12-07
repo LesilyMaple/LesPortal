@@ -1,5 +1,6 @@
 use super::*;
 use crate::catalog::activity::{FeedbackChannel, FeedbackStatus, PermitError, SessionResult};
+use crate::main_style;
 use crate::{library::ActivityCommand, session::Execution};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::{App, WindowBounds, WindowOptions, px, size};
@@ -193,7 +194,7 @@ impl MaterialStrengthControls {
         if prefs.material == MaterialPreference::Frosted {
             row = row.child(
                 Label::new(zh!("host.theme.frostedOpacityHint"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(main_style::AUXILIARY)
                     .text_color(cx.theme().muted_foreground),
             );
         }
@@ -289,15 +290,14 @@ pub(super) fn task_result(execution: &Execution, cx: &mut Context<LibraryWindow>
         execution.state,
         ExecutionState::Succeeded(_) | ExecutionState::Failed { .. }
     ) {
-        row = row
-            .child(Label::new(result_body(execution)).text_size(lesportal_ui::SECONDARY_TEXT_SIZE));
+        row = row.child(Label::new(result_body(execution)).text_size(main_style::AUXILIARY));
     }
     if let ExecutionState::Succeeded(value) = &execution.state
         && let Some(path) = result_file(value)
         && let Some(visibility) = execution.result.clone()
     {
         row = row.child(
-            Button::new("reveal-result")
+            main_style::button("reveal-result")
                 .outline()
                 .label(zh!("feedback.file"))
                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -436,7 +436,7 @@ impl LibraryWindow {
         .enumerate()
         {
             themes = themes.child(
-                Button::new(("theme", i))
+                main_style::button(("theme", i))
                     .outline()
                     .selected(prefs.mode == mode)
                     .toggled(prefs.mode == mode)
@@ -468,7 +468,7 @@ impl LibraryWindow {
         .enumerate()
         {
             materials = materials.child(
-                Button::new(("window-material", i))
+                main_style::button(("window-material", i))
                     .outline()
                     .selected(prefs.material == material)
                     .toggled(prefs.material == material)
@@ -491,7 +491,7 @@ impl LibraryWindow {
             .flex()
             .flex_col()
             .gap_2()
-            .child(Label::new(zh!("theme.title")).text_lg())
+            .child(Label::new(zh!("theme.title")).text_size(main_style::CARD_TITLE))
             .child(themes)
             .child(materials)
             .children(self.material_strength.row(prefs, window, cx))
@@ -502,7 +502,7 @@ impl LibraryWindow {
         if let Some(reason) = status.reason() {
             content = content.child(
                 Label::new(reason)
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(main_style::AUXILIARY)
                     .text_color(cx.theme().muted_foreground),
             );
         }
@@ -578,7 +578,7 @@ impl LibraryWindow {
             let hash = package.content_hash.clone();
             let source = package.source.clone();
             row = row.child(
-                Button::new(("feedback-mode", i))
+                main_style::button(("feedback-mode", i))
                     .outline()
                     .selected(mode == value)
                     .toggled(mode == value)
@@ -603,11 +603,9 @@ impl LibraryWindow {
             .gap_2()
             .child(Label::new(zh!("feedback.title")))
             .child(row)
+            .child(Label::new(zh!("feedback.copyScope")).text_size(main_style::AUXILIARY))
             .child(
-                Label::new(zh!("feedback.copyScope")).text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-            )
-            .child(
-                Button::new("feedback-notify")
+                main_style::button("feedback-notify")
                     .outline()
                     .selected(notify)
                     .toggled(notify)

@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::ai::{AiConnection, AiEdit, AiProviderIdentity};
 use crate::library::AiSettingsCommand;
+use crate::main_style;
 use gpui_kit::Div;
 use lesportal_protocol::{AI_CAPABILITY, AI_PROVIDER};
 
@@ -18,7 +19,7 @@ pub(super) struct AiEditor {
 
 fn hint(text: impl Into<gpui_kit::SharedString>, cx: &gpui_kit::App) -> Label {
     Label::new(text)
-        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+        .text_size(main_style::AUXILIARY)
         .text_color(cx.theme().muted_foreground)
 }
 
@@ -136,7 +137,7 @@ impl LibraryWindow {
             } else {
                 lesportal_ui::zh!("host.ai.newConnection")
             })
-            .text_lg(),
+            .text_size(main_style::CARD_TITLE),
         );
         for (label, field) in [
             (lesportal_ui::zh!("host.ai.name"), &e.name),
@@ -151,7 +152,7 @@ impl LibraryWindow {
                     .gap_1()
                     .child(Label::new(label))
                     .child(
-                        Input::new(field)
+                        main_style::input(field)
                             .aria_label(label)
                             .disabled(e.clear_key && field == &e.key),
                     ),
@@ -189,14 +190,14 @@ impl LibraryWindow {
                 .flex_wrap()
                 .gap_2()
                 .child(
-                    Button::new("ai-save")
+                    main_style::button("ai-save")
                         .primary()
                         .label(lesportal_ui::zh!("host.ai.save"))
                         .disabled(self.pending.is_some())
                         .on_click(cx.listener(|v, _, _, cx| v.save_ai(cx))),
                 )
                 .child(
-                    Button::new("ai-cancel")
+                    main_style::button("ai-cancel")
                         .outline()
                         .label(lesportal_ui::zh!("host.ai.cancel"))
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -255,7 +256,7 @@ impl LibraryWindow {
             let id = p.id.clone();
             let model = model.clone();
             choices = choices.child(
-                Button::new((
+                main_style::button((
                     gpui_kit::SharedString::from(format!("ai-model-{}", p.id)),
                     n,
                 ))
@@ -285,7 +286,7 @@ impl LibraryWindow {
             ] {
                 let id = p.id.clone();
                 controls = controls.child(
-                    Button::new(gpui_kit::SharedString::from(format!(
+                    main_style::button(gpui_kit::SharedString::from(format!(
                         "ai-models-{label}-{id}"
                     )))
                     .outline()
@@ -324,14 +325,14 @@ impl LibraryWindow {
             p.name.clone()
         };
         card = card
-            .child(Label::new(title).text_lg())
+            .child(Label::new(title).text_size(main_style::CARD_TITLE))
             .child(Label::new(p.endpoint.clone()))
             .child(hint(format!("{model} · {status}"), cx));
         let mut row = div().flex().flex_wrap().gap_2();
         let id = p.id.clone();
         let rev = p.revision;
         row = row.child(
-            Button::new(("ai-edit", n))
+            main_style::button(("ai-edit", n))
                 .outline()
                 .label(lesportal_ui::zh!("host.ai.edit"))
                 .on_click(cx.listener(move |v, _, w, cx| v.edit_ai_by_id(&id, None, w, cx))),
@@ -339,7 +340,7 @@ impl LibraryWindow {
         if !p.is_default {
             let id = p.id.clone();
             row = row.child(
-                Button::new(("ai-default", n))
+                main_style::button(("ai-default", n))
                     .outline()
                     .label(lesportal_ui::zh!("host.ai.makeDefault"))
                     .disabled(self.pending.is_some())
@@ -364,7 +365,7 @@ impl LibraryWindow {
                 cx,
             ));
             row = row.child(
-                Button::new(("ai-bind", n))
+                main_style::button(("ai-bind", n))
                     .outline()
                     .label(lesportal_ui::zh!("host.ai.bind"))
                     .disabled(self.pending.is_some())
@@ -392,7 +393,7 @@ impl LibraryWindow {
         ] {
             let id = p.id.clone();
             row = row.child(
-                Button::new((key, n))
+                main_style::button((key, n))
                     .outline()
                     .label(label)
                     .disabled(!p.key_ready || busy || (!list && p.model.is_empty()))
@@ -407,7 +408,7 @@ impl LibraryWindow {
         }
         let id = p.id.clone();
         row = row.child(
-            Button::new(("ai-delete", n))
+            main_style::button(("ai-delete", n))
                 .ghost()
                 .label(lesportal_ui::zh!("host.ai.delete"))
                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -429,7 +430,7 @@ impl LibraryWindow {
                         .flex()
                         .gap_2()
                         .child(
-                            Button::new(("ai-delete-confirm", n))
+                            main_style::button(("ai-delete-confirm", n))
                                 .outline()
                                 .label(lesportal_ui::zh!("host.ai.confirmDelete"))
                                 .disabled(self.pending.is_some())
@@ -445,7 +446,7 @@ impl LibraryWindow {
                                 })),
                         )
                         .child(
-                            Button::new(("ai-delete-cancel", n))
+                            main_style::button(("ai-delete-cancel", n))
                                 .ghost()
                                 .label(lesportal_ui::zh!("host.ai.cancel"))
                                 .on_click(cx.listener(|v, _, _, cx| {
@@ -462,14 +463,15 @@ impl LibraryWindow {
         if let Some(e) = &self.ai_editor {
             return self.ai_form(e, cx);
         }
-        let mut content = div().flex().flex_col().gap_4();
-        let mut header = shell::section(cx)
-            .child(Label::new(lesportal_ui::zh!("host.ai.connections")).text_lg());
+        let mut content = div().flex().flex_col().gap(main_style::CARD_GAP);
+        let mut header = shell::section(cx).child(
+            Label::new(lesportal_ui::zh!("host.ai.connections")).text_size(main_style::CARD_TITLE),
+        );
         if self.ai_provider().is_none() {
             header = header
                 .child(hint(lesportal_ui::zh!("host.ai.installHint"), cx))
                 .child(
-                    Button::new("ai-manage-provider")
+                    main_style::button("ai-manage-provider")
                         .outline()
                         .label(lesportal_ui::zh!("host.ai.manage"))
                         .on_click(cx.listener(|v, _, _, cx| v.navigate(ShellPage::Manage, cx))),
@@ -492,7 +494,7 @@ impl LibraryWindow {
             ),
         ] {
             actions = actions.child(
-                Button::new(key)
+                main_style::button(key)
                     .outline()
                     .label(label)
                     .disabled(!self.state.writable)
@@ -504,7 +506,10 @@ impl LibraryWindow {
             content = content.child(self.ai_profile(p, n, cx));
         }
         let mut background = shell::section(cx)
-            .child(Label::new(lesportal_ui::zh!("host.ai.background")).text_lg())
+            .child(
+                Label::new(lesportal_ui::zh!("host.ai.background"))
+                    .text_size(main_style::CARD_TITLE),
+            )
             .child(hint(lesportal_ui::zh!("host.ai.backgroundHint"), cx));
         let mut count = 0;
         for (n, plugin) in self.state.packages.iter().enumerate().filter(|(_, p)| {

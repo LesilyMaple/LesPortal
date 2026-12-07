@@ -2,7 +2,7 @@
 mod frame;
 
 use gpui_kit::{
-    App, Entity, Hsla, IntoElement, RenderOnce, SharedString, Window, canvas,
+    App, Entity, Hsla, IntoElement, Pixels, RenderOnce, SharedString, Window, canvas,
     component::{
         ActiveTheme, Colorize, Sizable, Size,
         input::{Input as KitInput, InputState},
@@ -17,6 +17,7 @@ pub struct Input {
     state: Entity<InputState>,
     editor: KitInput,
     background: Option<Hsla>,
+    radius: Option<Pixels>,
     disabled: bool,
 }
 
@@ -26,6 +27,7 @@ impl Input {
             state: state.clone(),
             editor: KitInput::new(state).appearance(false),
             background: None,
+            radius: None,
             disabled: false,
         }
     }
@@ -56,6 +58,13 @@ impl Input {
 
     pub fn bg(mut self, color: Hsla) -> Self {
         self.background = Some(color);
+        self
+    }
+
+    /// Adjust the editor and its focus frame together for a window-specific control size.
+    pub fn frame(mut self, height: Pixels, radius: Pixels) -> Self {
+        self.editor = self.editor.h(height);
+        self.radius = Some(radius);
         self
     }
 }
@@ -89,7 +98,7 @@ impl RenderOnce for Input {
             }
         });
         let stroke = if focused { theme.ring } else { theme.input };
-        let radius = theme.radius;
+        let radius = self.radius.unwrap_or(theme.radius);
 
         div()
             .relative()

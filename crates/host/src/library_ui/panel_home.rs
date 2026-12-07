@@ -2,7 +2,8 @@ use super::palette::{Candidate, Choice, PaletteStart, TextEntry, build_index, se
 use super::*;
 use crate::desktop::{Navigation, TargetContext};
 use crate::library::PanelContext;
-use gpui_kit::component::{Sizable, list::ListItem};
+use crate::main_style;
+use gpui_kit::component::list::ListItem;
 use gpui_kit::{
     Div, InputPreference, ScrollStrategy, Subscription, UniformListScrollHandle, uniform_list,
 };
@@ -222,19 +223,19 @@ impl LibraryWindow {
                     window.prevent_default();
                 }
             }))
-            .child(Label::new(zh!("panelHome.preview")).text_lg())
+            .child(Label::new(zh!("panelHome.preview")).text_size(main_style::CARD_TITLE))
             .child(self.home.query.control(
                 zh!("palette.query"),
                 self.home.candidates.last().is_some_and(|c| c.use_query),
                 false,
-                |input| input.large().bg(cx.theme().colors.list),
+                |input| main_style::style_input(input).bg(cx.theme().colors.list),
             ))
             .child(
                 Label::new(format!(
                     zh!("panelHome.handoff"),
                     self.state.activity.desktop.nav_key(Navigation::Submit)
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                .text_size(main_style::AUXILIARY)
                 .text_color(cx.theme().muted_foreground),
             );
         if self.home.visible.is_empty() {
@@ -250,7 +251,7 @@ impl LibraryWindow {
             if self.home.candidates.is_empty() && self.state.writable {
                 empty = empty.content(
                     EmptyContent::new().child(
-                        Button::new("home-manage")
+                        main_style::button("home-manage")
                             .outline()
                             .label(zh!("palette.import"))
                             .on_click(cx.listener(|v, _, _, cx| v.navigate(ShellPage::Manage, cx))),
@@ -293,7 +294,7 @@ impl LibraryWindow {
                                 .child(
                                     Label::new(description)
                                         .truncate()
-                                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                                        .text_size(main_style::AUXILIARY)
                                         .text_color(cx.theme().muted_foreground),
                                 ),
                         )
@@ -306,7 +307,7 @@ impl LibraryWindow {
                                         .nav_key(Navigation::Submit)
                                         .to_owned(),
                                 )
-                                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                                .text_size(main_style::AUXILIARY)
                                 .text_color(cx.theme().muted_foreground),
                             )
                         })

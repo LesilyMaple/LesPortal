@@ -3,13 +3,16 @@ use std::time::Duration;
 
 use gpui_kit::component::{
     ActiveTheme,
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     empty::{Empty, EmptyHeader, EmptyTitle},
     label::Label,
 };
 use gpui_kit::{Context, FocusHandle, KeyDownEvent, Window, div, prelude::*};
 
-use crate::plugin_process::{PluginControl, PluginState};
+use crate::{
+    main_style,
+    plugin_process::{PluginControl, PluginState},
+};
 
 pub(crate) struct DevExample {
     pub path: PathBuf,
@@ -81,7 +84,8 @@ impl MainWindow {
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        main_style::prepare(window);
         let heading = match self.state {
             PluginState::Starting => lesportal_ui::zh!("host.development.starting"),
             PluginState::Running(_) => lesportal_ui::zh!("host.development.running"),
@@ -94,15 +98,16 @@ impl Render for MainWindow {
             .flex()
             .flex_col()
             .justify_center()
+            .text_size(main_style::BODY)
             .text_color(cx.theme().foreground)
             .font_family("Microsoft YaHei UI");
 
         if let Some(example) = &self.example {
             panel = panel
                 .items_start()
-                .p_8()
+                .p(main_style::PAGE_PADDING)
                 .gap_3()
-                .child(Label::new(heading).text_xl());
+                .child(Label::new(heading).text_size(main_style::PAGE_TITLE));
             let detail = match &self.state {
                 PluginState::Idle | PluginState::Starting => {
                     let name = example.path.file_name().unwrap_or(example.path.as_os_str());
@@ -128,7 +133,7 @@ impl Render for MainWindow {
             };
             panel = panel.child(
                 Label::new(detail)
-                    .text_sm()
+                    .text_size(main_style::AUXILIARY)
                     .text_color(cx.theme().muted_foreground),
             );
             if self.can_start() {
@@ -142,7 +147,7 @@ impl Render for MainWindow {
                         }
                     }))
                     .child(
-                        Button::new("start-example")
+                        main_style::button("start-example")
                             .primary()
                             .label(lesportal_ui::zh!("host.development.start"))
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -153,9 +158,15 @@ impl Render for MainWindow {
                     );
             }
         } else {
-            panel = panel.child(Empty::new().header(
-                EmptyHeader::new().title(EmptyTitle::new().text_xl().child(Label::new(heading))),
-            ));
+            panel = panel.child(
+                Empty::new().header(
+                    EmptyHeader::new().title(
+                        EmptyTitle::new()
+                            .text_size(main_style::PAGE_TITLE)
+                            .child(Label::new(heading)),
+                    ),
+                ),
+            );
         }
         panel
     }
