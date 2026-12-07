@@ -36,6 +36,7 @@
 | M2 本地安全升级与失败回退 | [第四批 Win10 验收清单](07_质量测试与验收/15_M2_安全升级与回退_Win10.md)、[升级状态与候选会话](crates/host/src/library/upgrade.rs)、[升级日志与回退](crates/host/src/catalog/upgrade.rs)、[升级确认界面](crates/host/src/library_ui/upgrade.rs)、[迁移与发布契约](11_工程契约/04_存储与升级事务.md) |
 | 修改离线导入、授权和调用 | [插件库界面](crates/host/src/library_ui.rs)、[管理线程](crates/host/src/library.rs)、[SQLite 目录](crates/host/src/catalog.rs)、[会话主管](crates/host/src/session.rs)、[共享契约](crates/protocol/src/lib.rs)、[示例清单](examples/process-plugin/package/manifest.json) |
 | 评审主窗口分区、菜单切换和插件页面 | [主界面交互原型](04_交互与视觉/07_主界面交互原型.html)，可切换插件场景、窗口主题、材质和模拟桌面 |
+| 评审插件管理页的功能取舍、清单与异常处理路径 | [插件管理页改版方案（待评审）](04_交互与视觉/08_插件管理页改版评审.md) |
 | 调整雾蓝主题 Token 并同步到离线原型 | [Kit 双主题 JSON](crates/ui/resources/lesportal-pane-theme.json)、[视觉规范与材质参数](04_交互与视觉/04_视觉设计与主题规范.md#lesportal-主题令牌)、[原型同步脚本](scripts/Sync-PrototypeTheme.py) |
 | 查看主窗口、命令面板和轮盘的早期布局意图 | [M1 主窗口与入口草图](04_交互与视觉/06_M1主窗口与入口草图.md) |
 | 修改 M0 开发模式窗口或进程生命周期 | [Host 入口](crates/host/src/main.rs)、[简体中文窗口](crates/host/src/ui.rs)、[进程主管](crates/host/src/plugin_process.rs)、[独立 Rust 示例](examples/process-plugin/src/main.rs) |
