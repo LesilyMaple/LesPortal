@@ -6,6 +6,7 @@ impl LibraryWindow {
         &self,
         package: &InstalledPackage,
         summary: &Summary,
+        index: usize,
         previous: Option<String>,
         next: Option<String>,
         cx: &mut Context<Self>,
@@ -50,7 +51,7 @@ impl LibraryWindow {
             );
         }
         let name = ListItem::new(format!("manager-row-{id}"))
-            .track_focus(focus)
+            .track_focus(&focus.name)
             .min_w_0()
             .flex_1()
             .min_h(ROW_MIN_HEIGHT)
@@ -105,6 +106,7 @@ impl LibraryWindow {
         let action = summary.action;
         let action_id = id.clone();
         let action_button = main_style::button(format!("manager-action-{id}"))
+            .track_focus(&focus.action)
             .outline()
             .label(label)
             .accessibility_label(format!(zh!("manager.rowAction"), m.name, label))
@@ -130,7 +132,10 @@ impl LibraryWindow {
                     return;
                 }
                 match action {
-                    RowAction::Disable => view.send(Command::Disable(action_id.clone()), cx),
+                    RowAction::Disable => {
+                        view.send(Command::Disable(action_id.clone()), cx);
+                        view.track_manager_toggle(&action_id, index, false, win, cx);
+                    }
                     RowAction::Enable => {
                         view.manager.trust = Some((
                             action_id.clone(),
@@ -168,12 +173,17 @@ impl LibraryWindow {
                     current == id && hash == &package.content_hash && source == &package.source
                 })
         {
-            row = row.child(self.manager_trust_review(package, cx));
+            row = row.child(self.manager_trust_review(package, index, cx));
         }
         row
     }
 
-    fn manager_trust_review(&self, package: &InstalledPackage, cx: &mut Context<Self>) -> Div {
+    fn manager_trust_review(
+        &self,
+        package: &InstalledPackage,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let m = &package.manifest;
         let plugin = m.plugin_id.clone();
         let hash = package.content_hash.clone();
@@ -225,10 +235,11 @@ impl LibraryWindow {
                     .gap_2()
                     .child(
                         main_style::button("manager-trust-confirm")
+                            .track_focus(&self.manager.confirm_focus)
                             .outline()
                             .label(zh!("library.trust"))
                             .disabled(self.pending.is_some() || !self.state.writable)
-                            .on_click(cx.listener(move |v, _, _, cx| {
+                            .on_click(cx.listener(move |v, _, win, cx| {
                                 if v.pending.is_some()
                                     || !v.state.writable
                                     || !v.state.packages.iter().any(|p| {
@@ -249,6 +260,7 @@ impl LibraryWindow {
                                     }),
                                     cx,
                                 );
+                                v.track_manager_toggle(&plugin, index, true, win, cx);
                             })),
                     )
                     .child(

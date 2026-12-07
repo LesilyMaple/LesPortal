@@ -19,12 +19,26 @@ use lesportal_ui::zh;
 use status::{RowAction, Summary};
 use std::collections::HashMap;
 
+struct RowFocus {
+    name: FocusHandle,
+    action: FocusHandle,
+}
+
+struct ToggleFocus {
+    plugin: String,
+    index: usize,
+    filter: &'static str,
+    sequence: u64,
+}
+
 pub(super) struct ManagerList {
     query: Entity<InputState>,
     import_focus: FocusHandle,
     empty_focus: FocusHandle,
     reveal: std::rc::Rc<std::cell::RefCell<Option<String>>>,
-    rows: HashMap<String, FocusHandle>,
+    rows: HashMap<String, RowFocus>,
+    confirm_focus: FocusHandle,
+    after_toggle: Option<ToggleFocus>,
     // Bind the inline approval to the bytes and source the user actually inspected.
     trust: Option<(String, String, String)>,
     retained_open: bool,
@@ -37,6 +51,7 @@ impl ManagerList {
         cx.subscribe_in(&query, window, |view, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 view.manager.trust = None;
+                view.manager.after_toggle = None;
                 cx.notify();
             }
         })
@@ -47,6 +62,8 @@ impl ManagerList {
             empty_focus: cx.focus_handle().tab_stop(false),
             reveal: Default::default(),
             rows: HashMap::new(),
+            confirm_focus: cx.focus_handle().tab_stop(true),
+            after_toggle: None,
             trust: None,
             retained_open: false,
             force_open: false,
@@ -99,6 +116,7 @@ impl LibraryWindow {
                             let _ = owner.update(app, |view, cx| {
                                 view.package_filter = key;
                                 view.manager.trust = None;
+                                view.manager.after_toggle = None;
                                 cx.notify();
                             });
                         },
@@ -134,6 +152,7 @@ impl LibraryWindow {
     pub(super) fn clear_manager_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.package_filter = "all";
         self.manager.trust = None;
+        self.manager.after_toggle = None;
         self.manager
             .query
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -158,7 +177,7 @@ impl LibraryWindow {
             && let Some(handle) = self.manager.rows.get(&package.manifest.plugin_id)
         {
             *self.manager.reveal.borrow_mut() = Some(package.manifest.plugin_id.clone());
-            handle.focus(window, cx);
+            handle.name.focus(window, cx);
             cx.notify();
         } else if self.state.packages.is_empty() {
             if self.state.writable && self.pending.is_none() && !self.picking {
@@ -172,6 +191,78 @@ impl LibraryWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
+        }
+    }
+
+    // The Kit leaves mouse focus where it was. Only carry keyboard focus when it is
+    // actually inside the just-submitted control or its row.
+    fn track_manager_toggle(
+        &mut self,
+        plugin: &str,
+        index: usize,
+        confirming: bool,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.manager.rows.get(plugin) else {
+            return;
+        };
+        if !row.name.is_focused(win)
+            && !row.action.is_focused(win)
+            && !(confirming && self.manager.confirm_focus.is_focused(win))
+        {
+            return;
+        }
+        // The confirmation control disappears immediately. The name remains mounted
+        // until the host reports the new enabled state.
+        if confirming || matches!(self.package_filter, "enabled" | "disabled") {
+            row.name.focus(win, cx);
+        }
+        if let Some(sequence) = self.pending
+            && matches!(self.package_filter, "enabled" | "disabled")
+        {
+            self.manager.after_toggle = Some(ToggleFocus {
+                plugin: plugin.to_owned(),
+                index,
+                filter: self.package_filter,
+                sequence,
+            });
+        }
+    }
+
+    fn settle_manager_toggle(&mut self, query: &str, win: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.manager.after_toggle.take() else {
+            return;
+        };
+        if pending.filter != self.package_filter
+            || !self
+                .manager
+                .rows
+                .get(&pending.plugin)
+                .is_some_and(|row| row.name.is_focused(win))
+        {
+            return;
+        }
+        let visible: Vec<_> = self
+            .state
+            .packages
+            .iter()
+            .filter(|p| self.manager_matches(p, query, false))
+            .collect();
+        if visible
+            .iter()
+            .any(|p| p.manifest.plugin_id == pending.plugin)
+        {
+            if self.state.completed < pending.sequence {
+                self.manager.after_toggle = Some(pending);
+            }
+        } else {
+            let neighbor = visible.get(pending.index).or_else(|| visible.last());
+            self.focus_manager_row(
+                neighbor.map_or("", |p| p.manifest.plugin_id.as_str()),
+                win,
+                cx,
+            );
         }
     }
 
@@ -196,21 +287,25 @@ impl LibraryWindow {
         empty
     }
 
-    pub(super) fn manager_view(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn manager_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let query = self.manager.query.read(cx).value().trim().to_lowercase();
         let mut body = div().flex().flex_col().gap(CARD_GAP);
+        for package in &self.state.packages {
+            self.manager
+                .rows
+                .entry(package.manifest.plugin_id.clone())
+                .or_insert_with(|| RowFocus {
+                    name: cx.focus_handle().tab_stop(true),
+                    action: cx.focus_handle().tab_stop(true),
+                });
+        }
+        self.settle_manager_toggle(&query, window, cx);
         self.manager.rows.retain(|id, _| {
             self.state
                 .packages
                 .iter()
                 .any(|p| p.manifest.plugin_id == *id)
         });
-        for package in &self.state.packages {
-            self.manager
-                .rows
-                .entry(package.manifest.plugin_id.clone())
-                .or_insert_with(|| cx.focus_handle().tab_stop(true));
-        }
         let mut card = main_style::card(cx);
         if self.state.packages.is_empty() {
             card = card.child(
@@ -294,7 +389,7 @@ impl LibraryWindow {
                 let next = rows
                     .get(index + 1)
                     .map(|(p, _)| p.manifest.plugin_id.clone());
-                list = list.child(self.manager_row(package, summary, previous, next, cx));
+                list = list.child(self.manager_row(package, summary, index, previous, next, cx));
             }
             let ids: Vec<_> = rows
                 .iter()
