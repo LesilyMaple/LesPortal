@@ -658,7 +658,7 @@ impl Library {
                 }
             }
             self.entry_surface = Default::default();
-            self.state.notice = Some(result);
+            self.state.notice = result.transpose();
             changed = true;
         }
         self.finish_sessions(catalog, None)
@@ -1047,7 +1047,7 @@ impl Library {
         notice
     }
 
-    fn apply(&mut self, command: Command, catalog: &Catalog) -> Result<String, String> {
+    fn apply(&mut self, command: Command, catalog: &Catalog) -> Result<Option<String>, String> {
         match &command {
             Command::Enable(id)
             | Command::Disable(id)
@@ -1083,11 +1083,11 @@ impl Library {
             | Command::ExitFeedbackDrained(_) => {
                 unreachable!("feedback is handled by serve")
             }
-            Command::Panel(command) => self.panel_command(catalog, command),
-            Command::Wheel(command) => self.wheel_command(catalog, command),
-            Command::Activity(command) => self.activity_command(catalog, command),
+            Command::Panel(command) => return self.panel_command(catalog, command),
+            Command::Wheel(command) => return self.wheel_command(catalog, command),
+            Command::Activity(command) => return self.activity_command(catalog, command),
             Command::Runtime(command) => self.runtime_command(catalog, command),
-            Command::Governance(cmd) => self.governance_command(catalog, cmd),
+            Command::Governance(cmd) => return self.governance_command(catalog, cmd),
             Command::AiSettings(cmd) => self.ai_settings_command(catalog, cmd),
             Command::Import(path) => self.inspect_import(catalog, path),
             Command::PrepareUpgrade { plugin, source } => {
@@ -1178,8 +1178,13 @@ impl Library {
                 action,
                 contract,
                 input,
-            } => self.request_action(catalog, plugin, action, &contract, input),
+            } => {
+                return self
+                    .request_action(catalog, plugin, action, &contract, input)
+                    .map(|r| r.notice());
+            }
             Command::Close | Command::SystemEnding => unreachable!(),
         }
+        .map(Some)
     }
 }

@@ -289,7 +289,6 @@
   "form.expectsType": "字段「{name}」需要有效的{}。",
   "form.fieldInvalid": "字段「{name}」 · {e}",
   "form.invalid": "参数不符合动作声明 · {e}",
-  "invoke.submitted": "已提交调用 {id}",
   "invoke.confirmRisk": "高风险动作等待确认。",
   "invoke.quitting": "Host 正在退出。",
   "invoke.uninstalled": "原插件已卸载。",

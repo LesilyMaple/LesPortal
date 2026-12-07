@@ -550,14 +550,13 @@ impl Library {
         action: String,
         contract: &str,
         input: Value,
-    ) -> Result<String, String> {
+    ) -> Result<PanelReceipt, String> {
         let target = TargetId::action(&plugin, &action);
         let (package, definition, _) = self.state.resolve_target(&target)?;
         if super::panel::selection_contract(package, definition) != contract {
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
         self.request_target(c, target, input, false, Default::default())
-            .map(|r| r.notice())
     }
 
     pub(super) fn request_target(
@@ -714,7 +713,7 @@ impl Library {
         key: Binding,
         contract: &str,
         context: PanelContext,
-    ) -> Result<String, String> {
+    ) -> Result<PanelReceipt, String> {
         if !self.state.activity.bindings.contains(&key) {
             return Err("快捷键绑定已改变。".into());
         }
@@ -735,32 +734,31 @@ impl Library {
             },
         };
         self.prepare_target(c, target, Some(contract), input, context, false)
-            .map(|r| r.notice())
     }
 
     pub(super) fn activity_command(
         &mut self,
         c: &Catalog,
         cmd: ActivityCommand,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         match cmd {
             ActivityCommand::Filter(plugin) => {
                 self.state.activity.detail_id = None;
                 self.loaded_tasks = HistoryRead::Empty;
                 self.state.activity.filter = plugin;
                 self.state.activity.failed_feedback_page = None;
-                return Ok("已更新。".into());
+                return Ok(Some("已更新。".into()));
             }
             ActivityCommand::FailedFeedbackPage(page) => {
                 self.state.activity.detail_id = None;
                 self.loaded_tasks = HistoryRead::Empty;
                 self.state.activity.failed_feedback_page = page;
-                return Ok("已更新。".into());
+                return Ok(Some("已更新。".into()));
             }
             ActivityCommand::TaskDetail(id) => {
                 self.state.activity.detail_id = id;
                 self.loaded_tasks = HistoryRead::Empty;
-                return Ok("已更新。".into());
+                return Ok(Some("已更新。".into()));
             }
             ActivityCommand::PrepareFeedback {
                 plugin,
@@ -781,7 +779,7 @@ impl Library {
                         .map_err(|e| e.to_string()),
                 };
                 let _ = reply.try_send(result);
-                return Ok("已读取当前投递状态。".into());
+                return Ok(Some("已读取当前投递状态。".into()));
             }
             ActivityCommand::Desktop(change) => {
                 let mut db = c.connection().map_err(|e| e.to_string())?;
@@ -832,12 +830,12 @@ impl Library {
                     .entry(plugin)
                     .or_default()
                     .apply_committed(change);
-                return Ok("已更新。".into());
+                return Ok(Some("已更新。".into()));
             }
             ActivityCommand::Dismiss(token) => {
                 self.check_prompt(&token)?;
                 self.state.activity.prompt.take();
-                return Ok("已取消此次调用".into());
+                return Ok(Some("已取消此次调用".into()));
             }
             ActivityCommand::Confirm(token) => {
                 return self.confirm_request(c, &token).map(|r| r.notice());
@@ -850,12 +848,14 @@ impl Library {
                 self.bind_target(c, &TargetId::action(&plugin, &action), key.as_deref(), true)?;
             }
             ActivityCommand::HotkeyWithContext(key, contract, context) => {
-                return self.trigger_binding(c, key, &contract, context);
+                return self
+                    .trigger_binding(c, key, &contract, context)
+                    .map(|r| r.notice());
             }
             ActivityCommand::Export(id, path) => {
                 return c
                     .export_report(id.as_deref(), &path)
-                    .map(|p| format!("已导出诊断报告到 {}", p.display()))
+                    .map(|p| Some(format!("已导出诊断报告到 {}", p.display())))
                     .map_err(|e| e.to_string());
             }
             ActivityCommand::Clear(id) => {
@@ -918,36 +918,38 @@ impl Library {
                 };
                 let result = c.deliver(&execution, request);
                 return result
-                    .map(|p| format!("结果已投递到 {}", p.display()))
+                    .map(|p| Some(format!("结果已投递到 {}", p.display())))
                     .map_err(|e| format!("结果投递失败：{e}"));
             }
-            ActivityCommand::RetryExitHistory => return self.resolve_exit_history(c, None),
-            ActivityCommand::ExitWithoutHistory(errors) => {
-                return self.resolve_exit_history(c, Some(errors));
+            ActivityCommand::RetryExitHistory => {
+                return self.resolve_exit_history(c, None).map(Some);
             }
-            ActivityCommand::ForceExit(target) => return self.force_exit_process(target),
+            ActivityCommand::ExitWithoutHistory(errors) => {
+                return self.resolve_exit_history(c, Some(errors)).map(Some);
+            }
+            ActivityCommand::ForceExit(target) => return self.force_exit_process(target).map(Some),
             ActivityCommand::RequestExit => {
                 if !self.state.activity.closing {
                     self.state.activity.closing = true;
                     self.state.activity.choosing_exit = true;
                     self.state.activity.prompt = None;
                 }
-                return Ok("已收到退出请求。".into());
+                return Ok(Some("已收到退出请求。".into()));
             }
             ActivityCommand::KeepRunning => {
                 if self.state.activity.choosing_exit {
                     self.state.activity.choosing_exit = false;
                     self.state.activity.closing = false;
                 }
-                return Ok("已取消退出。".into());
+                return Ok(Some("已取消退出。".into()));
             }
             ActivityCommand::BeginExit { cancel_tasks } => {
                 self.begin_exit(cancel_tasks);
-                return Ok("正在等待已接受的任务完成，然后退出。".into());
+                return Ok(Some("正在等待已接受的任务完成，然后退出。".into()));
             }
         }
         self.read_activity(c)?;
-        Ok("已更新。".into())
+        Ok(Some("已更新。".into()))
     }
 
     pub(super) fn begin_exit(&mut self, cancel_tasks: bool) {

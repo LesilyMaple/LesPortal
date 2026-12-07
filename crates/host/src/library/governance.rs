@@ -575,7 +575,7 @@ impl Library {
         &mut self,
         catalog: &Catalog,
         cmd: GovernanceCommand,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         match cmd {
             GovernanceCommand::Confirm { token, enable } => {
                 let review = self
@@ -624,7 +624,7 @@ impl Library {
                 }) {
                     return Err("授权目标发生变化，请核对当前版本和来源".into());
                 }
-                self.apply(Command::Enable(plugin), catalog)
+                return self.apply(Command::Enable(plugin), catalog);
             }
             GovernanceCommand::SaveSetting {
                 plugin,
@@ -638,5 +638,6 @@ impl Library {
                 Ok("已保存此设置，下次启动插件时生效。".into())
             }
         }
+        .map(Some)
     }
 }

@@ -114,12 +114,12 @@ impl Library {
         &mut self,
         c: &Catalog,
         command: WheelCommand,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         match command {
             WheelCommand::Save { draft, reply } => {
                 let result = self.save_wheel_layout(c, draft);
                 let _ = reply.try_send(result.clone());
-                result.map(|_| "已保存轮盘布局。".into())
+                result.map(|_| Some("已保存轮盘布局。".into()))
             }
             WheelCommand::Submit {
                 trigger,

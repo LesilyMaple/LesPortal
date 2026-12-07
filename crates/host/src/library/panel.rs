@@ -194,10 +194,10 @@ pub(crate) enum PanelReceipt {
 }
 
 impl PanelReceipt {
-    pub(super) fn notice(&self) -> String {
+    pub(super) fn notice(&self) -> Option<String> {
         match self {
-            Self::Submitted(id) => format!(lesportal_ui::zh!("invoke.submitted"), id = id),
-            Self::Confirmation(_) => lesportal_ui::zh!("invoke.confirmRisk").into(),
+            Self::Submitted(_) => None,
+            Self::Confirmation(_) => Some(lesportal_ui::zh!("invoke.confirmRisk").into()),
         }
     }
 }
@@ -494,7 +494,7 @@ impl Library {
         &mut self,
         c: &Catalog,
         command: PanelCommand,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         let (reply, result) = match command {
             PanelCommand::Submit {
                 target,
@@ -572,7 +572,7 @@ impl Library {
         if let Some(reply) = reply {
             let _ = reply.try_send(result.clone());
         }
-        result.map(|()| lesportal_ui::zh!("invoke.saved").into())
+        result.map(|()| Some(lesportal_ui::zh!("invoke.saved").into()))
     }
 
     pub(super) fn bind_target(

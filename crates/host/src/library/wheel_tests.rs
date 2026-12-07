@@ -154,6 +154,7 @@ fn check_task(
             .iter()
             .any(|t| t.id == id && t.status == "已完成")
     });
+    assert_eq!(state.notice, None, "正常提交动作后主页面应保持安静");
     let task = state.activity.tasks.iter().find(|t| t.id == id).unwrap();
     assert_eq!(
         (
