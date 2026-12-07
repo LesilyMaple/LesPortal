@@ -24,7 +24,9 @@ fn feedback_revocation_expiry_and_permanent_copy_receipts() -> CatalogResult<()>
             .unwrap()
             .permit)
     };
+    assert!(!catalog.activity_preferences(&packages)?[PLUGIN].notify);
     catalog.set_feedback_mode(PLUGIN, "example-hash", "local", "copy")?;
+    assert!(!catalog.activity_preferences(&packages)?[PLUGIN].notify);
     assert!(
         catalog
             .set_feedback_mode(PLUGIN, "older-hash", "local", "copy")
@@ -234,9 +236,42 @@ fn v10_risk_migration_keeps_restrictions_and_defaults_allow_after_upgrade() -> C
             let version: i64 = catalog
                 .connection()?
                 .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 12);
+            assert_eq!(version, 13);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn v12_plugin_notifications_require_opt_in_after_upgrade() -> CatalogResult<()> {
+    let root = tempfile::tempdir()?;
+    let catalog = Catalog::open(root.path())?;
+    {
+        let db = catalog.connection()?;
+        db.execute_batch(
+            "ALTER TABLE activity_preferences DROP COLUMN notify;
+             ALTER TABLE activity_preferences ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
+             PRAGMA user_version=12;",
+        )?;
+        db.execute(
+            "INSERT INTO installations(plugin_id,manifest,content_hash,source) VALUES(?1,?2,'hash','local')",
+            params![PLUGIN, MANIFEST],
+        )?;
+        db.execute(
+            "INSERT INTO activity_preferences(plugin_id,detail_days,feedback) VALUES(?1,7,'task')",
+            [PLUGIN],
+        )?;
+    }
+    drop(catalog);
+    let catalog = Catalog::open(root.path())?;
+    let prefs = catalog.activity_preferences(&catalog.list()?)?;
+    assert!(!prefs[PLUGIN].notify);
+    assert_eq!(prefs[PLUGIN].detail_days, 7);
+    assert_eq!(prefs[PLUGIN].feedback, "task");
+    catalog.set_feedback_notify(PLUGIN, true)?;
+    drop(catalog);
+    let reopened = Catalog::open(root.path())?;
+    assert!(reopened.activity_preferences(&reopened.list()?)?[PLUGIN].notify);
     Ok(())
 }
 

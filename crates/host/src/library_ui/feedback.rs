@@ -563,7 +563,7 @@ impl LibraryWindow {
         let plugin = &package.manifest.plugin_id;
         let pref = self.state.activity.prefs.get(plugin);
         let mode = pref.map_or("auto", |p| p.feedback.as_str());
-        let notify = pref.is_none_or(|p| p.notify);
+        let notify = self.state.activity.notifications_enabled(plugin);
         let mut row = div().flex().flex_wrap().items_center().gap_2();
         for (i, (value, title)) in [
             ("auto", zh!("feedback.auto")),
@@ -812,7 +812,7 @@ impl LibraryWindow {
         {
             let plugin = &item.plugin;
             let e = &item.execution;
-            let pref = self.state.activity.prefs.get(plugin);
+            let notify = self.state.activity.notifications_enabled(plugin);
             let pkg = self
                 .state
                 .packages
@@ -885,7 +885,7 @@ impl LibraryWindow {
                         });
                     }
                 }
-                if item.plan.notify && access.notification && pref.is_none_or(|p| p.notify) {
+                if item.plan.notify && access.notification && notify {
                     let status = match &e.state {
                         ExecutionState::Failed { code, .. } => {
                             format!(lesportal_ui::zh!("feedback.errorCode"), code = code)

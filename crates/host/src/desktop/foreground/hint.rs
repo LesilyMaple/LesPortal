@@ -1,4 +1,4 @@
-use super::{GrantError, Source, front, observe::Observer, thread_pid};
+use super::{GrantError, LaunchNotice, Source, front, observe::Observer, thread_pid};
 use std::{
     sync::{
         Arc, Mutex, Weak,
@@ -41,11 +41,11 @@ pub(crate) enum HintCommand {
         token: usize,
         retire: bool,
     },
-    Notice(String),
+    Notice(LaunchNotice),
 }
 impl HintCommand {
     /// Called on the GPUI thread outside any App/window update borrow.
-    pub(crate) fn handle(self) -> Option<String> {
+    pub(crate) fn handle(self) -> Option<LaunchNotice> {
         match self {
             Self::Show {
                 token,
@@ -55,7 +55,7 @@ impl HintCommand {
                 let _ = reply.try_send(show_now(token, deadline));
             }
             Self::Hide { token, retire } => hide_now(token, retire),
-            Self::Notice(text) => return Some(text),
+            Self::Notice(notice) => return Some(notice),
         }
         None
     }
@@ -265,8 +265,8 @@ pub(super) fn hide(token: usize, retire: bool) {
         let _ = hint.commands.try_send(HintCommand::Hide { token, retire });
     }
 }
-pub(super) fn notice(message: String) {
+pub(super) fn notice(notice: LaunchNotice) {
     if let Some(hint) = HINT.lock().unwrap().as_ref() {
-        let _ = hint.commands.try_send(HintCommand::Notice(message));
+        let _ = hint.commands.try_send(HintCommand::Notice(notice));
     }
 }

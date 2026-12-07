@@ -265,10 +265,10 @@ impl Library {
             .as_ref()
             .filter(|_| parent.is_none() && pkg.manifest.foreground_window(action).is_some())
             .cloned();
-        if let Some(source) = &foreground {
-            source.enroll(pkg.manifest.action_title(def));
-        }
         let execution = Uuid::new_v4().to_string();
+        if let Some(source) = &foreground {
+            source.enroll(id, pkg.manifest.action_title(def), &execution);
+        }
         let root = parent
             .as_ref()
             .map(|(_, root)| root)

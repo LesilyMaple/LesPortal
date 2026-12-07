@@ -113,4 +113,4 @@ ENG-Q07 覆盖字段、类型、默认值、版本语法、参数策略、ID 命
 
 `contextInputs` 是可选映射。键 `app` 和 `selection` 分别表示打开入口前的应用名和单段文本选区，值为当前动作输入对象的文本字段名。插件须在 `requestedPermissions` 中声明相应的 `context.app` 或 `context.selection`，供用户在导入和启用时核对。示例的 `print-selection` 可用于核对实际收到的值。
 
-`feedback` 可省略，或声明 `task`、`window`。用户可按插件覆盖建议，单独授权自动复制文本或关闭系统通知。标准输出中的 `text` 用于文本呈现，`file` 可指向本地文件。用户点击文件按钮时由资源管理器定位文件。正文和错误代码可在任务中心核对。旧包省略这些字段时继续按原契约握手。[正式示例](../examples/process-plugin/package/manifest.json) · [清单验证](../crates/protocol/src/manifest.rs)
+`feedback` 可省略，或声明 `task`、`window`。用户可按插件覆盖建议或单独授权自动复制文本。Windows 通知默认关闭，只有用户为该插件开启系统通知后，Host 才可发送。标准输出中的 `text` 用于文本呈现，`file` 可指向本地文件。用户点击文件按钮时由资源管理器定位文件。正文和错误代码可在任务中心核对。旧包省略这些字段时继续按原契约握手。[正式示例](../examples/process-plugin/package/manifest.json) · [清单验证](../crates/protocol/src/manifest.rs)

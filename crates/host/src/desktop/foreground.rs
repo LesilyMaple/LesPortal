@@ -101,13 +101,19 @@ impl Previous {
     }
 }
 
+pub(crate) struct LaunchNotice {
+    pub plugin: String,
+    pub action_title: String,
+    pub execution: String,
+}
+
 #[derive(Default)]
 struct Stage {
     released: Option<Stamp>,
     expected: Option<(usize, u32)>,
     granted: Option<Grant>,
     outcome: Option<&'static str>,
-    label: String,
+    notice: Option<LaunchNotice>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Contact {
@@ -258,8 +264,12 @@ impl Source {
             Arc::downgrade(&self.surface)
         }
     }
-    pub(crate) fn enroll(&self, label: &str) {
-        self.stage.lock().unwrap().label = label.to_owned();
+    pub(crate) fn enroll(&self, plugin: &str, action_title: &str, execution: &str) {
+        self.stage.lock().unwrap().notice = Some(LaunchNotice {
+            plugin: plugin.to_owned(),
+            action_title: action_title.to_owned(),
+            execution: execution.to_owned(),
+        });
         self.enrolled.store(true, Ordering::Release);
     }
     pub(crate) fn enrolled(&self) -> bool {
@@ -396,15 +406,12 @@ impl Source {
         s.outcome = Some(status);
         let notify = !matches!(status, "activated" | "cancelled" | "legacy")
             && (self.entry != "panel" || s.released.is_some() || !self.surface.visible());
-        let label = std::mem::take(&mut s.label);
+        let notice = s.notice.take();
         drop(s);
         self.hide_hint();
         let _ = self.changed.try_send(());
-        if notify {
-            hint::notice(format!(
-                lesportal_ui::zh!("foreground.failed"),
-                title = label
-            ));
+        if notify && let Some(notice) = notice {
+            hint::notice(notice);
         }
         let _ = self.completed.try_send(status);
     }

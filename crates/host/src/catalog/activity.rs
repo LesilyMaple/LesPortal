@@ -135,7 +135,7 @@ impl Default for Preferences {
         Self {
             permit: FeedbackPermit::default(),
             feedback: "auto".into(),
-            notify: true,
+            notify: false,
             detail_days: 0,
             risk: RiskPolicy::default(),
         }
@@ -594,7 +594,7 @@ impl Catalog {
         let db = self.connection()?;
         let mut stmt = db.prepare("SELECT i.plugin_id,coalesce(p.detail_days,0),p.risk_override,
             CASE WHEN p.feedback != 'copy' OR (p.feedback_hash = i.content_hash AND p.feedback_source = i.source) THEN p.feedback ELSE 'auto' END,
-            coalesce(p.notify,1),i.state,i.content_hash,i.source
+            coalesce(p.notify,0),i.state,i.content_hash,i.source
             FROM installations i LEFT JOIN activity_preferences p USING(plugin_id)")?;
         Ok(stmt
             .query_map([], |r| {
@@ -1070,7 +1070,11 @@ impl Catalog {
                 }
             }
             FeedbackChannel::Notification => {
-                let allowed: bool = tx.query_row("SELECT coalesce((SELECT notify FROM activity_preferences WHERE plugin_id=?1),1)", [plugin], |r| r.get(0))?;
+                let allowed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM activity_preferences WHERE plugin_id=?1 AND notify)",
+                    [plugin],
+                    |r| r.get(0),
+                )?;
                 if !allowed {
                     return Err(lesportal_ui::zh!("feedback.notificationDisabled").into());
                 }

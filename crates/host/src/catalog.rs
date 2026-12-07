@@ -169,7 +169,7 @@ impl Catalog {
                 );
                 PRAGMA user_version = 1;",
             )?,
-            1..=12 => {}
+            1..=13 => {}
             other => return Err(format!("不支持的平台数据库版本 {other}").into()),
         }
         if schema < 2 {
@@ -230,6 +230,9 @@ impl Catalog {
         }
         if schema < 12 {
             ai::migrate(&tx)?;
+        }
+        if schema < 13 {
+            presentation::migrate_notification_default(&tx)?;
         }
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS task_history_time ON task_history(submitted)",

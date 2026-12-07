@@ -20,12 +20,14 @@ impl LibraryWindow {
                     "targetUnavailable" => lesportal_ui::zh!("clipboard.pasteNoTarget"),
                     _ => lesportal_ui::zh!("clipboard.pasteRejected"),
                 };
-                if !desktop.show_notification(lesportal_ui::zh!("clipboard.pasteTitle"), text) {
-                    crate::plugin_process::host_log(format_args!(
-                        "event=clipboard_paste_notice_failed execution_id={id} system_error={:?}",
-                        std::io::Error::last_os_error().raw_os_error()
-                    ));
-                }
+                state.activity.notify_if_enabled(plugin, || {
+                    if !desktop.show_notification(lesportal_ui::zh!("clipboard.pasteTitle"), text) {
+                        crate::plugin_process::host_log(format_args!(
+                            "event=clipboard_paste_notice_failed execution_id={id} system_error={:?}",
+                            std::io::Error::last_os_error().raw_os_error()
+                        ));
+                    }
+                });
             }
         }
     }

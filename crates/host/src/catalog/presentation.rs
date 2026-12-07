@@ -11,6 +11,17 @@ pub(crate) fn migrate(db: &Connection) -> CatalogResult<()> {
     Ok(())
 }
 
+pub(super) fn migrate_notification_default(db: &Connection) -> CatalogResult<()> {
+    // A legacy 1 was also written when users edited an unrelated preference.
+    // Start with notifications off until the user explicitly enables the channel.
+    db.execute_batch(
+        "ALTER TABLE activity_preferences DROP COLUMN notify;
+         ALTER TABLE activity_preferences ADD COLUMN notify INTEGER NOT NULL DEFAULT 0;
+         PRAGMA user_version=13;",
+    )?;
+    Ok(())
+}
+
 impl Catalog {
     pub(crate) fn set_feedback_mode(
         &self,

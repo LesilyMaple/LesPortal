@@ -63,6 +63,27 @@ pub(crate) enum TrayCommand {
     Quit,
 }
 
+pub(crate) struct WheelNotice {
+    pub plugin: Option<String>,
+    pub reason: String,
+}
+
+impl WheelNotice {
+    fn platform(reason: impl Into<String>) -> Self {
+        Self {
+            plugin: None,
+            reason: reason.into(),
+        }
+    }
+
+    fn plugin(plugin: String, reason: String) -> Self {
+        Self {
+            plugin: Some(plugin),
+            reason,
+        }
+    }
+}
+
 struct Registration {
     tray: TrayGesture,
     open_panel: async_channel::Sender<PanelRequest>,
@@ -249,7 +270,7 @@ impl Desktop {
         commands: Sender<Command>,
         tray_commands: async_channel::Sender<TrayCommand>,
         open_panel: async_channel::Sender<PanelRequest>,
-        wheel_notices: async_channel::Sender<String>,
+        wheel_notices: async_channel::Sender<WheelNotice>,
         platform_dir: PathBuf,
     ) -> Option<Self> {
         let RawWindowHandle::Win32(native) = HasWindowHandle::window_handle(window).ok()?.as_raw()
@@ -269,10 +290,10 @@ impl Desktop {
         ) {
             Ok(driver) => Some(driver),
             Err(reason) => {
-                let _ = wheel_notices.try_send(format!(
+                let _ = wheel_notices.try_send(WheelNotice::platform(format!(
                     lesportal_ui::zh!("wheel.runtime.unavailable"),
                     reason
-                ));
+                )));
                 None
             }
         };

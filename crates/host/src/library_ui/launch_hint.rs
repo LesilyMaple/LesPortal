@@ -39,16 +39,26 @@ pub(super) fn install(
             std::io::Error::last_os_error().raw_os_error()
         ));
     }
-    cx.spawn(async move |_, _| {
+    cx.spawn(async move |view, cx| {
         let _observer = observer;
         while let Ok(command) = rx.recv().await {
-            if let Some(text) = command.handle()
-                && !desktop.show_notification(lesportal_ui::zh!("foreground.title"), &text)
-            {
-                crate::plugin_process::host_log(format_args!(
-                    "event=foreground_notification_failed system_error={:?}",
-                    std::io::Error::last_os_error().raw_os_error()
-                ));
+            if let Some(notice) = command.handle() {
+                let _ = view.read_with(cx, |view, _| {
+                    view.state.activity.notify_if_enabled(&notice.plugin, || {
+                        let message = format!(
+                            lesportal_ui::zh!("foreground.failed"),
+                            title = notice.action_title
+                        );
+                        if !desktop.show_notification(lesportal_ui::zh!("foreground.title"), &message)
+                        {
+                            crate::plugin_process::host_log(format_args!(
+                                "event=foreground_notification_failed execution_id={} system_error={:?}",
+                                notice.execution,
+                                std::io::Error::last_os_error().raw_os_error()
+                            ));
+                        }
+                    });
+                });
             }
         }
     })

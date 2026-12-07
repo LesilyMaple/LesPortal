@@ -7,7 +7,7 @@ mod shell;
 mod target;
 mod timing;
 
-use super::{TargetContext, context, selection::Stamp};
+use super::{TargetContext, WheelNotice, context, selection::Stamp};
 use crate::{
     catalog::wheel::{WheelBinding, WheelLayout, app_key},
     library::{
@@ -58,7 +58,7 @@ struct Inputs {
     appearance: Appearance,
 }
 type Latest = Arc<Mutex<Option<Arc<Inputs>>>>;
-type Notices = async_channel::Sender<String>;
+type Notices = async_channel::Sender<WheelNotice>;
 
 pub(super) struct Driver {
     latest: Latest,
@@ -231,10 +231,11 @@ fn dispatch_worker(
         .spawn(move || {
             for request in requests {
                 let previous = request.foreground;
+                let plugin = request.trigger.binding.target.plugin.clone();
                 let (trigger, context) = match request.resolve(&commands) {
                     Ok(resolved) => resolved,
                     Err(reason) => {
-                        let _ = notices.try_send(reason);
+                        let _ = notices.try_send(WheelNotice::plugin(plugin, reason));
                         continue;
                     }
                 };
@@ -256,7 +257,8 @@ fn dispatch_worker(
                 }
                 match response.recv_blocking() {
                     Ok(Err(reason)) => {
-                        let _ = notices.try_send(format!(zh!("wheel.runtime.failed"), reason));
+                        let reason = format!(zh!("wheel.runtime.failed"), reason);
+                        let _ = notices.try_send(WheelNotice::plugin(plugin, reason));
                     }
                     Ok(Ok(PanelReceipt::Confirmation(_) | PanelReceipt::Submitted(_))) => {}
                     Err(_) => break,
@@ -695,7 +697,7 @@ fn cancel_paint(id: usize, hwnd: HWND, reason: String) {
             };
             g.phase = Phase::Cancelled;
         }
-        let _ = d.notices.try_send(reason);
+        let _ = d.notices.try_send(WheelNotice::platform(reason));
     });
     overlay::hide_gesture(hwnd, id);
 }

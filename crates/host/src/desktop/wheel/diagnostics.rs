@@ -1,4 +1,4 @@
-use super::{Notices, replay::ReplayFailure};
+use super::{Notices, WheelNotice, replay::ReplayFailure};
 use lesportal_ui::zh;
 use std::{
     cell::RefCell,
@@ -93,7 +93,7 @@ fn notify(notices: &Notices, stale: bool, error: Option<String>) {
         message.push_str(&format!(zh!("wheel.runtime.replayLogFailed"), error));
     }
     if !message.is_empty() {
-        let _ = notices.try_send(message);
+        let _ = notices.try_send(WheelNotice::platform(message));
     }
 }
 
@@ -235,7 +235,9 @@ mod tests {
         reporter.report(&issue(false));
         drop(reporter);
         worker.join().unwrap();
-        assert_eq!(rx.try_recv().unwrap(), zh!("wheel.runtime.replay"));
+        let notice = rx.try_recv().unwrap();
+        assert_eq!(notice.plugin, None);
+        assert_eq!(notice.reason, zh!("wheel.runtime.replay"));
         assert!(rx.try_recv().is_err());
         let log = fs::read_to_string(dir.join(NAME)).unwrap();
         assert!(log.contains("gesture_id=17 outcome=stale stage=new_input"));
@@ -274,8 +276,9 @@ mod tests {
         drop(reporter);
         worker.join().unwrap();
         let notice = rx.try_recv().unwrap();
-        assert!(notice.contains(zh!("wheel.runtime.replay")));
-        assert!(notice.contains(zh!("wheel.runtime.replayLogUnsafe")));
+        assert_eq!(notice.plugin, None);
+        assert!(notice.reason.contains(zh!("wheel.runtime.replay")));
+        assert!(notice.reason.contains(zh!("wheel.runtime.replayLogUnsafe")));
         assert_eq!(fs::read(&other).unwrap(), HEADER);
         fs::remove_file(dir.join(NAME)).unwrap();
         fs::write(dir.join(NAME), b"unrelated file").unwrap();

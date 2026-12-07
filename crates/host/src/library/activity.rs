@@ -256,6 +256,20 @@ impl ActivityState {
             _ => "task",
         }
     }
+
+    pub(crate) fn notifications_enabled(&self, plugin: &str) -> bool {
+        self.prefs.get(plugin).is_some_and(|p| p.notify)
+    }
+
+    pub(crate) fn notify_if_enabled(&self, plugin: &str, send: impl FnOnce()) {
+        if let Some(pref) = self.prefs.get(plugin).filter(|p| p.notify) {
+            let _ = pref.permit.present(|access| {
+                if access.notification {
+                    send();
+                }
+            });
+        }
+    }
 }
 
 impl RiskPrompt {
@@ -391,7 +405,7 @@ impl Library {
             });
             let mode = activity.feedback_mode(plugin, action);
             let pref = activity.prefs.get(plugin);
-            let notify = pref.is_none_or(|p| p.notify);
+            let notify = activity.notifications_enabled(plugin);
             let plan = (mode != "task" || notify).then(|| FeedbackPlan {
                 permit: pref.map(|p| p.permit.clone()).unwrap_or_default(),
                 package_scope: package.map(|p| (p.content_hash.clone(), p.source.clone())),

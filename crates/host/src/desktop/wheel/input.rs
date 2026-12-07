@@ -248,7 +248,7 @@ impl DriverState {
                 || p.1.abs_diff(b.start.1) > b.threshold.1 as u32)
                 && let Some(reason) = b.reason.take()
             {
-                let _ = self.notices.try_send(reason);
+                let _ = self.notices.try_send(WheelNotice::platform(reason));
             }
             return;
         }
@@ -306,20 +306,26 @@ impl DriverState {
             Release::Cancel => post(HIDE, g.id),
             Release::Slot(slot) => {
                 post(HIDE, g.id);
+                let source = g.active();
                 if !g.target.valid() {
-                    let _ = self
-                        .notices
-                        .try_send(zh!("wheel.runtime.targetBlocked").into());
+                    let plugin = source
+                        .and_then(|s| s.slots[slot as usize].as_ref())
+                        .map(|pick| pick.binding.target.plugin.clone());
+                    let _ = self.notices.try_send(WheelNotice {
+                        plugin,
+                        reason: zh!("wheel.runtime.targetBlocked").into(),
+                    });
                     return RightRelease::Consumed;
                 }
-                if let Some(source) = g.active()
+                if let Some(source) = source
                     && let Some(pick) = &source.slots[slot as usize]
                 {
                     match pick.contract.clone() {
                         Err(reason) => {
-                            let _ = self
-                                .notices
-                                .try_send(format!(zh!("wheel.runtime.invalidSlot"), reason));
+                            let _ = self.notices.try_send(WheelNotice::plugin(
+                                pick.binding.target.plugin.clone(),
+                                format!(zh!("wheel.runtime.invalidSlot"), reason),
+                            ));
                         }
                         Ok(contract) => {
                             let request = Dispatch {
@@ -360,7 +366,9 @@ impl DriverState {
                                 selected_at: Instant::now(),
                             };
                             if self.dispatch.send(request).is_err() {
-                                let _ = self.notices.try_send(zh!("wheel.runtime.stopped").into());
+                                let _ = self.notices.try_send(WheelNotice::platform(
+                                    zh!("wheel.runtime.stopped"),
+                                ));
                             }
                         }
                     }

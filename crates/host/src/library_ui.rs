@@ -96,7 +96,7 @@ impl LibraryWindow {
         let chord_input = cx.new(|cx| InputState::new(window, cx).placeholder("Ctrl+Alt+J"));
         let (tray_tx, tray_rx) = async_channel::unbounded();
         let (open_tx, open_rx) = async_channel::bounded(1);
-        let (wheel_tx, wheel_rx) = async_channel::unbounded::<String>();
+        let (wheel_tx, wheel_rx) = async_channel::unbounded();
         let desktop_settings = desktop_settings::DesktopSettings::new(window, cx);
         let desktop = crate::desktop::Desktop::install(
             window,
@@ -120,13 +120,23 @@ impl LibraryWindow {
             })
             .detach();
             cx.spawn_in(window, async move |view, cx| {
-                while let Ok(reason) = wheel_rx.recv().await {
+                while let Ok(notice) = wheel_rx.recv().await {
                     if view
                         .update(cx, |v, cx| {
                             if let Some(d) = &v.desktop {
-                                d.show_notification(lesportal_ui::zh!("host.wheel.title"), &reason);
+                                let send = || {
+                                    d.show_notification(
+                                        lesportal_ui::zh!("host.wheel.title"),
+                                        &notice.reason,
+                                    );
+                                };
+                                if let Some(plugin) = &notice.plugin {
+                                    v.state.activity.notify_if_enabled(plugin, send);
+                                } else {
+                                    send();
+                                }
                             }
-                            v.local_error = Some(reason);
+                            v.local_error = Some(notice.reason);
                             cx.notify();
                         })
                         .is_err()

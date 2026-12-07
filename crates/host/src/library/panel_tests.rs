@@ -203,6 +203,8 @@ fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
     catalog
         .set_feedback_mode(PLUGIN, "synthetic", "local", "task")
         .unwrap();
+    // Opting in after completion must not send a notification for the older task.
+    catalog.set_feedback_notify(PLUGIN, true).unwrap();
     catalog
         .set_feedback_mode(PLUGIN, "synthetic", "local", "copy")
         .unwrap();
@@ -225,6 +227,7 @@ fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
     };
     assert_eq!(&item.execution.id, id);
     assert_eq!(item.sequence, 1);
+    assert!(!item.plan.notify);
     assert!(
         item.plan
             .permit
