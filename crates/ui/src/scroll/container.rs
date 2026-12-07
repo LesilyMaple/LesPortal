@@ -1,6 +1,12 @@
 use gpui_kit::{
     AnyElement, App, Axis, Div, Element, ElementId, Entity, IntoElement, RenderOnce, ScrollHandle,
-    Stateful, UniformList, UniformListScrollHandle, Window, prelude::*,
+    Stateful, UniformList, UniformListScrollHandle, Window,
+    component::{
+        ActiveTheme, Colorize,
+        scroll::{Scrollbar, ScrollbarMode},
+    },
+    prelude::*,
+    px, transparent_black,
 };
 use std::rc::Rc;
 
@@ -13,6 +19,7 @@ pub struct ScrollContainer {
     id: ElementId,
     axis: Axis,
     map_vertical: bool,
+    show_scrollbar: bool,
     content: Content,
 }
 
@@ -52,6 +59,25 @@ impl MountedViewport {
             Handle::Custom(entity) => entity.read(cx).clone(),
         }
     }
+
+    pub(super) fn scrollbar(&self, axis: Axis, cx: &App) -> Scrollbar {
+        let bar = match &self.source {
+            Handle::Managed(handle) => Scrollbar::new(handle),
+            Handle::Uniform(list) => Scrollbar::new(list),
+            Handle::Custom(entity) => Scrollbar::new(entity.read(cx)),
+        };
+        let theme = cx.theme();
+        let normal = theme.muted_foreground.alpha(1.);
+        let active = theme.foreground.alpha(1.);
+        let hover = active.mix(normal, 0.5);
+        bar.axis(axis).mode(ScrollbarMode::Always).styles(|styles| {
+            styles
+                .track(|track| track.width(px(16.)).bg(transparent_black()))
+                .thumb(|thumb| thumb.width(px(6.)).radius(px(4.)).bg(normal))
+                .thumb_hover(|thumb| thumb.width(px(8.)).bg(hover))
+                .thumb_active(|thumb| thumb.width(px(8.)).bg(active))
+        })
+    }
 }
 
 impl ScrollContainer {
@@ -70,6 +96,7 @@ impl ScrollContainer {
             id: Element::id(&viewport).expect("a stateful div has an ID"),
             axis,
             map_vertical: false,
+            show_scrollbar: false,
             content: Content::Div(viewport),
         }
     }
@@ -104,11 +131,18 @@ impl ScrollContainer {
             id,
             axis,
             map_vertical: false,
+            show_scrollbar: false,
             content: Content::Tracked {
                 handle,
                 child: child.into_any_element(),
             },
         }
+    }
+
+    /// Show a draggable scrollbar on this axis whenever content exceeds the viewport.
+    pub fn with_scrollbar(mut self) -> Self {
+        self.show_scrollbar = true;
+        self
     }
 
     /// Let an isolated horizontal strip use an ordinary vertical wheel to move sideways.
@@ -168,6 +202,13 @@ impl RenderOnce for ScrollContainer {
             }
             Content::Tracked { child, .. } => child,
         };
-        InputRegion::new(self.id, self.axis, self.map_vertical, viewport, child)
+        InputRegion::new(
+            self.id,
+            self.axis,
+            self.map_vertical,
+            self.show_scrollbar,
+            viewport,
+            child,
+        )
     }
 }

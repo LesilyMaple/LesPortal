@@ -12,6 +12,7 @@ pub(super) struct InputRegion {
     id: ElementId,
     axis: Axis,
     map_vertical: bool,
+    show_scrollbar: bool,
     viewport: Entity<MountedViewport>,
     child: AnyElement,
 }
@@ -21,6 +22,7 @@ impl InputRegion {
         id: ElementId,
         axis: Axis,
         map_vertical: bool,
+        show_scrollbar: bool,
         viewport: Entity<MountedViewport>,
         child: AnyElement,
     ) -> Self {
@@ -28,6 +30,7 @@ impl InputRegion {
             id,
             axis,
             map_vertical,
+            show_scrollbar,
             viewport,
             child,
         }
@@ -44,7 +47,7 @@ impl IntoElement for InputRegion {
 
 impl Element for InputRegion {
     type RequestLayoutState = ();
-    type PrepaintState = HitboxId;
+    type PrepaintState = (HitboxId, Option<AnyElement>);
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -75,7 +78,20 @@ impl Element for InputRegion {
     ) -> Self::PrepaintState {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.child.prepaint(window, cx);
-        hitbox.id
+        // Lay out the overlay against the finished viewport. The child keeps its own
+        // flex sizing, scroll origin, and (for virtual lists) measured content extent.
+        let scrollbar = self.show_scrollbar.then(|| {
+            let mut bar = self
+                .viewport
+                .read(cx)
+                .scrollbar(self.axis, cx)
+                .id(ElementId::View(self.viewport.entity_id()))
+                .viewport_bounds(bounds)
+                .into_any_element();
+            bar.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+            bar
+        });
+        (hitbox.id, scrollbar)
     }
 
     fn paint(
@@ -84,7 +100,7 @@ impl Element for InputRegion {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
+        (hitbox, scrollbar): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -95,6 +111,9 @@ impl Element for InputRegion {
             }
         });
         self.child.paint(window, cx);
+        if let Some(scrollbar) = scrollbar {
+            scrollbar.paint(window, cx);
+        }
         // Capture runs in registration order. The deepest scrollable child gets the first chance.
         let hitbox = *hitbox;
         let viewport = self.viewport.downgrade();

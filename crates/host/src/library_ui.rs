@@ -37,6 +37,9 @@ use crate::library::{
 };
 use crate::session::{ExecutionState, ForceStopState, SessionPhase};
 
+// Keep text and focus outlines clear of the scrollbar's 16 DIP hit area.
+const SCROLLBAR_GUTTER: gpui_kit::Pixels = gpui_kit::px(20.);
+
 pub(crate) struct LibraryWindow {
     palette: Option<(
         gpui_kit::AnyWindowHandle,
@@ -976,15 +979,25 @@ impl LibraryWindow {
                 );
             if let Some(value) = value {
                 let key = format!("{source}/{}/{item_key}", package.manifest.plugin_id);
-                row = row.child(ScrollContainer::horizontal(
-                    div().id(key).w_full().min_w_0().flex().flex_row().child(
-                        Label::new(value)
-                            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                            .font_family("Consolas")
-                            .whitespace_nowrap()
-                            .flex_none(),
-                    ),
-                ));
+                row = row.child(
+                    ScrollContainer::horizontal(
+                        div()
+                            .id(key)
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .pb(SCROLLBAR_GUTTER)
+                            .child(
+                                Label::new(value)
+                                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                                    .font_family("Consolas")
+                                    .whitespace_nowrap()
+                                    .flex_none(),
+                            ),
+                    )
+                    .with_scrollbar(),
+                );
             }
             row
         };

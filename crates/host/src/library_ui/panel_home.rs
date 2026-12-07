@@ -317,7 +317,9 @@ impl LibraryWindow {
                 .collect::<Vec<_>>()
         });
         let count = self.home.visible.len();
-        let list = uniform_list("home-results", count, rows).size_full();
+        let list = uniform_list("home-results", count, rows)
+            .size_full()
+            .pr(SCROLLBAR_GUTTER);
         card = card.child(
             div()
                 .w_full()
@@ -325,7 +327,7 @@ impl LibraryWindow {
                 .rounded_lg()
                 .overflow_hidden()
                 .h(lesportal_ui::RESULT_ROW_HEIGHT * count.min(4) as f32)
-                .child(ScrollContainer::uniform_list(list, &self.home.scroll)),
+                .child(ScrollContainer::uniform_list(list, &self.home.scroll).with_scrollbar()),
         );
         card
     }

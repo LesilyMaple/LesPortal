@@ -214,19 +214,24 @@ impl LibraryWindow {
                     .child(Icon::default().path("icons/panels-top-left.svg").size_5())
                     .when(!compact, |v| v.child(Label::new("LesPortal").text_lg())),
             )
-            .child(ScrollContainer::vertical(
-                div().id("main-sidebar-scroll").flex_1().min_h_0().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_5()
-                        .px_3()
-                        .py_2()
-                        .child(triggers)
-                        .child(settings)
-                        .child(plugins),
-                ),
-            ))
+            .child(
+                ScrollContainer::vertical(
+                    div().id("main-sidebar-scroll").flex_1().min_h_0().child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_5()
+                            .pl_3()
+                            .when(compact, |v| v.pl_2())
+                            .pr(SCROLLBAR_GUTTER)
+                            .py_2()
+                            .child(triggers)
+                            .child(settings)
+                            .child(plugins),
+                    ),
+                )
+                .with_scrollbar(),
+            )
     }
 
     pub(super) fn settings_link(&self, page: ShellPage, cx: &mut Context<Self>) -> Button {
@@ -374,7 +379,9 @@ impl Render for LibraryWindow {
             .gap_4()
             .p_6()
             .min_w_0()
-            .when(window.viewport_size().width < px(540.), |v| v.p_3());
+            .when(window.viewport_size().width < px(540.), |v| {
+                v.p_3().pr(SCROLLBAR_GUTTER)
+            });
         if let Some(message) = self
             .local_error
             .clone()
@@ -446,14 +453,17 @@ impl Render for LibraryWindow {
                             .border_color(cx.theme().border)
                             .child(header),
                     )
-                    .child(ScrollContainer::vertical(
-                        div()
-                            .id(format!("{viewport}-content"))
-                            .size_full()
-                            .min_h_0()
-                            .flex_1()
-                            .child(content),
-                    )),
+                    .child(
+                        ScrollContainer::vertical(
+                            div()
+                                .id(format!("{viewport}-content"))
+                                .size_full()
+                                .min_h_0()
+                                .flex_1()
+                                .child(content),
+                        )
+                        .with_scrollbar(),
+                    ),
             )
     }
 }
