@@ -146,7 +146,8 @@ impl LibraryWindow {
             self.manager_matches(
                 p,
                 &query,
-                self.package_filter == "attention" && self.manager_summary(p).attention,
+                self.package_filter == "attention"
+                    && self.manager_summary(p).action == RowAction::Inspect,
             )
         });
         let target = visible
@@ -259,7 +260,7 @@ impl LibraryWindow {
                 .iter()
                 .filter_map(|p| {
                     let summary = self.manager_summary(p);
-                    self.manager_matches(p, &query, summary.attention)
+                    self.manager_matches(p, &query, summary.action == RowAction::Inspect)
                         .then_some((p, summary))
                 })
                 .collect();

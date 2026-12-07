@@ -11,7 +11,7 @@ pub(super) enum RowAction {
 pub(super) struct Summary {
     pub text: String,
     pub action: RowAction,
-    pub attention: bool,
+    pub note: Option<&'static str>,
 }
 
 impl LibraryWindow {
@@ -46,14 +46,7 @@ impl LibraryWindow {
         let (text, action) = if interrupted {
             (self.package_status(package), RowAction::Inspect)
         } else if stopping || upgrade.is_some_and(UpgradePhase::blocks) {
-            (
-                self.package_status(package),
-                if issue {
-                    RowAction::Inspect
-                } else {
-                    RowAction::Details
-                },
-            )
+            (self.package_status(package), RowAction::Details)
         } else if matches!(
             upgrade,
             Some(UpgradePhase::Inspecting | UpgradePhase::Preview)
@@ -85,23 +78,25 @@ impl LibraryWindow {
             } else {
                 zh!("manager.available")
             };
-            (
-                status.into(),
-                if issue {
-                    RowAction::Inspect
-                } else {
-                    RowAction::Disable
-                },
-            )
+            (status.into(), RowAction::Disable)
+        };
+        let note = if repair_settings {
+            Some(zh!("manager.repairConfiguration"))
+        } else if issue {
+            Some(zh!("manager.hostIssue"))
+        } else if dependencies && action != RowAction::Inspect {
+            Some(zh!("manager.dependencyIssue"))
+        } else {
+            None
         };
         Summary {
             text,
-            action,
-            attention: interrupted
-                || issue
-                || repair_settings
-                || dependencies
-                || action == RowAction::Inspect,
+            action: if note.is_some() {
+                RowAction::Inspect
+            } else {
+                action
+            },
+            note,
         }
     }
 }

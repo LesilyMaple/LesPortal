@@ -15,13 +15,17 @@ impl LibraryWindow {
         let focus = &self.manager.rows[id];
         let open_id = id.clone();
         let key_id = id.clone();
-        let status = if package.enabled {
+        let mut status = if package.enabled {
             format!(zh!("manager.enabledStatus"), summary.text)
         } else if summary.text == zh!("manager.disabled") {
             summary.text.clone()
         } else {
             format!(zh!("manager.disabledStatus"), summary.text)
         };
+        if let Some(note) = summary.note {
+            status.push_str(" · ");
+            status.push_str(note);
+        }
         let label = match summary.action {
             RowAction::Disable => zh!("manager.disable"),
             RowAction::Enable => zh!("manager.enable"),
