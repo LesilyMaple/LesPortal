@@ -1,5 +1,6 @@
 use super::*;
 use crate::library::GovernanceCommand;
+use crate::main_style::{self, AUXILIARY, CARD_TITLE};
 
 pub(super) struct SettingEditor {
     plugin: String,
@@ -12,74 +13,6 @@ pub(super) struct SettingEditor {
 }
 
 impl LibraryWindow {
-    pub(super) fn matches_filter(&self, p: &InstalledPackage) -> bool {
-        match self.package_filter {
-            "enabled" => p.enabled,
-            "disabled" => !p.enabled,
-            "capability" => !p.manifest.capabilities.is_empty(),
-            "service" => p.manifest.roles.iter().any(|r| r == "backgroundServices"),
-            "attention" => {
-                p.pending_uninstall.is_some()
-                    || self.state.issues.contains_key(&p.manifest.plugin_id)
-                    || self.state.dependency_issue(&p.manifest.plugin_id).is_some()
-                    || !p.unavailable_settings.is_empty()
-                    || !p.unavailable_configs.is_empty()
-            }
-            _ => true,
-        }
-    }
-    pub(super) fn package_filters(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let mut row = div().flex().flex_wrap().gap_2();
-        for (i, (key, name)) in [
-            ("all", lesportal_ui::zh!("host.governance.filterAll")),
-            (
-                "enabled",
-                lesportal_ui::zh!("host.governance.filterEnabled"),
-            ),
-            (
-                "disabled",
-                lesportal_ui::zh!("host.governance.filterDisabled"),
-            ),
-            (
-                "capability",
-                lesportal_ui::zh!("host.governance.filterProvider"),
-            ),
-            (
-                "service",
-                lesportal_ui::zh!("host.governance.filterBackground"),
-            ),
-            (
-                "attention",
-                lesportal_ui::zh!("host.governance.filterAttention"),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            row = row.child(
-                Button::new(("package-filter", i))
-                    .outline()
-                    .label(name)
-                    .selected(self.package_filter == key)
-                    .toggled(self.package_filter == key)
-                    .on_click(cx.listener(move |v, _, win, cx| {
-                        v.package_filter = key;
-                        if v.package().is_none_or(|p| !v.matches_filter(p))
-                            && let Some(id) = v
-                                .state
-                                .packages
-                                .iter()
-                                .find(|p| v.matches_filter(p))
-                                .map(|p| p.manifest.plugin_id.clone())
-                        {
-                            v.select(id, win, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        row
-    }
     pub(super) fn install_review(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let Some(review) = &self.state.install_review else {
             return div();
@@ -87,29 +20,25 @@ impl LibraryWindow {
         let pkg = &review.package;
         let m = &pkg.manifest;
         let token = review.token.clone();
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(Label::new(format!(lesportal_ui::zh!("library.installTitle"), m.name)).text_lg())
+        let mut panel = main_style::card(cx)
+            .child(
+                Label::new(format!(lesportal_ui::zh!("library.installTitle"), m.name))
+                    .text_size(CARD_TITLE),
+            )
             .child(Label::new(format!(
                 lesportal_ui::zh!("library.author"),
                 m.plugin_id, m.version, m.publisher.name
             )))
             .child(
                 Label::new(format!(lesportal_ui::zh!("library.origin"), pkg.source))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(AUXILIARY),
             )
             .child(
                 Label::new(format!(
                     lesportal_ui::zh!("library.fingerprint"),
                     pkg.content_hash
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                .text_size(AUXILIARY),
             )
             .child(
                 Label::new(format!(
@@ -120,23 +49,20 @@ impl LibraryWindow {
                         m.requested_permissions.join("、")
                     }
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                .text_size(AUXILIARY),
             )
-            .child(
-                Label::new(lesportal_ui::zh!("library.trustDetails"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-            );
+            .child(Label::new(lesportal_ui::zh!("library.trustDetails")).text_size(AUXILIARY));
         if let Some(url) = &m.publisher.url {
             panel = panel.child(
                 Label::new(format!(
                     lesportal_ui::zh!("host.governance.website"),
                     url = url
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                .text_size(AUXILIARY),
             );
         }
         for line in self.state.dependency_details(m) {
-            panel = panel.child(Label::new(line).text_size(lesportal_ui::SECONDARY_TEXT_SIZE));
+            panel = panel.child(Label::new(line).text_size(AUXILIARY));
         }
         panel.child(
             div()
@@ -144,7 +70,7 @@ impl LibraryWindow {
                 .flex_wrap()
                 .gap_2()
                 .child(
-                    Button::new("install-only")
+                    main_style::button("install-only")
                         .primary()
                         .label(lesportal_ui::zh!("library.installOnly"))
                         .disabled(self.pending.is_some())
@@ -162,7 +88,7 @@ impl LibraryWindow {
                         }),
                 )
                 .child(
-                    Button::new("install-trust-enable")
+                    main_style::button("install-trust-enable")
                         .outline()
                         .label(lesportal_ui::zh!("library.installEnable"))
                         .disabled(self.pending.is_some())
@@ -180,7 +106,7 @@ impl LibraryWindow {
                         }),
                 )
                 .child(
-                    Button::new("install-cancel")
+                    main_style::button("install-cancel")
                         .label(lesportal_ui::zh!("library.cancel"))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.send(
@@ -199,7 +125,7 @@ impl LibraryWindow {
         let m = &p.manifest;
         let mut panel = div().flex().flex_col().gap_2();
         for line in self.state.dependency_details(m) {
-            panel = panel.child(Label::new(line).text_size(lesportal_ui::SECONDARY_TEXT_SIZE));
+            panel = panel.child(Label::new(line).text_size(AUXILIARY));
         }
         for capability in &m.capabilities {
             panel = panel.child(
@@ -207,16 +133,16 @@ impl LibraryWindow {
                     lesportal_ui::zh!("host.governance.capability"),
                     capability.capability_id, capability.version, capability.action_id
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                .text_size(AUXILIARY),
             );
         }
         if m.settings.is_empty() && p.unavailable_settings.is_empty() {
             return panel;
         }
-        panel = panel.child(Label::new(lesportal_ui::zh!("library.settings")).text_lg());
+        panel =
+            panel.child(Label::new(lesportal_ui::zh!("library.settings")).text_size(CARD_TITLE));
         for line in &p.unavailable_settings {
-            panel =
-                panel.child(Label::new(line.clone()).text_size(lesportal_ui::SECONDARY_TEXT_SIZE));
+            panel = panel.child(Label::new(line.clone()).text_size(AUXILIARY));
         }
         for (n, f) in m.settings.iter().enumerate() {
             let secret = f.schema.has_sensitive_fields();
@@ -273,15 +199,15 @@ impl LibraryWindow {
                 .filter(|e| e.plugin == id && e.hash == hash && e.source == source && e.key == key)
             {
                 row = row
-                    .child(Input::new(&editor.input).aria_label(f.title.clone()))
+                    .child(main_style::input(&editor.input).aria_label(f.title.clone()))
                     .child(
-                        Button::new(("plugin-setting-save", n))
+                        main_style::button(("plugin-setting-save", n))
                             .label(lesportal_ui::zh!("host.governance.save"))
                             .disabled(self.pending.is_some())
                             .on_click(cx.listener(|v, _, _, cx| v.submit_setting(cx))),
                     )
                     .child(
-                        Button::new(("plugin-setting-cancel", n))
+                        main_style::button(("plugin-setting-cancel", n))
                             .label(lesportal_ui::zh!("library.cancel"))
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.setting_editor = None;
@@ -296,7 +222,7 @@ impl LibraryWindow {
                     label
                 };
                 row = row.child(
-                    Button::new(("plugin-setting-edit", n))
+                    main_style::button(("plugin-setting-edit", n))
                         .label(if secret {
                             lesportal_ui::zh!("host.governance.newValue")
                         } else {

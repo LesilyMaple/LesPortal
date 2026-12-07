@@ -1,85 +1,330 @@
+mod records;
+mod row;
+mod status;
+
 use super::*;
+use crate::main_style::{
+    self, AUXILIARY, BODY, CARD_GAP, CARD_TITLE, CONTROL_RADIUS, ROW_MIN_HEIGHT, STATUS_RADIUS,
+};
+use gpui_kit::{
+    Div, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    component::{
+        input::InputEvent,
+        list::ListItem,
+        menu::{DropdownMenu, PopupMenuItem},
+    },
+    px,
+};
+use lesportal_ui::zh;
+use status::{RowAction, Summary};
+use std::collections::HashMap;
+
+pub(super) struct ManagerList {
+    query: Entity<InputState>,
+    import_focus: FocusHandle,
+    empty_focus: FocusHandle,
+    reveal: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    rows: HashMap<String, FocusHandle>,
+    // Bind the inline approval to the bytes and source the user actually inspected.
+    trust: Option<(String, String, String)>,
+    retained_open: bool,
+    force_open: bool,
+}
+
+impl ManagerList {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder(zh!("manager.search")));
+        cx.subscribe_in(&query, window, |view, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.manager.trust = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            query,
+            import_focus: cx.focus_handle().tab_stop(true),
+            empty_focus: cx.focus_handle().tab_stop(false),
+            reveal: Default::default(),
+            rows: HashMap::new(),
+            trust: None,
+            retained_open: false,
+            force_open: false,
+        }
+    }
+}
+
+const FILTERS: [(&str, &str); 6] = [
+    ("all", zh!("manager.all")),
+    ("enabled", zh!("host.governance.filterEnabled")),
+    ("disabled", zh!("manager.disabled")),
+    ("attention", zh!("host.governance.filterAttention")),
+    ("capability", zh!("host.governance.filterProvider")),
+    ("service", zh!("host.governance.filterBackground")),
+];
 
 impl LibraryWindow {
-    pub(super) fn manager_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let mut body = div().flex().flex_col().gap_4();
-        let muted = cx.theme().muted_foreground;
-        if self.state.packages.is_empty() {
-            let (title, description) = if self.state.writable {
-                (
-                    lesportal_ui::zh!("library.empty"),
-                    lesportal_ui::zh!("library.emptyHint"),
-                )
-            } else if self.state.notice.is_some() {
-                (
-                    lesportal_ui::zh!("library.readFailed"),
-                    lesportal_ui::zh!("library.readHelp"),
-                )
+    fn manager_matches(&self, p: &InstalledPackage, query: &str, attention: bool) -> bool {
+        let filter = match self.package_filter {
+            "enabled" => p.enabled,
+            "disabled" => !p.enabled,
+            "attention" => attention,
+            "capability" => !p.manifest.capabilities.is_empty(),
+            "service" => p.manifest.roles.iter().any(|r| r == "backgroundServices"),
+            _ => true,
+        };
+        filter
+            && (query.is_empty()
+                || p.manifest.name.to_lowercase().contains(query)
+                || p.manifest.plugin_id.to_lowercase().contains(query))
+    }
+
+    fn manager_filter_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let filter = self.package_filter;
+        let label = FILTERS
+            .iter()
+            .find(|(key, _)| *key == filter)
+            .map_or(FILTERS[0].1, |(_, label)| *label);
+        let owner = cx.weak_entity();
+        main_style::button("manager-filter")
+            .outline()
+            .label(label)
+            .dropdown_caret(true)
+            .accessibility_label(format!(zh!("manager.filter"), label))
+            .dropdown_menu(move |mut menu, _, _| {
+                for (key, name) in FILTERS {
+                    let owner = owner.clone();
+                    menu = menu.item(PopupMenuItem::new(name).checked(filter == key).on_click(
+                        move |_, _, app| {
+                            let _ = owner.update(app, |view, cx| {
+                                view.package_filter = key;
+                                view.manager.trust = None;
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+    }
+
+    fn manager_import_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let owner = cx.weak_entity();
+        main_style::button("manager-import")
+            .track_focus(&self.manager.import_focus)
+            .primary()
+            .label(zh!("manager.import"))
+            .dropdown_caret(true)
+            .disabled(!self.state.writable || self.pending.is_some() || self.picking)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (zip, label) in [
+                    (true, zh!("manager.importZip")),
+                    (false, zh!("manager.importDirectory")),
+                ] {
+                    let owner = owner.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, win, app| {
+                        let _ =
+                            owner.update(app, |v, cx| v.pick_package_source(None, zip, win, cx));
+                    }));
+                }
+                menu
+            })
+    }
+
+    pub(super) fn clear_manager_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.package_filter = "all";
+        self.manager.trust = None;
+        self.manager
+            .query
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn focus_manager_row(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.manager.query.read(cx).value().trim().to_lowercase();
+        let mut visible = self.state.packages.iter().filter(|p| {
+            self.manager_matches(
+                p,
+                &query,
+                self.package_filter == "attention" && self.manager_summary(p).attention,
+            )
+        });
+        let target = visible
+            .clone()
+            .find(|p| p.manifest.plugin_id == id)
+            .or_else(|| visible.next());
+        if let Some(package) = target
+            && let Some(handle) = self.manager.rows.get(&package.manifest.plugin_id)
+        {
+            *self.manager.reveal.borrow_mut() = Some(package.manifest.plugin_id.clone());
+            handle.focus(window, cx);
+            cx.notify();
+        } else if self.state.packages.is_empty() {
+            if self.state.writable && self.pending.is_none() && !self.picking {
+                self.manager.import_focus.focus(window, cx);
             } else {
-                (
-                    lesportal_ui::zh!("library.loading"),
-                    lesportal_ui::zh!("library.loadingHint"),
-                )
-            };
-            let mut empty = Empty::new().header(
-                EmptyHeader::new()
-                    .title(EmptyTitle::new().text_2xl().child(Label::new(title)))
-                    .description(EmptyDescription::new().child(Label::new(description))),
-            );
-            if self.state.writable {
-                empty = empty.content(
-                    EmptyContent::new()
-                        .child(self.package_picker(None, cx).primary())
-                        .child(self.pick_source(None, true, cx).outline()),
-                );
+                self.manager.empty_focus.focus(window, cx);
             }
-            body = body.child(empty);
         } else {
-            body = body.child(
+            self.manager
+                .query
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+    }
+
+    fn manager_empty(&self, cx: &mut Context<Self>) -> Empty {
+        let (title, description) = if self.state.writable {
+            (zh!("manager.empty"), zh!("manager.emptyHint"))
+        } else if self.state.notice.is_some() {
+            (zh!("library.readFailed"), zh!("library.readHelp"))
+        } else {
+            (zh!("library.loading"), zh!("library.loadingHint"))
+        };
+        let mut empty = Empty::new().header(
+            EmptyHeader::new()
+                .title(EmptyTitle::new().child(Label::new(title).text_size(CARD_TITLE)))
+                .description(
+                    EmptyDescription::new().child(Label::new(description).text_size(AUXILIARY)),
+                ),
+        );
+        if self.state.writable {
+            empty = empty.content(EmptyContent::new().child(self.manager_import_menu(cx)));
+        }
+        empty
+    }
+
+    pub(super) fn manager_view(&mut self, cx: &mut Context<Self>) -> Div {
+        let query = self.manager.query.read(cx).value().trim().to_lowercase();
+        let mut body = div().flex().flex_col().gap(CARD_GAP);
+        self.manager.rows.retain(|id, _| {
+            self.state
+                .packages
+                .iter()
+                .any(|p| p.manifest.plugin_id == *id)
+        });
+        for package in &self.state.packages {
+            self.manager
+                .rows
+                .entry(package.manifest.plugin_id.clone())
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        }
+        let mut card = main_style::card(cx);
+        if self.state.packages.is_empty() {
+            card = card.child(
+                div()
+                    .id("manager-empty-state")
+                    .track_focus(&self.manager.empty_focus)
+                    .border_2()
+                    .rounded(CONTROL_RADIUS)
+                    .border_color(cx.theme().transparent)
+                    .focus(|s| s.border_color(cx.theme().ring))
+                    .child(self.manager_empty(cx)),
+            );
+        } else {
+            let title = format!(zh!("manager.installed"), self.state.packages.len());
+            card = card.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .child(Label::new(lesportal_ui::zh!("library.heading")).text_lg())
+                    .gap_2()
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(self.package_picker(None, cx).outline())
-                            .child(self.pick_source(None, true, cx).outline()),
-                    ),
+                        Label::new(title)
+                            .text_size(CARD_TITLE)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(self.manager_import_menu(cx)),
             );
-            body = body.child(self.package_filters(cx));
-            if self.state.packages.len() > 1 {
-                let mut nav = div().flex().flex_wrap().gap_2();
-                for (index, package) in self.state.packages.iter().enumerate() {
-                    if !self.matches_filter(package) {
-                        continue;
-                    }
-                    let id = package.manifest.plugin_id.clone();
-                    nav = nav.child(
-                        Button::new(("package", index))
-                            .outline()
-                            .selected(id == self.selected)
-                            .toggled(id == self.selected)
-                            .label(package.manifest.name.clone())
-                            .tooltip(package.manifest.plugin_id.clone())
-                            .on_click(cx.listener(move |v, _, win, cx| {
-                                v.select(id.clone(), win, cx);
-                            })),
-                    );
-                }
-                body = body.child(nav);
-            }
-            if let Some(package) = self.package().filter(|p| self.matches_filter(p)) {
-                body = body.child(self.details(package, cx));
-            } else if !self.state.packages.iter().any(|p| self.matches_filter(p)) {
-                body = body.child(
-                    Label::new(lesportal_ui::zh!("host.library.emptyFilter"))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w(px(140.)).child(
+                            main_style::input(&self.manager.query)
+                                .aria_label(zh!("manager.search"))
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(self.manager_filter_menu(cx)),
+            );
+            let rows: Vec<_> = self
+                .state
+                .packages
+                .iter()
+                .filter_map(|p| {
+                    let summary = self.manager_summary(p);
+                    self.manager_matches(p, &query, summary.attention)
+                        .then_some((p, summary))
+                })
+                .collect();
+            if rows.is_empty() {
+                card = card.child(
+                    Empty::new()
+                        .header(
+                            EmptyHeader::new().title(
+                                EmptyTitle::new()
+                                    .child(Label::new(zh!("manager.noMatches")).text_size(BODY)),
+                            ),
+                        )
+                        .content(
+                            EmptyContent::new().child(
+                                main_style::button("manager-clear")
+                                    .outline()
+                                    .label(zh!("manager.clear"))
+                                    .on_click(cx.listener(|v, _, win, cx| {
+                                        v.clear_manager_search(win, cx);
+                                        v.manager.query.read(cx).focus_handle(cx).focus(win, cx);
+                                    })),
+                            ),
+                        ),
                 );
             }
+            let mut list = div().flex().flex_col().min_w_0();
+            for (index, (package, summary)) in rows.iter().enumerate() {
+                let previous = index
+                    .checked_sub(1)
+                    .map(|i| rows[i].0.manifest.plugin_id.clone());
+                let next = rows
+                    .get(index + 1)
+                    .map(|(p, _)| p.manifest.plugin_id.clone());
+                list = list.child(self.manager_row(package, summary, previous, next, cx));
+            }
+            let ids: Vec<_> = rows
+                .iter()
+                .map(|(p, _)| p.manifest.plugin_id.clone())
+                .collect();
+            let reveal = self.manager.reveal.clone();
+            let scroll = self.manager_scroll.read(cx).clone();
+            card = card.child(list.on_children_prepainted(move |bounds, win, _| {
+                let Some(target) = reveal.borrow_mut().take() else {
+                    return;
+                };
+                let Some(row) = ids
+                    .iter()
+                    .position(|id| id == &target)
+                    .and_then(|i| bounds.get(i))
+                else {
+                    return;
+                };
+                let viewport = scroll.bounds();
+                let delta = if row.top() < viewport.top() {
+                    viewport.top() - row.top()
+                } else if row.bottom() > viewport.bottom() {
+                    viewport.bottom() - row.bottom()
+                } else {
+                    return;
+                };
+                let mut offset = scroll.offset();
+                offset.y += delta;
+                scroll.set_offset(offset);
+                win.refresh();
+            }));
         }
         for (id, progress) in &self.state.upgrades {
             if progress.phase == UpgradePhase::RecoveryFailed
@@ -89,123 +334,56 @@ impl LibraryWindow {
                     .iter()
                     .any(|p| &p.manifest.plugin_id == id)
             {
-                body = body.child(self.upgrade_panel(id, progress, cx));
+                body = body.child(
+                    main_style::card(cx)
+                        .child(
+                            Label::new(format!(zh!("manager.recovery"), id)).text_size(CARD_TITLE),
+                        )
+                        .child(self.upgrade_panel(id, progress, cx)),
+                );
             }
         }
+        body = body.child(card);
         if !self.state.force_uninstalls.is_empty() {
-            body = body.child(self.force_records(cx));
-        }
-        let previous = self
-            .state
-            .previous
-            .get(&self.selected)
-            .into_iter()
-            .flatten();
-        let current = self
-            .state
-            .sessions
-            .get(&self.selected)
-            .into_iter()
-            .flat_map(|s| &s.executions);
-        if let Some(latest) = self
-            .state
-            .sessions
-            .get(&self.selected)
-            .and_then(|s| s.executions.last())
-            && latest.result_current()
-            && let ExecutionState::Succeeded(value) = &latest.state
-        {
-            body = body.child(
-                div()
-                    .id("latest-action-result")
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        Label::new(lesportal_ui::zh!("host.library.latestResult"))
-                            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                    )
-                    .child(Label::new(value.to_string())),
+            let open = self.manager.force_open;
+            let mut section = main_style::card(cx).child(
+                div().flex().child(
+                    main_style::button("manager-force-records")
+                        .outline()
+                        .label(format!(
+                            zh!("manager.forceRecords"),
+                            self.state.force_uninstalls.len()
+                        ))
+                        .selected(open)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.manager.force_open = !v.manager.force_open;
+                            cx.notify();
+                        })),
+                ),
             );
-        }
-        let mut records = previous.chain(current).rev().peekable();
-        if records.peek().is_some() {
-            body =
-                body.child(Label::new(lesportal_ui::zh!("host.library.sessionRecords")).text_lg());
-        }
-        for (index, record) in records.take(100).enumerate() {
-            let status = match &record.state {
-                ExecutionState::Failed { code, .. } if !record.result_current() => {
-                    format!(lesportal_ui::zh!("feedback.errorCode"), code = code)
-                }
-                state => state.label(),
-            };
-            body = body.child(
-                div()
-                    .id(("record", index))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(Label::new(status))
-                    .child(
-                        Label::new(format!("{}  ·  {}", record.action_id, record.id))
-                            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                            .text_color(muted),
-                    ),
-            );
+            if open {
+                section = section.child(self.force_records(cx));
+            }
+            body = body.child(section);
         }
         if !self.state.retained.is_empty() {
-            body = body.child(Label::new(lesportal_ui::zh!("host.library.retainedData")).text_lg());
-            for package in &self.state.retained {
-                let mut entry = div()
-                    .id(format!("retained-{}", package.manifest.plugin_id))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(Label::new(package.manifest.name.clone()))
-                    .child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("host.library.retainedArchive"),
-                            package.manifest.plugin_id
-                        ))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                        .text_color(muted),
-                    );
-                if let Some(saved) = self.saved_parameters(package, true, cx) {
-                    entry = entry.child(saved);
-                }
-                for (i, b) in self
-                    .state
-                    .activity
-                    .bindings
-                    .iter()
-                    .filter(|b| b.plugin == package.manifest.plugin_id)
-                    .enumerate()
-                {
-                    entry = entry.child(
-                        div()
-                            .id(("retained-binding", i))
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Label::new(format!(
-                                    lesportal_ui::zh!("host.library.retainedBinding"),
-                                    b.key, b.action
-                                ))
-                                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                            )
-                            .child(self.remove_saved_binding(b, cx)),
-                    );
-                }
-                body = body.child(entry);
+            let open = self.manager.retained_open;
+            let mut section = main_style::card(cx).child(
+                div().flex().child(
+                    main_style::button("manager-retained")
+                        .outline()
+                        .label(format!(zh!("manager.retained"), self.state.retained.len()))
+                        .selected(open)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.manager.retained_open = !v.manager.retained_open;
+                            cx.notify();
+                        })),
+                ),
+            );
+            if open {
+                section = section.child(self.manager_retained(cx));
             }
+            body = body.child(section);
         }
         body
     }
