@@ -1,4 +1,5 @@
 use super::*;
+use crate::main_style;
 use crate::{
     desktop::{Change, CloseMode, HomeOrder, Navigation},
     library::{ActivityCommand, PanelCommand, TargetId},
@@ -37,7 +38,7 @@ impl LibraryWindow {
         change: Change,
         cx: &mut Context<Self>,
     ) -> Button {
-        Button::new(id)
+        main_style::button(id)
             .outline()
             .selected(active)
             .toggled(active)
@@ -62,22 +63,32 @@ impl LibraryWindow {
             .flex()
             .flex_col()
             .gap_2()
-            .child(Label::new(lesportal_ui::zh!("wheel.settingsTitle")).text_lg())
+            .child(
+                Label::new(lesportal_ui::zh!("wheel.settingsTitle"))
+                    .text_size(main_style::CARD_TITLE),
+            )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new("open-wheel-editor")
+                        main_style::button("open-wheel-editor")
                             .primary()
                             .label(lesportal_ui::zh!("wheel.openEditor"))
                             .disabled(!self.state.writable || self.state.activity.closing)
                             .on_click(cx.listener(|v, _, _, cx| v.open_wheel_editor(cx))),
                     )
                     .child(
-                        self.source_button(None, true, Some("wheel-settings-import"), cx)
-                            .outline(),
+                        main_style::button("wheel-settings-import")
+                            .outline()
+                            .label(lesportal_ui::zh!("wheel.settingsImport"))
+                            .disabled(
+                                !self.state.writable || self.pending.is_some() || self.picking,
+                            )
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.pick_package_source(None, true, window, cx);
+                            })),
                     ),
             )
             .child(
@@ -85,10 +96,10 @@ impl LibraryWindow {
                     lesportal_ui::zh!("wheel.thresholdCurrent"),
                     threshold
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                .text_size(main_style::AUXILIARY),
             )
             .child(
-                Input::new(&self.desktop_settings.threshold)
+                main_style::input(&self.desktop_settings.threshold)
                     .aria_label(lesportal_ui::zh!("wheel.thresholdField")),
             )
             .child(
@@ -97,7 +108,7 @@ impl LibraryWindow {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new("wheel-custom-threshold")
+                        main_style::button("wheel-custom-threshold")
                             .outline()
                             .label(lesportal_ui::zh!("wheel.thresholdApply"))
                             .on_click(cx.listener(|v, _, _, cx| {
@@ -136,7 +147,7 @@ impl LibraryWindow {
         cx: &mut Context<Self>,
     ) -> Button {
         let chord = chord.to_owned();
-        Button::new(("desktop-change-key", id))
+        main_style::button(("desktop-change-key", id))
             .ghost()
             .label(lesportal_ui::zh!("registry.change"))
             .on_click(cx.listener(move |v, _, window, cx| {
@@ -178,7 +189,10 @@ impl LibraryWindow {
             ));
 
         super::shell::section(cx)
-            .child(Label::new(lesportal_ui::zh!("host.shell.panelSettings")).text_lg())
+            .child(
+                Label::new(lesportal_ui::zh!("host.shell.panelSettings"))
+                    .text_size(main_style::CARD_TITLE),
+            )
             .child(
                 div()
                     .flex()
@@ -186,7 +200,7 @@ impl LibraryWindow {
                     .flex_wrap()
                     .gap_3()
                     .child(
-                        Button::new("open-command-palette")
+                        main_style::button("open-command-palette")
                             .outline()
                             .label(lesportal_ui::zh!("desktop.open"))
                             .on_click(cx.listener(|v, _, window, cx| {
@@ -200,7 +214,7 @@ impl LibraryWindow {
                     )
                     .child(Label::new(prefs.panel_key.clone()))
                     .child(
-                        Button::new("home-edit-hotkey")
+                        main_style::button("home-edit-hotkey")
                             .ghost()
                             .label(lesportal_ui::zh!("registry.change"))
                             .on_click(cx.listener(|v, _, window, cx| {
@@ -322,7 +336,7 @@ impl LibraryWindow {
                     editing = editing
                 )))
                 .child(
-                    Input::new(&self.desktop_settings.key)
+                    main_style::input(&self.desktop_settings.key)
                         .aria_label(lesportal_ui::zh!("desktop.newKey")),
                 )
                 .child(
@@ -330,7 +344,7 @@ impl LibraryWindow {
                         .flex()
                         .gap_2()
                         .child(
-                            Button::new("save-desktop-key")
+                            main_style::button("save-desktop-key")
                                 .primary()
                                 .label(lesportal_ui::zh!("desktop.saveKey"))
                                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -343,7 +357,7 @@ impl LibraryWindow {
                                 })),
                         )
                         .child(
-                            Button::new("cancel-desktop-key")
+                            main_style::button("cancel-desktop-key")
                                 .ghost()
                                 .label(lesportal_ui::zh!("desktop.finish"))
                                 .on_click(cx.listener(|v, _, _, cx| {
@@ -396,7 +410,7 @@ impl LibraryWindow {
                         state = state
                     )))
                     .child(
-                        Button::new(("desktop-remove-binding", index))
+                        main_style::button(("desktop-remove-binding", index))
                             .ghost()
                             .label(lesportal_ui::zh!("desktop.unbind"))
                             .on_click(cx.listener(move |v, _, _, cx| {
@@ -416,7 +430,7 @@ impl LibraryWindow {
             section = section.child(
                 Label::new(reason.clone())
                     .text_color(cx.theme().danger)
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(main_style::AUXILIARY),
             );
         }
         section

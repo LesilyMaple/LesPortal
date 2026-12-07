@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::activity::{PolicyChange, RiskPolicy};
 use crate::library::{ActivityCommand, RuntimeCommand};
+use gpui_kit::component::radio::{Radio, RadioGroup};
 
 impl LibraryWindow {
     pub(super) fn notify_paste_failures(&self, state: &LibraryState) {
@@ -158,7 +159,7 @@ impl LibraryWindow {
         if self.exit_requested && !self.state.activity.closing {
             box_ = box_.child(
                 Label::new(lesportal_ui::zh!("host.task.checkingExit"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
             );
         }
         if self.state.activity.closing {
@@ -183,7 +184,7 @@ impl LibraryWindow {
                 )))
                 .child(
                     Label::new(lesportal_ui::zh!("host.task.exitExplanation"))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                        .text_size(crate::main_style::AUXILIARY),
                 );
             if self.state.activity.choosing_exit {
                 panel = panel.child(
@@ -192,7 +193,7 @@ impl LibraryWindow {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            Button::new("exit-keep")
+                            crate::main_style::button("exit-keep")
                                 .outline()
                                 .label(lesportal_ui::zh!("task.keep"))
                                 .on_click(cx.listener(|v, _, _, cx| {
@@ -200,7 +201,7 @@ impl LibraryWindow {
                                 })),
                         )
                         .child(
-                            Button::new("exit-after-tasks")
+                            crate::main_style::button("exit-after-tasks")
                                 .primary()
                                 .label(lesportal_ui::zh!("task.quitWait"))
                                 .on_click(cx.listener(|v, _, _, cx| {
@@ -214,7 +215,7 @@ impl LibraryWindow {
                         )
                         .when(active > 0, |buttons| {
                             buttons.child(
-                                Button::new("cancel-tasks-exit")
+                                crate::main_style::button("cancel-tasks-exit")
                                     .outline()
                                     .label(lesportal_ui::zh!("task.quitCancel"))
                                     .on_click(cx.listener(|v, _, _, cx| {
@@ -229,7 +230,7 @@ impl LibraryWindow {
             } else if active > 0 {
                 panel = panel.child(
                     Label::new(lesportal_ui::zh!("host.task.waitingForTasks"))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                        .text_size(crate::main_style::AUXILIARY),
                 );
             }
             if !self.state.activity.choosing_exit
@@ -262,7 +263,7 @@ impl LibraryWindow {
                     );
                 }
                 panel = panel.child(
-                    Button::new("retry-exit-history")
+                    crate::main_style::button("retry-exit-history")
                         .primary()
                         .label(lesportal_ui::zh!("host.task.retryExitHistory"))
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -272,7 +273,7 @@ impl LibraryWindow {
                 );
                 if self.exit_history_confirmation.as_ref() == Some(failures) {
                     panel = panel.child(
-                        Button::new("confirm-exit-without-history")
+                        crate::main_style::button("confirm-exit-without-history")
                             .danger()
                             .label(lesportal_ui::zh!("host.task.confirmWithoutHistory"))
                             .on_click(cx.listener(|v, _, _, cx| {
@@ -288,7 +289,7 @@ impl LibraryWindow {
                     );
                 } else {
                     panel = panel.child(
-                        Button::new("review-exit-without-history")
+                        crate::main_style::button("review-exit-without-history")
                             .outline()
                             .label(lesportal_ui::zh!("host.task.exitWithoutHistory"))
                             .on_click(cx.listener(|v, _, _, cx| {
@@ -328,7 +329,7 @@ impl LibraryWindow {
                             .flex()
                             .gap_2()
                             .child(
-                                Button::new("exit-continue-waiting")
+                                crate::main_style::button("exit-continue-waiting")
                                     .outline()
                                     .label(lesportal_ui::zh!("host.task.continueWaiting"))
                                     .on_click(cx.listener(|v, _, _, cx| {
@@ -337,7 +338,7 @@ impl LibraryWindow {
                                     })),
                             )
                             .child(
-                                Button::new("exit-confirm-force")
+                                crate::main_style::button("exit-confirm-force")
                                     .outline()
                                     .label(lesportal_ui::zh!("host.task.confirmExitForce"))
                                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -354,7 +355,7 @@ impl LibraryWindow {
                     );
                 } else {
                     panel = panel.child(
-                        Button::new(("exit-review-force", index))
+                        crate::main_style::button(("exit-review-force", index))
                             .outline()
                             .label(lesportal_ui::zh!("host.task.reviewExitForce"))
                             .on_click(cx.listener(move |v, _, _, cx| {
@@ -393,7 +394,7 @@ impl LibraryWindow {
                     )))
                     .child(
                         Label::new(lesportal_ui::zh!("host.task.riskScope"))
-                            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                            .text_size(crate::main_style::AUXILIARY),
                     )
                     .child(
                         div()
@@ -401,7 +402,7 @@ impl LibraryWindow {
                             .flex_wrap()
                             .gap_2()
                             .child(
-                                Button::new("risk-dismiss")
+                                crate::main_style::button("risk-dismiss")
                                     .outline()
                                     .label(lesportal_ui::zh!("palette.cancel"))
                                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -414,7 +415,7 @@ impl LibraryWindow {
                                     })),
                             )
                             .child(
-                                Button::new("risk-allow-once")
+                                crate::main_style::button("risk-allow-once")
                                     .primary()
                                     .label(lesportal_ui::zh!("palette.confirm"))
                                     .on_click(cx.listener(move |v, _, w, cx| {
@@ -427,91 +428,115 @@ impl LibraryWindow {
         box_
     }
 
+    pub(super) fn risk_controls(
+        &self,
+        p: &InstalledPackage,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let plugin = p.manifest.plugin_id.clone();
+        let risk = self
+            .state
+            .activity
+            .prefs
+            .get(&plugin)
+            .map_or_else(RiskPolicy::default, |prefs| prefs.risk);
+        let choices = [
+            (RiskPolicy::Allow, lesportal_ui::zh!("host.task.allow")),
+            (RiskPolicy::Confirm, lesportal_ui::zh!("task.riskConfirm")),
+            (RiskPolicy::Deny, lesportal_ui::zh!("host.task.deny")),
+        ];
+        let index = choices.iter().position(|(value, _)| *value == risk);
+        let current = index.map_or(lesportal_ui::zh!("detail.unknownPolicy"), |i| choices[i].1);
+        let hash = p.content_hash.clone();
+        let source = p.source.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new(format!(
+                lesportal_ui::zh!("detail.policyCurrent"),
+                label = lesportal_ui::zh!("host.task.riskPolicy"),
+                current = current
+            )))
+            .child(
+                RadioGroup::horizontal("risk-policy")
+                    .selected_index(index)
+                    .children(choices.iter().map(|(value, title)| {
+                        Radio::new(value.as_str())
+                            .label(*title)
+                            .text_size(crate::main_style::BODY)
+                    }))
+                    .on_change(cx.listener(move |v, next: &usize, _, cx| {
+                        if v.selected == plugin
+                            && index != Some(*next)
+                            && let Some((value, _)) = choices.get(*next)
+                        {
+                            v.send(
+                                Command::Activity(ActivityCommand::SetPolicy {
+                                    plugin: plugin.clone(),
+                                    hash: hash.clone(),
+                                    source: source.clone(),
+                                    change: PolicyChange::Risk(*value),
+                                }),
+                                cx,
+                            );
+                        }
+                    })),
+            )
+    }
+
     pub(super) fn activity_controls(
         &self,
         p: &InstalledPackage,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let id = &p.manifest.plugin_id;
-        let prefs = self.state.activity.prefs.get(id);
-        let days = prefs.map_or(0, |p| p.detail_days);
-        let risk = prefs.map(|policy| policy.risk).unwrap_or_default();
-        let mut policy = div().flex().flex_wrap().gap_2();
-        for (i, (key, label)) in [
-            (RiskPolicy::Allow, lesportal_ui::zh!("host.task.allow")),
-            (RiskPolicy::Confirm, lesportal_ui::zh!("task.riskConfirm")),
-            (RiskPolicy::Deny, lesportal_ui::zh!("host.task.deny")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let plugin = id.clone();
-            let hash = p.content_hash.clone();
-            let source = p.source.clone();
-            policy = policy.child(
-                Button::new(("risk-policy", i))
-                    .outline()
-                    .selected(risk == key)
-                    .toggled(risk == key)
-                    .label(label)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.send(
-                            Command::Activity(ActivityCommand::SetPolicy {
-                                plugin: plugin.clone(),
-                                hash: hash.clone(),
-                                source: source.clone(),
-                                change: PolicyChange::Risk(key),
-                            }),
-                            cx,
-                        )
-                    })),
-            );
-        }
-        let mut days_row = div().flex().flex_wrap().gap_2();
-        for (i, (n, label)) in [
+        let days = self
+            .state
+            .activity
+            .prefs
+            .get(id)
+            .map_or(0, |p| p.detail_days);
+        let choices = [
             (0, lesportal_ui::zh!("task.metadata")),
             (1, lesportal_ui::zh!("host.task.detailDay")),
             (7, lesportal_ui::zh!("host.task.detailWeek")),
             (30, lesportal_ui::zh!("host.task.detailMonth")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let plugin = id.clone();
-            let hash = p.content_hash.clone();
-            let source = p.source.clone();
-            days_row = days_row.child(
-                Button::new(("history-policy", i))
-                    .outline()
-                    .selected(days == n)
-                    .toggled(days == n)
-                    .label(label)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.send(
-                            Command::Activity(ActivityCommand::SetPolicy {
-                                plugin: plugin.clone(),
-                                hash: hash.clone(),
-                                source: source.clone(),
-                                change: PolicyChange::Retention(n),
-                            }),
-                            cx,
-                        )
-                    })),
-            );
-        }
+        ];
+        let index = choices.iter().position(|(n, _)| *n == days);
+        let plugin = id.clone();
+        let hash = p.content_hash.clone();
+        let source = p.source.clone();
+        let days_row = RadioGroup::horizontal("history-policy")
+            .selected_index(index)
+            .children(choices.iter().map(|(_, label)| {
+                Radio::new(*label)
+                    .label(*label)
+                    .text_size(crate::main_style::BODY)
+            }))
+            .on_change(cx.listener(move |v, next: &usize, _, cx| {
+                if v.selected == plugin
+                    && index != Some(*next)
+                    && let Some((days, _)) = choices.get(*next)
+                {
+                    v.send(
+                        Command::Activity(ActivityCommand::SetPolicy {
+                            plugin: plugin.clone(),
+                            hash: hash.clone(),
+                            source: source.clone(),
+                            change: PolicyChange::Retention(*days),
+                        }),
+                        cx,
+                    );
+                }
+            }));
         let mut panel = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(Label::new(lesportal_ui::zh!("host.task.riskPolicy")))
-            .child(policy)
-            .child(
-                Label::new(lesportal_ui::zh!("task.history"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-            )
             .child(
                 Label::new(lesportal_ui::zh!("host.task.detailRetention"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
             )
             .child(days_row);
         if !self.action.is_empty()
@@ -540,7 +565,7 @@ impl LibraryWindow {
                         .unwrap_or(lesportal_ui::zh!("task.noBinding"))
                 )))
                 .child(
-                    Input::new(&self.chord_input)
+                    crate::main_style::input(&self.chord_input)
                         .aria_label(lesportal_ui::zh!("host.task.keyExample")),
                 )
                 .child(
@@ -549,7 +574,7 @@ impl LibraryWindow {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            Button::new("bind-action")
+                            crate::main_style::button("bind-action")
                                 .outline()
                                 .label(lesportal_ui::zh!("palette.bind"))
                                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -565,7 +590,7 @@ impl LibraryWindow {
                                 })),
                         )
                         .child(
-                            Button::new("unbind-action")
+                            crate::main_style::button("unbind-action")
                                 .ghost()
                                 .label(lesportal_ui::zh!("host.task.removeBinding"))
                                 .disabled(bound.is_none())
@@ -585,7 +610,7 @@ impl LibraryWindow {
         for e in &self.key_errors {
             panel = panel.child(
                 Label::new(e.clone())
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(crate::main_style::AUXILIARY)
                     .text_color(cx.theme().danger),
             );
         }
@@ -608,7 +633,7 @@ impl LibraryWindow {
                             lesportal_ui::zh!("host.task.inactiveBinding"),
                             b.key, b.action
                         ))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                        .text_size(crate::main_style::AUXILIARY),
                     )
                     .child(self.remove_saved_binding(b, cx)),
             );
@@ -625,7 +650,7 @@ impl LibraryWindow {
             action: b.action.clone(),
             config: b.config.clone(),
         };
-        Button::new(format!("remove-saved-binding-{:?}", target))
+        crate::main_style::button(format!("remove-saved-binding-{:?}", target))
             .ghost()
             .label(lesportal_ui::zh!("host.task.removeBinding"))
             .on_click(cx.listener(move |v, _, _, cx| {
@@ -699,7 +724,7 @@ impl LibraryWindow {
                     .text_color(cx.theme().danger),
                 )
                 .child(
-                    Button::new("retry-activity-read")
+                    crate::main_style::button("retry-activity-read")
                         .outline()
                         .label(lesportal_ui::zh!("host.runtime.sync"))
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -708,7 +733,7 @@ impl LibraryWindow {
                 );
         }
         let mut filters = div().flex().flex_wrap().gap_2().child(
-            Button::new("tasks-all")
+            crate::main_style::button("tasks-all")
                 .outline()
                 .selected(a.filter.is_none())
                 .toggled(a.filter.is_none())
@@ -726,7 +751,7 @@ impl LibraryWindow {
         {
             let id = p.manifest.plugin_id.clone();
             filters = filters.child(
-                Button::new(("task-filter", i))
+                crate::main_style::button(("task-filter", i))
                     .outline()
                     .selected(a.filter.as_ref() == Some(&id))
                     .toggled(a.filter.as_ref() == Some(&id))
@@ -741,7 +766,7 @@ impl LibraryWindow {
         }
         let current_page = a.failed_feedback_page;
         filters = filters.child(
-            Button::new("task-feedback-failures")
+            crate::main_style::button("task-feedback-failures")
                 .outline()
                 .selected(current_page.is_some())
                 .toggled(current_page.is_some())
@@ -762,7 +787,7 @@ impl LibraryWindow {
         if let Some(page) = current_page {
             filters = filters
                 .child(
-                    Button::new("feedback-prev-page")
+                    crate::main_style::button("feedback-prev-page")
                         .outline()
                         .disabled(page == 0)
                         .label(lesportal_ui::zh!("feedback.previousPage"))
@@ -776,7 +801,7 @@ impl LibraryWindow {
                         })),
                 )
                 .child(
-                    Button::new("feedback-next-page")
+                    crate::main_style::button("feedback-next-page")
                         .outline()
                         .disabled(!a.more_failed_feedback)
                         .label(lesportal_ui::zh!("feedback.nextPage"))
@@ -791,7 +816,7 @@ impl LibraryWindow {
                 );
         }
         panel = panel.child(filters).child(
-            Button::new("export-report")
+            crate::main_style::button("export-report")
                 .outline()
                 .label(lesportal_ui::zh!("task.export"))
                 .on_click(cx.listener(|v, _, _, cx| v.choose_output(None, cx))),
@@ -799,7 +824,7 @@ impl LibraryWindow {
         if let Some(id) = a.filter.clone() {
             if self.clear_for.as_ref() == Some(&id) {
                 panel = panel.child(
-                    Button::new("confirm-clear")
+                    crate::main_style::button("confirm-clear")
                         .outline()
                         .label(lesportal_ui::zh!("host.task.clearConfirmation"))
                         .on_click(cx.listener(move |v, _, _, cx| {
@@ -809,7 +834,7 @@ impl LibraryWindow {
                 );
             } else {
                 panel = panel.child(
-                    Button::new("clear-history")
+                    crate::main_style::button("clear-history")
                         .ghost()
                         .label(lesportal_ui::zh!("task.clear"))
                         .on_click(cx.listener(move |v, _, _, cx| {
@@ -824,12 +849,11 @@ impl LibraryWindow {
                 lesportal_ui::zh!("task.displayedCount"),
                 a.tasks.len()
             ))
-            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+            .text_size(crate::main_style::AUXILIARY),
         );
         if a.tasks.is_empty() {
             panel = panel.child(
-                Label::new(lesportal_ui::zh!("task.empty"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                Label::new(lesportal_ui::zh!("task.empty")).text_size(crate::main_style::AUXILIARY),
             );
         }
         for task in a.tasks.iter() {
@@ -850,7 +874,7 @@ impl LibraryWindow {
                         lesportal_ui::zh!("host.task.executionTime"),
                         task.id, task.timestamp
                     ))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
                 );
             if let Some(config) = &task.config {
                 if let Some(named) = self
@@ -867,7 +891,7 @@ impl LibraryWindow {
                 {
                     row = row.child(
                         Label::new(format!(lesportal_ui::zh!("task.namedConfig"), named.name))
-                            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                            .text_size(crate::main_style::AUXILIARY),
                     );
                 }
                 row = row.child(
@@ -875,7 +899,7 @@ impl LibraryWindow {
                         lesportal_ui::zh!("host.task.configurationId"),
                         config = config
                     ))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
                 );
             }
             let result_current = task.session_feedback_current();
@@ -899,12 +923,11 @@ impl LibraryWindow {
                         task.root,
                         parent = parent
                     ))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
                 );
             }
             if let Some(code) = &task.code {
-                row = row
-                    .child(Label::new(code.clone()).text_size(lesportal_ui::SECONDARY_TEXT_SIZE));
+                row = row.child(Label::new(code.clone()).text_size(crate::main_style::AUXILIARY));
             }
             if let Some(force) = &task.force_stop {
                 row = row.child(
@@ -914,14 +937,14 @@ impl LibraryWindow {
                         generation = force.generation,
                         pid = force.pid,
                     ))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
                 );
             }
             if task.detail_current() {
                 let expanded = a.detail_id.as_deref() == Some(&task.id);
                 let selection = (!expanded).then(|| task.id.clone());
                 row = row.child(
-                    Button::new(format!("task-detail-{}", task.id))
+                    crate::main_style::button(format!("task-detail-{}", task.id))
                         .ghost()
                         .label(if expanded {
                             lesportal_ui::zh!("task.collapseDetail")
@@ -936,9 +959,8 @@ impl LibraryWindow {
                         })),
                 );
                 if let Some(detail) = &task.detail {
-                    row = row.child(
-                        Label::new(detail.clone()).text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                    );
+                    row = row
+                        .child(Label::new(detail.clone()).text_size(crate::main_style::AUXILIARY));
                 }
             }
             let id = task.id.clone();
@@ -969,7 +991,7 @@ impl LibraryWindow {
                     let execution = task.id.clone();
                     let plugin = task.plugin.clone();
                     row = row.child(
-                        Button::new(format!("retry-{channel:?}-{execution}"))
+                        crate::main_style::button(format!("retry-{channel:?}-{execution}"))
                             .outline()
                             .label(label)
                             .disabled(
@@ -988,11 +1010,11 @@ impl LibraryWindow {
             if task.delivery == "delivered" {
                 row = row.child(
                     Label::new(lesportal_ui::zh!("task.delivered"))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                        .text_size(crate::main_style::AUXILIARY),
                 );
             } else if matches!(task.delivery.as_str(), "failed" | "delivering") {
                 row = row.child(
-                    Button::new("retry-delivery")
+                    crate::main_style::button("retry-delivery")
                         .outline()
                         .label(lesportal_ui::zh!("task.retry"))
                         .on_click(cx.listener(move |v, _, _, cx| {
@@ -1009,7 +1031,7 @@ impl LibraryWindow {
                 && execution.is_some_and(|e| matches!(e.state, ExecutionState::Succeeded(_)))
             {
                 row = row.child(
-                    Button::new("deliver-result")
+                    crate::main_style::button("deliver-result")
                         .outline()
                         .label(lesportal_ui::zh!("task.saveFile"))
                         .on_click(
@@ -1033,12 +1055,12 @@ impl LibraryWindow {
                         "{} · {} · {} · {} · {}",
                         e.time, e.plugin, e.origin, e.level, e.code
                     ))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
                 );
             if let Some(id) = &e.execution {
                 row = row.child(
                     Label::new(format!(lesportal_ui::zh!("host.task.executionId"), id = id))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                        .text_size(crate::main_style::AUXILIARY),
                 );
             }
             panel = panel.child(row);

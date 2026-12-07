@@ -1,4 +1,5 @@
 use super::*;
+use crate::main_style;
 use gpui_kit::component::{Icon, Selectable, sidebar::SidebarHeader};
 use gpui_kit::{Div, px};
 use lesportal_ui::zh;
@@ -10,28 +11,21 @@ pub(super) enum ShellPage {
     Settings,
     Ai,
     Manage,
+    ManagerDetail(String),
     Tasks,
     Keys,
     Plugin(String),
 }
 
 pub(super) fn section(cx: &gpui_kit::App) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .gap_3()
-        .p_4()
-        .rounded_lg()
-        .bg(cx.theme().group_box)
-        .border_1()
-        .border_color(cx.theme().border)
+    main_style::card(cx)
 }
 
 impl ShellPage {
     fn key(&self) -> String {
         match self {
             Self::Plugin(id) => format!("shell-plugin-{id}"),
+            Self::ManagerDetail(id) => format!("shell-manage-plugin-{id}"),
             page => format!("shell-{page:?}"),
         }
     }
@@ -53,7 +47,7 @@ impl ShellPage {
             Self::Manage => zh!("host.shell.manage"),
             Self::Tasks => zh!("task.nav"),
             Self::Keys => zh!("desktop.keys"),
-            Self::Plugin(id) => {
+            Self::Plugin(id) | Self::ManagerDetail(id) => {
                 return state
                     .packages
                     .iter()
@@ -67,6 +61,28 @@ impl ShellPage {
 }
 
 impl LibraryWindow {
+    pub(super) fn open_manager_detail(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .state
+            .packages
+            .iter()
+            .any(|p| p.manifest.plugin_id == id)
+        {
+            self.navigate(ShellPage::Manage, cx);
+            return;
+        }
+        if self.selected != id {
+            self.select(id.clone(), window, cx);
+        }
+        self.navigate(ShellPage::ManagerDetail(id), cx);
+        self.manager_back.focus(window, cx);
+    }
+
     pub(super) fn navigate(&mut self, page: ShellPage, cx: &mut Context<Self>) {
         if page != self.page {
             self.material_strength.editing = None;
@@ -91,8 +107,12 @@ impl LibraryWindow {
         cx: &mut Context<Self>,
     ) -> Button {
         let selected = page == self.page
+            || page == ShellPage::Manage && matches!(self.page, ShellPage::ManagerDetail(_))
             || page == ShellPage::Settings
-                && matches!(self.page, ShellPage::Tasks | ShellPage::Keys | ShellPage::Ai);
+                && matches!(
+                    self.page,
+                    ShellPage::Tasks | ShellPage::Keys | ShellPage::Ai
+                );
         let label = page.title(&self.state);
         let child = div()
             .relative()
@@ -127,10 +147,9 @@ impl LibraryWindow {
                         .child(label.clone()),
                 )
             });
-        Button::new(page.key())
+        main_style::button(page.key())
             .ghost()
             .w_full()
-            .h(px(36.))
             .when(compact, |v| v.px_1())
             .when(selected, |v| {
                 v.bg(cx.theme().sidebar_accent)
@@ -165,17 +184,22 @@ impl LibraryWindow {
             div().flex().flex_col().gap_1().when(!compact, |v| {
                 v.child(
                     Label::new(title)
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                        .text_size(main_style::AUXILIARY)
                         .text_color(muted),
                 )
             })
         };
         let triggers = group(zh!("host.shell.triggers").into())
             .child(self.nav_item(ShellPage::Panel, "icons/square-terminal.svg", compact, cx))
-            .child(self.nav_item(ShellPage::Wheel, "icons/aperture.svg", compact, cx));
+            .child(self.nav_item(ShellPage::Wheel, "icons/chart-pie.svg", compact, cx));
         let settings = group(zh!("host.shell.settings").into())
             .child(self.nav_item(ShellPage::Settings, "icons/settings-2.svg", compact, cx))
-            .child(self.nav_item(ShellPage::Manage, "icons/blocks.svg", compact, cx));
+            .child(self.nav_item(
+                ShellPage::Manage,
+                "icons/gallery-vertical-end.svg",
+                compact,
+                cx,
+            ));
         let mut plugins = group(format!(
             zh!("host.shell.pluginCount"),
             self.state.packages.len()
@@ -183,7 +207,7 @@ impl LibraryWindow {
         for package in &self.state.packages {
             plugins = plugins.child(self.nav_item(
                 ShellPage::Plugin(package.manifest.plugin_id.clone()),
-                "icons/package.svg",
+                "icons/cpu.svg",
                 compact,
                 cx,
             ));
@@ -192,13 +216,13 @@ impl LibraryWindow {
             plugins = plugins.child(
                 div().px_2().child(
                     Label::new(zh!("host.shell.noPlugins"))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                        .text_size(main_style::AUXILIARY)
                         .text_color(cx.theme().muted_foreground),
                 ),
             );
         }
         div()
-            .w(px(if compact { 58. } else { 216. }))
+            .w(px(if compact { 64. } else { 216. }))
             .h_full()
             .min_h_0()
             .flex_shrink_0()
@@ -211,8 +235,10 @@ impl LibraryWindow {
                     .p_4()
                     .justify_start()
                     .gap_2()
-                    .child(Icon::default().path("icons/panels-top-left.svg").size_5())
-                    .when(!compact, |v| v.child(Label::new("LesPortal").text_lg())),
+                    .child(Icon::default().path("icons/layout-dashboard.svg").size_5())
+                    .when(!compact, |v| {
+                        v.child(Label::new("LesPortal").text_size(main_style::CARD_TITLE))
+                    }),
             )
             .child(
                 ScrollContainer::vertical(
@@ -235,7 +261,7 @@ impl LibraryWindow {
     }
 
     pub(super) fn settings_link(&self, page: ShellPage, cx: &mut Context<Self>) -> Button {
-        Button::new(page.key())
+        main_style::button(page.key())
             .outline()
             .label(page.title(&self.state))
             .on_click(cx.listener(move |v, _, _, cx| v.navigate(page.clone(), cx)))
@@ -245,7 +271,7 @@ impl LibraryWindow {
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(main_style::CARD_GAP)
             .child(section(cx).child(self.presentation_settings(window, cx)))
             .child(section(cx).child(self.close_settings_view(cx)))
             .child(
@@ -257,7 +283,7 @@ impl LibraryWindow {
                     .child(self.settings_link(ShellPage::Ai, cx))
                     .child(self.settings_link(ShellPage::Tasks, cx))
                     .child(
-                        Button::new("shell-exit")
+                        main_style::button("shell-exit")
                             .ghost()
                             .label(zh!("task.quit"))
                             .on_click(cx.listener(|v, _, _, cx| v.request_exit(cx))),
@@ -276,12 +302,12 @@ impl LibraryWindow {
                     "{} · v{}",
                     manifest.publisher.name, manifest.version
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                .text_size(main_style::AUXILIARY),
             )
             .child(Label::new(self.package_status(package)))
             .child(
                 Label::new(manifest.plugin_id.clone())
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(main_style::AUXILIARY)
                     .text_color(cx.theme().muted_foreground),
             );
         if let Some(reason) = self.state.issues.get(&manifest.plugin_id) {
@@ -290,7 +316,11 @@ impl LibraryWindow {
         if let Some(line) = self.runtime_status_line(package) {
             card = card.child(line);
         }
-        let mut body = div().flex().flex_col().gap_3().child(card);
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(main_style::CARD_GAP)
+            .child(card);
         if manifest.plugin_id == AI_PROVIDER {
             body = body.child(self.settings_link(ShellPage::Ai, cx));
         }
@@ -312,12 +342,11 @@ impl LibraryWindow {
             body = body.child(section(cx).child(self.governance_fields(package, cx)));
         }
         body.child(
-            Button::new("shell-manage-plugin")
+            main_style::button("shell-manage-plugin")
                 .outline()
                 .label(zh!("host.shell.manageThis"))
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.package_filter = "all";
-                    v.navigate(ShellPage::Manage, cx);
+                .on_click(cx.listener(|v, _, window, cx| {
+                    v.open_manager_detail(v.selected.clone(), window, cx);
                 })),
         )
     }
@@ -327,20 +356,27 @@ impl LibraryWindow {
             ShellPage::Panel => div()
                 .flex()
                 .flex_col()
-                .gap_4()
+                .gap(main_style::CARD_GAP)
                 .child(self.panel_home_view(window, cx))
                 .child(self.panel_settings_view(cx)),
             ShellPage::Wheel => div()
                 .flex()
                 .flex_col()
-                .gap_4()
+                .gap(main_style::CARD_GAP)
                 .child(self.wheel_preview(cx))
                 .child(section(cx).child(self.wheel_settings_view(cx))),
             ShellPage::Settings => self.platform_settings(window, cx),
             ShellPage::Ai => self.ai_settings(cx),
             ShellPage::Keys => self.shortcut_settings_view(cx),
             ShellPage::Tasks => self.task_center(cx),
-            ShellPage::Manage => self.manager_view(cx),
+            ShellPage::Manage => self.manager_view(window, cx),
+            ShellPage::ManagerDetail(id) => self
+                .state
+                .packages
+                .iter()
+                .find(|p| &p.manifest.plugin_id == id)
+                .map(|p| self.details(p, cx))
+                .unwrap_or_else(div),
             ShellPage::Plugin(_) => self.plugin_settings_page(cx),
         }
     }
@@ -348,6 +384,11 @@ impl LibraryWindow {
 
 impl Render for LibraryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        main_style::prepare(window);
+        let restore_row = match (&self.rendered_page, &self.page) {
+            (ShellPage::ManagerDetail(id), ShellPage::Manage) => Some(id.clone()),
+            _ => None,
+        };
         if self.page != self.rendered_page {
             ScrollContainer::cancel(window, cx);
             self.rendered_page = self.page.clone();
@@ -357,31 +398,48 @@ impl Render for LibraryWindow {
             .flex()
             .items_center()
             .gap_2()
-            .child(Icon::default().path("icons/panel-left.svg").size_4())
-            .child(
+            .child(Icon::default().path("icons/panel-left.svg").size_4());
+        if matches!(self.page, ShellPage::ManagerDetail(_)) {
+            header = header.child(
+                crate::main_style::button("manager-back")
+                    .ghost()
+                    .label(zh!("host.shell.manage"))
+                    .track_focus(&self.manager_back)
+                    .on_click(cx.listener(|v, _, _, cx| v.navigate(ShellPage::Manage, cx))),
+            );
+        } else {
+            header = header.child(
                 Label::new(self.page.group())
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(main_style::AUXILIARY)
                     .text_color(cx.theme().muted_foreground),
             );
-        if matches!(self.page, ShellPage::Tasks | ShellPage::Keys | ShellPage::Ai) {
+        }
+        if matches!(
+            self.page,
+            ShellPage::Tasks | ShellPage::Keys | ShellPage::Ai
+        ) {
             header = header.child(self.settings_link(ShellPage::Settings, cx));
         }
         let header = header
             .child(
                 Label::new("/")
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(main_style::AUXILIARY)
                     .text_color(cx.theme().muted_foreground),
             )
-            .child(Label::new(title.clone()).text_size(lesportal_ui::SECONDARY_TEXT_SIZE));
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(main_style::AUXILIARY)
+                    .child(title.clone()),
+            );
         let mut content = div()
             .flex()
             .flex_col()
-            .gap_4()
-            .p_6()
-            .min_w_0()
-            .when(window.viewport_size().width < px(540.), |v| {
-                v.p_3().pr(SCROLLBAR_GUTTER)
-            });
+            .gap(main_style::CARD_GAP)
+            .p(main_style::PAGE_PADDING)
+            .min_w_0();
         if let Some(message) = self
             .local_error
             .clone()
@@ -394,7 +452,7 @@ impl Render for LibraryWindow {
             };
             content = content.child(
                 Label::new(text)
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(main_style::AUXILIARY)
                     .text_color(color),
             );
         }
@@ -412,15 +470,44 @@ impl Render for LibraryWindow {
             "shell-install-review".to_owned()
         } else {
             content = content
-                .child(Label::new(title).text_2xl())
+                .child(
+                    Label::new(title)
+                        .text_size(main_style::PAGE_TITLE)
+                        .line_height(px(32.))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                )
                 .child(self.shell_page(window, cx));
             self.page.key()
+        };
+        let is_manager_list = self.page == ShellPage::Manage && viewport == self.page.key();
+        let content_view = div()
+            .id(format!("{viewport}-content"))
+            .size_full()
+            .min_h_0()
+            .flex_1()
+            .child(content);
+        let scroll = if is_manager_list {
+            if let Some(id) = self.manager_focus_after_import.take().or(restore_row) {
+                self.focus_manager_row(&id, window, cx);
+            }
+            ScrollContainer::tracked(
+                "manager-list-scroll",
+                gpui_kit::Axis::Vertical,
+                &self.manager_scroll,
+                content_view
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(self.manager_scroll.read(cx)),
+            )
+        } else {
+            ScrollContainer::vertical(content_view)
         };
         div()
             .id("lesportal-shell")
             .size_full()
             .flex()
             .overflow_hidden()
+            .text_size(main_style::BODY)
             .text_color(cx.theme().foreground)
             .font_family("Microsoft YaHei UI")
             .on_drop(cx.listener(
@@ -435,7 +522,7 @@ impl Render for LibraryWindow {
                     }
                 },
             ))
-            .child(self.sidebar(window.viewport_size().width < px(720.), cx))
+            .child(self.sidebar(window.viewport_size().width < px(880.), cx))
             .child(
                 div()
                     .flex_1()
@@ -446,24 +533,14 @@ impl Render for LibraryWindow {
                     .flex_col()
                     .child(
                         div()
-                            .px_6()
+                            .px(main_style::PAGE_PADDING)
                             .py_3()
                             .flex_shrink_0()
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(header),
                     )
-                    .child(
-                        ScrollContainer::vertical(
-                            div()
-                                .id(format!("{viewport}-content"))
-                                .size_full()
-                                .min_h_0()
-                                .flex_1()
-                                .child(content),
-                        )
-                        .with_scrollbar(),
-                    ),
+                    .child(scroll.with_scrollbar()),
             )
     }
 }

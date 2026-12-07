@@ -1,6 +1,7 @@
 mod activity;
 mod ai_settings;
 mod desktop_settings;
+mod detail;
 pub(crate) mod feedback;
 mod governance;
 mod launch_hint;
@@ -26,8 +27,8 @@ use gpui_kit::component::{
     label::Label,
 };
 use gpui_kit::{Context, Entity, PathPromptOptions, Window, div, prelude::*};
-use lesportal_ui::{Input, ScrollContainer};
 use lesportal_protocol::AI_PROVIDER;
+use lesportal_ui::{Input, ScrollContainer};
 use serde_json::Value;
 
 use crate::catalog::InstalledPackage;
@@ -64,6 +65,11 @@ pub(crate) struct LibraryWindow {
     prompt_origin: Option<(String, Arc<crate::desktop::interaction::Origin>)>,
     prompt_handoff: Option<Arc<crate::desktop::foreground::Source>>,
     package_filter: &'static str,
+    manager: manager::ManagerList,
+    manager_scroll: Entity<gpui_kit::ScrollHandle>,
+    manager_back: gpui_kit::FocusHandle,
+    manager_focus_after_import: Option<String>,
+    detail_sections: std::collections::HashSet<&'static str>,
     desktop: Option<std::rc::Rc<crate::desktop::Desktop>>,
     chord_input: Entity<InputState>,
     page: ShellPage,
@@ -283,15 +289,14 @@ impl LibraryWindow {
                         view.sync_desktop(&state, cx);
                         view.state = state;
                         if let Some(id) = background_page {
-                            view.package_filter = "all";
-                            view.navigate(ShellPage::Manage, cx);
-                            view.select(id, window, cx);
+                            view.open_manager_detail(id, window, cx);
                             if let Some(desktop) = &view.desktop {
                                 desktop.reveal();
                             }
                             window.activate_window();
                         }
-                        if matches!(&view.page, ShellPage::Plugin(id) if !view.state.packages.iter().any(|p| &p.manifest.plugin_id == id)) {
+                        if matches!(&view.page, ShellPage::Plugin(id) | ShellPage::ManagerDetail(id)
+                            if !view.state.packages.iter().any(|p| &p.manifest.plugin_id == id)) {
                             view.navigate(ShellPage::Manage, cx);
                         }
                         if !view.preview_scope.is_empty() && !view.state.wheel.slots.contains_key(&view.preview_scope) {
@@ -321,13 +326,6 @@ impl LibraryWindow {
                         }
                         if imported
                             && let Some((_, id)) = &view.state.imported
-                            && (id != &view.selected
-                                || !view.state.upgrades.get(id).is_some_and(|u| {
-                                    matches!(
-                                        u.phase,
-                                        UpgradePhase::Inspecting | UpgradePhase::Preview
-                                    )
-                                }))
                             && view
                                 .state
                                 .packages
@@ -335,9 +333,16 @@ impl LibraryWindow {
                                 .any(|p| &p.manifest.plugin_id == id)
                         {
                             let id = id.clone();
-                            view.package_filter = "all";
-                            view.navigate(ShellPage::Manage, cx);
-                            view.select(id, window, cx);
+                            if view.state.upgrades.contains_key(&id) {
+                                if !matches!(&view.page, ShellPage::ManagerDetail(shown) if shown == &id) {
+                                    view.open_manager_detail(id, window, cx);
+                                }
+                            } else {
+                                view.select(id.clone(), window, cx);
+                                view.clear_manager_search(window, cx);
+                                view.navigate(ShellPage::Manage, cx);
+                                view.manager_focus_after_import = Some(id);
+                            }
                         } else if view.package().is_none() {
                             let next = view
                                 .state
@@ -418,6 +423,11 @@ impl LibraryWindow {
             prompt_origin: None,
             prompt_handoff: None,
             package_filter: "all",
+            manager: manager::ManagerList::new(window, cx),
+            manager_scroll: cx.new(|_| gpui_kit::ScrollHandle::new()),
+            manager_back: cx.focus_handle(),
+            manager_focus_after_import: None,
+            detail_sections: Default::default(),
             expanded_parameters: None,
             config_page: 0,
             picking: false,
@@ -467,6 +477,7 @@ impl LibraryWindow {
         ScrollContainer::cancel(window, cx);
         self.setting_editor = None;
         self.selected = id;
+        self.detail_sections.clear();
         self.uninstall_delete_data = None;
         self.force_confirmation = None;
         self.task_force_confirmation = None;
@@ -515,98 +526,79 @@ impl LibraryWindow {
         cx.notify();
     }
 
-    fn package_picker(&self, plugin: Option<String>, cx: &mut Context<Self>) -> Button {
-        self.pick_source(plugin, false, cx)
-    }
-    fn pick_source(&self, plugin: Option<String>, zip: bool, cx: &mut Context<Self>) -> Button {
-        self.source_button(plugin, zip, None, cx)
-    }
-    fn source_button(
-        &self,
+    fn pick_package_source(
+        &mut self,
         plugin: Option<String>,
         zip: bool,
-        settings_id: Option<&'static str>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Button {
-        let (id, label, prompt) = if zip && plugin.is_some() {
-            (
-                "choose-upgrade-zip",
-                lesportal_ui::zh!("host.library.selectUpgradeZip"),
-                lesportal_ui::zh!("host.library.chooseUpgradeZip"),
-            )
-        } else if zip {
-            (
-                "choose-import-zip",
-                lesportal_ui::zh!("library.importZip"),
-                lesportal_ui::zh!("library.selectZip"),
-            )
-        } else if plugin.is_some() {
-            (
-                "choose-upgrade",
-                lesportal_ui::zh!("host.library.selectUpgradeFolder"),
-                lesportal_ui::zh!("host.library.chooseUpgradeFolder"),
-            )
-        } else {
-            (
-                "import-package",
-                lesportal_ui::zh!("library.importDirectory"),
-                lesportal_ui::zh!("library.selectDirectory"),
-            )
+    ) {
+        if !self.state.writable || self.pending.is_some() || self.picking {
+            return;
+        }
+        let prompt = match (plugin.is_some(), zip) {
+            (true, true) => lesportal_ui::zh!("host.library.chooseUpgradeZip"),
+            (true, false) => lesportal_ui::zh!("host.library.chooseUpgradeFolder"),
+            (false, true) => lesportal_ui::zh!("library.selectZip"),
+            (false, false) => lesportal_ui::zh!("library.selectDirectory"),
         };
-        Button::new(settings_id.unwrap_or(id))
-            .label(if settings_id.is_some() {
-                lesportal_ui::zh!("wheel.settingsImport")
-            } else {
-                label
-            })
-            .disabled(!self.state.writable || self.pending.is_some() || self.picking)
-            .on_click(cx.listener(move |view, _, _, cx| {
-                let plugin = plugin.clone();
-                view.picking = true;
-                cx.notify();
-                let paths = cx.prompt_for_paths(PathPromptOptions {
-                    files: zip,
-                    directories: !zip,
-                    multiple: false,
-                    prompt: Some(prompt.into()),
-                });
-                cx.spawn(async move |view, cx| {
-                    let selection = paths.await;
-                    let _ = view.update(cx, |view, cx| {
-                        view.picking = false;
-                        match selection {
-                            Ok(Ok(Some(paths))) => {
-                                if let Some(path) = paths.into_iter().next() {
-                                    let command = match plugin {
-                                        Some(plugin) if view.selected == plugin => {
-                                            Command::PrepareUpgrade {
-                                                plugin,
-                                                source: path,
-                                            }
-                                        }
-                                        Some(_) => {
-                                            cx.notify();
-                                            return;
-                                        }
-                                        None => Command::Import(path),
-                                    };
-                                    if settings_id.is_some() {
-                                        view.navigate(ShellPage::Manage, cx);
-                                    }
-                                    view.send(command, cx);
+        let upgrade_target = if let Some(id) = plugin {
+            let Some(package) = self.package().filter(|p| p.manifest.plugin_id == id) else {
+                return;
+            };
+            Some((id, package.content_hash.clone(), package.source.clone()))
+        } else {
+            None
+        };
+        self.picking = true;
+        cx.notify();
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: zip,
+            directories: !zip,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let selection = paths.await;
+            let _ = view.update(cx, |view, cx| {
+                view.picking = false;
+                match selection {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(source) = paths.into_iter().next() {
+                            match upgrade_target {
+                                Some((plugin, hash, origin))
+                                    if matches!(&view.page, ShellPage::ManagerDetail(id) if id == &plugin)
+                                        && view.package().is_some_and(|p| p.content_hash == hash && p.source == origin) => {
+                                    view.send(Command::PrepareUpgrade { plugin, source }, cx);
+                                }
+                                Some(_) => {}
+                                None => {
+                                    view.navigate(ShellPage::Manage, cx);
+                                    view.send(Command::Import(source), cx);
                                 }
                             }
-                            Ok(Ok(None)) => {}
-                            _ => {
-                                view.local_error =
-                                    Some(lesportal_ui::zh!("library.chooseFailed").into())
-                            }
                         }
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }))
+                    }
+                    Ok(Ok(None)) => {}
+                    failure => {
+                        let (step, os_code) = if let Ok(Err(error)) = failure {
+                            (
+                                "prompt",
+                                error.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()),
+                            )
+                        } else {
+                            ("receive", None)
+                        };
+                        crate::plugin_process::host_log(format_args!(
+                            "event=package_picker_failed step={step} zip={zip} os_code={os_code:?}"
+                        ));
+                        view.local_error = Some(lesportal_ui::zh!("library.chooseFailed").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn submit(&mut self, save: bool, cx: &mut Context<Self>) {
@@ -674,15 +666,15 @@ impl LibraryWindow {
                     lesportal_ui::zh!("host.library.uninstallTitle"),
                     package.manifest.name
                 ))
-                .text_lg(),
+                .text_size(crate::main_style::CARD_TITLE),
             )
             .child(
                 Label::new(format!(lesportal_ui::zh!("host.library.pluginId"), id = id))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
             )
             .child(
                 Label::new(lesportal_ui::zh!("host.library.uninstallScope"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
             );
         if !retry {
             panel = panel.child(
@@ -699,7 +691,7 @@ impl LibraryWindow {
         let confirm = if delete_data {
             panel = panel.child(
                 Label::new(lesportal_ui::zh!("host.library.permanentWarning"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(crate::main_style::AUXILIARY)
                     .text_color(cx.theme().danger),
             );
             if retry {
@@ -710,7 +702,7 @@ impl LibraryWindow {
         } else {
             panel = panel.child(
                 Label::new(lesportal_ui::zh!("host.library.retainExplanation"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(crate::main_style::AUXILIARY)
                     .text_color(cx.theme().muted_foreground),
             );
             if retry {
@@ -722,7 +714,7 @@ impl LibraryWindow {
         let mut buttons = div().flex().flex_wrap().gap_2();
         if !retry {
             buttons = buttons.child(
-                Button::new("cancel-uninstall")
+                crate::main_style::button("cancel-uninstall")
                     .outline()
                     .label(lesportal_ui::zh!("library.cancel"))
                     .disabled(busy)
@@ -734,7 +726,7 @@ impl LibraryWindow {
         }
         panel.child(
             buttons.child(
-                Button::new("confirm-uninstall")
+                crate::main_style::button("confirm-uninstall")
                     .danger()
                     .label(confirm)
                     .disabled(busy)
@@ -774,7 +766,7 @@ impl LibraryWindow {
             .filter(|shown| **shown == target)
         else {
             return div().flex().child(
-                Button::new("show-force-risk")
+                crate::main_style::button("show-force-risk")
                     .outline()
                     .label(lesportal_ui::zh!("host.library.showForceRisk"))
                     .disabled(busy)
@@ -804,21 +796,21 @@ impl LibraryWindow {
                     lesportal_ui::zh!("host.library.forceUninstallTitle"),
                     manifest.name
                 ))
-                .text_lg(),
+                .text_size(crate::main_style::CARD_TITLE),
             )
             .child(
                 Label::new(format!(
                     lesportal_ui::zh!("host.library.pluginProcess"),
                     target.plugin, target.pid
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                .text_size(crate::main_style::AUXILIARY),
             )
             .child(
                 Label::new(format!(
                     lesportal_ui::zh!("host.library.instanceGeneration"),
                     target.runtime_id, target.generation
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                .text_size(crate::main_style::AUXILIARY),
             );
         let panel = Self::stop_risks(panel, package, &target.active_executions, cx);
         let cleanup = if target.delete_data {
@@ -828,14 +820,14 @@ impl LibraryWindow {
         };
         let cancel = Arc::clone(&shown);
         panel
-            .child(Label::new(cleanup).text_size(lesportal_ui::SECONDARY_TEXT_SIZE))
+            .child(Label::new(cleanup).text_size(crate::main_style::AUXILIARY))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new("continue-waiting")
+                        crate::main_style::button("continue-waiting")
                             .outline()
                             .label(lesportal_ui::zh!("host.library.continueWaiting"))
                             .disabled(busy)
@@ -851,7 +843,7 @@ impl LibraryWindow {
                             })),
                     )
                     .child(
-                        Button::new("confirm-force-uninstall")
+                        crate::main_style::button("confirm-force-uninstall")
                             .danger()
                             .label(lesportal_ui::zh!("host.library.confirmForceUninstall"))
                             .disabled(busy)
@@ -883,12 +875,12 @@ impl LibraryWindow {
         if active.is_empty() {
             panel = panel.child(
                 Label::new(lesportal_ui::zh!("host.library.noActiveTasks"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
             );
         } else {
             panel = panel.child(
                 Label::new(lesportal_ui::zh!("host.library.affectedTasks"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
             );
             for (index, (execution, action)) in active.iter().enumerate() {
                 panel = panel.child(
@@ -898,7 +890,7 @@ impl LibraryWindow {
                         execution = execution
                     ))
                     .id(("force-execution", index))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
                 );
             }
         }
@@ -914,12 +906,12 @@ impl LibraryWindow {
                     lesportal_ui::zh!("host.library.declaredWindows"),
                     types = types
                 ))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                .text_size(crate::main_style::AUXILIARY),
             );
         }
         panel.child(
             Label::new(lesportal_ui::zh!("host.library.forceSideEffects"))
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                .text_size(crate::main_style::AUXILIARY)
                 .text_color(cx.theme().danger),
         )
     }
@@ -945,7 +937,7 @@ impl LibraryWindow {
             .gap_2()
             .child(
                 div().flex().child(
-                    Button::new("show-values")
+                    crate::main_style::button("show-values")
                         .outline()
                         .selected(expanded)
                         .toggled(expanded)
@@ -975,7 +967,7 @@ impl LibraryWindow {
                 .gap_1()
                 .child(
                     Label::new(format!("{title} · {status}"))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                        .text_size(crate::main_style::AUXILIARY),
                 );
             if let Some(value) = value {
                 let key = format!("{source}/{}/{item_key}", package.manifest.plugin_id);
@@ -990,7 +982,7 @@ impl LibraryWindow {
                             .pb(SCROLLBAR_GUTTER)
                             .child(
                                 Label::new(value)
-                                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                                    .text_size(crate::main_style::AUXILIARY)
                                     .font_family("Consolas")
                                     .whitespace_nowrap()
                                     .flex_none(),
@@ -1049,10 +1041,10 @@ impl LibraryWindow {
                             last = last,
                             total = total
                         ))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                        .text_size(crate::main_style::AUXILIARY),
                     )
                     .child(
-                        Button::new("previous-config-page")
+                        crate::main_style::button("previous-config-page")
                             .outline()
                             .label(lesportal_ui::zh!("library.pagePrevious"))
                             .disabled(current == 0)
@@ -1062,7 +1054,7 @@ impl LibraryWindow {
                             })),
                     )
                     .child(
-                        Button::new("next-config-page")
+                        crate::main_style::button("next-config-page")
                             .outline()
                             .label(lesportal_ui::zh!("library.pageNext"))
                             .disabled(current + 1 >= pages)
@@ -1096,11 +1088,10 @@ impl LibraryWindow {
     }
 
     fn force_records(&self, cx: &Context<Self>) -> gpui_kit::Div {
-        let mut records = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(Label::new(lesportal_ui::zh!("host.library.forceHistory")).text_lg());
+        let mut records = div().flex().flex_col().gap_2().child(
+            Label::new(lesportal_ui::zh!("host.library.forceHistory"))
+                .text_size(crate::main_style::CARD_TITLE),
+        );
         for record in self.state.force_uninstalls.values() {
             let target = &record.target;
             let stop = match &record.stop {
@@ -1140,10 +1131,10 @@ impl LibraryWindow {
                         lesportal_ui::zh!("host.library.instanceGeneration"),
                         target.runtime_id, target.generation
                     ))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                    .text_size(crate::main_style::AUXILIARY)
                     .text_color(cx.theme().muted_foreground),
                 )
-                .child(Label::new(cleanup).text_size(lesportal_ui::SECONDARY_TEXT_SIZE));
+                .child(Label::new(cleanup).text_size(crate::main_style::AUXILIARY));
             for (index, (execution, action)) in target.active_executions.iter().enumerate() {
                 let status = record
                     .execution_states
@@ -1158,7 +1149,7 @@ impl LibraryWindow {
                         status = status
                     ))
                     .id(("force-record-execution", index))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
+                    .text_size(crate::main_style::AUXILIARY),
                 );
             }
             records = records.child(row);
@@ -1235,298 +1226,5 @@ impl LibraryWindow {
             }
             None => lesportal_ui::zh!("host.library.authorizedIdle").into(),
         }
-    }
-
-    fn details(&self, package: &InstalledPackage, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let manifest = &package.manifest;
-        let session = self.state.sessions.get(&manifest.plugin_id);
-        let phase = session.map(|s| &s.phase);
-        let disabling = self.state.pending_disables.contains(&manifest.plugin_id);
-        let issue = self.state.issues.get(&manifest.plugin_id);
-        let upgrade = self.state.upgrades.get(&manifest.plugin_id);
-        let force = session.and_then(|s| s.force_stop.as_ref());
-        let ready = self.state.runtime_discoverable(&manifest.plugin_id);
-        let waiting = self
-            .state
-            .pending_uninstalls
-            .contains_key(&manifest.plugin_id);
-        let status = self.package_status(package);
-        let muted = cx.theme().muted_foreground;
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(Label::new(manifest.name.clone()).text_2xl())
-            .child(
-                Label::new(format!("v{}  ·  {}", manifest.version, status))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                    .text_color(muted),
-            );
-
-        if let Some(line) = self.runtime_status_line(package) {
-            panel = panel.child(line);
-        }
-        if let Some(reason) = issue {
-            panel = panel.child(Label::new(reason.clone()).text_color(cx.theme().danger));
-        }
-        if waiting {
-            if let Some(ForceStopState::Failed(reason)) = force
-                && issue != Some(reason)
-            {
-                panel = panel.child(Label::new(reason.clone()).text_color(cx.theme().danger));
-            }
-            if let Some(target) = self.state.force_uninstall_target(&manifest.plugin_id) {
-                panel = panel.child(self.force_uninstall(package, target, cx));
-            }
-            return panel;
-        }
-        if let Some(delete_data) = package.pending_uninstall {
-            return panel.child(self.uninstall_confirmation(package, delete_data, cx));
-        }
-        if !upgrade.is_some_and(|p| p.phase.blocks())
-            && let Some(delete_data) = self.uninstall_delete_data
-        {
-            return panel.child(self.uninstall_confirmation(package, delete_data, cx));
-        }
-        if let Some(progress) = upgrade {
-            panel = panel.child(self.upgrade_panel(&manifest.plugin_id, progress, cx));
-            if progress.phase.blocks() {
-                return panel;
-            }
-        }
-        let busy = self.pending.is_some();
-        let uninstall = Button::new("uninstall")
-            .outline()
-            .label(lesportal_ui::zh!("library.uninstall"))
-            .disabled(busy)
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.uninstall_delete_data = Some(false);
-                view.local_error = None;
-                cx.notify();
-            }));
-        if disabling {
-            let mut controls = div().flex().flex_wrap().gap_2();
-            if issue.is_some() {
-                let id = manifest.plugin_id.clone();
-                controls = controls.child(
-                    Button::new("retry-disable")
-                        .outline()
-                        .label(lesportal_ui::zh!("host.library.retryDisable"))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.send(Command::Disable(id.clone()), cx)
-                        })),
-                );
-            }
-            return panel.child(controls.child(uninstall));
-        }
-        if !ready {
-            let permissions = if manifest.requested_permissions.is_empty() {
-                lesportal_ui::zh!("host.library.none").into()
-            } else {
-                manifest.requested_permissions.join("、")
-            };
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(Label::new(format!(
-                        lesportal_ui::zh!("host.library.publisher"),
-                        manifest.publisher.name
-                    )))
-                    .child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("host.library.pluginIdentifier"),
-                            manifest.plugin_id
-                        ))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                    )
-                    .child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("host.library.source"),
-                            package.source
-                        ))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                    )
-                    .child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("host.library.fingerprint"),
-                            package.content_hash.chars().take(16).collect::<String>()
-                        ))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                    )
-                    .child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("host.library.permissions"),
-                            permissions = permissions
-                        ))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                    )
-                    .child(
-                        Label::new(lesportal_ui::zh!("host.library.trustNotice"))
-                            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                            .text_color(muted),
-                    ),
-            );
-        }
-        if (!ready || !package.unavailable_configs.is_empty() || !package.named_configs.is_empty())
-            && let Some(saved) = self.saved_parameters(package, false, cx)
-        {
-            panel = panel.child(saved);
-        }
-        let can_start = matches!(
-            phase,
-            None | Some(SessionPhase::Failed(_) | SessionPhase::Exited { .. })
-        );
-        let mut controls = div().flex().flex_wrap().gap_2();
-        if can_start {
-            let id = self.selected.clone();
-            controls = controls.child(
-                Button::new("enable")
-                    .primary()
-                    .disabled(busy)
-                    .label(if package.enabled {
-                        lesportal_ui::zh!("host.library.reconnect")
-                    } else {
-                        lesportal_ui::zh!("library.trust")
-                    })
-                    .on_click({
-                        let hash = package.content_hash.clone();
-                        let source = package.source.clone();
-                        cx.listener(move |v, _, _, cx| {
-                            v.send(
-                                Command::Governance(crate::library::GovernanceCommand::Trust {
-                                    plugin: id.clone(),
-                                    hash: hash.clone(),
-                                    source: source.clone(),
-                                }),
-                                cx,
-                            )
-                        })
-                    }),
-            );
-        }
-        if package.enabled {
-            let id = self.selected.clone();
-            controls = controls.child(
-                Button::new("disable")
-                    .outline()
-                    .label(lesportal_ui::zh!("library.disable"))
-                    .disabled(busy)
-                    .on_click(
-                        cx.listener(move |v, _, _, cx| v.send(Command::Disable(id.clone()), cx)),
-                    ),
-            );
-        }
-        if !upgrade
-            .is_some_and(|p| matches!(p.phase, UpgradePhase::Preview | UpgradePhase::Inspecting))
-        {
-            controls = controls
-                .child(
-                    self.package_picker(Some(manifest.plugin_id.clone()), cx)
-                        .outline(),
-                )
-                .child(
-                    self.pick_source(Some(manifest.plugin_id.clone()), true, cx)
-                        .outline(),
-                );
-        }
-        panel = panel
-            .child(controls.child(uninstall))
-            .child(self.runtime_controls(package, cx))
-            .child(self.activity_controls(package, cx))
-            .child(self.feedback_settings(package, cx));
-        panel = panel.child(self.governance_fields(package, cx));
-        if manifest.plugin_id == AI_PROVIDER {
-            panel = panel.child(self.settings_link(ShellPage::Ai, cx));
-        } else if ready && !manifest.actions.is_empty() {
-            let mut actions = div().flex().flex_wrap().gap_2();
-            for (index, item) in manifest.actions.iter().enumerate() {
-                let id = item.action_id.clone();
-                actions = actions.child(
-                    Button::new(("action", index))
-                        .outline()
-                        .selected(id == self.action)
-                        .toggled(id == self.action)
-                        .label(manifest.action_title(item).to_owned())
-                        .on_click(cx.listener(move |v, _, win, cx| {
-                            v.select_action(id.clone(), win, cx);
-                        })),
-                );
-            }
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .mt_3()
-                    .child(Label::new(lesportal_ui::zh!("library.actions")).text_lg())
-                    .child(actions)
-                    .child(
-                        Button::new("edit-parameters")
-                            .outline()
-                            .label(lesportal_ui::zh!("library.form"))
-                            .on_click(cx.listener(|v, _, window, cx| {
-                                let target = crate::library::TargetId {
-                                    plugin: v.selected.clone(),
-                                    action: v.action.clone(),
-                                    config: None,
-                                };
-                                v.open_palette(
-                                    crate::desktop::TargetContext::capture(),
-                                    Some(target),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Label::new(lesportal_ui::zh!("library.input"))
-                            .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                            .text_color(muted),
-                    )
-                    .child(
-                        Input::new(&self.input)
-                            .aria_label(lesportal_ui::zh!("host.library.jsonLabel")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("execute")
-                                    .primary()
-                                    .label(lesportal_ui::zh!("library.run"))
-                                    .disabled(
-                                        busy || self
-                                            .state
-                                            .action_dependency_issue(&self.selected, &self.action)
-                                            .is_some(),
-                                    )
-                                    .on_click(cx.listener(|v, _, _, cx| v.submit(false, cx))),
-                            )
-                            .child(
-                                Button::new("save-config")
-                                    .outline()
-                                    .label(
-                                        if package.unavailable_configs.contains_key(&self.action) {
-                                            lesportal_ui::zh!("host.library.replaceLegacy")
-                                        } else {
-                                            lesportal_ui::zh!("library.save")
-                                        },
-                                    )
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|v, _, _, cx| v.submit(true, cx))),
-                            ),
-                    ),
-            );
-        }
-        panel
     }
 }
