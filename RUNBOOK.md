@@ -1,16 +1,24 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-12-06。此处提供 Windows x64 脚本动作、中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
+> 更新于 2026-12-07。此处提供 Windows x64 脚本动作、中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
 
 ## 构建后同步桌面程序
 
-每次本机构建成功产出 Host 后，执行 [桌面同步脚本](scripts/Update-Desktop.ps1)。将本次构建中包含 `lesportal-host.exe` 和 `lesportal-example.exe` 的目录传给 `-BuildDirectory`。例如在项目根目录使用 M4 产物：
+每次本机构建成功产出 Host 后，执行 [桌面同步脚本](scripts/Update-Desktop.ps1)。将本次构建中包含 `lesportal-host.exe` 的目录传给 `-BuildDirectory`。例如在项目根目录使用 M4 产物：
 
 ```bat
 C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Update-Desktop.ps1 -BuildDirectory target\m4-build\cargo\x86_64-pc-windows-msvc\release
 ```
 
-脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。「LesPortal」打开平台主窗口，「LesPortal 开发模式」用本次构建的 Host 和独立示例启动开发窗口。脚本重新读取两条快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。桌面只同步打开平台主窗口的「LesPortal」快捷方式。脚本回读该快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+
+## 从命令行打开开发模式
+
+要调试示例插件，先完全退出当前运行的 LesPortal，再在包含 `lesportal-host.exe` 和 `lesportal-example.exe` 的构建目录中运行以下命令。
+
+```powershell
+.\lesportal-host.exe --dev-plugin .\lesportal-example.exe
+```
 
 ## 脚本动作 1.1.1
 

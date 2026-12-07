@@ -6,7 +6,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $build = (Get-Item -LiteralPath $BuildDirectory).FullName
 $hostBuild = Get-Item -LiteralPath (Join-Path $build 'lesportal-host.exe')
-$example = Get-Item -LiteralPath (Join-Path $build 'lesportal-example.exe')
 $root = Split-Path -Parent $PSScriptRoot
 # This existing portable root owns the desktop user's database and plugins.
 $portable = Join-Path $root 'target\x86_64-pc-windows-msvc\release'
@@ -30,21 +29,17 @@ if (!(Test-Path -LiteralPath $installed) -or (Get-FileHash -LiteralPath $install
 
 $desktop = [Environment]::GetFolderPath('DesktopDirectory')
 $shell = New-Object -ComObject WScript.Shell
-function Set-DesktopLink([string]$Name, [string]$Target, [string]$LaunchArgs) {
-    $path = Join-Path $desktop "$Name.lnk"
-    $link = $shell.CreateShortcut($path)
-    $link.TargetPath = $Target
-    $link.WorkingDirectory = [IO.Path]::GetDirectoryName($Target)
-    $link.Arguments = $LaunchArgs
-    $link.IconLocation = "$Target,0"
-    $link.Save()
-    $saved = $shell.CreateShortcut($path)
-    if ($saved.TargetPath -ne $Target -or $saved.Arguments -cne $LaunchArgs -or
-        $saved.WorkingDirectory -ne $link.WorkingDirectory -or (Get-FileHash -LiteralPath $saved.TargetPath).Hash -ne $expected) {
-        throw "Desktop shortcut verification failed: $path"
-    }
-    Write-Output "$path -> $($saved.TargetPath) $($saved.Arguments) [SHA256 $expected]"
-}
+$path = Join-Path $desktop 'LesPortal.lnk'
+$link = $shell.CreateShortcut($path)
+$link.TargetPath = $installed
+$link.WorkingDirectory = $portable
+$link.Arguments = ''
+$link.IconLocation = "$installed,0"
+$link.Save()
 
-Set-DesktopLink 'LesPortal' $installed ''
-Set-DesktopLink 'LesPortal 开发模式' $hostBuild.FullName ('--dev-plugin "' + $example.FullName + '"')
+$saved = $shell.CreateShortcut($path)
+if ($saved.TargetPath -ne $installed -or $saved.Arguments -cne '' -or
+    $saved.WorkingDirectory -ne $portable -or (Get-FileHash -LiteralPath $saved.TargetPath).Hash -ne $expected) {
+    throw "Desktop shortcut verification failed: $path"
+}
+Write-Output "$path -> $($saved.TargetPath) [SHA256 $expected]"
