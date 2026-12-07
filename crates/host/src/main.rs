@@ -64,7 +64,12 @@ fn main_window_options(cx: &App) -> WindowOptions {
         |display| {
             let work = display.visible_bounds();
             let limit = size(work.size.width * 0.9, work.size.height * 0.9);
-            WindowBounds::Windowed(Bounds::centered_at(work.center(), preferred.min(&limit)))
+            let center = work.center();
+            // GPUI's Windows backend forwards the origin to WINDOWPLACEMENT. Its
+            // coordinates exclude the top/left taskbar offset for normal windows.
+            #[cfg(windows)]
+            let center = center - (work.origin - display.bounds().origin);
+            WindowBounds::Windowed(Bounds::centered_at(center, preferred.min(&limit)))
         },
     );
 
