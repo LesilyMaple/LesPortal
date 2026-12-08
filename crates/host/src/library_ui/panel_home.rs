@@ -209,7 +209,7 @@ impl LibraryWindow {
 
     pub(super) fn panel_home_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.home.sync(&self.state, cx);
-        let mut card = shell::section(cx)
+        let mut card = self.surfaces.card(cx)
             .capture_key_up(cx.listener(|v, event: &gpui_kit::KeyUpEvent, window, cx| {
                 if v.home
                     .handoff_key
@@ -228,7 +228,7 @@ impl LibraryWindow {
                 zh!("palette.query"),
                 self.home.candidates.last().is_some_and(|c| c.use_query),
                 false,
-                |input| main_style::style_input(input).bg(cx.theme().colors.list),
+                |input| main_style::style_input(input).bg(self.surfaces.list),
             ))
             .child(
                 Label::new(format!(
@@ -324,7 +324,7 @@ impl LibraryWindow {
         card = card.child(
             div()
                 .w_full()
-                .bg(cx.theme().colors.list)
+                .bg(self.surfaces.list)
                 .rounded_lg()
                 .overflow_hidden()
                 .h(lesportal_ui::RESULT_ROW_HEIGHT * count.min(4) as f32)

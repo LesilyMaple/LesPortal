@@ -47,6 +47,11 @@ impl LibraryWindow {
         let mut diagram = div().relative().size(px((2 * HALF) as f32)).flex_shrink_0();
         for radius in [geometry.radius, geometry.inner(), geometry.middle()] {
             let origin = px((HALF - radius) as f32);
+            let fill = if self.surfaces.glass {
+                (radius == geometry.radius).then_some(self.surfaces.list)
+            } else {
+                Some(cx.theme().group_box)
+            };
             diagram = diagram.child(
                 div()
                     .absolute()
@@ -54,7 +59,7 @@ impl LibraryWindow {
                     .top(origin)
                     .size(px((2 * radius) as f32))
                     .rounded_full()
-                    .bg(cx.theme().group_box)
+                    .when_some(fill, |ring, color| ring.bg(color))
                     .border_1()
                     .border_color(cx.theme().border),
             );
@@ -136,7 +141,7 @@ impl LibraryWindow {
                 }
             }
         }
-        super::shell::section(cx)
+        self.surfaces.card(cx)
             .child(sources)
             .child(
                 div()
