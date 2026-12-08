@@ -20,7 +20,7 @@ impl LibraryWindow {
         let pkg = &review.package;
         let m = &pkg.manifest;
         let token = review.token.clone();
-        let mut panel = main_style::card(cx)
+        let mut panel = self.surfaces.card(cx)
             .child(
                 Label::new(format!(lesportal_ui::zh!("library.installTitle"), m.name))
                     .text_size(CARD_TITLE),

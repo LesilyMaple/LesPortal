@@ -130,16 +130,24 @@ pub fn window_material_status(window: &Window) -> MaterialStatus {
     }
 }
 
-/// Whether the current window has an applied native backdrop behind its content.
-pub fn window_has_backdrop(window: &Window) -> bool {
+/// Tint already composited over the native backdrop, if one is applied to this window.
+pub fn window_backdrop_tint(window: &Window, cx: &App) -> Option<Hsla> {
     #[cfg(windows)]
     {
-        material::has_backdrop(window)
+        let dark = Theme::global(cx).mode.is_dark();
+        match material::applied_background(window)? {
+            WindowBackgroundAppearance::Transparent => Some(gaussian_edge_tint(dark)),
+            WindowBackgroundAppearance::Blurred => Some(frosted_tint(
+                dark,
+                Appearance::current().frosted_opacity_percent,
+            )),
+            _ => None,
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
-        false
+        let _ = (window, cx);
+        None
     }
 }
 
@@ -302,7 +310,7 @@ pub fn gaussian_edge_tint(dark: bool) -> Hsla {
 }
 
 /// Configure the native backdrop and return the outermost GPUI surface color.
-/// Cards painted above it can use a translucent fill when [`window_has_backdrop`] is true.
+/// [`window_backdrop_tint`] lets content painted above it account for the applied tint.
 pub fn window_surface(window: &mut Window, cx: &App) -> Hsla {
     let theme = Theme::global(cx);
     let solid = theme.background.alpha(1.0);

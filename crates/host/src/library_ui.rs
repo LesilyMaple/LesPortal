@@ -42,6 +42,7 @@ use crate::session::{ExecutionState, ForceStopState, SessionPhase};
 const SCROLLBAR_GUTTER: gpui_kit::Pixels = gpui_kit::px(20.);
 
 pub(crate) struct LibraryWindow {
+    surfaces: crate::main_style::Surfaces,
     palette: Option<(
         gpui_kit::AnyWindowHandle,
         gpui_kit::WeakEntity<palette::Palette>,
@@ -424,6 +425,7 @@ impl LibraryWindow {
             prompt_handoff: None,
             package_filter: "all",
             manager: manager::ManagerList::new(window, cx),
+            surfaces: crate::main_style::Surfaces::for_window(window, cx),
             manager_scroll: cx.new(|_| gpui_kit::ScrollHandle::new()),
             manager_back: cx.focus_handle(),
             manager_focus_after_import: None,

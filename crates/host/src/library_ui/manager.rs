@@ -306,7 +306,7 @@ impl LibraryWindow {
                 .iter()
                 .any(|p| p.manifest.plugin_id == *id)
         });
-        let mut card = main_style::card(cx);
+        let mut card = self.surfaces.card(cx);
         if self.state.packages.is_empty() {
             card = card.child(
                 div()
@@ -431,7 +431,7 @@ impl LibraryWindow {
                     .any(|p| &p.manifest.plugin_id == id)
             {
                 body = body.child(
-                    main_style::card(cx)
+                    self.surfaces.card(cx)
                         .child(
                             Label::new(format!(zh!("manager.recovery"), id)).text_size(CARD_TITLE),
                         )
@@ -442,7 +442,7 @@ impl LibraryWindow {
         body = body.child(card);
         if !self.state.force_uninstalls.is_empty() {
             let open = self.manager.force_open;
-            let mut section = main_style::card(cx).child(
+            let mut section = self.surfaces.card(cx).child(
                 div().flex().child(
                     main_style::button("manager-force-records")
                         .outline()
@@ -464,7 +464,7 @@ impl LibraryWindow {
         }
         if !self.state.retained.is_empty() {
             let open = self.manager.retained_open;
-            let mut section = main_style::card(cx).child(
+            let mut section = self.surfaces.card(cx).child(
                 div().flex().child(
                     main_style::button("manager-retained")
                         .outline()

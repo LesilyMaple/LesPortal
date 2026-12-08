@@ -188,7 +188,7 @@ impl LibraryWindow {
                 cx,
             ));
 
-        super::shell::section(cx)
+        self.surfaces.card(cx)
             .child(
                 Label::new(lesportal_ui::zh!("host.shell.panelSettings"))
                     .text_size(main_style::CARD_TITLE),
@@ -283,7 +283,7 @@ impl LibraryWindow {
 
     pub(super) fn shortcut_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let prefs = &self.state.activity.desktop;
-        let mut section = super::shell::section(cx);
+        let mut section = self.surfaces.card(cx);
         let registered = self
             .desktop
             .as_ref()

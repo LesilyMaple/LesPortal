@@ -17,10 +17,6 @@ pub(super) enum ShellPage {
     Plugin(String),
 }
 
-pub(super) fn section(cx: &gpui_kit::App) -> Div {
-    main_style::card(cx)
-}
-
 impl ShellPage {
     fn key(&self) -> String {
         match self {
@@ -272,8 +268,12 @@ impl LibraryWindow {
             .flex()
             .flex_col()
             .gap(main_style::CARD_GAP)
-            .child(section(cx).child(self.presentation_settings(window, cx)))
-            .child(section(cx).child(self.close_settings_view(cx)))
+            .child(
+                self.surfaces
+                    .card(cx)
+                    .child(self.presentation_settings(window, cx)),
+            )
+            .child(self.surfaces.card(cx).child(self.close_settings_view(cx)))
             .child(
                 div()
                     .flex()
@@ -296,7 +296,9 @@ impl LibraryWindow {
             return div();
         };
         let manifest = &package.manifest;
-        let mut card = section(cx)
+        let mut card = self
+            .surfaces
+            .card(cx)
             .child(
                 Label::new(format!(
                     "{} · v{}",
@@ -339,7 +341,11 @@ impl LibraryWindow {
         if can_edit_settings
             && (!manifest.settings.is_empty() || !package.unavailable_settings.is_empty())
         {
-            body = body.child(section(cx).child(self.governance_fields(package, cx)));
+            body = body.child(
+                self.surfaces
+                    .card(cx)
+                    .child(self.governance_fields(package, cx)),
+            );
         }
         body.child(
             main_style::button("shell-manage-plugin")
@@ -364,7 +370,7 @@ impl LibraryWindow {
                 .flex_col()
                 .gap(main_style::CARD_GAP)
                 .child(self.wheel_preview(cx))
-                .child(section(cx).child(self.wheel_settings_view(cx))),
+                .child(self.surfaces.card(cx).child(self.wheel_settings_view(cx))),
             ShellPage::Settings => self.platform_settings(window, cx),
             ShellPage::Ai => self.ai_settings(cx),
             ShellPage::Keys => self.shortcut_settings_view(cx),
@@ -385,6 +391,7 @@ impl LibraryWindow {
 impl Render for LibraryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         main_style::prepare(window);
+        self.surfaces = main_style::Surfaces::for_window(window, cx);
         let restore_row = match (&self.rendered_page, &self.page) {
             (ShellPage::ManagerDetail(id), ShellPage::Manage) => Some(id.clone()),
             _ => None,

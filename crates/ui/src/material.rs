@@ -646,11 +646,10 @@ pub(crate) fn status(window: &Window) -> MaterialStatus {
         .unwrap_or(MaterialStatus::FallbackSolid)
 }
 
-pub(crate) fn has_backdrop(window: &Window) -> bool {
-    let applied = window_hwnd(window)
+pub(crate) fn applied_background(window: &Window) -> Option<Background> {
+    window_hwnd(window)
         .and_then(binding)
-        .and_then(|b| b.current.get());
-    matches!(applied, Some(Background::Blurred | Background::Transparent))
+        .and_then(|b| b.current.get())
 }
 
 impl Binding {

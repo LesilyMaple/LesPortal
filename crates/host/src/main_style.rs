@@ -1,6 +1,6 @@
-//! Metrics for the two Host main windows. Detached windows keep their Kit theme.
+//! Main-window metrics and reading surfaces. Detached windows keep their Kit theme.
 use gpui_kit::{
-    App, Div, ElementId, Entity, Pixels, Window,
+    App, Div, ElementId, Entity, Hsla, Pixels, Window,
     component::{ActiveTheme, button::Button, input::InputState},
     div,
     prelude::*,
@@ -38,15 +38,54 @@ pub(crate) fn style_input(input: lesportal_ui::Input) -> lesportal_ui::Input {
     input.frame(CONTROL_HEIGHT, CONTROL_RADIUS)
 }
 
-pub(crate) fn card(cx: &App) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .gap_3()
-        .p(CARD_PADDING)
-        .rounded(CARD_RADIUS)
-        .bg(cx.theme().popover)
-        .border_1()
-        .border_color(cx.theme().border)
+#[derive(Clone, Copy)]
+pub(crate) struct Surfaces {
+    pub(crate) glass: bool,
+    card_fill: Hsla,
+    pub(crate) list: Hsla,
+    pub(crate) badge: Hsla,
+}
+
+impl Surfaces {
+    pub(crate) fn for_window(window: &Window, cx: &App) -> Self {
+        let theme = cx.theme();
+        let Some(backdrop_tint) = lesportal_ui::window_backdrop_tint(window, cx) else {
+            return Self {
+                glass: false,
+                card_fill: theme.popover,
+                list: theme.colors.list,
+                badge: theme.muted,
+            };
+        };
+
+        // Composite over the tint already painted by WindowFrame. A thinner system
+        // frost needs more backing beneath secondary text than the default frost.
+        let outer_tint = backdrop_tint.a;
+        let coverage = if theme.is_dark() { 0.81 } else { 0.90 };
+        let card_alpha = ((coverage - outer_tint) / (1. - outer_tint)).clamp(0.28, 0.84);
+        Self {
+            glass: true,
+            card_fill: theme.background.alpha(card_alpha),
+            list: theme.colors.list.alpha(0.28),
+            badge: theme.foreground.alpha(0.08),
+        }
+    }
+
+    pub(crate) fn card(self, cx: &App) -> Div {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_3()
+            .p(CARD_PADDING)
+            .rounded(CARD_RADIUS)
+            .bg(self.card_fill)
+            .border_1()
+            .border_color(if self.glass {
+                theme.foreground.alpha(0.15)
+            } else {
+                theme.border
+            })
+    }
 }

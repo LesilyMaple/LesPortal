@@ -131,7 +131,7 @@ impl LibraryWindow {
     }
 
     fn ai_form(&self, e: &AiEditor, cx: &mut Context<Self>) -> Div {
-        let mut card = shell::section(cx).child(
+        let mut card = self.surfaces.card(cx).child(
             Label::new(if e.existing.is_some() {
                 lesportal_ui::zh!("host.ai.editConnection")
             } else {
@@ -306,7 +306,7 @@ impl LibraryWindow {
     }
 
     fn ai_profile(&self, p: &AiConnection, n: usize, cx: &mut Context<Self>) -> Div {
-        let mut card = shell::section(cx);
+        let mut card = self.surfaces.card(cx);
         let status = if p.key_ready {
             lesportal_ui::zh!("host.ai.bound")
         } else if p.has_key {
@@ -464,7 +464,7 @@ impl LibraryWindow {
             return self.ai_form(e, cx);
         }
         let mut content = div().flex().flex_col().gap(main_style::CARD_GAP);
-        let mut header = shell::section(cx).child(
+        let mut header = self.surfaces.card(cx).child(
             Label::new(lesportal_ui::zh!("host.ai.connections")).text_size(main_style::CARD_TITLE),
         );
         if self.ai_provider().is_none() {
@@ -505,7 +505,7 @@ impl LibraryWindow {
         for (n, p) in self.state.ai.connections.iter().enumerate() {
             content = content.child(self.ai_profile(p, n, cx));
         }
-        let mut background = shell::section(cx)
+        let mut background = self.surfaces.card(cx)
             .child(
                 Label::new(lesportal_ui::zh!("host.ai.background"))
                     .text_size(main_style::CARD_TITLE),
@@ -546,7 +546,7 @@ impl LibraryWindow {
         content = content.child(background);
         if let Some(failure) = &self.state.ai.recent_failure {
             content = content.child(
-                shell::section(cx)
+                self.surfaces.card(cx)
                     .child(Label::new(lesportal_ui::zh!("host.ai.lastFailure")))
                     .child(hint(failure.clone(), cx)),
             );
