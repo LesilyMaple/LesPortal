@@ -1,4 +1,7 @@
 //! Shared GPUI Kit presentation for the Host and standalone window template.
+include!(concat!(env!("OUT_DIR"), "/strings.rs"));
+
+mod compact;
 #[cfg(windows)]
 mod foreground;
 mod input;
@@ -8,6 +11,7 @@ mod layered_bitmap;
 mod material;
 mod scroll;
 mod titlebar;
+pub use compact::{CompactButtonStyle, CompactControlSize, compact_button};
 #[cfg(windows)]
 pub use foreground::{foreground_window_handle, request_window_foreground};
 pub use input::Input;
@@ -39,8 +43,6 @@ use std::{
     rc::Rc,
     time::Duration,
 };
-
-include!(concat!(env!("OUT_DIR"), "/strings.rs"));
 
 /// Display a startup diagnostic before there is a GPUI window to host a prompt.
 #[cfg(windows)]

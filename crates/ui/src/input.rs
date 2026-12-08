@@ -1,14 +1,18 @@
 //! Kit text input with a shared, pixel-coverage frame.
 mod frame;
 
+use crate::CompactControlSize;
 use gpui_kit::{
-    App, Entity, Hsla, IntoElement, Pixels, RenderOnce, SharedString, Window, canvas,
+    App, Div, Entity, Hsla, IntoElement, MouseButton, Pixels, RenderOnce, SharedString, Window,
+    canvas,
     component::{
-        ActiveTheme, Colorize, Sizable, Size,
+        ActiveTheme, Colorize, Icon, IconName, Sizable, Size,
+        button::{Button, ButtonVariants},
         input::{Input as KitInput, InputState},
     },
     div,
     prelude::*,
+    px,
 };
 
 /// A single-line Kit input. The editor keeps ownership of focus, text and accessibility.
@@ -17,7 +21,10 @@ pub struct Input {
     state: Entity<InputState>,
     editor: KitInput,
     background: Option<Hsla>,
+    frame_height: Option<Pixels>,
     radius: Option<Pixels>,
+    compact: Option<CompactControlSize>,
+    cleanable: bool,
     disabled: bool,
 }
 
@@ -27,7 +34,10 @@ impl Input {
             state: state.clone(),
             editor: KitInput::new(state).appearance(false),
             background: None,
+            frame_height: None,
             radius: None,
+            compact: None,
+            cleanable: false,
             disabled: false,
         }
     }
@@ -46,7 +56,7 @@ impl Input {
     }
 
     pub fn cleanable(mut self, cleanable: bool) -> Self {
-        self.editor = self.editor.cleanable(cleanable);
+        self.cleanable = cleanable;
         self
     }
 
@@ -63,9 +73,17 @@ impl Input {
 
     /// Adjust the editor and its focus frame together for a window-specific control size.
     pub fn frame(mut self, height: Pixels, radius: Pixels) -> Self {
-        self.editor = self.editor.h(height);
+        self.frame_height = Some(height);
         self.radius = Some(radius);
+        self.compact = None;
         self
+    }
+
+    /// Keep the editor and IME native; presses in the extra margin focus the same editor.
+    pub fn compact_frame(self, size: CompactControlSize, radius: Pixels) -> Self {
+        let mut input = self.frame(size.face_height(), radius);
+        input.compact = Some(size);
+        input
     }
 }
 
@@ -100,21 +118,96 @@ impl RenderOnce for Input {
         let stroke = if focused { theme.ring } else { theme.input };
         let radius = self.radius.unwrap_or(theme.radius);
 
-        div()
-            .relative()
-            .w_full()
-            .track_focus(&scope)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        frame::paint(bounds, radius, fill, stroke, focused, window);
-                    },
-                )
-                .absolute()
-                .inset_0(),
+        let state = self.state.read(cx);
+        let multiline = state.is_multi_line();
+        let compact = self.compact.filter(|_| !multiline);
+        let frame = div().relative().w_full().track_focus(&scope).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    frame::paint(bounds, radius, fill, stroke, focused, window);
+                },
             )
-            // Reserve the same border space as the Kit input so text and click targets stay put.
-            .child(self.editor.border_1().border_color(theme.transparent))
+            .absolute()
+            .inset_0()
+            .when(compact.is_some(), |canvas| {
+                canvas
+                    .top(CompactControlSize::MARGIN)
+                    .bottom(CompactControlSize::MARGIN)
+            }),
+        );
+        let Some(size) = compact else {
+            let editor = match self.frame_height {
+                Some(height) if multiline => self.editor.h(height),
+                // Kit's inherent h() applies only to multiline editors.
+                Some(height) => Styled::h(self.editor, height),
+                None => self.editor,
+            };
+            return frame.child(
+                editor
+                    .cleanable(self.cleanable)
+                    .border_1()
+                    .border_color(theme.transparent),
+            );
+        };
+
+        // The editor and clear button each own their full-height target. Only the
+        // horizontal padding needs a focus handler; it never overlays text or the icon.
+        let editor = Styled::h(self.editor, size.target_height())
+            .text_size(size.text_size())
+            .line_height(size.line_height())
+            .p_0();
+        let presentation = state.presentation();
+        let show_clear = self.cleanable
+            && !self.disabled
+            && !presentation.is_loading()
+            && presentation.is_editable()
+            && state.text().len() > 0;
+        let mut target = frame
+            .flex()
+            .items_center()
+            .h(size.target_height())
+            .child(input_margin(&self.state, self.disabled))
+            .child(div().flex_1().min_w_0().child(editor));
+        if show_clear {
+            target = target.child(
+                Button::new(("clear-input", self.state.entity_id()))
+                    .icon(Icon::new(IconName::Close))
+                    .text()
+                    .xsmall()
+                    .tab_stop(false)
+                    .w(px(44.))
+                    .h(size.target_height())
+                    .accessibility_label(zh!("input.clear"))
+                    .on_click(move |_, window, cx| {
+                        self.state.update(cx, |state, cx| {
+                            state.clean(window, cx);
+                            state.focus(window, cx);
+                        })
+                    }),
+            );
+        } else {
+            target = target.child(input_margin(&self.state, self.disabled));
+        }
+        target
     }
+}
+
+fn input_margin(state: &Entity<InputState>, disabled: bool) -> Div {
+    let state = state.clone();
+    div()
+        .flex_shrink_0()
+        .w(Size::Medium.input_px())
+        .h_full()
+        .when(!disabled, |margin| {
+            margin
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    state.update(cx, |state, cx| state.focus(window, cx));
+                    if window.last_input_was_touch() {
+                        window.request_virtual_keyboard();
+                    }
+                    window.prevent_default();
+                })
+        })
 }
