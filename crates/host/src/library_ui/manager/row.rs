@@ -73,7 +73,7 @@ impl LibraryWindow {
                     .child(
                         div()
                             .rounded(STATUS_RADIUS)
-                            .bg(cx.theme().muted)
+                            .bg(self.surfaces.badge)
                             .px_2()
                             .py_0p5()
                             .child(Label::new(status).text_size(AUXILIARY)),

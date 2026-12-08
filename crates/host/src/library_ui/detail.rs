@@ -102,7 +102,7 @@ impl LibraryWindow {
         if let Some(background) = self.background_status(package) {
             facts = facts.child(fact(zh!("detail.background"), background, cx));
         }
-        let mut summary = main_style::card(cx).child(heading).child(facts);
+        let mut summary = self.surfaces.card(cx).child(heading).child(facts);
         if let Some(reason) = self.state.issues.get(id) {
             summary = summary.child(Label::new(reason.clone()).text_color(cx.theme().danger));
         }
@@ -186,7 +186,9 @@ impl LibraryWindow {
             .gap(main_style::CARD_GAP)
             .child(summary);
         if ordinary {
-            let mut policies = main_style::card(cx)
+            let mut policies = self
+                .surfaces
+                .card(cx)
                 .child(card_title(zh!("detail.policies")))
                 .child(self.runtime_controls(package, cx))
                 .child(self.risk_controls(package, cx));
@@ -211,7 +213,9 @@ impl LibraryWindow {
             body = body.child(policies);
         }
         let plugin = id.clone();
-        let mut diagnostics = main_style::card(cx)
+        let mut diagnostics = self
+            .surfaces
+            .card(cx)
             .child(card_title(zh!("detail.diagnostics")))
             .child(self.runtime_diagnostics(package, cx))
             .child(
@@ -377,6 +381,7 @@ impl LibraryWindow {
             .bordered(false)
             .item(|item| {
                 item.open(self.detail_sections.contains(key))
+                    .when(self.surfaces.glass, |item| item.bg(cx.theme().transparent))
                     .title(Label::new(title).text_size(main_style::BODY))
                     .child(contents)
             })
