@@ -401,11 +401,24 @@ impl Render for LibraryWindow {
             self.rendered_page = self.page.clone();
         }
         let title = self.page.title(&self.state);
+        let show_confirmation = self.state.activity.closing
+            || self.exit_requested
+            || self
+                .state
+                .activity
+                .prompt
+                .as_ref()
+                .is_some_and(|p| !p.is_panel());
+        let is_manager_list = self.page == ShellPage::Manage
+            && !show_confirmation
+            && self.state.install_review.is_none();
         let mut header = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(Icon::default().path("icons/panel-left.svg").size_4());
+            .when(!is_manager_list, |v| {
+                v.child(Icon::default().path("icons/panel-left.svg").size_4())
+            });
         if matches!(self.page, ShellPage::ManagerDetail(_)) {
             header = header.child(
                 crate::main_style::button("manager-back")
@@ -463,30 +476,28 @@ impl Render for LibraryWindow {
                     .text_color(color),
             );
         }
-        let prompt = self
-            .state
-            .activity
-            .prompt
-            .as_ref()
-            .filter(|p| !p.is_panel());
-        let viewport = if self.state.activity.closing || self.exit_requested || prompt.is_some() {
+        let viewport = if show_confirmation {
             content = content.child(self.activity_header(cx));
             "shell-confirmation".to_owned()
         } else if self.state.install_review.is_some() {
             content = content.child(self.install_review(cx));
             "shell-install-review".to_owned()
         } else {
+            let title_scale = if is_manager_list {
+                self.manager.text_scale
+            } else {
+                1.
+            };
             content = content
                 .child(
                     Label::new(title)
-                        .text_size(main_style::PAGE_TITLE)
-                        .line_height(px(32.))
+                        .text_size(main_style::PAGE_TITLE * title_scale)
+                        .line_height(px(32.) * title_scale)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD),
                 )
                 .child(self.shell_page(window, cx));
             self.page.key()
         };
-        let is_manager_list = self.page == ShellPage::Manage && viewport == self.page.key();
         let content_view = div()
             .id(format!("{viewport}-content"))
             .size_full()

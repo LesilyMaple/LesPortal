@@ -1,5 +1,6 @@
 use super::*;
 use crate::library::GovernanceCommand;
+use gpui_kit::{component::Icon, relative};
 
 impl LibraryWindow {
     pub(super) fn manager_row(
@@ -28,15 +29,34 @@ impl LibraryWindow {
             .packages
             .iter()
             .any(|p| p.manifest.name == m.name && p.manifest.plugin_id != *id);
+        let scale = self.manager.text_scale;
+        let line_height = px(20.) * scale;
         let mut text = div().flex().flex_col().min_w_0().gap_1().child(
-            Label::new(m.name.clone())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(BODY),
+            div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .gap(px(8.))
+                .child(
+                    Label::new(m.name.clone())
+                        .min_w_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(BODY * scale)
+                        .line_height(line_height),
+                )
+                .child(
+                    Icon::default()
+                        .path("icons/chevron-right.svg")
+                        .size_4()
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground),
+                ),
         );
         if duplicate_name {
             text = text.child(
                 Label::new(id.clone())
-                    .text_size(AUXILIARY)
+                    .text_size(AUXILIARY * scale)
+                    .line_height(line_height)
                     .text_color(cx.theme().muted_foreground),
             );
         }
@@ -52,23 +72,7 @@ impl LibraryWindow {
             .border_color(cx.theme().transparent)
             .focus(|s| s.border_color(cx.theme().ring))
             .accessibility_label(format!(zh!("manager.openRow"), m.name, status))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(text)
-                    .child(
-                        div()
-                            .rounded(STATUS_RADIUS)
-                            .bg(self.surfaces.badge)
-                            .px_2()
-                            .py_0p5()
-                            .child(Label::new(status).text_size(AUXILIARY)),
-                    ),
-            )
+            .child(text)
             .on_click(
                 cx.listener(move |v, _, win, cx| v.open_manager_detail(open_id.clone(), win, cx)),
             )
@@ -96,6 +100,8 @@ impl LibraryWindow {
         let action = summary.action;
         let action_id = id.clone();
         let action_button = main_style::button(format!("manager-action-{id}"))
+            .w(px(96.) * scale)
+            .flex_shrink_0()
             .track_focus(&focus.action)
             .outline()
             .label(label)
@@ -139,21 +145,60 @@ impl LibraryWindow {
                     }
                 }
             }));
+        let status_id = id.clone();
+        let status = div()
+            .id(format!("manager-status-area-{id}"))
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _, win, cx| {
+                view.open_manager_detail(status_id.clone(), win, cx);
+            }))
+            .flex()
+            .items_center()
+            .min_w_0()
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w_full()
+                    .rounded(STATUS_RADIUS)
+                    .bg(self.surfaces.badge)
+                    .px_2()
+                    .py_0p5()
+                    .child(
+                        Label::new(status)
+                            .id(format!("manager-status-{id}"))
+                            .text_size(AUXILIARY * scale)
+                            .line_height(line_height),
+                    ),
+            );
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .min_h(ROW_MIN_HEIGHT)
+            .child(name);
+        let content = if self.manager.wide_rows {
+            controls
+                .child(status.w(relative(0.4)).flex_shrink_0().self_stretch())
+                .child(action_button)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap(px(8.))
+                .pb_2()
+                .child(controls.child(action_button))
+                // Match the name's focus border so both text lines start together.
+                .child(status.ml(px(2.)))
+        };
         let mut row = div()
             .flex()
             .flex_col()
             .min_w_0()
             .border_t_1()
             .border_color(cx.theme().border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_h(ROW_MIN_HEIGHT)
-                    .child(name)
-                    .child(action_button),
-            );
+            .child(content);
         if action == RowAction::Enable
             && self
                 .manager

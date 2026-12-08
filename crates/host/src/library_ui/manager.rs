@@ -33,10 +33,12 @@ struct ToggleFocus {
 
 pub(super) struct ManagerList {
     query: Entity<InputState>,
+    pub(super) text_scale: f32,
     import_focus: FocusHandle,
     empty_focus: FocusHandle,
     reveal: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     rows: HashMap<String, RowFocus>,
+    wide_rows: bool,
     confirm_focus: FocusHandle,
     after_toggle: Option<ToggleFocus>,
     // Bind the inline approval to the bytes and source the user actually inspected.
@@ -48,6 +50,17 @@ pub(super) struct ManagerList {
 impl ManagerList {
     pub(super) fn new(window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(zh!("manager.search")));
+        // Windows can change its text size while the user is in Settings.
+        cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() {
+                let scale = system_text_scale();
+                if scale != view.manager.text_scale {
+                    view.manager.text_scale = scale;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         cx.subscribe_in(&query, window, |view, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 view.manager.trust = None;
@@ -58,10 +71,12 @@ impl ManagerList {
         .detach();
         Self {
             query,
+            text_scale: system_text_scale(),
             import_focus: cx.focus_handle().tab_stop(true),
             empty_focus: cx.focus_handle().tab_stop(false),
             reveal: Default::default(),
             rows: HashMap::new(),
+            wide_rows: false,
             confirm_focus: cx.focus_handle().tab_stop(true),
             after_toggle: None,
             trust: None,
@@ -69,6 +84,16 @@ impl ManagerList {
             force_open: false,
         }
     }
+}
+
+fn system_text_scale() -> f32 {
+    #[cfg(windows)]
+    if let Ok(scale) = windows::UI::ViewManagement::UISettings::new()
+        .and_then(|settings| settings.TextScaleFactor())
+    {
+        return (scale as f32).max(1.);
+    }
+    1.
 }
 
 const FILTERS: [(&str, &str); 6] = [
@@ -397,7 +422,25 @@ impl LibraryWindow {
                 .collect();
             let reveal = self.manager.reveal.clone();
             let scroll = self.manager_scroll.read(cx).clone();
-            card = card.child(list.on_children_prepainted(move |bounds, win, _| {
+            let owner = cx.weak_entity();
+            let wide_rows = self.manager.wide_rows;
+            let three_column_min = px(600.) * self.manager.text_scale;
+            card = card.child(list.on_children_prepainted(move |bounds, win, app| {
+                // Measure inside the card, after the sidebar and padding take their space.
+                if let Some(first) = bounds.first() {
+                    let wide = first.size.width >= three_column_min;
+                    if wide != wide_rows {
+                        let owner = owner.clone();
+                        app.defer(move |app| {
+                            let _ = owner.update(app, |view, cx| {
+                                view.manager.wide_rows = wide;
+                                cx.notify();
+                            });
+                        });
+                        // Reveal the row after the requested layout settles.
+                        return;
+                    }
+                }
                 let Some(target) = reveal.borrow_mut().take() else {
                     return;
                 };
