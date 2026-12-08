@@ -23,16 +23,18 @@ impl Summary {
         } else {
             zh!("manager.disabled")
         };
-        let mut fields = vec![enabled_state];
-        if enabled {
-            fields.extend([self.availability, self.session_state]);
-        }
+        let mut fields = Vec::new();
         if let Some(operation) = self.operation.as_deref() {
-            // A disable-in-progress message already includes the disabled state.
-            if !enabled && operation.starts_with(enabled_state) {
-                fields.clear();
-            }
-            fields.push(operation);
+            // The lifecycle message may already name the state printed in the next field.
+            let progress = operation
+                .strip_prefix(enabled_state)
+                .and_then(|rest| rest.strip_prefix(" · "))
+                .unwrap_or(operation);
+            fields.push(progress);
+        }
+        fields.push(enabled_state);
+        if enabled || self.operation.is_some() {
+            fields.extend([self.availability, self.session_state]);
         }
         fields.extend(self.note);
         fields.join(" · ")
