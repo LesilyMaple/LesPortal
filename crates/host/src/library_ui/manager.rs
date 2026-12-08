@@ -15,7 +15,7 @@ use gpui_kit::{
     },
     px,
 };
-use lesportal_ui::zh;
+use lesportal_ui::{CompactButtonStyle, CompactControlSize, compact_button, zh};
 use status::{RowAction, Summary};
 use std::collections::HashMap;
 
@@ -48,8 +48,12 @@ pub(super) struct ManagerList {
 }
 
 impl ManagerList {
+    fn control_size(&self) -> CompactControlSize {
+        CompactControlSize::new(self.text_scale)
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder(zh!("manager.search")));
+        let query = cx.new(|cx| InputState::new(window, cx));
         // Windows can change its text size while the user is in Settings.
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
@@ -128,50 +132,70 @@ impl LibraryWindow {
             .find(|(key, _)| *key == filter)
             .map_or(FILTERS[0].1, |(_, label)| *label);
         let owner = cx.weak_entity();
-        main_style::button("manager-filter")
-            .outline()
-            .label(label)
-            .dropdown_caret(true)
-            .accessibility_label(format!(zh!("manager.filter"), label))
-            .dropdown_menu(move |mut menu, _, _| {
-                for (key, name) in FILTERS {
-                    let owner = owner.clone();
-                    menu = menu.item(PopupMenuItem::new(name).checked(filter == key).on_click(
-                        move |_, _, app| {
-                            let _ = owner.update(app, |view, cx| {
-                                view.package_filter = key;
-                                view.manager.trust = None;
-                                view.manager.after_toggle = None;
-                                cx.notify();
-                            });
-                        },
-                    ));
-                }
-                menu
-            })
+        compact_button(
+            "manager-filter",
+            label,
+            CompactButtonStyle::Outline,
+            false,
+            self.manager.control_size(),
+            cx,
+            |button| {
+                button
+                    .dropdown_caret(true)
+                    .accessibility_label(format!(zh!("manager.filter"), label))
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (key, name) in FILTERS {
+                            let owner = owner.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(name).checked(filter == key).on_click(
+                                    move |_, _, app| {
+                                        let _ = owner.update(app, |view, cx| {
+                                            view.package_filter = key;
+                                            view.manager.trust = None;
+                                            view.manager.after_toggle = None;
+                                            cx.notify();
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    })
+            },
+        )
     }
 
     fn manager_import_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let owner = cx.weak_entity();
-        main_style::button("manager-import")
-            .track_focus(&self.manager.import_focus)
-            .primary()
-            .label(zh!("manager.import"))
-            .dropdown_caret(true)
-            .disabled(!self.state.writable || self.pending.is_some() || self.picking)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (zip, label) in [
-                    (true, zh!("manager.importZip")),
-                    (false, zh!("manager.importDirectory")),
-                ] {
-                    let owner = owner.clone();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, win, app| {
-                        let _ =
-                            owner.update(app, |v, cx| v.pick_package_source(None, zip, win, cx));
-                    }));
-                }
-                menu
-            })
+        compact_button(
+            "manager-import",
+            zh!("manager.import"),
+            CompactButtonStyle::Primary,
+            !self.state.writable || self.pending.is_some() || self.picking,
+            self.manager.control_size(),
+            cx,
+            |button| {
+                button
+                    .track_focus(&self.manager.import_focus)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (zip, label) in [
+                            (true, zh!("manager.importZip")),
+                            (false, zh!("manager.importDirectory")),
+                        ] {
+                            let owner = owner.clone();
+                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                move |_, win, app| {
+                                    let _ = owner.update(app, |v, cx| {
+                                        v.pick_package_source(None, zip, win, cx)
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            },
+        )
     }
 
     pub(super) fn clear_manager_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -301,9 +325,19 @@ impl LibraryWindow {
         };
         let mut empty = Empty::new().header(
             EmptyHeader::new()
-                .title(EmptyTitle::new().child(Label::new(title).text_size(CARD_TITLE)))
+                .title(
+                    EmptyTitle::new().child(
+                        Label::new(title)
+                            .text_size(CARD_TITLE * self.manager.text_scale)
+                            .line_height(px(24.) * self.manager.text_scale),
+                    ),
+                )
                 .description(
-                    EmptyDescription::new().child(Label::new(description).text_size(AUXILIARY)),
+                    EmptyDescription::new().child(
+                        Label::new(description)
+                            .text_size(AUXILIARY * self.manager.text_scale)
+                            .line_height(self.manager.control_size().line_height()),
+                    ),
                 ),
         );
         if self.state.writable {
@@ -354,25 +388,35 @@ impl LibraryWindow {
                     .gap_2()
                     .child(
                         Label::new(title)
-                            .text_size(CARD_TITLE)
+                            .text_size(CARD_TITLE * self.manager.text_scale)
+                            .line_height(px(24.) * self.manager.text_scale)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(self.manager_import_menu(cx)),
             );
+            let search = Input::new(&self.manager.query)
+                .compact_frame(self.manager.control_size(), CONTROL_RADIUS)
+                .aria_label(zh!("manager.search"))
+                .cleanable(true);
             card = card.child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
                     .child(
-                        div().flex_1().min_w(px(140.)).child(
-                            main_style::input(&self.manager.query)
-                                .aria_label(zh!("manager.search"))
-                                .cleanable(true),
-                        ),
+                        Label::new(zh!("manager.search"))
+                            .text_size(AUXILIARY * self.manager.text_scale)
+                            .line_height(self.manager.control_size().line_height())
+                            .text_color(cx.theme().muted_foreground),
                     )
-                    .child(self.manager_filter_menu(cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w(px(140.)).child(search))
+                            .child(self.manager_filter_menu(cx)),
+                    ),
             );
             let rows: Vec<_> = self
                 .state
@@ -389,21 +433,27 @@ impl LibraryWindow {
                     Empty::new()
                         .header(
                             EmptyHeader::new().title(
-                                EmptyTitle::new()
-                                    .child(Label::new(zh!("manager.noMatches")).text_size(BODY)),
+                                EmptyTitle::new().child(
+                                    Label::new(zh!("manager.noMatches"))
+                                        .text_size(BODY * self.manager.text_scale)
+                                        .line_height(self.manager.control_size().line_height()),
+                                ),
                             ),
                         )
-                        .content(
-                            EmptyContent::new().child(
-                                main_style::button("manager-clear")
-                                    .outline()
-                                    .label(zh!("manager.clear"))
-                                    .on_click(cx.listener(|v, _, win, cx| {
-                                        v.clear_manager_search(win, cx);
-                                        v.manager.query.read(cx).focus_handle(cx).focus(win, cx);
-                                    })),
-                            ),
-                        ),
+                        .content(EmptyContent::new().child(compact_button(
+                            "manager-clear",
+                            zh!("manager.clear"),
+                            CompactButtonStyle::Outline,
+                            false,
+                            self.manager.control_size(),
+                            cx,
+                            |button| {
+                                button.on_click(cx.listener(|v, _, win, cx| {
+                                    v.clear_manager_search(win, cx);
+                                    v.manager.query.read(cx).focus_handle(cx).focus(win, cx);
+                                }))
+                            },
+                        ))),
                 );
             }
             let mut list = div().flex().flex_col().min_w_0();

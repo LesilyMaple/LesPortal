@@ -1,6 +1,6 @@
 {
   "input.clear": "清除输入内容",
-  "manager.search": "搜索插件名称或 ID",
+  "manager.search": "搜索插件（名称或 ID）",
   "manager.all": "全部插件",
   "manager.disabled": "已停用",
   "manager.filter": "筛选插件，当前为{}",

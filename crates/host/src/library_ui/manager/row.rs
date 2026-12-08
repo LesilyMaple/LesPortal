@@ -99,52 +99,60 @@ impl LibraryWindow {
             }));
         let action = summary.action;
         let action_id = id.clone();
-        let action_button = main_style::button(format!("manager-action-{id}"))
-            .w(px(96.) * scale)
-            .flex_shrink_0()
-            .track_focus(&focus.action)
-            .outline()
-            .label(label)
-            .accessibility_label(format!(zh!("manager.rowAction"), m.name, label))
-            .disabled(
-                matches!(action, RowAction::Enable | RowAction::Disable)
-                    && (!self.state.writable || self.pending.is_some()),
-            )
-            .on_click(cx.listener(move |view, _, win, cx| {
-                let Some(current) = view
-                    .state
-                    .packages
-                    .iter()
-                    .find(|p| p.manifest.plugin_id == action_id)
-                else {
-                    return;
-                };
-                if view.manager_summary(current).action != action {
-                    return;
+        let disabled = matches!(action, RowAction::Enable | RowAction::Disable)
+            && (!self.state.writable || self.pending.is_some());
+        let on_action = cx.listener(move |view, _, win, cx| {
+            let Some(current) = view
+                .state
+                .packages
+                .iter()
+                .find(|p| p.manifest.plugin_id == action_id)
+            else {
+                return;
+            };
+            if view.manager_summary(current).action != action {
+                return;
+            }
+            if matches!(action, RowAction::Enable | RowAction::Disable)
+                && (!view.state.writable || view.pending.is_some())
+            {
+                return;
+            }
+            match action {
+                RowAction::Disable => {
+                    view.send(Command::Disable(action_id.clone()), cx);
+                    view.track_manager_toggle(&action_id, index, false, win, cx);
                 }
-                if matches!(action, RowAction::Enable | RowAction::Disable)
-                    && (!view.state.writable || view.pending.is_some())
-                {
-                    return;
+                RowAction::Enable => {
+                    view.manager.trust = Some((
+                        action_id.clone(),
+                        current.content_hash.clone(),
+                        current.source.clone(),
+                    ));
+                    cx.notify();
                 }
-                match action {
-                    RowAction::Disable => {
-                        view.send(Command::Disable(action_id.clone()), cx);
-                        view.track_manager_toggle(&action_id, index, false, win, cx);
-                    }
-                    RowAction::Enable => {
-                        view.manager.trust = Some((
-                            action_id.clone(),
-                            current.content_hash.clone(),
-                            current.source.clone(),
-                        ));
-                        cx.notify();
-                    }
-                    RowAction::Inspect | RowAction::Details => {
-                        view.open_manager_detail(action_id.clone(), win, cx)
-                    }
+                RowAction::Inspect | RowAction::Details => {
+                    view.open_manager_detail(action_id.clone(), win, cx)
                 }
-            }));
+            }
+        });
+        let action_button = compact_button(
+            format!("manager-action-{id}"),
+            label,
+            CompactButtonStyle::Outline,
+            disabled,
+            self.manager.control_size(),
+            cx,
+            |button| {
+                button
+                    .w_full()
+                    .track_focus(&focus.action)
+                    .accessibility_label(format!(zh!("manager.rowAction"), m.name, label))
+                    .on_click(on_action)
+            },
+        )
+        .w(px(96.) * scale)
+        .flex_shrink_0();
         let status_id = id.clone();
         let status = div()
             .id(format!("manager-status-area-{id}"))
@@ -228,9 +236,11 @@ impl LibraryWindow {
         } else {
             m.requested_permissions.join("、")
         };
+        let size = self.manager.control_size();
         let secondary = |text: String| {
             Label::new(text)
-                .text_size(AUXILIARY)
+                .text_size(size.text_size())
+                .line_height(size.line_height())
                 .text_color(cx.theme().muted_foreground)
         };
         let mut review = div()
@@ -241,7 +251,8 @@ impl LibraryWindow {
             .py_2()
             .child(
                 Label::new(format!(zh!("manager.trustTitle"), m.name, m.version))
-                    .text_size(BODY)
+                    .text_size(BODY * self.manager.text_scale)
+                    .line_height(size.line_height())
                     .font_weight(FontWeight::SEMIBOLD),
             )
             .child(secondary(format!(
@@ -261,54 +272,65 @@ impl LibraryWindow {
         for line in self.state.dependency_details(m) {
             review = review.child(secondary(line));
         }
+        let on_confirm = cx.listener(move |v, _, win, cx| {
+            if v.pending.is_some()
+                || !v.state.writable
+                || !v.state.packages.iter().any(|p| {
+                    !p.enabled
+                        && p.manifest.plugin_id == plugin
+                        && p.content_hash == hash
+                        && p.source == source
+                })
+            {
+                return;
+            }
+            v.manager.trust = None;
+            v.send(
+                Command::Governance(GovernanceCommand::Trust {
+                    plugin: plugin.clone(),
+                    hash: hash.clone(),
+                    source: source.clone(),
+                }),
+                cx,
+            );
+            v.track_manager_toggle(&plugin, index, true, win, cx);
+        });
         review
-            .child(Label::new(zh!("library.trustDetails")).text_size(AUXILIARY))
+            .child(secondary(zh!("library.trustDetails").into()))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(
-                        main_style::button("manager-trust-confirm")
-                            .track_focus(&self.manager.confirm_focus)
-                            .outline()
-                            .label(zh!("library.trust"))
-                            .disabled(self.pending.is_some() || !self.state.writable)
-                            .on_click(cx.listener(move |v, _, win, cx| {
-                                if v.pending.is_some()
-                                    || !v.state.writable
-                                    || !v.state.packages.iter().any(|p| {
-                                        !p.enabled
-                                            && p.manifest.plugin_id == plugin
-                                            && p.content_hash == hash
-                                            && p.source == source
-                                    })
-                                {
-                                    return;
-                                }
-                                v.manager.trust = None;
-                                v.send(
-                                    Command::Governance(GovernanceCommand::Trust {
-                                        plugin: plugin.clone(),
-                                        hash: hash.clone(),
-                                        source: source.clone(),
-                                    }),
-                                    cx,
-                                );
-                                v.track_manager_toggle(&plugin, index, true, win, cx);
-                            })),
-                    )
-                    .child(
-                        main_style::button("manager-trust-cancel")
-                            .outline()
-                            .label(zh!("library.cancel"))
-                            .on_click(cx.listener(|v, _, win, cx| {
+                    .child(compact_button(
+                        "manager-trust-confirm",
+                        zh!("library.trust"),
+                        CompactButtonStyle::Outline,
+                        self.pending.is_some() || !self.state.writable,
+                        size,
+                        cx,
+                        |button| {
+                            button
+                                .track_focus(&self.manager.confirm_focus)
+                                .on_click(on_confirm)
+                        },
+                    ))
+                    .child(compact_button(
+                        "manager-trust-cancel",
+                        zh!("library.cancel"),
+                        CompactButtonStyle::Outline,
+                        false,
+                        size,
+                        cx,
+                        |button| {
+                            button.on_click(cx.listener(|v, _, win, cx| {
                                 if let Some((id, _, _)) = v.manager.trust.take() {
                                     v.focus_manager_row(&id, win, cx);
                                 }
                                 cx.notify();
-                            })),
-                    ),
+                            }))
+                        },
+                    )),
             )
     }
 }
