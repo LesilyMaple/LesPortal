@@ -130,6 +130,19 @@ pub fn window_material_status(window: &Window) -> MaterialStatus {
     }
 }
 
+/// Whether the current window has an applied native backdrop behind its content.
+pub fn window_has_backdrop(window: &Window) -> bool {
+    #[cfg(windows)]
+    {
+        material::has_backdrop(window)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Appearance {
     pub mode: Mode,
@@ -288,8 +301,8 @@ pub fn gaussian_edge_tint(dark: bool) -> Hsla {
     material::edge_tint(dark).into()
 }
 
-/// Paint the outermost GPUI view once. Standard controls inside it use the
-/// registered solid list, popover and input colors.
+/// Configure the native backdrop and return the outermost GPUI surface color.
+/// Cards painted above it can use a translucent fill when [`window_has_backdrop`] is true.
 pub fn window_surface(window: &mut Window, cx: &App) -> Hsla {
     let theme = Theme::global(cx);
     let solid = theme.background.alpha(1.0);
