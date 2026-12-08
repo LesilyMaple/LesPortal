@@ -36,6 +36,7 @@ impl LibraryWindow {
         let manifest = &package.manifest;
         let id = &manifest.plugin_id;
         let session = self.state.sessions.get(id);
+        let status = self.manager_summary(package);
         let ready = self.state.runtime_discoverable(id);
         let disabling = self.state.pending_disables.contains(id);
         let waiting = self.state.pending_uninstalls.contains_key(id);
@@ -74,11 +75,11 @@ impl LibraryWindow {
                 },
                 cx,
             ))
-            .child(fact(
-                zh!("detail.availability"),
-                self.manager_status(package),
-                cx,
-            ));
+            .child(fact(zh!("detail.availability"), status.availability, cx))
+            .child(fact(zh!("detail.sessionState"), status.session_state, cx));
+        if let Some(operation) = status.operation {
+            facts = facts.child(fact(zh!("detail.currentOperation"), operation, cx));
+        }
         if !manifest.actions.is_empty() {
             let callable = if ready {
                 manifest

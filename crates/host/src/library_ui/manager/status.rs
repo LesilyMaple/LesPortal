@@ -8,18 +8,39 @@ pub(super) enum RowAction {
     Details,
 }
 
-pub(super) struct Summary {
-    pub text: String,
-    pub action: RowAction,
-    pub note: Option<&'static str>,
+pub(in crate::library_ui) struct Summary {
+    pub(in crate::library_ui) availability: &'static str,
+    pub(in crate::library_ui) session_state: &'static str,
+    pub(in crate::library_ui) operation: Option<String>,
+    pub(super) action: RowAction,
+    note: Option<&'static str>,
+}
+
+impl Summary {
+    pub(super) fn row_text(&self, enabled: bool) -> String {
+        let enabled_state = if enabled {
+            zh!("detail.enabled")
+        } else {
+            zh!("manager.disabled")
+        };
+        let mut fields = vec![enabled_state];
+        if enabled {
+            fields.extend([self.availability, self.session_state]);
+        }
+        if let Some(operation) = self.operation.as_deref() {
+            // A disable-in-progress message already includes the disabled state.
+            if !enabled && operation.starts_with(enabled_state) {
+                fields.clear();
+            }
+            fields.push(operation);
+        }
+        fields.extend(self.note);
+        fields.join(" · ")
+    }
 }
 
 impl LibraryWindow {
-    pub(in crate::library_ui) fn manager_status(&self, package: &InstalledPackage) -> String {
-        self.manager_summary(package).text
-    }
-
-    pub(super) fn manager_summary(&self, package: &InstalledPackage) -> Summary {
+    pub(in crate::library_ui) fn manager_summary(&self, package: &InstalledPackage) -> Summary {
         let manifest = &package.manifest;
         let id = &manifest.plugin_id;
         let session = self.state.sessions.get(id);
@@ -38,47 +59,53 @@ impl LibraryWindow {
             })
             .count();
         let dependencies = whole_dependency || unavailable_actions > 0;
+        let (availability, availability_action) = if !self.state.runtime_discoverable(id)
+            || whole_dependency
+            || unavailable_actions > 0 && unavailable_actions == manifest.actions.len()
+        {
+            (zh!("manager.unavailable"), RowAction::Inspect)
+        } else if unavailable_actions > 0 {
+            (zh!("manager.partial"), RowAction::Inspect)
+        } else {
+            (zh!("manager.available"), RowAction::Disable)
+        };
+        let session_state = match phase {
+            Some(SessionPhase::Starting) => zh!("manager.processStarting"),
+            Some(SessionPhase::Handshaking { .. }) => zh!("manager.starting"),
+            Some(SessionPhase::Ready { .. }) if session.is_some_and(|s| s.background) => {
+                zh!("manager.backgroundRunning")
+            }
+            Some(SessionPhase::Ready { .. }) => zh!("manager.ready"),
+            Some(SessionPhase::Failed(_)) => zh!("manager.sessionFailed"),
+            Some(SessionPhase::Exited { .. }) => zh!("manager.exited"),
+            None if self.state.pending_disables.contains(id) && issue => {
+                zh!("manager.unknownSession")
+            }
+            None => zh!("manager.notLoaded"),
+        };
         let upgrade = self.state.upgrades.get(id).map(|p| p.phase);
         let stopping = self.state.pending_disables.contains(id)
             || self.state.pending_uninstalls.contains_key(id);
         let interrupted =
             package.pending_uninstall.is_some() || upgrade == Some(UpgradePhase::RecoveryFailed);
-        let (text, action) = if interrupted {
-            (self.package_status(package), RowAction::Inspect)
+        let (operation, action) = if interrupted {
+            (Some(self.package_status(package)), RowAction::Inspect)
         } else if stopping || upgrade.is_some_and(UpgradePhase::blocks) {
-            (self.package_status(package), RowAction::Details)
+            (Some(self.package_status(package)), RowAction::Details)
         } else if matches!(
             upgrade,
             Some(UpgradePhase::Inspecting | UpgradePhase::Preview)
         ) {
-            (zh!("manager.upgradeReview").into(), RowAction::Details)
+            (Some(zh!("manager.upgradeReview").into()), RowAction::Details)
         } else if !package.enabled {
-            (zh!("manager.disabled").into(), RowAction::Enable)
+            (None, RowAction::Enable)
         } else if matches!(
             phase,
             Some(SessionPhase::Starting | SessionPhase::Handshaking { .. })
         ) {
-            (zh!("manager.starting").into(), RowAction::Details)
-        } else if !self.state.runtime_discoverable(id)
-            || whole_dependency
-            || unavailable_actions > 0 && unavailable_actions == manifest.actions.len()
-        {
-            (zh!("manager.unavailable").into(), RowAction::Inspect)
-        } else if unavailable_actions > 0 {
-            (zh!("manager.partial").into(), RowAction::Inspect)
+            (None, RowAction::Details)
         } else {
-            let status = if session.is_some_and(|s| s.background) {
-                zh!("manager.backgroundRunning")
-            } else if manifest
-                .runtime
-                .as_ref()
-                .is_some_and(|r| r.mode == "onDemand")
-            {
-                zh!("manager.onDemand")
-            } else {
-                zh!("manager.available")
-            };
-            (status.into(), RowAction::Disable)
+            (None, availability_action)
         };
         let note = if repair_settings {
             Some(zh!("manager.repairConfiguration"))
@@ -90,7 +117,9 @@ impl LibraryWindow {
             None
         };
         Summary {
-            text,
+            availability,
+            session_state,
+            operation,
             action: if note.is_some() {
                 RowAction::Inspect
             } else {
