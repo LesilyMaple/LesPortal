@@ -167,8 +167,11 @@ impl LibraryWindow {
                     let activation = request.activation();
                     match cx.update(|_, app| {
                         view.update(app, |v, cx| {
-                            v.state.activity.closing
-                                || v.activate_palette(&activation, || request.window_targets(), cx)
+                            if v.state.activity.closing {
+                                activation.cancel();
+                                return true;
+                            }
+                            v.activate_palette(&activation, || request.window_targets(), cx)
                         })
                     }) {
                         Ok(Ok(true)) => continue,
@@ -176,6 +179,7 @@ impl LibraryWindow {
                         _ => break,
                     }
                     let Some(context) = request.resolve(panel_commands.clone()).await else {
+                        activation.cancel();
                         continue;
                     };
                     if !matches!(

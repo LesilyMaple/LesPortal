@@ -8,6 +8,36 @@ use std::time::{Duration, Instant};
 const CONFIRM_BUDGET: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(12);
 
+#[derive(Clone)]
+pub(super) struct Layer {
+    request: PanelActivation,
+    hwnd: u64,
+    reused: bool,
+}
+
+impl Layer {
+    pub(super) fn change(&self, enabled: bool) -> Result<(), PanelActivationError> {
+        lesportal_ui::set_window_temporarily_topmost(self.hwnd, enabled).map_err(|code| {
+            PanelActivationError {
+                stage: if enabled {
+                    "raise_panel"
+                } else {
+                    "lower_panel"
+                },
+                code,
+            }
+        })
+    }
+
+    pub(super) fn lower(&self, commands: &Sender<Command>) -> bool {
+        if let Err(error) = self.change(false) {
+            report_error(commands, &self.request, self.reused, error);
+            return false;
+        }
+        true
+    }
+}
+
 pub(super) fn report(
     commands: &Sender<Command>,
     request: &PanelActivation,
@@ -44,6 +74,30 @@ pub(super) fn report_error(
 }
 
 impl Palette {
+    /// Native Z-order updates can reenter GPUI. Re-read the desired state when the UI task runs.
+    pub(super) fn sync_layer(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(layer) = self.layer.clone() else {
+            return;
+        };
+        let commands = self.commands.clone();
+        cx.spawn_in(w, async move |view, cx| {
+            let desired = cx.update(|_, app| {
+                view.read_with(app, |p, _| {
+                    (p.layer.as_ref()?.request.id() == layer.request.id() && p.activation.is_none())
+                        .then(|| p.handoff.is_none() && foreground::front() == layer.hwnd as usize)
+                })
+            });
+            if let Ok(Ok(Some(raised))) = desired
+                && let Err(error) = layer.change(raised)
+            {
+                report_error(&commands, &layer.request, layer.reused, error);
+                // A retained, inactive panel must never cover the user's current window.
+                let _ = cx.update(|w, _| w.remove_window());
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn begin_activation(
         &mut self,
         request: PanelActivation,
@@ -55,6 +109,12 @@ impl Palette {
             old.cancel();
         }
         let hwnd = lesportal_ui::foreground_window_handle(w) as usize;
+        let layer = Layer {
+            request: request.clone(),
+            hwnd: hwnd as u64,
+            reused,
+        };
+        self.layer = Some(layer.clone());
         let commands = self.commands.clone();
         let deadline = Instant::now() + CONFIRM_BUDGET;
         cx.spawn_in(w, async move |view, cx| {
@@ -103,15 +163,42 @@ impl Palette {
                     cx.background_executor().timer(POLL_INTERVAL).await;
                 }
             }
-            .await;
+            .await
+            .and_then(|()| {
+                request.check(hwnd)?;
+                if foreground::front() != hwnd {
+                    return Err(PanelActivationError {
+                        stage: "cancelled",
+                        code: None,
+                    });
+                }
+                layer.change(true)?;
+                request.check(hwnd)?;
+                if foreground::front() != hwnd {
+                    return Err(PanelActivationError {
+                        stage: "cancelled",
+                        code: None,
+                    });
+                }
+                Ok(())
+            });
+            // A newer request or a plugin handoff may already own this same HWND.
+            if !matches!(
+                view.read_with(cx, |p, _| p.activation.as_ref().map(PanelActivation::id)),
+                Ok(Some(id)) if id == request.id()
+            ) {
+                return;
+            }
+            let lowered = result.is_ok() || layer.lower(&commands);
             let hide = cx.update(|w, app| {
                 view.update(app, |p, _| {
                     if p.activation.as_ref().map(PanelActivation::id) != Some(request.id()) {
                         return false;
                     }
                     p.activation = None;
-                    let Err(error) = result else { return false };
                     request.cancel();
+                    let Err(error) = result else { return false };
+                    p.layer = None;
                     let stage = error.stage;
                     report_error(&commands, &request, reused, error);
                     if stage == "superseded" {
@@ -119,7 +206,7 @@ impl Palette {
                     }
                     if reused && !p.state.activity.desktop.close_on_blur {
                         // A retained editor keeps its text, selected row and composition state.
-                        return stage != "cancelled";
+                        return !lowered || stage != "cancelled";
                     }
                     w.remove_window();
                     false

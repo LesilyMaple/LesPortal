@@ -33,7 +33,8 @@ use windows_sys::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
         Foundation::{
-            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT,
+            SetLastError, WPARAM,
         },
         Graphics::{
             Dwm::{
@@ -80,6 +81,7 @@ struct Binding {
     smooth_corners: Cell<bool>,
     corners_failed: Cell<bool>,
     syncing_geometry: Cell<bool>,
+    temporarily_raised: Cell<bool>,
     requested: Cell<Option<MaterialRequest>>,
     current: Cell<Option<Background>>,
     status: Cell<Option<MaterialStatus>>,
@@ -350,6 +352,12 @@ impl MaterialWindow {
             return Ok(());
         }
         let result = self.sync_inner(host);
+        if result.is_err() {
+            // A failed reorder can leave this transparent sibling above another app.
+            // Hide it before the caller releases the surface and switches material.
+            unsafe { ShowWindow(self.visual.0, SW_HIDE) };
+            self.visible.set(false);
+        }
         self.updating.set(false);
         result
     }
@@ -418,11 +426,12 @@ impl MaterialWindow {
             };
             region.apply(hwnd, &self.region)?;
         }
-        if changed
-            || unsafe { IsWindowVisible(hwnd) } == 0
-            || unsafe { GetWindow(hwnd, GW_HWNDPREV) } != host
-        {
-            // The visual is an unowned sibling: ownership by the input HWND would force it above.
+        let follows_host = || {
+            is_topmost(hwnd) == is_topmost(host) && unsafe { GetWindow(hwnd, GW_HWNDPREV) == host }
+        };
+        if changed || unsafe { IsWindowVisible(hwnd) } == 0 || !follows_host() {
+            // Inserting this unowned sibling behind the content HWND also puts it in
+            // the same topmost band, including when a new Gaussian surface becomes ready.
             if unsafe {
                 SetWindowPos(
                     hwnd,
@@ -436,6 +445,29 @@ impl MaterialWindow {
             } == 0
             {
                 return Err(Error::from_thread());
+            }
+            if !follows_host() {
+                // Recover once if User32 kept the sibling on the other side of the
+                // band boundary. Both moves are nonactivating and sync() guards reentry.
+                let band = if is_topmost(host) {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                place_behind(hwnd, band)
+                    .and_then(|()| place_behind(hwnd, host))
+                    .map_err(|code| {
+                        Error::from_hresult(code.map_or(
+                            windows::Win32::Foundation::E_FAIL,
+                            windows::core::HRESULT::from_win32,
+                        ))
+                    })?;
+                if !follows_host() {
+                    return Err(Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        "高斯背板未跟随内容窗口的层级",
+                    ));
+                }
             }
             self.last_geometry.set(Some(geometry));
         }
@@ -464,6 +496,64 @@ fn work_area_region(host: HWND, origin: POINT) -> Result<frame::WindowRegion> {
 
 fn binding(hwnd: HWND) -> Option<Rc<Binding>> {
     WINDOWS.with(|all| all.borrow().get(&(hwnd as usize)).cloned())
+}
+
+fn is_topmost(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 }
+}
+
+fn place_behind(hwnd: HWND, above: HWND) -> std::result::Result<(), Option<u32>> {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe {
+        SetLastError(0);
+        if SetWindowPos(hwnd, above, 0, 0, 0, 0, flags) == 0 {
+            let code = GetLastError();
+            return Err((code != 0).then_some(code));
+        }
+    }
+    Ok(())
+}
+
+/// Change the temporary stacking of a shared window on its owning UI thread.
+/// An existing topmost setting is preserved. This does not give the window keyboard focus.
+pub fn set_window_temporarily_topmost(
+    hwnd: u64,
+    enabled: bool,
+) -> std::result::Result<(), Option<u32>> {
+    let hwnd = hwnd as HWND;
+    // Only shared windows on this thread have a binding. WM_NCDESTROY removes it.
+    let Some(binding) = binding(hwnd) else {
+        return if !enabled && unsafe { IsWindow(hwnd) } == 0 {
+            Ok(())
+        } else {
+            Err(None)
+        };
+    };
+    if enabled {
+        let already_topmost = is_topmost(hwnd);
+        place_behind(hwnd, HWND_TOPMOST)?;
+        if !is_topmost(hwnd) {
+            return Err(None);
+        }
+        if !already_topmost {
+            binding.temporarily_raised.set(true);
+        }
+    } else if binding.temporarily_raised.get() {
+        // HWND_NOTOPMOST alone can put a retained panel above the ordinary window
+        // the user just switched to. Leave that window and its backdrop together.
+        let foreground = unsafe { GetForegroundWindow() };
+        let above = if !foreground.is_null() && foreground != hwnd && !is_topmost(foreground) {
+            HWND_BOTTOM
+        } else {
+            HWND_NOTOPMOST
+        };
+        place_behind(hwnd, above)?;
+        if is_topmost(hwnd) {
+            return Err(None);
+        }
+        binding.temporarily_raised.set(false);
+    }
+    Ok(())
 }
 
 fn ensure_binding(hwnd: HWND) -> Option<Rc<Binding>> {

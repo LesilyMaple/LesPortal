@@ -32,6 +32,7 @@ impl LibraryWindow {
                     view.update(app, |p, cx| {
                         // An explicit second invocation must not steal the first plugin's handoff.
                         if p.handoff.is_some() {
+                            activation.cancel();
                             return;
                         }
                         let hwnd = lesportal_ui::foreground_window_handle(window) as usize;
@@ -81,6 +82,7 @@ impl LibraryWindow {
         cx: &mut Context<Self>,
     ) {
         if self.state.activity.closing {
+            activation.cancel();
             return;
         }
         if matches!(start, PaletteStart::Normal)
@@ -90,6 +92,7 @@ impl LibraryWindow {
         }
         if let Err(error) = activation.check(0) {
             activation::report_error(&self.commands, &activation, false, error);
+            activation.cancel();
             return;
         }
         let candidates = self.home.index(&self.state, cx);
@@ -105,28 +108,30 @@ impl LibraryWindow {
         let owner = cx.weak_entity();
         let owner_window = window.window_handle();
         let previous = activation.previous();
-        let opened = lesportal_ui::open_window(lesportal_ui::zh!("palette.title"), options, cx, |w, app| {
-            app.new(|cx| {
-                let mut p = Palette::new(
-                    self.state.clone(),
-                    candidates,
-                    self.commands.clone(),
-                    (owner, owner_window),
-                    previous,
-                    context,
-                    start,
-                    w,
-                    cx,
-                );
-                p.begin_activation(activation.clone(), false, w, cx);
-                p
-            })
-        });
+        let opened =
+            lesportal_ui::open_window(lesportal_ui::zh!("palette.title"), options, cx, |w, app| {
+                app.new(|cx| {
+                    let mut p = Palette::new(
+                        self.state.clone(),
+                        candidates,
+                        self.commands.clone(),
+                        (owner, owner_window),
+                        previous,
+                        context,
+                        start,
+                        w,
+                        cx,
+                    );
+                    p.begin_activation(activation.clone(), false, w, cx);
+                    p
+                })
+            });
         match opened {
             Ok((handle, p)) => {
                 self.palette = Some((handle, p.downgrade()));
             }
             Err(e) => {
+                activation.cancel();
                 activation::report(
                     &self.commands,
                     &activation,
@@ -336,6 +341,7 @@ enum MenuAction {
 pub(super) struct Palette {
     previous: Previous,
     activation: Option<PanelActivation>,
+    layer: Option<activation::Layer>,
     handoff: Option<Arc<Source>>,
     state: Arc<LibraryState>,
     commands: Sender<Command>,
@@ -414,7 +420,10 @@ impl Palette {
             p.filter(true, Some(&previous), cx);
             cx.notify();
         });
-        cx.observe_window_activation(w, |p, w, _| {
+        cx.observe_window_activation(w, |p, w, cx| {
+            if p.activation.is_none() && p.handoff.is_none() {
+                p.sync_layer(w, cx);
+            }
             if !w.is_window_active() {
                 if p.activation.is_some() {
                     // The native verification owns cancellation and cleanup until it completes.
@@ -455,6 +464,7 @@ impl Palette {
         let mut p = Self {
             previous,
             activation: None,
+            layer: None,
             handoff: None,
             state,
             commands,
@@ -655,19 +665,33 @@ impl Palette {
     }
     fn show_library(&self, w: &mut Window, cx: &mut Context<Self>) {
         let (owner, handle) = self.owner.clone();
-        w.remove_window();
-        cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, w, app| {
-                let _ = owner.update(app, |v, cx| {
+        let layer = self.layer.clone();
+        let commands = self.commands.clone();
+        cx.spawn_in(w, async move |view, cx| {
+            if view.read_with(cx, |_, _| ()).is_err() {
+                return;
+            }
+            if let Some(layer) = layer {
+                layer.lower(&commands);
+            }
+            if cx.update(|w, _| w.remove_window()).is_err() {
+                return;
+            }
+            let desktop = handle.update(cx, |_, w, app| {
+                owner.update(app, |v, cx| {
                     v.navigate(ShellPage::Manage, cx);
-                    if let Some(d) = &v.desktop {
-                        d.reveal();
+                    if v.desktop.is_none() {
+                        w.activate_window();
                     }
-                    w.activate_window();
                     cx.notify();
-                });
+                    v.desktop.clone()
+                })
             });
-        });
+            if let Ok(Ok(Some(desktop))) = desktop {
+                desktop.reveal();
+            }
+        })
+        .detach();
     }
     fn await_submit(
         &mut self,
@@ -696,21 +720,46 @@ impl Palette {
                 Box::new(Command::Panel(build(send))),
             )),
         );
-        if self.commands.send(command).is_err() {
-            self.error = Some(lesportal_ui::zh!("palette.disconnected").into());
-            cx.notify();
-            return;
-        }
         self.error = None;
         self.pending = true;
         self.handoff = Some(source.clone());
         cx.notify();
         let commands = self.commands.clone();
+        let layer = self.layer.clone();
         cx.spawn_in(w, async move |view, cx| {
-            let receipt = recv
-                .recv()
-                .await
-                .unwrap_or_else(|_| Err(lesportal_ui::zh!("palette.noReceipt").into()));
+            if !matches!(
+                view.read_with(cx, |p, _| p
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &source))),
+                Ok(true)
+            ) {
+                return;
+            }
+            if source.done() {
+                let _ = cx.update(|w, app| {
+                    view.update(app, |p, cx| {
+                        p.handoff = None;
+                        p.pending = false;
+                        p.sync_layer(w, cx);
+                        cx.notify();
+                    })
+                });
+                return;
+            }
+            // Retire the panel's temporary Z order before a plugin can create its window.
+            if layer.is_some_and(|layer| !layer.lower(&commands)) {
+                source.cancel();
+                let _ = cx.update(|w, _| w.remove_window());
+                return;
+            }
+            let receipt = if commands.send(command).is_err() {
+                Err(lesportal_ui::zh!("palette.disconnected").into())
+            } else {
+                recv.recv()
+                    .await
+                    .unwrap_or_else(|_| Err(lesportal_ui::zh!("palette.noReceipt").into()))
+            };
             let outcome = if matches!(&receipt, Ok(PanelReceipt::Submitted(_))) && source.enrolled()
             {
                 Some(source.completion.recv().await.unwrap_or("unavailable"))
@@ -767,6 +816,7 @@ impl Palette {
                             p.restore_focus(w, cx);
                         }
                     }
+                    p.sync_layer(w, cx);
                     cx.notify();
                 })
             });

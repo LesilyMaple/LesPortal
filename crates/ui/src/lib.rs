@@ -18,7 +18,7 @@ pub use input::Input;
 #[cfg(windows)]
 pub use layered_bitmap::LayeredBitmap;
 #[cfg(windows)]
-pub use material::{WheelBackdrop, wheel_backdrop_inset};
+pub use material::{WheelBackdrop, set_window_temporarily_topmost, wheel_backdrop_inset};
 pub use scroll::ScrollContainer;
 pub use titlebar::open_window;
 
