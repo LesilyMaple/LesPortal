@@ -32,6 +32,17 @@ pub fn windows_build_number() -> u32 {
 pub const SECONDARY_TEXT_SIZE: gpui_kit::Pixels = gpui_kit::px(13.);
 pub const RESULT_ROW_HEIGHT: gpui_kit::Pixels = gpui_kit::px(48.);
 
+/// User-configured text scaling, separate from the monitor's display scale.
+pub fn system_text_scale() -> f32 {
+    #[cfg(windows)]
+    if let Ok(scale) = windows::UI::ViewManagement::UISettings::new()
+        .and_then(|settings| settings.TextScaleFactor())
+    {
+        return (scale as f32).max(1.);
+    }
+    1.
+}
+
 use gpui_kit::{
     App, Hsla, Window, WindowBackgroundAppearance,
     component::{Theme, ThemeMode, ThemeSet},

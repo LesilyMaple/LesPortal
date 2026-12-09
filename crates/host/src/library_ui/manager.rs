@@ -15,7 +15,7 @@ use gpui_kit::{
     },
     px,
 };
-use lesportal_ui::{CompactButtonStyle, CompactControlSize, compact_button, zh};
+use lesportal_ui::{CompactButtonStyle, CompactControlSize, compact_button, system_text_scale, zh};
 use status::{RowAction, Summary};
 use std::collections::HashMap;
 
@@ -88,16 +88,6 @@ impl ManagerList {
             force_open: false,
         }
     }
-}
-
-fn system_text_scale() -> f32 {
-    #[cfg(windows)]
-    if let Ok(scale) = windows::UI::ViewManagement::UISettings::new()
-        .and_then(|settings| settings.TextScaleFactor())
-    {
-        return (scale as f32).max(1.);
-    }
-    1.
 }
 
 const FILTERS: [(&str, &str); 6] = [
