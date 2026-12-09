@@ -859,7 +859,13 @@ impl Library {
                 action,
                 key,
             } => {
-                self.bind_target(c, &TargetId::action(&plugin, &action), key.as_deref(), true)?;
+                self.bind_target(
+                    c,
+                    &TargetId::action(&plugin, &action),
+                    key.as_deref(),
+                    true,
+                    None,
+                )?;
             }
             ActivityCommand::HotkeyWithContext(key, contract, context) => {
                 return self

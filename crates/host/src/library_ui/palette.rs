@@ -69,6 +69,22 @@ impl LibraryWindow {
         {
             return;
         }
+        let candidates = self.home.index(&self.state, cx);
+        if let PaletteStart::Bind { target, contract } = &start {
+            let result = self.state.panel_input(target).and_then(|_| {
+                candidates
+                    .iter()
+                    .find(|c| {
+                        !c.use_query && &c.entry.target == target && &c.entry.contract == contract
+                    })
+                    .ok_or_else(|| lesportal_ui::zh!("palette.stale").to_owned())
+            });
+            if let Err(reason) = result {
+                self.local_error = Some(reason);
+                cx.notify();
+                return;
+            }
+        }
         if let Some((handle, _)) = self.palette.take() {
             let _ = handle.update(cx, |_, w, _| w.remove_window());
         }
@@ -77,26 +93,29 @@ impl LibraryWindow {
             window_min_size: Some(size(px(360.), px(270.))),
             ..Default::default()
         };
-        let candidates = self.home.index(&self.state, cx);
         let owner = cx.weak_entity();
         let owner_window = window.window_handle();
         let previous = Previous::current();
-        let opened =
-            lesportal_ui::open_window(lesportal_ui::zh!("palette.title"), options, cx, |w, app| {
-                app.new(|cx| {
-                    Palette::new(
-                        self.state.clone(),
-                        candidates,
-                        self.commands.clone(),
-                        (owner, owner_window),
-                        previous,
-                        context,
-                        start,
-                        w,
-                        cx,
-                    )
-                })
-            });
+        let title = if matches!(start, PaletteStart::Bind { .. }) {
+            lesportal_ui::zh!("palette.bind")
+        } else {
+            lesportal_ui::zh!("palette.title")
+        };
+        let opened = lesportal_ui::open_window(title, options, cx, |w, app| {
+            app.new(|cx| {
+                Palette::new(
+                    self.state.clone(),
+                    candidates,
+                    self.commands.clone(),
+                    (owner, owner_window),
+                    previous,
+                    context,
+                    start,
+                    w,
+                    cx,
+                )
+            })
+        });
         match opened {
             Ok((handle, p)) => {
                 self.palette = Some((handle, p.downgrade()));
@@ -150,6 +169,10 @@ pub(super) struct Choice {
 pub(super) enum PaletteStart {
     Normal,
     Edit(TargetId),
+    Bind {
+        target: TargetId,
+        contract: String,
+    },
     Preview {
         query: String,
         selected: Choice,
@@ -312,6 +335,7 @@ pub(super) struct Palette {
     browse_all: bool,
     menu: Option<usize>,
     editor: Option<Editor>,
+    standalone_binding: bool,
     confirm: Option<String>,
     cancel_focus: gpui_kit::FocusHandle,
     pending: bool,
@@ -426,6 +450,7 @@ impl Palette {
             ),
             menu: None,
             editor: None,
+            standalone_binding: matches!(start, PaletteStart::Bind { .. }),
             confirm: None,
             cancel_focus: cx.focus_handle(),
             pending: false,
@@ -443,6 +468,13 @@ impl Palette {
             } else {
                 p.error = Some(lesportal_ui::zh!("palette.unavailable").into());
             }
+        } else if let PaletteStart::Bind { target, contract } = start {
+            p.selected = Some(Choice {
+                use_query: false,
+                id: target,
+                contract,
+            });
+            p.open_editor(EditMode::Bind, w, cx);
         } else if let PaletteStart::Preview { selected, .. } = start {
             p.selected = Some(selected);
             if let Some(row) = p
@@ -515,11 +547,34 @@ impl Palette {
             .unwrap_or_else(|| self.query.clone());
         input.focus_handle(cx).focus(w, cx);
     }
+    fn leave_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.standalone_binding {
+            let owner_window = self.owner.1;
+            let active = w.is_window_active();
+            w.remove_window();
+            if active {
+                cx.defer(move |cx| {
+                    let _ = owner_window.update(cx, |_, owner, _| owner.activate_window());
+                });
+            }
+        } else {
+            self.editor = None;
+            self.query.focus_handle(cx).focus(w, cx);
+        }
+    }
     fn on_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(nav) = self.state.activity.desktop.navigation(key, |binding| {
-            cx.keyboard_mapper().map_key_equivalent(binding, true)
-        }) else {
-            return false;
+        let nav = if self.standalone_binding
+            && key.key == "escape"
+            && key.modifiers == Default::default()
+        {
+            Navigation::Close
+        } else {
+            let Some(nav) = self.state.activity.desktop.navigation(key, |binding| {
+                cx.keyboard_mapper().map_key_equivalent(binding, true)
+            }) else {
+                return false;
+            };
+            nav
         };
         // Leave the composition editor in control of Enter, Esc and the arrows.
         let mut inputs = vec![self.query.clone()];
@@ -542,8 +597,8 @@ impl Palette {
                     .commands
                     .send(Command::Activity(ActivityCommand::Dismiss(token)));
                 self.restore_focus(w, cx);
-            } else if self.editor.take().is_some() {
-                self.query.focus_handle(cx).focus(w, cx);
+            } else if self.editor.is_some() {
+                self.leave_editor(w, cx);
             } else if self.menu.take().is_none() {
                 w.remove_window();
             }
@@ -811,6 +866,7 @@ impl Palette {
                 |r| PanelCommand::Bind {
                     target,
                     key: None,
+                    expected_contract: None,
                     reply: Some(r),
                 },
                 lesportal_ui::zh!("palette.unbound"),
@@ -852,8 +908,7 @@ impl Palette {
                     match result {
                         Ok(()) => {
                             p.info = Some(ok.into());
-                            p.editor = None;
-                            p.query.focus_handle(cx).focus(w, cx);
+                            p.leave_editor(w, cx);
                         }
                         Err(e) => {
                             p.error = Some(e);

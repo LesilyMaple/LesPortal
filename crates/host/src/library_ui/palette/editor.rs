@@ -223,9 +223,8 @@ impl Editor {
                         .label(lesportal_ui::zh!("form.back"))
                         .disabled(busy)
                         .on_click(cx.listener(|p, _, w, cx| {
-                            p.editor = None;
                             p.error = None;
-                            p.query.focus_handle(cx).focus(w, cx);
+                            p.leave_editor(w, cx);
                             cx.notify();
                         })),
                 ),
@@ -414,6 +413,7 @@ impl Palette {
                 |r| PanelCommand::Bind {
                     target,
                     key: Some(name),
+                    expected_contract: Some(choice.contract),
                     reply: Some(r),
                 },
                 lesportal_ui::zh!("form.bound"),

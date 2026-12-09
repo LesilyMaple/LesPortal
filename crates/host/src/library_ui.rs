@@ -1,5 +1,6 @@
 mod activity;
 mod ai_settings;
+mod config_shortcuts;
 mod desktop_settings;
 mod detail;
 pub(crate) mod feedback;
@@ -97,6 +98,7 @@ pub(crate) struct LibraryWindow {
     force_confirmation: Option<Arc<ForceUninstallTarget>>,
     upgrade_force_confirmation: Option<Arc<UpgradeForceTarget>>,
     task_force_confirmation: Option<crate::library::TaskForceTarget>,
+    shortcut_config_page: Option<usize>,
     expanded_parameters: Option<String>,
     config_page: usize,
     picking: bool,
@@ -432,6 +434,7 @@ impl LibraryWindow {
             manager_back: cx.focus_handle(),
             manager_focus_after_import: None,
             detail_sections: Default::default(),
+            shortcut_config_page: None,
             expanded_parameters: None,
             config_page: 0,
             picking: false,
@@ -486,6 +489,7 @@ impl LibraryWindow {
         self.force_confirmation = None;
         self.task_force_confirmation = None;
         self.upgrade_force_confirmation = None;
+        self.shortcut_config_page = None;
         self.expanded_parameters = None;
         let action = self
             .package()
@@ -1024,52 +1028,15 @@ impl LibraryWindow {
         if !expanded || package.named_configs.is_empty() {
             return Some(section.into_any_element());
         }
-        const PAGE_SIZE: usize = 25;
-        let total = package.named_configs.len();
-        let pages = total.div_ceil(PAGE_SIZE);
-        let current = self.config_page.min(pages - 1);
-        let offset = current * PAGE_SIZE;
-        if pages > 1 {
-            let first = offset + 1;
-            let last = (offset + PAGE_SIZE).min(total);
-            section = section.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("library.configPage"),
-                            first = first,
-                            last = last,
-                            total = total
-                        ))
-                        .text_size(crate::main_style::AUXILIARY),
-                    )
-                    .child(
-                        crate::main_style::button("previous-config-page")
-                            .outline()
-                            .label(lesportal_ui::zh!("library.pagePrevious"))
-                            .disabled(current == 0)
-                            .on_click(cx.listener(move |p, _, _, cx| {
-                                p.config_page = current.saturating_sub(1);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        crate::main_style::button("next-config-page")
-                            .outline()
-                            .label(lesportal_ui::zh!("library.pageNext"))
-                            .disabled(current + 1 >= pages)
-                            .on_click(cx.listener(move |p, _, _, cx| {
-                                p.config_page = current + 1;
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        for config in &package.named_configs[offset..(offset + PAGE_SIZE).min(total)] {
+        let (range, navigation) = config_shortcuts::named_config_page(
+            self.config_page,
+            package.named_configs.len(),
+            ["previous-config-page", "next-config-page"],
+            |view, page| view.config_page = page,
+            cx,
+        );
+        section = section.children(navigation);
+        for config in &package.named_configs[range] {
             let (status, value) = match &config.parameters {
                 Ok(v) => (
                     if retained {

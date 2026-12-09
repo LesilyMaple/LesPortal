@@ -226,6 +226,7 @@ pub(crate) enum PanelCommand {
     Bind {
         target: TargetId,
         key: Option<String>,
+        expected_contract: Option<String>,
         reply: WriteReply,
     },
     Submit {
@@ -517,9 +518,21 @@ impl Library {
                 let _ = reply.try_send(r.clone());
                 return r.map(|r| r.notice());
             }
-            PanelCommand::Bind { target, key, reply } => {
-                (reply, self.bind_target(c, &target, key.as_deref(), false))
-            }
+            PanelCommand::Bind {
+                target,
+                key,
+                expected_contract,
+                reply,
+            } => (
+                reply,
+                self.bind_target(
+                    c,
+                    &target,
+                    key.as_deref(),
+                    false,
+                    expected_contract.as_deref(),
+                ),
+            ),
             PanelCommand::Favorite {
                 target,
                 enabled,
@@ -581,6 +594,7 @@ impl Library {
         target: &TargetId,
         key: Option<&str>,
         legacy: bool,
+        expected_contract: Option<&str>,
     ) -> Result<(), String> {
         if self.state.activity.closing {
             return Err(lesportal_ui::zh!("invoke.quitting").into());
@@ -589,29 +603,31 @@ impl Library {
             if target.plugin == lesportal_protocol::AI_PROVIDER {
                 return Err(lesportal_ui::zh!("host.ai.internalAction").into());
             }
-            let contract = if legacy && target.config.is_none() {
-                self.state
+            let (package, action) = if legacy && target.config.is_none() {
+                let package = self
+                    .state
                     .packages
                     .iter()
                     .find(|p| {
                         p.manifest.plugin_id == target.plugin && p.pending_uninstall.is_none()
                     })
-                    .and_then(|p| {
-                        p.manifest
-                            .actions
-                            .iter()
-                            .find(|a| a.action_id == target.action)
-                    })
-                    .ok_or(lesportal_ui::zh!("invoke.missingAction"))?
-                    .contract_version
-                    .clone()
+                    .ok_or(lesportal_ui::zh!("invoke.missingAction"))?;
+                let action = package
+                    .manifest
+                    .actions
+                    .iter()
+                    .find(|a| a.action_id == target.action)
+                    .ok_or(lesportal_ui::zh!("invoke.missingAction"))?;
+                (package, action)
             } else {
-                self.state
-                    .resolve_target(target)?
-                    .1
-                    .contract_version
-                    .clone()
+                let (package, action, _) = self.state.resolve_target(target)?;
+                (package, action)
             };
+            if expected_contract
+                .is_some_and(|expected| expected != selection_contract(package, action))
+            {
+                return Err(lesportal_ui::zh!("invoke.replaced").into());
+            }
             let chord = self.state.activity.desktop.validate_plugin_chord(key)?;
             if let Some(other) = self.state.activity.bindings.iter().find(|b| b.key == chord) {
                 if other.plugin != target.plugin
@@ -633,12 +649,23 @@ impl Library {
                 let (_, mods, key) = crate::desktop::parse_chord(&chord)?;
                 crate::desktop::probe_system_chord(mods, key)?;
             }
+            let use_saved = self
+                .state
+                .activity
+                .bindings
+                .iter()
+                .find(|b| {
+                    b.plugin == target.plugin
+                        && b.action == target.action
+                        && b.config == target.config
+                })
+                .map_or(legacy, |b| b.use_saved);
             c.bind_action(
                 &target.plugin,
                 &target.action,
-                &contract,
+                &action.contract_version,
                 target.config.as_deref(),
-                legacy,
+                use_saved,
                 Some(&chord),
             )
             .map_err(|e| e.to_string())?;

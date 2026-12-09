@@ -658,6 +658,7 @@ impl LibraryWindow {
                     Command::Panel(crate::library::PanelCommand::Bind {
                         target: target.clone(),
                         key: None,
+                        expected_contract: None,
                         reply: None,
                     }),
                     cx,

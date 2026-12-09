@@ -418,6 +418,7 @@ impl LibraryWindow {
                                     Command::Panel(PanelCommand::Bind {
                                         target: target.clone(),
                                         key: None,
+                                        expected_contract: None,
                                         reply: None,
                                     }),
                                     cx,
