@@ -16,9 +16,9 @@ use std::{
 use tempfile::NamedTempFile;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
+pub(crate) use crate::filenames::check_filename;
 pub use format::{read_package, write_package};
-pub(crate) use native::check_filename;
-pub use native::{native_filename, read_attachment, read_script, write_native};
+pub use native::{read_attachment, read_script, write_native};
 
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;

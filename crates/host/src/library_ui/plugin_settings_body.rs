@@ -20,7 +20,10 @@ pub(super) fn panel_usage(package: &InstalledPackage, index: &[Candidate]) -> Op
 }
 
 impl LibraryWindow {
-    fn settings_blocked_reason(&self, package: &InstalledPackage) -> Option<&'static str> {
+    pub(super) fn settings_blocked_reason(
+        &self,
+        package: &InstalledPackage,
+    ) -> Option<&'static str> {
         let id = &package.manifest.plugin_id;
         if !self.state.writable {
             Some(zh!("host.shell.settingsReadOnly"))

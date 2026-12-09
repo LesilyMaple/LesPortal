@@ -32,6 +32,42 @@ fn fact(name: &'static str, value: impl Into<gpui_kit::SharedString>, cx: &gpui_
 }
 
 impl LibraryWindow {
+    pub(super) fn open_script_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let plugin = lesportal_protocol::SCRIPT_PLUGIN;
+        if !self
+            .state
+            .packages
+            .iter()
+            .any(|p| p.manifest.plugin_id == plugin)
+        {
+            self.navigate(ShellPage::Manage, cx);
+            return;
+        }
+        self.navigate_window(ShellPage::Plugin(plugin.to_owned()), window, cx);
+    }
+
+    pub(super) fn reveal_requested_script_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.activity.closing
+            || self
+                .state
+                .activity
+                .script_settings_origin
+                .is_some_and(|p| !p.still_foreground())
+        {
+            return;
+        }
+        self.open_script_settings(window, cx);
+        if let Some(desktop) = &self.desktop {
+            desktop.reveal();
+        } else {
+            window.activate_window();
+        }
+    }
+
     pub(super) fn details(&self, package: &InstalledPackage, cx: &mut Context<Self>) -> Div {
         let manifest = &package.manifest;
         let id = &manifest.plugin_id;
@@ -138,6 +174,19 @@ impl LibraryWindow {
             {
                 summary = summary.child(saved);
             }
+        }
+        if id == lesportal_protocol::SCRIPT_PLUGIN {
+            summary =
+                summary.child(
+                    div().flex().child(
+                        main_style::button("detail-script-settings")
+                            .outline()
+                            .label(zh!("detail.openScriptSettings"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_script_settings(window, cx)
+                            })),
+                    ),
+                );
         }
         let mut body = div()
             .flex()

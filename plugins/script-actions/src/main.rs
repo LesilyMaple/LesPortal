@@ -2,11 +2,10 @@
 
 mod diagnostics;
 mod exchange;
-mod model;
+use lesportal_script_actions::{filenames, interpreters, local_path, model, ui};
 mod runner;
 mod session;
 mod store;
-mod ui;
 
 fn main() {
     if let Some(code) = runner::helper_entry() {

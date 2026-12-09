@@ -645,6 +645,29 @@ pub(super) fn drive(
                 }
             }
             match frame {
+                message @ (Message::ScriptEditorData { .. }
+                | Message::ScriptEditorNext { .. }
+                | Message::ScriptEditorUnavailable { .. }
+                | Message::ScriptEditorSavedRun { .. }) => {
+                    if identity.plugin_id != lesportal_protocol::SCRIPT_PLUGIN
+                        || identity.probe_from.is_some()
+                        || !features
+                            .iter()
+                            .any(|f| f == lesportal_protocol::script_editor::FEATURE)
+                        || !manifest
+                            .requested_permissions
+                            .iter()
+                            .any(|p| p == lesportal_protocol::SCRIPT_CATALOG)
+                    {
+                        return Err(invalid("脚本设置会话未经协商"));
+                    }
+                    if (!identity.standby || stopping.published.load(Ordering::Acquire))
+                        && !stopping.app_draining.load(Ordering::Acquire)
+                        && !stopping.wait_for_exit.load(Ordering::Acquire)
+                    {
+                        super::script_editor::receive(stopping, message)?;
+                    }
+                }
                 message
                 @ (Message::ScriptCatalogSync { .. } | Message::ScriptRunRequest { .. }) => {
                     use lesportal_protocol::{SCRIPT_CATALOG, SCRIPT_MANAGE, SCRIPT_PLUGIN};

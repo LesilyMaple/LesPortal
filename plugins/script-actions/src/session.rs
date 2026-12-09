@@ -1,5 +1,7 @@
 mod catalog;
 mod cleanup;
+mod embedded;
+mod embedded_output;
 mod execution;
 mod transfer;
 mod wire;
@@ -47,6 +49,7 @@ struct Session<'a> {
     temp: PathBuf,
     events: &'a Sender<Event>,
     window: Option<Window>,
+    embedded: Option<embedded::Embedded>,
     pending: HashMap<String, Pending>,
     latest_catalog_request: Option<String>,
     transfer: Transfer,
@@ -68,6 +71,7 @@ pub fn run(events: &Sender<Event>, actions: mpsc::Receiver<Action>) -> io::Resul
         temp: setting("LESPORTAL_PLUGIN_TEMP_DIR")?.into(),
         events,
         window: None,
+        embedded: None,
         pending: HashMap::new(),
         latest_catalog_request: None,
         transfer: Transfer::default(),
@@ -96,6 +100,21 @@ pub fn run(events: &Sender<Event>, actions: mpsc::Receiver<Action>) -> io::Resul
 
 impl Session<'_> {
     fn ui(&self, event: Event) -> io::Result<()> {
+        if let Some(id) = self.embedded.as_ref().map(|p| p.owner.as_str()) {
+            match &event {
+                Event::Run { .. } => self.send_editor_event(id, &event)?,
+                Event::ImportPreview { owner, .. }
+                | Event::Imported { owner, .. }
+                | Event::SyncState { owner, .. }
+                | Event::TransferError { owner, .. }
+                | Event::Exported { owner, .. }
+                    if owner == id =>
+                {
+                    return self.send_editor_event(id, &event);
+                }
+                _ => {}
+            }
+        }
         self.events
             .send_blocking(event)
             .map_err(|_| io::Error::other("脚本管理窗口已退出"))
@@ -239,7 +258,7 @@ impl Session<'_> {
 
     fn close_window(&mut self, id: String, cancelled: bool) -> io::Result<()> {
         self.window.take();
-        self.transfer.close_manager();
+        self.transfer.close_manager(&id);
         self.ui(Event::Close(id.clone()))?;
         if cancelled {
             self.cancel(id)
@@ -271,12 +290,17 @@ impl Session<'_> {
             Action::Closed(id) if self.manager(&id) => self.close_window(id, false),
             Action::Failed(id, step, system) if self.manager(&id) => {
                 self.window.take();
-                self.transfer.close_manager();
+                self.transfer.close_manager(&id);
                 self.ui(Event::Close(id.clone()))?;
-                self.fail(id, step, system.map(|c| c as i32), "脚本管理窗口打开失败。")
+                self.fail(
+                    id,
+                    &step,
+                    system.map(|c| c as i32),
+                    "脚本管理窗口打开失败。",
+                )
             }
             Action::Report(id, step, system) if self.manager(&id) => {
-                diagnostics::record(Some(&id), step, system.map(|c| c as i32), None, None);
+                diagnostics::record(Some(&id), &step, system.map(|c| c as i32), None, None);
                 Ok(())
             }
             Action::Save {
@@ -286,26 +310,24 @@ impl Session<'_> {
                 script,
                 run,
                 shell_confirmed,
-            } if self.manager(&owner) => self.save(id, revision, script, run, shell_confirmed),
+            } if self.edit_owner(&owner) => {
+                self.save(owner, id, revision, script, run, shell_confirmed, None)
+            }
             Action::Delete {
                 owner,
                 id,
                 revision,
-            } if self.manager(&owner) => self.delete(&id, revision),
-            Action::PreviewImport { owner, paths }
-                if self.edit_owner().as_deref() == Some(&owner) =>
-            {
+            } if self.edit_owner(&owner) => self.delete(owner, &id, revision),
+            Action::PreviewImport { owner, paths } if self.edit_owner(&owner) => {
                 self.preview_import(owner, paths)
             }
             Action::ApplyImport {
                 owner,
                 token,
                 choices,
-            } if self.edit_owner().as_deref() == Some(&owner) => {
-                self.apply_import(owner, token, choices)
-            }
-            Action::DiscardPreview { owner, token } if self.manager(&owner) => {
-                self.transfer.discard_token(&token);
+            } if self.edit_owner(&owner) => self.apply_import(owner, token, choices),
+            Action::DiscardPreview { owner, token } if self.edit_owner(&owner) => {
+                self.transfer.discard_token(&owner, &token);
                 Ok(())
             }
             Action::Export {
@@ -313,13 +335,11 @@ impl Session<'_> {
                 destination,
                 items,
                 plain,
-            } if self.edit_owner().as_deref() == Some(&owner) => {
-                self.export_scripts(owner, destination, items, plain)
-            }
-            Action::RetrySync { owner } if self.edit_owner().as_deref() == Some(&owner) => {
-                self.retry_sync(owner)
-            }
-            Action::Stop(id) if self.window.as_ref().is_some_and(|w| w.ready) => {
+            } if self.edit_owner(&owner) => self.export_scripts(owner, destination, items, plain),
+            Action::RetrySync { owner } if self.edit_owner(&owner) => self.retry_sync(owner),
+            Action::Stop(id)
+                if self.embedded.is_some() || self.window.as_ref().is_some_and(|w| w.ready) =>
+            {
                 if let Some(job) = self.jobs.get(&id) {
                     job.cancel.store(true, Ordering::Release);
                 }
@@ -347,8 +367,23 @@ impl Session<'_> {
             let wait_for_host = quiet && !self.cleanup.pending();
             if wait_for_host || self.wire.available()? {
                 let message = self.wire.read()?;
+                let editor_enabled = active
+                    && self
+                        .wire
+                        .features
+                        .iter()
+                        .any(|f| f == lesportal_protocol::script_editor::FEATURE);
                 let handoff = matches!(message, Message::ForegroundInvoke { .. });
                 match message {
+                    Message::ScriptEditorNext { owner } if editor_enabled => {
+                        self.editor_next(owner)?
+                    }
+                    Message::ScriptEditorMount { owner, open } if editor_enabled => {
+                        self.mount_editor(owner, open)?
+                    }
+                    Message::ScriptEditorData { owner, part } if editor_enabled => {
+                        self.editor_input(owner, part)?
+                    }
                     Message::Invoke {
                         execution_id,
                         action_id,
@@ -375,7 +410,7 @@ impl Session<'_> {
                         "cancelled" => self.close_window(execution_id, true)?,
                         _ => {
                             self.window.take();
-                            self.transfer.close_manager();
+                            self.transfer.close_manager(&execution_id);
                             self.ui(Event::Close(execution_id.clone()))?;
                             self.fail(
                                 execution_id,
@@ -423,7 +458,10 @@ impl Session<'_> {
                             self.schedule_cleanup(None);
                         }
                     }
-                    Message::Stop => return Ok(()),
+                    Message::Stop => {
+                        self.finish_writes_on_stop();
+                        return Ok(());
+                    }
                     _ => return Err(io::Error::other("脚本插件收到未预期的消息")),
                 }
             }

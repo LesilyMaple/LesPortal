@@ -1,12 +1,17 @@
 mod editor;
+mod embedded;
 mod fields;
+pub mod import_types;
 mod presentation;
+mod source_health;
 mod transfer;
 
 use crate::model::{Profile, Script};
-use crate::store::imports::{ImportDecision, ImportRow};
+pub use editor::Editor as EmbeddedEditor;
 use editor::Editor;
+pub use embedded::{EmbeddedHooks, EmbeddedSignal};
 use gpui_kit::{prelude::*, *};
+use import_types::{ImportDecision, ImportRow};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{
@@ -24,7 +29,12 @@ pub struct Entry {
     pub pending: Vec<String>,
 }
 
+/// A read-only placeholder for an action too large for one editor record.
+pub const TRUNCATED_DEFINITION: &str = "此动作的定义过大，编辑页仅支持导出或删除。";
+
+#[derive(Serialize, Deserialize)]
 pub enum Event {
+    #[serde(skip)]
     Open {
         execution: String,
         active: Arc<AtomicBool>,
@@ -32,11 +42,14 @@ pub enum Event {
         entries: Vec<Entry>,
         profiles: Vec<Profile>,
     },
+    #[serde(skip)]
     Proceed {
         execution: String,
         expected: u64,
     },
+    #[serde(skip)]
     Confirmed(String),
+    #[serde(skip)]
     Close(String),
     Library {
         entries: Vec<Entry>,
@@ -78,16 +91,24 @@ pub enum Event {
         stdout: String,
         stderr: String,
     },
+    #[serde(skip)]
     Quit,
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Action {
+    #[serde(skip)]
     Ready(String, u64),
+    #[serde(skip)]
     Attempted(String, Result<(), Option<u32>>),
+    #[serde(skip)]
     Opened(String),
+    #[serde(skip)]
     Closed(String),
-    Failed(String, &'static str, Option<u32>),
-    Report(String, &'static str, Option<u32>),
+    #[serde(skip)]
+    Failed(String, String, Option<u32>),
+    #[serde(skip)]
+    Report(String, String, Option<u32>),
     Save {
         owner: String,
         id: Option<String>,
@@ -203,7 +224,7 @@ fn deliver(open: &mut Option<OpenWindow>, event: Event, tx: &Sender<Action>, cx:
                     .and_then(|e| e.raw_os_error());
                 let _ = tx.send(Action::Failed(
                     execution,
-                    "WINDOW_OPEN_FAILED",
+                    "WINDOW_OPEN_FAILED".into(),
                     code.map(|c| c as u32),
                 ));
             }

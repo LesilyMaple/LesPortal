@@ -12,6 +12,7 @@ mod panel_home;
 mod plugin_actions;
 mod plugin_settings_body;
 mod plugin_settings_header;
+mod script_settings;
 mod shell;
 mod shortcut_recording;
 mod wheel_preview;
@@ -80,6 +81,8 @@ pub(crate) struct LibraryWindow {
     shortcut_edit: Option<plugin_actions::ShortcutEdit>,
     shortcut_focus: Option<(crate::library::TargetId, gpui_kit::FocusHandle)>,
     page: ShellPage,
+    script_editor: Option<script_settings::Mount>,
+    script_leave: Option<script_settings::Leave>,
     rendered_page: ShellPage,
     home: panel_home::PanelHome,
     preview_scope: String,
@@ -200,13 +203,6 @@ impl LibraryWindow {
                 }
             })
             .detach();
-            let view = cx.weak_entity();
-            window.on_window_should_close(cx, move |_, cx| {
-                if !tray.apply_close_policy() {
-                    let _ = view.update(cx, |v, cx| v.request_exit(cx));
-                }
-                false
-            });
             cx.spawn_in(window, async move |view, cx| {
                 while let Ok(command) = tray_rx.recv().await {
                     if view
@@ -224,6 +220,14 @@ impl LibraryWindow {
             })
             .detach();
         }
+        let view = cx.weak_entity();
+        let tray = desktop.clone();
+        window.on_window_should_close(cx, move |_, cx| {
+            if !tray.as_ref().is_some_and(|tray| tray.apply_close_policy()) {
+                let _ = view.update(cx, |v, cx| v.request_exit(cx));
+            }
+            false
+        });
         let input = cx.new(|cx| InputState::new(window, cx));
         let updates = connection.updates;
         cx.spawn_in(window, async move |view, cx| {
@@ -236,6 +240,8 @@ impl LibraryWindow {
                             return;
                         }
                         let imported = state.imported != view.state.imported;
+                        let open_scripts = state.activity.script_settings_request
+                            != view.state.activity.script_settings_request;
                         view.notify_paste_failures(&state);
                         let background_page = state.sessions.iter().find_map(|(id, session)| {
                             let request = session.background_settings_request.as_ref()?;
@@ -312,6 +318,9 @@ impl LibraryWindow {
                             view.cancel_hidden_shortcut(&state);
                         }
                         view.state = state;
+                        if open_scripts {
+                            view.reveal_requested_script_settings(window, cx);
+                        }
                         if let Some(id) = background_page {
                             view.open_manager_detail(id, window, cx);
                             if let Some(desktop) = &view.desktop {
@@ -320,7 +329,8 @@ impl LibraryWindow {
                             window.activate_window();
                         }
                         if matches!(&view.page, ShellPage::Plugin(id) | ShellPage::ManagerDetail(id)
-                            if !view.state.packages.iter().any(|p| &p.manifest.plugin_id == id)) {
+                             if !view.state.packages.iter().any(|p| &p.manifest.plugin_id == id))
+                             && !view.has_script_draft(cx) {
                             view.navigate(ShellPage::Manage, cx);
                         }
                         if !view.preview_scope.is_empty() && !view.state.wheel.slots.contains_key(&view.preview_scope) {
@@ -362,12 +372,9 @@ impl LibraryWindow {
                                     view.open_manager_detail(id, window, cx);
                                 }
                             } else {
-                                view.select(id.clone(), window, cx);
-                                view.clear_manager_search(window, cx);
-                                view.navigate(ShellPage::Manage, cx);
-                                view.manager_focus_after_import = Some(id);
+                                view.show_imported_plugin(id, window, cx);
                             }
-                        } else if view.package().is_none() {
+                        } else if view.package().is_none() && !view.has_script_draft(cx) {
                             let next = view
                                 .state
                                 .packages
@@ -419,6 +426,8 @@ impl LibraryWindow {
             shortcut_edit: None,
             shortcut_focus: None,
             page: ShellPage::Panel,
+            script_editor: None,
+            script_leave: None,
             rendered_page: ShellPage::Panel,
             home: panel_home::PanelHome::new(window, cx),
             preview_scope: String::new(),
@@ -605,6 +614,9 @@ impl LibraryWindow {
                                 }
                                 Some(_) => {}
                                 None => {
+                                    if view.guard_script_leave(script_settings::Leave::Import(source.clone()), cx) {
+                                        return;
+                                    }
                                     view.navigate(ShellPage::Manage, cx);
                                     view.send(Command::Import(source), cx);
                                 }

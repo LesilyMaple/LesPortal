@@ -205,6 +205,8 @@
   "detail.changeShortcut": "更改快捷键",
   "shortcut.pressKeys": "请按组合键（Esc 取消）",
   "shortcut.saving": "正在保存快捷键…",
+  "detail.openScriptSettings": "前往脚本设置",
+  "script.shortcutAwaitingIndex": "入口同步后可绑定快捷键",
   "detail.bindScriptConfig": "为已保存的脚本分别绑定快捷键。",
   "detail.serviceShortcuts": "这些动作用于 AI 服务调用。",
   "detail.noActions": "此版本没有声明动作。",

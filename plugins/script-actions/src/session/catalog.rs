@@ -41,11 +41,9 @@ impl Session<'_> {
         Ok(())
     }
 
-    pub(super) fn edit_owner(&self) -> Option<String> {
-        self.window
-            .as_ref()
-            .filter(|w| w.ready)
-            .map(|w| w.id.clone())
+    pub(super) fn edit_owner(&self, id: &str) -> bool {
+        self.window.as_ref().is_some_and(|w| w.ready && w.id == id)
+            || self.embedded.as_ref().is_some_and(|e| e.owner == id)
     }
 
     pub(super) fn editing(&self) -> bool {
@@ -60,17 +58,17 @@ impl Session<'_> {
 
     pub(super) fn save(
         &mut self,
+        owner: String,
         id: Option<String>,
         revision: u64,
         script: Script,
         run: bool,
         shell_confirmed: bool,
+        assigned_id: Option<Uuid>,
     ) -> io::Result<()> {
-        let Some(owner) = self.edit_owner() else {
-            return Ok(());
-        };
         self.start_work(owner, transfer::WorkKind::Save, move |mut store| {
-            let saved = store.save_configured(id, revision, script, shell_confirmed)?;
+            let saved =
+                store.save_configured(id, revision, script, shell_confirmed, assigned_id)?;
             Ok(transfer::Outcome::Edit {
                 store,
                 saved: Some(saved),
@@ -80,10 +78,7 @@ impl Session<'_> {
         })
     }
 
-    pub(super) fn delete(&mut self, id: &str, revision: u64) -> io::Result<()> {
-        let Some(owner) = self.edit_owner() else {
-            return Ok(());
-        };
+    pub(super) fn delete(&mut self, owner: String, id: &str, revision: u64) -> io::Result<()> {
         let id = id.to_owned();
         self.start_work(owner, transfer::WorkKind::Delete, move |mut store| {
             store.delete(&id, revision)?;
@@ -118,6 +113,12 @@ impl Session<'_> {
         let reason = error.as_deref().unwrap_or("HOST_UNAVAILABLE");
         if self.latest_catalog_request.as_deref() == Some(&id) {
             self.latest_catalog_request = None;
+            if let Some(editor) = &self.embedded {
+                self.ui(Event::SyncState {
+                    owner: editor.owner.clone(),
+                    needed: status != "synced",
+                })?;
+            }
             if let Some(window) = &self.window {
                 self.ui(Event::SyncState {
                     owner: window.id.clone(),
@@ -125,8 +126,13 @@ impl Session<'_> {
                 })?;
             }
         }
+        if let Pending::Import { owner, .. } | Pending::Edit { owner, .. } = &pending {
+            self.refresh_other_editor(owner)?;
+        }
         match pending {
-            Pending::Import { owner, .. } | Pending::Retry { owner } if !self.manager(&owner) => {
+            Pending::Import { owner, .. } | Pending::Retry { owner }
+                if !self.edit_owner(&owner) =>
+            {
                 Ok(())
             }
             Pending::Import {
@@ -156,11 +162,14 @@ impl Session<'_> {
                 if status != "synced" {
                     diagnostics::record(Some(&owner), "SYNC_SCRIPT_INDEX", None, None, None);
                 }
-                self.ui(Event::Notice(if status == "synced" {
-                    "入口已同步。".into()
-                } else {
-                    format!("入口未同步，可再次重试。{reason}")
-                }))
+                self.ui_to(
+                    &owner,
+                    Event::Notice(if status == "synced" {
+                        "入口已同步。".into()
+                    } else {
+                        format!("入口未同步，可再次重试。{reason}")
+                    }),
+                )
             }
             Pending::Refresh if status != "synced" => {
                 diagnostics::record(
@@ -170,9 +179,11 @@ impl Session<'_> {
                     None,
                     None,
                 );
-                self.ui(Event::Notice(format!(
-                    "入口未同步，请点「重试同步」。{reason}"
-                )))
+                let notice = format!("入口未同步，请点「重试同步」。{reason}");
+                if let Some(e) = &self.embedded {
+                    self.ui_to(&e.owner, Event::Notice(notice.clone()))?;
+                }
+                self.ui(Event::Notice(notice))
             }
             Pending::Refresh => Ok(()),
             Pending::Edit { owner, saved, run } => {
@@ -180,7 +191,7 @@ impl Session<'_> {
                 if !synced {
                     diagnostics::record(Some(&owner), "SYNC_SCRIPT_INDEX", None, None, None);
                 }
-                if !self.manager(&owner) {
+                if !self.edit_owner(&owner) {
                     return Ok(());
                 }
                 let store = self
@@ -194,16 +205,30 @@ impl Session<'_> {
                 } else {
                     "动作已删除。".into()
                 };
-                self.ui(Event::Library {
-                    entries: store.entries(),
-                    profiles: store.profiles(),
-                    selected: saved.as_ref().map(|s| s.0.clone()),
-                    notice,
-                })?;
+                self.ui_to(
+                    &owner,
+                    Event::Library {
+                        entries: store.entries(),
+                        profiles: store.profiles(),
+                        selected: saved.as_ref().map(|s| s.0.clone()),
+                        notice,
+                    },
+                )?;
                 if synced
                     && run
                     && let Some((script_id, revision)) = saved
                 {
+                    if let Some(editor) = self.embedded.as_mut().filter(|e| e.owner == owner) {
+                        if let Some(ticket) = editor.ticket.take() {
+                            self.wire.send(Message::ScriptEditorSavedRun {
+                                owner,
+                                ticket,
+                                script_id,
+                                revision,
+                            })?;
+                        }
+                        return Ok(());
+                    }
                     let request_id = Uuid::new_v4().to_string();
                     let mut owner_pid = 0;
                     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut owner_pid) };
@@ -228,7 +253,7 @@ impl Session<'_> {
                 }
                 Ok(())
             }
-            Pending::Run { owner } if self.manager(&owner) => match status {
+            Pending::Run { owner } if self.edit_owner(&owner) => match status {
                 "confirmation" => {
                     self.pending.insert(id, Pending::Run { owner });
                     self.ui(Event::Notice("请在 LesPortal 中确认本次脚本调用。".into()))

@@ -1,6 +1,5 @@
 mod capture;
 mod elevated_temp;
-mod environments;
 mod helper;
 mod leases;
 mod prepare;
@@ -13,11 +12,11 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub use environments::wsl_distributions;
+pub use crate::interpreters::{availability, wsl_distributions};
 pub use helper::helper_entry;
 pub use leases::AssetLeases;
 pub(crate) use prepare::inline_file_bytes;
-pub use prepare::{availability, pin_interpreter, selected_interpreter};
+pub use prepare::pin_interpreter;
 type Result<T> = std::result::Result<T, RunError>;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

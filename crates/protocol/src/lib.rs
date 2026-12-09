@@ -4,6 +4,7 @@ pub mod package;
 #[cfg(windows)]
 pub mod pipe;
 mod schema;
+pub mod script_editor;
 
 use std::io::{self, Read, Write};
 
@@ -34,6 +35,7 @@ pub const AI_MODELS_ACTION: &str = "ai.provider.models";
 pub const AI_VERIFY_ACTION: &str = "ai.provider.verify";
 pub const FEATURES: &[&str] = &[
     SCRIPT_CATALOG,
+    script_editor::FEATURE,
     AI_CAPABILITY,
     AI_STREAM,
     AI_PROVIDER_FEATURE,
@@ -142,6 +144,24 @@ pub struct ScriptCatalogItem {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Message {
+    #[serde(rename = "scriptActions.editor.mount")]
+    ScriptEditorMount { owner: String, open: bool },
+    #[serde(rename = "scriptActions.editor.data")]
+    ScriptEditorData {
+        owner: String,
+        part: script_editor::Part,
+    },
+    #[serde(rename = "scriptActions.editor.next")]
+    ScriptEditorNext { owner: String },
+    #[serde(rename = "scriptActions.editor.unavailable")]
+    ScriptEditorUnavailable { owner: String, reason: String },
+    #[serde(rename = "scriptActions.editor.savedRun")]
+    ScriptEditorSavedRun {
+        owner: String,
+        ticket: String,
+        script_id: String,
+        revision: u64,
+    },
     #[serde(rename = "scriptActions.catalog.sync")]
     ScriptCatalogSync {
         request_id: String,

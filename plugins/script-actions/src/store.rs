@@ -238,6 +238,7 @@ impl Store {
         revision: u64,
         mut script: Script,
         shell_confirmed: bool,
+        assigned_id: Option<Uuid>,
     ) -> io::Result<(String, u64)> {
         script.name = script.name.trim().to_owned();
         let mut next = (*self.library).clone();
@@ -340,7 +341,13 @@ impl Store {
                     "最多可保存 {MAX_SCRIPT_ITEMS} 条脚本动作。"
                 )));
             }
-            let id = Uuid::new_v4().to_string();
+            let id = assigned_id.unwrap_or_else(Uuid::new_v4).to_string();
+            if next.scripts.iter().any(|e| e.id == id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "新动作标识已占用，请重新保存。",
+                ));
+            }
             next.scripts.push(Entry {
                 id: id.clone(),
                 revision: 1,

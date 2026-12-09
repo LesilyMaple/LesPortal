@@ -579,3 +579,76 @@ fn m3_panel_index_keeps_five_thousand_configuration_inputs_lazy() {
     assert!(!updated.panel_index_changed(&lib.state));
     assert_eq!(updated.panel_input(&selected).unwrap()["text"], "值4997");
 }
+
+#[test]
+fn script_management_navigates_without_running_and_named_scripts_remain_governed() {
+    use lesportal_protocol::{SCRIPT_MANAGE, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalogItem};
+    let root = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(root.path()).unwrap();
+    let manifest = include_bytes!("../../../../plugins/script-actions/package/manifest.json");
+    catalog.connection().unwrap().execute(
+        "INSERT INTO installations(plugin_id,manifest,content_hash,source,enabled) VALUES(?1,?2,'synthetic','local',1)",
+        params![SCRIPT_PLUGIN,manifest.as_slice()]
+    ).unwrap();
+    let mut lib = Library::default();
+    lib.refresh(&catalog).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    catalog
+        .sync_script_configs(
+            &lib.state.packages[0],
+            &[ScriptCatalogItem {
+                script_id: id.clone(),
+                name: "Example script".into(),
+                revision: 3,
+            }],
+        )
+        .unwrap();
+    catalog
+        .set_activity_policy(
+            SCRIPT_PLUGIN,
+            "synthetic",
+            "local",
+            &PolicyChange::Risk(RiskPolicy::Deny),
+        )
+        .unwrap();
+    lib.refresh(&catalog).unwrap();
+    let submit = |lib: &mut Library, target: TargetId, panel: bool| {
+        lib.prepare_target(&catalog, target, None, None, PanelContext::default(), panel)
+    };
+    for action in [SCRIPT_MANAGE, SCRIPT_RUN] {
+        let target = TargetId::action(SCRIPT_PLUGIN, action);
+        let previous = lib.state.activity.script_settings_request;
+        assert!(matches!(
+            submit(&mut lib, target.clone(), true),
+            Ok(PanelReceipt::ScriptSettings)
+        ));
+        assert_eq!(lib.state.activity.script_settings_request, previous);
+        assert!(matches!(
+            submit(&mut lib, target, false),
+            Ok(PanelReceipt::ScriptSettings)
+        ));
+        assert_ne!(lib.state.activity.script_settings_request, previous);
+    }
+    let named = TargetId {
+        plugin: SCRIPT_PLUGIN.into(),
+        action: SCRIPT_RUN.into(),
+        config: Some(id),
+    };
+    assert!(submit(&mut lib, named.clone(), false).is_err());
+    assert!(lib.state.activity.prompt.is_none());
+    catalog
+        .set_activity_policy(
+            SCRIPT_PLUGIN,
+            "synthetic",
+            "local",
+            &PolicyChange::Risk(RiskPolicy::Confirm),
+        )
+        .unwrap();
+    lib.read_activity(&catalog).unwrap();
+    assert!(matches!(
+        submit(&mut lib, named, true),
+        Ok(PanelReceipt::Confirmation(_))
+    ));
+    assert!(lib.live.is_empty());
+    assert!(catalog.task_rows(None).unwrap().is_empty());
+}

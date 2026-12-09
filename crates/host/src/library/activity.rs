@@ -87,6 +87,11 @@ impl SelectionTrigger {
                 resolved
             }
         };
+        if TargetId::is_script_settings(&pkg.manifest.plugin_id, &action.action_id, explicit)
+            && input.as_object().is_some_and(|v| v.is_empty())
+        {
+            return Ok(false);
+        }
         if state.activity.risk_policy(pkg, action) == "deny" {
             return Err(RISK_DENIED.into());
         }
@@ -185,6 +190,8 @@ pub(crate) struct ActivityState {
     pub prefs: Arc<BTreeMap<String, Preferences>>,
     pub bindings: Arc<Vec<Binding>>,
     pub prompt: Option<RiskPrompt>,
+    pub script_settings_request: u64,
+    pub script_settings_origin: Option<crate::desktop::foreground::Previous>,
     pub closing: bool,
     pub choosing_exit: bool,
     pub exit_feedback_barrier: Option<u64>,
@@ -312,7 +319,8 @@ impl LibraryState {
     pub(crate) fn binding_context(&self, b: &Binding) -> Option<(String, ContextFields)> {
         let (pkg, action, input, explicit) = self.resolve_binding(b)?;
         let mut fields = ContextFields::for_action(pkg, action, input, explicit);
-        fields.handoff &= self.activity.risk_policy(pkg, action) == "allow";
+        fields.handoff = TargetId::is_script_settings(&b.plugin, &b.action, b.config.is_some())
+            || (fields.handoff && self.activity.risk_policy(pkg, action) == "allow");
         Some((super::panel::selection_contract(pkg, action), fields))
     }
 
@@ -576,11 +584,22 @@ impl Library {
         from_panel: bool,
         mut windows: crate::desktop::WindowTargets,
     ) -> Result<PanelReceipt, String> {
-        if target.is_script() {
-            if target.config.is_none() && input.as_object().is_some_and(|v| v.is_empty()) {
-                let manager = TargetId::action(&target.plugin, lesportal_protocol::SCRIPT_MANAGE);
-                return self.request_target(c, manager, input, from_panel, windows);
+        if TargetId::is_script_settings(&target.plugin, &target.action, target.config.is_some()) {
+            self.state.resolve_target(&target)?;
+            if !input.as_object().is_some_and(|v| v.is_empty()) {
+                return Err("脚本管理入口不接受运行参数，请选择已保存的脚本。".into());
             }
+            if !from_panel {
+                self.state.activity.script_settings_origin = self
+                    .entry_foreground
+                    .as_ref()
+                    .map(|source| source.origin_window());
+                self.state.activity.script_settings_request =
+                    self.state.activity.script_settings_request.wrapping_add(1);
+            }
+            return Ok(PanelReceipt::ScriptSettings);
+        }
+        if target.is_script() {
             self.validate_script_run(&target, &input)?;
         }
         let TargetId {

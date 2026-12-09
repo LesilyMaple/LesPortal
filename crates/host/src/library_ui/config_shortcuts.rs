@@ -128,7 +128,7 @@ impl LibraryWindow {
             let issue = match (&config.parameters, action) {
                 (Err(reason), _) => Some(reason.clone()),
                 (_, None) => Some(zh!("invoke.actionRemoved").into()),
-                (_, Some(action)) => self.shortcut_action_issue(package, action, ready),
+                (_, Some(action)) => self.shortcut_action_issue(package, action, ready, true),
             };
             let contract = if issue.is_none() {
                 package.action_contract(&config.action)

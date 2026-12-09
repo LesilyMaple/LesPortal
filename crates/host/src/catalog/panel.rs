@@ -1,5 +1,7 @@
 use super::{Catalog, CatalogResult, upgrade};
-use lesportal_protocol::{ActionDefinition, Manifest, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalogItem};
+use lesportal_protocol::{
+    ActionDefinition, Manifest, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalogItem,
+};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +17,11 @@ pub(crate) struct TargetId {
 }
 
 impl TargetId {
+    pub(crate) fn is_script_settings(plugin: &str, action: &str, named: bool) -> bool {
+        plugin == SCRIPT_PLUGIN
+            && (action == lesportal_protocol::SCRIPT_MANAGE || (action == SCRIPT_RUN && !named))
+    }
+
     pub(crate) fn is_script(&self) -> bool {
         self.plugin == SCRIPT_PLUGIN && self.action == SCRIPT_RUN
     }

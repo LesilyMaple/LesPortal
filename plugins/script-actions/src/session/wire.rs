@@ -70,9 +70,9 @@ impl Wire {
         Ok(frame.message)
     }
 
-    pub fn send(&mut self, message: Message) -> io::Result<()> {
+    pub fn send(&self, message: Message) -> io::Result<()> {
         write_frame(
-            &mut self.pipe,
+            &mut &self.pipe,
             &Frame::new(
                 &self.manifest.plugin_id,
                 &self.runtime,

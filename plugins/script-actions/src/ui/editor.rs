@@ -1,4 +1,9 @@
-use super::{Action, Entry, Event, fields::Fields, transfer::Transfer};
+use super::{
+    Action, Entry, Event,
+    embedded::{ActionSink, Embedded},
+    fields::Fields,
+    transfer::Transfer,
+};
 use crate::model::{Interpreter, Profile, RunMode, Script, Source};
 use gpui_kit::{prelude::*, *};
 use std::{
@@ -15,6 +20,7 @@ pub(super) enum Navigation {
     Select(String),
     New(Source),
     Close,
+    List,
     Delete,
 }
 
@@ -27,36 +33,37 @@ pub(super) enum PathField {
 }
 
 pub(super) struct Run {
-    pub execution: String,
-    pub active: bool,
-    pub summary: String,
-    pub stdout: String,
-    pub stderr: String,
+    pub(super) execution: String,
+    pub(super) active: bool,
+    pub(super) summary: String,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
 }
 
-pub(super) struct Editor {
-    pub tx: Sender<Action>,
-    pub execution: String,
-    pub entries: Vec<Entry>,
-    pub list_scroll: UniformListScrollHandle,
-    pub profiles: Vec<Profile>,
-    pub selected: Option<String>,
-    pub editing: bool,
-    pub fields: Fields,
-    pub settings: bool,
-    pub notice: String,
-    pub pending: bool,
-    pub confirmation: Option<Navigation>,
+pub struct Editor {
+    pub(super) tx: ActionSink,
+    pub(super) embedded: Option<Embedded>,
+    pub(super) execution: String,
+    pub(super) entries: Vec<Entry>,
+    pub(super) list_scroll: UniformListScrollHandle,
+    pub(super) profiles: Vec<Profile>,
+    pub(super) selected: Option<String>,
+    pub(super) editing: bool,
+    pub(super) fields: Fields,
+    pub(super) settings: bool,
+    pub(super) notice: String,
+    pub(super) pending: bool,
+    pub(super) confirmation: Option<Navigation>,
     runs: VecDeque<(String, Run)>,
-    pub availability: Option<(Interpreter, String, Result<PathBuf, String>)>,
-    pub distributions: Vec<String>,
-    pub closed: bool,
-    pub transfer: Transfer,
-    pub needs_sync: bool,
-    pub shell_confirmed: bool,
+    pub(super) availability: Option<(Interpreter, String, Result<PathBuf, String>)>,
+    pub(super) distributions: Vec<String>,
+    pub(super) closed: bool,
+    pub(super) transfer: Transfer,
+    pub(super) needs_sync: bool,
+    pub(super) shell_confirmed: bool,
     baseline: Script,
-    revision: u64,
-    active: Arc<AtomicBool>,
+    pub(super) revision: u64,
+    pub(super) active: Arc<AtomicBool>,
     handoff: bool,
     attempted: bool,
     generation: u64,
@@ -65,7 +72,7 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub fn new(tx: Sender<Action>, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(tx: Sender<Action>, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let view = cx.weak_entity();
         w.on_window_should_close(cx, move |_, cx| {
             view.update(cx, |v, cx| {
@@ -85,8 +92,13 @@ impl Editor {
             })
             .unwrap_or(true)
         });
+        Self::create(ActionSink::Standalone(tx), w, cx)
+    }
+
+    pub(super) fn create(tx: ActionSink, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = Script::default();
         Self {
+            embedded: None,
             tx,
             execution: String::new(),
             entries: vec![],
@@ -117,7 +129,7 @@ impl Editor {
         }
     }
 
-    pub fn open(
+    pub(super) fn open(
         &mut self,
         execution: String,
         active: Arc<AtomicBool>,
@@ -157,7 +169,7 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn foreground_target(&mut self, id: &str, w: &Window) -> Option<u64> {
+    pub(super) fn foreground_target(&mut self, id: &str, w: &Window) -> Option<u64> {
         if !self.live() || self.execution != id || !self.handoff || self.attempted {
             return None;
         }
@@ -186,7 +198,7 @@ impl Editor {
         }
     }
 
-    pub fn receive(&mut self, event: Event, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn receive(&mut self, event: Event, w: &mut Window, cx: &mut Context<Self>) {
         if self.closed {
             return;
         }
@@ -212,9 +224,7 @@ impl Editor {
                             .iter()
                             .any(|e| e.id == *id && e.revision == self.revision)
                     {
-                        self.selected = None;
-                        self.revision = 0;
-                        self.baseline = Script::default();
+                        self.detach_draft();
                         notice.push_str(" 当前动作已更新；原编辑草稿仍在，点保存将另存为新动作。");
                     }
                 } else if let Some(id) = selected.as_ref().or(self.selected.as_ref())
@@ -308,19 +318,53 @@ impl Editor {
         cx.notify();
     }
 
-    pub(super) fn dirty(&self, cx: &App) -> bool {
-        self.editing && self.fields.script(cx) != self.baseline
+    pub(super) fn purge_runs(&mut self) {
+        self.runs
+            .retain(|(id, _)| self.entries.iter().any(|entry| &entry.id == id));
     }
 
-    pub fn selected_run(&self) -> Option<&Run> {
-        let selected = self.selected.as_ref()?;
+    pub(super) fn detach_draft(&mut self) {
+        self.selected = None;
+        self.revision = 0;
+        self.baseline = Script::default();
+    }
+
+    pub(super) fn clear_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.baseline = Script::default();
+        self.fields = Fields::new(&self.baseline, w, cx);
+        self.revision = 0;
+        self.editing = false;
+        self.settings = false;
+        self.shell_confirmed = false;
+        self.confirmation = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.picking = false;
+        self.availability = None;
+    }
+
+    pub(super) fn dirty(&self, cx: &App) -> bool {
+        self.editing
+            && (self.fields.script(cx) != self.baseline
+                || (self.shell_confirmed
+                    && self
+                        .selected
+                        .as_ref()
+                        .and_then(|id| self.entries.iter().find(|e| &e.id == id))
+                        .is_some_and(|e| !e.pending.is_empty())))
+    }
+
+    pub(super) fn selected_run(&self) -> Option<&Run> {
+        self.run_for(self.selected.as_deref()?)
+    }
+
+    pub(super) fn run_for(&self, selected: &str) -> Option<&Run> {
         self.runs
             .iter()
             .find(|(id, _)| id == selected)
             .map(|(_, run)| run)
     }
 
-    fn edit(
+    pub(super) fn edit(
         &mut self,
         entry: Option<Entry>,
         blank: Script,
@@ -363,11 +407,13 @@ impl Editor {
         self.check_environment(cx);
     }
 
-    pub fn navigate(&mut self, nav: Navigation, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn navigate(&mut self, nav: Navigation, w: &mut Window, cx: &mut Context<Self>) {
         if self.pending || !self.live() || self.handoff {
             return;
         }
-        if matches!(&nav, Navigation::Select(id) if self.selected.as_ref() == Some(id)) {
+        if self.editing
+            && matches!(&nav, Navigation::Select(id) if self.selected.as_ref() == Some(id))
+        {
             return;
         }
         if self.dirty(cx) || matches!(nav, Navigation::Delete) {
@@ -378,12 +424,15 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn navigate_now(&mut self, nav: Navigation, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn navigate_now(&mut self, nav: Navigation, w: &mut Window, cx: &mut Context<Self>) {
         self.confirmation = None;
         match nav {
             Navigation::Select(id) => {
                 if let Some(entry) = self.entries.iter().find(|e| e.id == id).cloned() {
                     self.edit(Some(entry), Script::default(), w, cx);
+                    if self.embedded.is_some() {
+                        self.fields.name.focus_handle(cx).focus(w, cx);
+                    }
                 }
             }
             Navigation::New(source) => {
@@ -402,6 +451,7 @@ impl Editor {
                     self.fields.name.focus_handle(cx).focus(w, cx);
                 }
             }
+            Navigation::List => self.return_to_list(w, cx),
             Navigation::Close => {
                 self.closed();
                 w.remove_window();
@@ -419,7 +469,24 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn save(&mut self, run: bool, cx: &mut Context<Self>) {
+    pub(super) fn read_only_record(&self) -> bool {
+        self.selected
+            .as_ref()
+            .and_then(|id| self.entries.iter().find(|entry| &entry.id == id))
+            .is_some_and(|entry| {
+                entry
+                    .pending
+                    .iter()
+                    .any(|why| why == super::TRUNCATED_DEFINITION)
+            })
+    }
+
+    pub(super) fn save(&mut self, run: bool, cx: &mut Context<Self>) {
+        if self.read_only_record() {
+            self.notice = super::TRUNCATED_DEFINITION.into();
+            cx.notify();
+            return;
+        }
         if self.pending || !self.live() || self.handoff || self.confirmation.is_some() {
             return;
         }
@@ -440,6 +507,13 @@ impl Editor {
     }
 
     fn submit(&mut self, action: Action) {
+        if let Some(e) = &mut self.embedded {
+            e.save_run = matches!(&action, Action::Save { run: true, .. });
+            e.delete_id = match &action {
+                Action::Delete { id, .. } => Some(id.clone()),
+                _ => None,
+            };
+        }
         match self.tx.send(action) {
             Ok(()) => {
                 self.pending = true;
@@ -449,7 +523,7 @@ impl Editor {
         }
     }
 
-    pub fn set_source(&mut self, source: Source, cx: &mut Context<Self>) {
+    pub(super) fn set_source(&mut self, source: Source, cx: &mut Context<Self>) {
         if self.fields.source != source {
             self.fields.source = source;
             self.fields.mode = if source == Source::Program {
@@ -462,7 +536,7 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn check_environment(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_environment(&mut self, cx: &mut Context<Self>) {
         self.availability = None;
         self.distributions.clear();
         self.probe = self.probe.wrapping_add(1);
@@ -487,12 +561,12 @@ impl Editor {
         };
         let task = cx.background_executor().spawn(async move {
             let result = if script.interpreter_path.is_some() {
-                crate::runner::selected_interpreter(&script)
+                crate::interpreters::selected_interpreter(&script)
             } else {
-                crate::runner::availability(interpreter, profile.as_ref())
+                crate::interpreters::availability(interpreter, profile.as_ref())
             };
             let distributions = if interpreter == Interpreter::Wsl {
-                crate::runner::wsl_distributions().unwrap_or_default()
+                crate::interpreters::wsl_distributions().unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -511,7 +585,7 @@ impl Editor {
         .detach();
     }
 
-    pub fn pick(&mut self, field: PathField, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick(&mut self, field: PathField, w: &mut Window, cx: &mut Context<Self>) {
         if self.pending || self.picking {
             return;
         }
@@ -550,7 +624,7 @@ impl Editor {
                             v.notice = "无法打开文件选择器，可以直接填写路径。".into();
                             let _ = v.tx.send(Action::Report(
                                 v.execution.clone(),
-                                "FILE_PICKER_FAILED",
+                                "FILE_PICKER_FAILED".into(),
                                 code,
                             ));
                         }

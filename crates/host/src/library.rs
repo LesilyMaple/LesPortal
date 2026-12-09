@@ -647,7 +647,8 @@ impl Library {
                                 | ActivityCommand::ExitWithoutHistory(_)
                         )
                         | Command::Runtime(
-                            RuntimeCommand::Cancel { .. }
+                            RuntimeCommand::ScriptEditorClose { .. }
+                                | RuntimeCommand::Cancel { .. }
                                 | RuntimeCommand::Force(_)
                                 | RuntimeCommand::Resync
                         )
@@ -1099,7 +1100,11 @@ impl Library {
             Command::Panel(command) => return self.panel_command(catalog, command),
             Command::Wheel(command) => return self.wheel_command(catalog, command),
             Command::Activity(command) => return self.activity_command(catalog, command),
-            Command::Runtime(command) => self.runtime_command(catalog, command),
+            Command::Runtime(command) => {
+                return self
+                    .runtime_command(catalog, command)
+                    .map(|notice| (!notice.is_empty()).then_some(notice));
+            }
             Command::Governance(cmd) => return self.governance_command(catalog, cmd),
             Command::AiSettings(cmd) => self.ai_settings_command(catalog, cmd),
             Command::Import(path) => self.inspect_import(catalog, path),

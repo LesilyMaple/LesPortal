@@ -800,6 +800,11 @@ unsafe extern "system" fn window_proc(
                     let previous = target.map_or_else(foreground::Previous::current, |t| {
                         foreground::Previous::from_hwnd(t.window)
                     });
+                    let host_page = crate::catalog::TargetId::is_script_settings(
+                        &binding.plugin,
+                        &binding.action,
+                        binding.config.is_some(),
+                    );
                     let mut pinned = None;
                     // Acquire the registered hotkey's foreground right on its own message thread.
                     // Snapshot a paste destination before a cold-start window can change focus.
@@ -814,6 +819,7 @@ unsafe extern "system" fn window_proc(
                             "hotkey",
                             &binding.plugin,
                             previous,
+                            host_page,
                         ))
                     } else {
                         None
@@ -831,7 +837,12 @@ unsafe extern "system" fn window_proc(
                         // control before any cold-start UI changes its accessibility focus.
                         let src = immediate.or_else(|| {
                             fields.handoff.then(|| {
-                                foreground::Source::direct("hotkey", &binding.plugin, previous)
+                                foreground::Source::direct(
+                                    "hotkey",
+                                    &binding.plugin,
+                                    previous,
+                                    host_page,
+                                )
                             })
                         });
                         let command = Command::Activity(ActivityCommand::HotkeyWithContext(

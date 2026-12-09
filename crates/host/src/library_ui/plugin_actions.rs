@@ -104,7 +104,7 @@ impl LibraryWindow {
         let mut rows = div().flex().flex_col().min_w_0();
         let mut available = 0;
         for action in &manifest.actions {
-            let issue = self.shortcut_action_issue(package, action, ready);
+            let issue = self.shortcut_action_issue(package, action, ready, false);
             let usable = issue.is_none();
             if usable {
                 available += 1;
@@ -180,6 +180,7 @@ impl LibraryWindow {
         package: &InstalledPackage,
         action: &lesportal_protocol::ActionDefinition,
         ready: bool,
+        named: bool,
     ) -> Option<String> {
         let plugin = &package.manifest.plugin_id;
         if !package.enabled {
@@ -199,8 +200,76 @@ impl LibraryWindow {
                 _ => zh!("manager.unavailable").into(),
             });
         }
-        (self.state.activity.risk_policy(package, action) == "deny")
+        (!TargetId::is_script_settings(plugin, &action.action_id, named)
+            && self.state.activity.risk_policy(package, action) == "deny")
             .then(|| zh!("detail.actionDenied").into())
+    }
+
+    pub(super) fn script_shortcut(
+        &self,
+        id: &str,
+        revision: u64,
+        name: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let target = TargetId {
+            plugin: lesportal_protocol::SCRIPT_PLUGIN.into(),
+            action: lesportal_protocol::SCRIPT_RUN.into(),
+            config: Some(id.to_owned()),
+        };
+        let Some(package) = self
+            .state
+            .packages
+            .iter()
+            .find(|p| p.manifest.plugin_id == target.plugin)
+        else {
+            return div().into_any_element();
+        };
+        let indexed_revision = package
+            .named_configs
+            .iter()
+            .find(|c| c.action == target.action && c.id == id)
+            .and_then(|c| c.parameters.as_ref().ok())
+            .and_then(|input| input.get("revision"))
+            .and_then(Value::as_u64);
+        if indexed_revision != Some(revision) {
+            return Label::new(zh!("script.shortcutAwaitingIndex"))
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element();
+        }
+        let action = package
+            .manifest
+            .actions
+            .iter()
+            .find(|a| a.action_id == target.action);
+        let ready = self.state.runtime_discoverable(&target.plugin)
+            && !self.state.pending_uninstalls.contains_key(&target.plugin);
+        let editable = self.state.writable
+            && !self.state.activity.closing
+            && action.is_some_and(|a| {
+                self.shortcut_action_issue(package, a, ready, true)
+                    .is_none()
+            });
+        if !editable {
+            let key = self
+                .state
+                .activity
+                .bindings
+                .iter()
+                .find(|b| {
+                    b.plugin == target.plugin
+                        && b.action == target.action
+                        && b.config == target.config
+                })
+                .map_or(zh!("task.noBinding"), |b| b.key.as_str());
+            return Label::new(key.to_owned())
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element();
+        }
+        let contract = package.action_contract(&target.action);
+        self.target_shortcut_controls(target, name, contract, &self.registered_action_keys(), cx)
+            .into_any_element()
     }
 
     pub(super) fn target_shortcut_controls(

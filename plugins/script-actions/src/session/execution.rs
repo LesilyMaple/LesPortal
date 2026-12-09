@@ -147,7 +147,7 @@ impl Session<'_> {
                 start: Instant::now(),
             },
         );
-        if self.window.is_some() {
+        if self.window.is_some() || self.embedded.is_some() {
             self.ui(Event::Run {
                 id: script_id.into(),
                 execution: id,
@@ -235,7 +235,7 @@ impl Session<'_> {
                 }
             }
         }
-        if self.window.is_some() {
+        if self.window.is_some() || self.embedded.is_some() {
             self.ui(preview.event())?;
         }
         // Keep only the most recent bounded output per script, exclusively in process memory.

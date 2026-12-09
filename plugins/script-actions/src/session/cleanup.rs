@@ -34,21 +34,32 @@ impl Cleanup {
     }
 }
 
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            self.prioritize_edit();
-            // A normal Stop must let the current file and atomic index update finish.
-            if let Ok(Err(error)) = worker.recv() {
+impl Cleanup {
+    pub(super) fn finish_current(&mut self) -> Option<Store> {
+        let worker = self.worker.take()?;
+        self.prioritize_edit();
+        match worker.recv() {
+            Ok(Ok((store, _))) => Some(store),
+            result => {
+                let code = result
+                    .ok()
+                    .and_then(Result::err)
+                    .and_then(|e| e.raw_os_error());
                 diagnostics::record(
                     self.owner.as_deref(),
                     "CLEAN_RETIRED_SCRIPTS",
-                    error.raw_os_error(),
+                    code,
                     None,
                     None,
                 );
+                None
             }
         }
+    }
+}
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = self.finish_current();
     }
 }
 

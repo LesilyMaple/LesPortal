@@ -1,5 +1,5 @@
 use super::*;
-use crate::{exchange, model::Source, ui::Entry};
+use crate::{filenames, model::Source, ui::Entry};
 use gpui_kit::component::checkbox::Checkbox;
 use lesportal_ui::ScrollContainer;
 
@@ -17,6 +17,7 @@ struct Item {
 pub(in crate::ui) struct ExportPanel {
     items: Vec<Item>,
     plain: bool,
+    page: usize,
     pub(super) busy: bool,
     scroll: UniformListScrollHandle,
 }
@@ -31,7 +32,7 @@ impl ExportPanel {
                 name: e.script.name.clone(),
                 source: e.script.source,
                 path: e.script.path.clone(),
-                plain_name: exchange::native_filename(&e.script),
+                plain_name: filenames::native_filename(&e.script),
                 selected: selected == Some(&e.id) || (selected.is_none() && entries.len() == 1),
                 attach: e.script.source == Source::File,
             })
@@ -39,6 +40,7 @@ impl ExportPanel {
         Self {
             items,
             plain,
+            page: 0,
             busy: false,
             scroll: UniformListScrollHandle::new(),
         }
@@ -61,7 +63,67 @@ impl ExportPanel {
 }
 
 impl Editor {
-    pub(super) fn export_page(&self, panel: &ExportPanel, cx: &mut Context<Self>) -> Div {
+    fn export_item(&self, i: usize, p: &ExportPanel, compact: bool, cx: &mut Context<Self>) -> Div {
+        let item = &p.items[i];
+        let locked = p.busy || self.picking;
+        let detail = if item.source == Source::Inline {
+            "内联脚本".to_owned()
+        } else {
+            format!("{} · {}", item.source.label(), item.path)
+        };
+        row()
+            .when(!compact, |row| row.h(px(64.)))
+            .when(compact, |row| row.flex_wrap().py(px(6.)))
+            .px(px(16.))
+            .min_w_0()
+            .justify_between()
+            .child(
+                column()
+                    .gap_0()
+                    .flex_1()
+                    .child(
+                        Checkbox::new(("export-item", i))
+                            .label(item.name.clone())
+                            .checked(item.selected)
+                            .disabled(locked)
+                            .tab_stop(true)
+                            .on_change(cx.listener(move |v, on, _, cx| {
+                                if let Transfer::Export(p) = &mut v.transfer
+                                    && let Some(item) = p.items.get_mut(i)
+                                {
+                                    item.selected = *on;
+                                    p.selection_changed();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(hint(detail, cx).truncate()),
+            )
+            .when(!p.plain && item.source == Source::File, |r| {
+                r.child(
+                    Checkbox::new(("export-attach", i))
+                        .label("附带主脚本")
+                        .checked(item.attach)
+                        .disabled(locked || !item.selected)
+                        .tab_stop(true)
+                        .on_change(cx.listener(move |v, on, _, cx| {
+                            if let Transfer::Export(p) = &mut v.transfer
+                                && let Some(item) = p.items.get_mut(i)
+                            {
+                                item.attach = *on;
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    pub(super) fn export_page(
+        &self,
+        panel: &ExportPanel,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let count = panel.items.iter().filter(|i| i.selected).count();
         let all = count == panel.items.len();
         let locked = panel.busy || self.picking;
@@ -145,61 +207,7 @@ impl Editor {
                 return Vec::new();
             };
             range
-                .filter_map(|i| {
-                    let item = p.items.get(i)?;
-                    let locked = p.busy || v.picking;
-                    let detail = if item.source == Source::Inline {
-                        "内联脚本".to_owned()
-                    } else {
-                        format!("{} · {}", item.source.label(), item.path)
-                    };
-                    Some(
-                        row()
-                            .h(px(64.))
-                            .px(px(16.))
-                            .min_w_0()
-                            .justify_between()
-                            .child(
-                                column()
-                                    .gap_0()
-                                    .flex_1()
-                                    .child(
-                                        Checkbox::new(("export-item", i))
-                                            .label(item.name.clone())
-                                            .checked(item.selected)
-                                            .disabled(locked)
-                                            .tab_stop(true)
-                                            .on_change(cx.listener(move |v, on, _, cx| {
-                                                if let Transfer::Export(p) = &mut v.transfer
-                                                    && let Some(item) = p.items.get_mut(i)
-                                                {
-                                                    item.selected = *on;
-                                                    p.selection_changed();
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(hint(detail, cx).truncate()),
-                            )
-                            .when(!p.plain && item.source == Source::File, |r| {
-                                r.child(
-                                    Checkbox::new(("export-attach", i))
-                                        .label("附带主脚本")
-                                        .checked(item.attach)
-                                        .disabled(locked || !item.selected)
-                                        .tab_stop(true)
-                                        .on_change(cx.listener(move |v, on, _, cx| {
-                                            if let Transfer::Export(p) = &mut v.transfer
-                                                && let Some(item) = p.items.get_mut(i)
-                                            {
-                                                item.attach = *on;
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                })
+                .map(|i| v.export_item(i, p, false, cx))
                 .collect::<Vec<_>>()
         });
         let primary = Button::new("export-confirm")
@@ -231,6 +239,49 @@ impl Editor {
                     .collect();
                 v.save_destination(name, items, p.plain, w, cx);
             }));
+        if self.compact_transfer(window) {
+            let pages = panel.items.len().div_ceil(12);
+            let current = panel.page.min(pages.saturating_sub(1));
+            let mut content = column()
+                .id("compact-export")
+                .flex_1()
+                .min_h_0()
+                .child(header);
+            for index in current * 12..((current + 1) * 12).min(panel.items.len()) {
+                content = content.child(self.export_item(index, panel, true, cx));
+            }
+            if pages > 1 {
+                let turn = |id: &'static str, label: &'static str, page: Option<usize>| {
+                    Button::new(id)
+                        .small()
+                        .outline()
+                        .label(label)
+                        .disabled(locked || page.is_none())
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let (Transfer::Export(p), Some(index)) = (&mut v.transfer, page) {
+                                p.page = index;
+                                cx.notify();
+                            }
+                        }))
+                };
+                content = content.child(
+                    row()
+                        .flex_wrap()
+                        .child(turn("export-prev", "上一页", current.checked_sub(1)))
+                        .child(hint(format!("第 {} / {pages} 页", current + 1), cx))
+                        .child(turn(
+                            "export-next",
+                            "下一页",
+                            (current + 1 < pages).then_some(current + 1),
+                        )),
+                );
+            }
+            return column().size_full().min_h_0().child(
+                ScrollContainer::vertical(content.child(self.transfer_footer(primary, cx)))
+                    .with_scrollbar(),
+            );
+        }
         column()
             .size_full()
             .min_h_0()

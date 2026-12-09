@@ -3,6 +3,7 @@ mod dispatch;
 mod force_stop;
 mod foreground;
 mod receipts;
+mod script_editor;
 #[cfg(test)]
 mod tests;
 use child::Child;
@@ -291,6 +292,8 @@ struct StopSignal {
     public_calls: Mutex<VecDeque<PublicCall>>,
     ai_requests: Mutex<VecDeque<Message>>,
     script_requests: Mutex<VecDeque<Message>>,
+    editor_ready: AtomicBool,
+    editor: Mutex<Option<script_editor::EditorStream>>,
     capability_queries: Mutex<VecDeque<(String, String)>>,
     diagnostics: Mutex<VecDeque<(String, String, Option<String>)>>,
     process_exit: Mutex<Option<ProcessExitDiagnostic>>,
@@ -1496,6 +1499,12 @@ fn serve(
         }
     }
     let pid = child.id();
+    stopping.editor_ready.store(
+        features
+            .iter()
+            .any(|f| f == lesportal_protocol::script_editor::FEATURE),
+        Ordering::Release,
+    );
     state.lock().unwrap().set_phase(SessionPhase::Ready { pid });
     host_log(format_args!(
         "event={} runtime_id={} plugin_pid={pid} actions={}",

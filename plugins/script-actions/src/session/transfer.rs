@@ -5,7 +5,7 @@ use crate::{
 };
 use lesportal_protocol::MAX_SCRIPT_ITEMS;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     path::PathBuf,
     sync::{Arc, mpsc},
@@ -64,35 +64,77 @@ struct QueuedWork {
 pub(super) struct Transfer {
     work: Option<Work>,
     queued: Option<QueuedWork>,
-    preview: Option<(String, Arc<ImportPlan>)>,
+    preview: HashMap<String, (String, Arc<ImportPlan>)>,
 }
 
 impl Transfer {
     pub fn busy(&self) -> bool {
         self.work.is_some() || self.queued.is_some()
     }
-    pub fn discard(&mut self) {
-        self.preview = None;
-    }
-    pub fn close_manager(&mut self) {
-        self.discard();
-        self.queued = None;
-    }
-    pub fn discard_token(&mut self, token: &str) {
+    pub fn close_manager(&mut self, owner: &str) {
+        self.preview.remove(owner);
         if self
-            .preview
+            .queued
             .as_ref()
-            .is_some_and(|(current, _)| current == token)
+            .is_some_and(|w| w.owner == owner && matches!(w.kind, WorkKind::Preview))
         {
-            self.discard();
+            self.queued = None;
+        }
+    }
+    pub fn discard_token(&mut self, owner: &str, token: &str) {
+        if self.preview.get(owner).is_some_and(|(id, _)| id == token) {
+            self.preview.remove(owner);
         }
     }
 }
 
 impl Session<'_> {
+    pub(super) fn finish_writes_on_stop(&mut self) {
+        // An upgrade can copy this generation as soon as the process exits.
+        // Finish accepted writes, including a write waiting for collection.
+        if let Some(work) = self.transfer.work.take()
+            && !matches!(work.kind, WorkKind::Preview)
+        {
+            let outcome = work
+                .result
+                .recv()
+                .unwrap_or_else(|_| Err(io::Error::other("脚本文件处理线程已中断。")));
+            if let Err(error) = outcome {
+                diagnostics::record(
+                    Some(&work.owner),
+                    work.kind.stage(),
+                    error.raw_os_error(),
+                    None,
+                    None,
+                );
+            }
+        }
+        if let Some(queued) = self.transfer.queued.take()
+            && !matches!(queued.kind, WorkKind::Preview)
+        {
+            if let Some(store) = self.cleanup.finish_current() {
+                self.store = Ok(store);
+            }
+            let result = self
+                .store
+                .as_ref()
+                .map_err(|_| io::Error::other("无法读取本地脚本库。"))
+                .and_then(|store| (queued.task)(store.clone()));
+            if let Err(error) = result {
+                diagnostics::record(
+                    Some(&queued.owner),
+                    queued.kind.stage(),
+                    error.raw_os_error(),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
     fn work_failed(&self, kind: WorkKind, owner: String, error: io::Error) -> io::Result<()> {
         diagnostics::record(Some(&owner), kind.stage(), error.raw_os_error(), None, None);
-        if !self.manager(&owner) {
+        if !self.edit_owner(&owner) {
             return Ok(());
         }
         let message = match kind {
@@ -103,7 +145,7 @@ impl Session<'_> {
             WorkKind::Delete => format!("删除失败。{error}"),
         };
         if matches!(kind, WorkKind::Save | WorkKind::Delete) {
-            self.ui(Event::EditFailed(message))
+            self.ui_to(&owner, Event::EditFailed(message))
         } else {
             self.ui(Event::TransferError { owner, message })
         }
@@ -187,7 +229,7 @@ impl Session<'_> {
         let Some((_, plan)) = self
             .transfer
             .preview
-            .as_ref()
+            .get(&owner)
             .filter(|(id, _)| id == &token)
         else {
             return self.work_failed(
@@ -266,19 +308,21 @@ impl Session<'_> {
             Err(error) => return self.work_failed(work.kind, owner, error),
         };
         match value {
-            Outcome::Preview(plan) if self.manager(&owner) => {
+            Outcome::Preview(plan) if self.edit_owner(&owner) => {
                 let token = Uuid::new_v4().to_string();
                 let rows = plan.rows.clone();
-                self.transfer.preview = Some((token.clone(), Arc::new(plan)));
+                self.transfer
+                    .preview
+                    .insert(owner.clone(), (token.clone(), Arc::new(plan)));
                 self.ui(Event::ImportPreview { owner, token, rows })
             }
-            Outcome::Exported(message) if self.manager(&owner) => {
+            Outcome::Exported(message) if self.edit_owner(&owner) => {
                 self.ui(Event::Exported { owner, message })
             }
             Outcome::Imported(store, counts) => {
                 self.store = Ok(store);
                 self.schedule_cleanup(Some(&owner));
-                self.transfer.discard();
+                self.transfer.preview.remove(&owner);
                 let summary = format!(
                     "新增 {} 个，更新 {} 个，跳过 {} 个，待配置 {} 个",
                     counts.added, counts.updated, counts.skipped, counts.pending

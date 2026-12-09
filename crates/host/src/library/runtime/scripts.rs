@@ -3,6 +3,7 @@ use lesportal_protocol::{SCRIPT_MANAGE, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalog
 
 #[derive(Default)]
 pub(super) struct ScriptRoutes {
+    pub(super) editor: Option<super::script_editor::Editor>,
     pub(super) active: BTreeMap<String, String>,
     confirmation: Option<ScriptConfirmation>,
 }
@@ -53,6 +54,7 @@ impl Library {
     }
 
     pub(in crate::library) fn check_script_confirmation(&self, token: &str) -> Result<(), String> {
+        self.check_editor_confirmation(token)?;
         if self
             .runtime
             .scripts
@@ -70,6 +72,7 @@ impl Library {
         token: &str,
         result: &Result<PanelReceipt, String>,
     ) {
+        self.finish_editor_confirmation(token, result);
         if !self
             .runtime
             .scripts
@@ -126,6 +129,7 @@ impl Library {
     }
 
     pub(super) fn advance_scripts(&mut self, catalog: &Catalog) -> bool {
+        let editor_changed = self.advance_script_editor();
         self.runtime.scripts.active.retain(|_, execution| {
             self.live
                 .get(SCRIPT_PLUGIN)
@@ -146,7 +150,7 @@ impl Library {
                     || !self.script_manager_open(&p.runtime, &p.manager)
             })
             .map(|p| p.token.clone());
-        let mut changed = stale.is_some();
+        let mut changed = stale.is_some() || editor_changed;
         if let Some(token) = stale {
             if self
                 .state
@@ -172,6 +176,17 @@ impl Library {
         }
         let runtime = session.snapshot().runtime_id;
         for message in requests {
+            if let Message::ScriptEditorSavedRun {
+                owner,
+                ticket,
+                script_id,
+                revision,
+            } = &message
+            {
+                self.editor_saved_run(catalog, &runtime, owner, ticket, script_id, *revision);
+                changed = true;
+                continue;
+            }
             let manager = match &message {
                 Message::ScriptRunRequest {
                     management_execution_id,
@@ -213,9 +228,12 @@ impl Library {
                         let expected =
                             serde_json::json!({"scriptId":script_id,"revision":revision});
                         self.request_target(catalog, target, expected, false, Default::default())
-                            .map(|receipt| match receipt {
+                            .and_then(|receipt| match receipt {
+                                PanelReceipt::ScriptSettings => {
+                                    Err("SCRIPT_TARGET_REQUIRED".into())
+                                }
                                 PanelReceipt::Submitted(execution) => {
-                                    ("submitted", Some(execution))
+                                    Ok(("submitted", Some(execution)))
                                 }
                                 PanelReceipt::Confirmation(token) => {
                                     self.runtime.scripts.confirmation = Some(ScriptConfirmation {
@@ -224,7 +242,7 @@ impl Library {
                                         runtime: runtime.clone(),
                                         manager: management_execution_id,
                                     });
-                                    ("confirmation", None)
+                                    Ok(("confirmation", None))
                                 }
                             })
                     } else {

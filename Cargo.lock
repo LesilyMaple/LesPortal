@@ -3418,6 +3418,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre-sum-tree",
  "lesportal-protocol",
+ "lesportal-script-actions",
  "lesportal-ui",
  "raw-window-handle",
  "rusqlite",
@@ -3461,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "lesportal-script-actions"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-channel",
  "crc32fast",

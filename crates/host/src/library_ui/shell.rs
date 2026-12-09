@@ -72,15 +72,16 @@ impl LibraryWindow {
             self.navigate(ShellPage::Manage, cx);
             return;
         }
-        if self.selected != id {
-            self.select(id.clone(), window, cx);
-        }
-        self.navigate(ShellPage::ManagerDetail(id), cx);
-        self.manager_back.focus(window, cx);
+        self.navigate_window(ShellPage::ManagerDetail(id), window, cx);
     }
 
     pub(super) fn navigate(&mut self, page: ShellPage, cx: &mut Context<Self>) {
         if page != self.page {
+            if self.guard_script_leave(super::script_settings::Leave::Page(page.clone()), cx) {
+                return;
+            }
+            self.script_editor = None;
+            self.script_leave = None;
             self.shortcut_edit = None;
             self.material_strength.editing = None;
             self.setting_editor = None;
@@ -94,6 +95,25 @@ impl LibraryWindow {
             self.page = page;
         }
         cx.notify();
+    }
+
+    pub(super) fn navigate_window(
+        &mut self,
+        page: ShellPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(page.clone(), cx);
+        if self.page == page {
+            if let ShellPage::Plugin(id) | ShellPage::ManagerDetail(id) = &page
+                && self.selected != *id
+            {
+                self.select(id.clone(), window, cx);
+            }
+            if matches!(page, ShellPage::ManagerDetail(_)) {
+                self.manager_back.focus(window, cx);
+            }
+        }
     }
 
     fn nav_item(
@@ -167,11 +187,8 @@ impl LibraryWindow {
                         v.navigate(ShellPage::Manage, cx);
                         return;
                     }
-                    if &v.selected != id {
-                        v.select(id.clone(), window, cx);
-                    }
                 }
-                v.navigate(page.clone(), cx);
+                v.navigate_window(page.clone(), window, cx);
             }))
     }
 
@@ -375,6 +392,9 @@ impl LibraryWindow {
                 .find(|p| &p.manifest.plugin_id == id)
                 .map(|p| self.details(p, cx))
                 .unwrap_or_else(div),
+            ShellPage::Plugin(id) if id == lesportal_protocol::SCRIPT_PLUGIN => {
+                self.script_settings_page(window, cx)
+            }
             ShellPage::Plugin(_) => self.plugin_settings_page(cx),
         }
     }
@@ -442,6 +462,12 @@ impl Render for LibraryWindow {
                     .text_color(color),
             );
         }
+        let script_viewport = !show_confirmation
+            && self.state.install_review.is_none()
+            && matches!(&self.page, ShellPage::Plugin(id) if id == lesportal_protocol::SCRIPT_PLUGIN);
+        if script_viewport {
+            content = content.size_full().min_h_0();
+        }
         let viewport = if show_confirmation {
             content = content.child(self.activity_header(cx));
             "shell-confirmation".to_owned()
@@ -471,7 +497,9 @@ impl Render for LibraryWindow {
             .min_h_0()
             .flex_1()
             .child(content);
-        let scroll = if is_manager_list {
+        let scroll = if script_viewport {
+            content_view.into_any_element()
+        } else if is_manager_list {
             if let Some(id) = self.manager_focus_after_import.take().or(restore_row) {
                 self.focus_manager_row(&id, window, cx);
             }
@@ -484,8 +512,12 @@ impl Render for LibraryWindow {
                     .restrict_scroll_to_axis()
                     .track_scroll(self.manager_scroll.read(cx)),
             )
+            .with_scrollbar()
+            .into_any_element()
         } else {
             ScrollContainer::vertical(content_view)
+                .with_scrollbar()
+                .into_any_element()
         };
         div()
             .id("lesportal-shell")
@@ -498,6 +530,12 @@ impl Render for LibraryWindow {
             .on_drop(cx.listener(
                 |view, paths: &gpui_kit::ExternalPaths, _, cx| match paths.paths() {
                     [path] if view.state.writable && !view.state.activity.closing => {
+                        if view.guard_script_leave(
+                            super::script_settings::Leave::Import(path.clone()),
+                            cx,
+                        ) {
+                            return;
+                        }
                         view.navigate(ShellPage::Manage, cx);
                         view.send(Command::Import(path.clone()), cx);
                     }
@@ -525,7 +563,7 @@ impl Render for LibraryWindow {
                             .border_color(cx.theme().border)
                             .child(header),
                     )
-                    .child(scroll.with_scrollbar()),
+                    .child(scroll),
             )
     }
 }

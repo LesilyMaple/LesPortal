@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     model::{Interpreter, Script, Source},
-    store::imports::{ImportDecision, ImportDisposition, ImportKind},
     ui::fields::{Line, line},
+    ui::import_types::{ImportDecision, ImportDisposition, ImportKind},
 };
 use lesportal_ui::{Input, SECONDARY_TEXT_SIZE, ScrollContainer};
 
@@ -250,7 +250,7 @@ fn describe(script: &Script) -> Vec<(&'static str, String)> {
     result
 }
 
-fn facts(script: &Script, cx: &App) -> Div {
+pub(in crate::ui) fn facts(script: &Script, cx: &App) -> Div {
     let mut panel = column().gap(px(4.));
     for (key, value) in describe(script) {
         if value.is_empty() {
@@ -258,9 +258,10 @@ fn facts(script: &Script, cx: &App) -> Div {
         }
         panel = panel.child(
             row()
+                .flex_wrap()
                 .items_start()
-                .child(div().w(px(126.)).flex_shrink_0().child(hint(key, cx)))
-                .child(div().flex_1().min_w_0().child(Label::new(value))),
+                .child(div().min_w(px(96.)).child(hint(key, cx)))
+                .child(div().min_w(px(120.)).flex_1().child(Label::new(value))),
         );
     }
     panel
@@ -608,6 +609,7 @@ impl Editor {
             ))
             .child(
                 row()
+                    .flex_wrap()
                     .child(
                         Button::new("default-imports")
                             .ghost()
@@ -641,6 +643,76 @@ impl Editor {
                             })),
                     ),
             );
+        let primary = Button::new("commit-import")
+            .primary()
+            .label(if p.busy {
+                "正在导入…".into()
+            } else {
+                format!("导入所选动作（{count}）")
+            })
+            .tab_stop(true)
+            .disabled(p.busy || self.picking || count == 0)
+            .on_click(cx.listener(|v, _, _, cx| {
+                let Transfer::Import(p) = &mut v.transfer else {
+                    return;
+                };
+                if p.busy {
+                    return;
+                }
+                p.flush(cx);
+                p.busy = true;
+                let action = Action::ApplyImport {
+                    owner: v.execution.clone(),
+                    token: p.token.clone(),
+                    choices: p.choices.clone(),
+                };
+                v.notice.clear();
+                v.send_transfer(action);
+                cx.notify();
+            }));
+        if self.compact_transfer(w) {
+            // The Host's settings sidebar has already claimed horizontal space.
+            // Keep the selected item's settings and all navigation in one scrolling column.
+            let options = p
+                .rows
+                .iter()
+                .zip(&p.choices)
+                .enumerate()
+                .map(|(i, (item, choice))| {
+                    format!(
+                        "{} · {} · {}",
+                        i + 1,
+                        item.proposed.name,
+                        disposition(choice.disposition, item)
+                    )
+                })
+                .collect();
+            let selector = self.choose(
+                "compact-import-item",
+                format!("选择条目（{} / {}）", p.index + 1, p.rows.len()),
+                options,
+                Some(p.index),
+                cx,
+                |view, index, w, cx| {
+                    if let Transfer::Import(p) = &mut view.transfer {
+                        p.select(index, w, cx);
+                    }
+                },
+            );
+            return column().size_full().min_h_0().child(
+                ScrollContainer::vertical(
+                    column()
+                        .id("compact-import-preview")
+                        .flex_1()
+                        .min_h_0()
+                        .child(header)
+                        .child(row().px(px(12.)).child(selector))
+                        .child(self.preview_detail(p, cx))
+                        .child(self.transfer_footer(primary, cx)),
+                )
+                .with_scrollbar(),
+            );
+        }
         let render = cx.processor(|v, range: std::ops::Range<usize>, _, cx| {
             let Transfer::Import(p) = &v.transfer else {
                 return Vec::new();
@@ -718,33 +790,6 @@ impl Editor {
                 .h_full()
                 .child(self.preview_detail(p, cx)),
         );
-        let primary = Button::new("commit-import")
-            .primary()
-            .label(if p.busy {
-                "正在导入…".into()
-            } else {
-                format!("导入所选动作（{count}）")
-            })
-            .tab_stop(true)
-            .disabled(p.busy || self.picking || count == 0)
-            .on_click(cx.listener(|v, _, _, cx| {
-                let Transfer::Import(p) = &mut v.transfer else {
-                    return;
-                };
-                if p.busy {
-                    return;
-                }
-                p.flush(cx);
-                p.busy = true;
-                let action = Action::ApplyImport {
-                    owner: v.execution.clone(),
-                    token: p.token.clone(),
-                    choices: p.choices.clone(),
-                };
-                v.notice.clear();
-                v.send_transfer(action);
-                cx.notify();
-            }));
         column()
             .size_full()
             .min_h_0()

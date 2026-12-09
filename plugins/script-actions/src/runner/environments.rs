@@ -1,4 +1,7 @@
-use super::capture::wide;
+use std::os::windows::ffi::OsStrExt;
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain([0]).collect()
+}
 use std::{
     ffi::OsStr,
     io,

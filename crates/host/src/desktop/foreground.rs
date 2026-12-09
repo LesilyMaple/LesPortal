@@ -106,6 +106,12 @@ impl Previous {
             && (hwnd == 0 || (self.thread != 0 && thread_pid(hwnd) == (self.thread, self.pid)))
     }
 
+    pub(crate) fn still_foreground(self) -> bool {
+        self.matches(front())
+            && (!observe::installed()
+                || observe::all_since(self.stamp, |event| event.hwnd == self.hwnd))
+    }
+
     pub(super) fn unobserved_host(self) -> bool {
         !observe::installed() && self.pid == std::process::id() && self.matches(front())
     }
@@ -270,7 +276,22 @@ impl Source {
     }
 
     /// Called on WM_HOTKEY itself or on the wheel dispatcher, never inside the low-level hook.
-    pub(crate) fn direct(entry: &'static str, plugin: &str, previous: Previous) -> Arc<Self> {
+    pub(crate) fn direct(
+        entry: &'static str,
+        plugin: &str,
+        previous: Previous,
+        host_page: bool,
+    ) -> Arc<Self> {
+        if host_page {
+            // Host navigation needs only the originating foreground identity; no plugin launch hint or grant.
+            return Self::new(
+                entry,
+                previous,
+                previous.stamp,
+                Origin::from_handle(0),
+                None,
+            );
+        }
         let peers = PEERS.lock().unwrap();
         let peer = peers
             .get(plugin)
@@ -306,6 +327,10 @@ impl Source {
         }
         source
     }
+    pub(crate) fn origin_window(&self) -> Previous {
+        self.previous
+    }
+
     pub(crate) fn entry(&self) -> &'static str {
         self.entry
     }

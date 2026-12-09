@@ -1,4 +1,5 @@
 mod ai;
+mod script_editor;
 mod scripts;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,22 @@ pub(crate) struct TaskForceTarget {
     revision: u64,
 }
 pub(crate) enum RuntimeCommand {
+    ScriptEditorOpen {
+        owner: String,
+        events: async_channel::Sender<Result<Value, String>>,
+    },
+    ScriptEditorAction {
+        owner: String,
+        action: Value,
+    },
+    ScriptEditorRun {
+        owner: String,
+        id: String,
+        revision: u64,
+    },
+    ScriptEditorClose {
+        owner: String,
+    },
     Cancel {
         plugin: String,
         execution: String,
@@ -352,6 +369,29 @@ impl Library {
         command: RuntimeCommand,
     ) -> Result<String, String> {
         match command {
+            RuntimeCommand::ScriptEditorOpen { owner, events } => {
+                if let Err(reason) = self.open_script_editor(catalog, owner, events.clone()) {
+                    let _ = events.try_send(Err(reason));
+                    events.close();
+                }
+                Ok(String::new())
+            }
+            RuntimeCommand::ScriptEditorAction { owner, action } => {
+                self.editor_action(&owner, action);
+                Ok(String::new())
+            }
+            RuntimeCommand::ScriptEditorRun {
+                owner,
+                id,
+                revision,
+            } => {
+                self.editor_run(catalog, &owner, &id, revision);
+                Ok(String::new())
+            }
+            RuntimeCommand::ScriptEditorClose { owner } => {
+                self.close_script_editor(&owner, None);
+                Ok(String::new())
+            }
             RuntimeCommand::Resync => {
                 self.loaded_tasks = Default::default();
                 self.loaded_events = Default::default();

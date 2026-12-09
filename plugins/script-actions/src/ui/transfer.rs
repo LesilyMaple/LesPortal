@@ -1,12 +1,12 @@
 mod export;
-mod preview;
+pub(super) mod preview;
 
+use super::import_types::ImportRow;
 use super::{
     Action,
     editor::Editor,
     presentation::{column, hint, row},
 };
-use crate::store::imports::ImportRow;
 use export::ExportPanel;
 use gpui_kit::{
     component::{
@@ -183,7 +183,7 @@ impl Editor {
         self.notice = "文件选择窗口不可用，请重试。".into();
         let _ = self
             .tx
-            .send(Action::Report(self.execution.clone(), step, code));
+            .send(Action::Report(self.execution.clone(), step.into(), code));
     }
 
     fn save_destination(
@@ -274,7 +274,7 @@ impl Editor {
             }))
     }
 
-    fn open_export(&mut self, plain: bool, cx: &mut Context<Self>) {
+    pub(super) fn open_export(&mut self, plain: bool, cx: &mut Context<Self>) {
         if self.picking || self.pending || self.transfer.busy() || self.confirmation.is_some() {
             return;
         }
@@ -293,7 +293,7 @@ impl Editor {
             .entries
             .iter()
             .find(|e| Some(&e.id) == self.selected.as_ref())
-            && crate::exchange::native_filename(&entry.script).is_some()
+            && crate::filenames::native_filename(&entry.script).is_some()
         {
             items.push("另存为普通脚本…".into());
         }
@@ -336,10 +336,15 @@ impl Editor {
             .child(
                 row()
                     .justify_between()
+                    .flex_wrap()
                     .child(
                         Button::new("leave-transfer")
                             .outline()
-                            .label("返回编辑器")
+                            .label(if self.embedded.is_some() && !self.editing {
+                                "返回脚本列表"
+                            } else {
+                                "返回编辑器"
+                            })
                             .tab_stop(true)
                             .disabled(self.picking || self.transfer.busy())
                             .on_click(cx.listener(|v, _, w, cx| {
@@ -355,6 +360,11 @@ impl Editor {
             )
     }
 
+    fn compact_transfer(&self, w: &Window) -> bool {
+        self.embedded.is_some()
+            && (w.viewport_size().width < px(920.) || w.viewport_size().height < px(540.))
+    }
+
     pub(super) fn transfer_page(&self, w: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let page = column()
             .size_full()
@@ -367,7 +377,7 @@ impl Editor {
                 .items_center()
                 .justify_center()
                 .child(Label::new("正在读取导入文件…")),
-            Transfer::Export(panel) => page.child(self.export_page(panel, cx)),
+            Transfer::Export(panel) => page.child(self.export_page(panel, w, cx)),
             Transfer::Import(panel) => page.child(self.preview_page(panel, w, cx)),
         })
     }

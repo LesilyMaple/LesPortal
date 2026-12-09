@@ -191,12 +191,13 @@ impl PanelContext {
 pub(crate) enum PanelReceipt {
     Submitted(String),
     Confirmation(String),
+    ScriptSettings,
 }
 
 impl PanelReceipt {
     pub(super) fn notice(&self) -> Option<String> {
         match self {
-            Self::Submitted(_) => None,
+            Self::Submitted(_) | Self::ScriptSettings => None,
             Self::Confirmation(_) => Some(lesportal_ui::zh!("invoke.confirmRisk").into()),
         }
     }
@@ -398,6 +399,9 @@ impl LibraryState {
             action: a.action_id.clone(),
             config,
         };
+        let handoff =
+            TargetId::is_script_settings(&target.plugin, &target.action, target.config.is_some())
+                || (fields.handoff && self.activity.risk_policy(pkg, a) == "allow");
         PanelEntry {
             ranking: self.panel_ranking(&target),
             target,
@@ -410,7 +414,7 @@ impl LibraryState {
             app,
             paste: fields.paste,
             chord: fields.chord,
-            handoff: fields.handoff && self.activity.risk_policy(pkg, a) == "allow",
+            handoff,
         }
     }
 
@@ -478,7 +482,9 @@ impl Library {
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
         // Report a denied invocation even when it requires context that we did not collect.
-        if self.state.activity.risk_policy(pkg, action) == "deny" {
+        if !TargetId::is_script_settings(&target.plugin, &target.action, target.config.is_some())
+            && self.state.activity.risk_policy(pkg, action) == "deny"
+        {
             self.diagnostics.host(&target.plugin, "RISK_DENIED");
             return Err(super::activity::RISK_DENIED.into());
         }

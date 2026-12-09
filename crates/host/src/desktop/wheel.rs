@@ -241,7 +241,13 @@ fn dispatch_worker(
                 };
                 let (reply, response) = async_channel::bounded(1);
                 let source = previous.map(|p| {
-                    super::foreground::Source::direct("wheel", &trigger.binding.target.plugin, p)
+                    let target = &trigger.binding.target;
+                    let host_page = crate::catalog::TargetId::is_script_settings(
+                        &target.plugin,
+                        &target.action,
+                        target.config.is_some(),
+                    );
+                    super::foreground::Source::direct("wheel", &target.plugin, p, host_page)
                 });
                 let cmd = Command::Wheel(WheelCommand::Submit {
                     trigger,
@@ -260,7 +266,11 @@ fn dispatch_worker(
                         let reason = format!(zh!("wheel.runtime.failed"), reason);
                         let _ = notices.try_send(WheelNotice::plugin(plugin, reason));
                     }
-                    Ok(Ok(PanelReceipt::Confirmation(_) | PanelReceipt::Submitted(_))) => {}
+                    Ok(Ok(
+                        PanelReceipt::Confirmation(_)
+                        | PanelReceipt::Submitted(_)
+                        | PanelReceipt::ScriptSettings,
+                    )) => {}
                     Err(_) => break,
                 }
             }

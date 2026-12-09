@@ -540,8 +540,11 @@ impl Editor {
         Some(group)
     }
 
-    fn form(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn form(&self, cx: &mut Context<Self>) -> Div {
         let f = &self.fields;
+        if self.read_only_record() {
+            return column().child(hint(super::TRUNCATED_DEFINITION, cx));
+        }
         let sources = [Source::Inline, Source::File, Source::Program];
         let mut form = column()
             .gap(px(16.))
@@ -660,7 +663,7 @@ impl Editor {
         form
     }
 
-    fn footer(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn footer(&self, cx: &mut Context<Self>) -> Div {
         let mut footer = column()
             .flex_shrink_0()
             .p(px(12.))
@@ -670,12 +673,38 @@ impl Editor {
             let delete = matches!(nav, Navigation::Delete);
             return footer
                 .child(Label::new(if delete {
-                    "删除这个动作？此操作也会丢弃未保存的修改。"
+                    let name = self
+                        .entries
+                        .iter()
+                        .find(|e| Some(&e.id) == self.selected.as_ref())
+                        .map_or("此动作", |entry| entry.script.name.as_str());
+                    format!("删除「{name}」？未保存的修改将丢弃。共享或运行中使用的文件会保留。")
                 } else {
-                    "当前动作有未保存的修改。"
+                    "当前动作有未保存的修改。".to_owned()
                 }))
                 .child(
                     row()
+                        .flex_wrap()
+                        .when(self.embedded.is_some() && !delete, |bar| {
+                            bar.child(
+                                Button::new("save-before-leaving")
+                                    .primary()
+                                    .label("保存并返回")
+                                    .tab_stop(true)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        let destination = v.confirmation.take();
+                                        if let Some(e) = &mut v.embedded {
+                                            e.after_save = destination;
+                                        }
+                                        v.save(false, cx);
+                                        if !v.pending
+                                            && let Some(e) = &mut v.embedded
+                                        {
+                                            e.after_save = None;
+                                        }
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("keep")
                                 .outline()
@@ -729,7 +758,7 @@ impl Editor {
                                 .primary()
                                 .label("保存")
                                 .tab_stop(true)
-                                .disabled(self.pending)
+                                .disabled(self.pending || self.read_only_record())
                                 .on_click(cx.listener(|v, _, _, cx| v.save(false, cx))),
                         )
                         .child(
@@ -737,7 +766,7 @@ impl Editor {
                                 .outline()
                                 .label("保存并运行")
                                 .tab_stop(true)
-                                .disabled(self.pending)
+                                .disabled(self.pending || self.read_only_record())
                                 .on_click(cx.listener(|v, _, _, cx| v.save(true, cx))),
                         ),
                 ),
@@ -749,6 +778,9 @@ impl Render for Editor {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(transfer) = self.transfer_page(w, cx) {
             return transfer;
+        }
+        if self.embedded.is_some() {
+            return self.embedded_view(w, cx);
         }
         let mut page = div()
             .size_full()

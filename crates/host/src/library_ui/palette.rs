@@ -673,6 +673,10 @@ impl Palette {
         true
     }
     fn show_library(&self, w: &mut Window, cx: &mut Context<Self>) {
+        self.show_library_page(false, w, cx);
+    }
+
+    fn show_library_page(&self, scripts: bool, w: &mut Window, cx: &mut Context<Self>) {
         let (owner, handle) = self.owner.clone();
         let layer = self.layer.clone();
         let commands = self.commands.clone();
@@ -703,7 +707,11 @@ impl Palette {
             }
             let desktop = handle.update(cx, |_, w, app| {
                 owner.update(app, |v, cx| {
-                    v.navigate(ShellPage::Manage, cx);
+                    if scripts {
+                        v.open_script_settings(w, cx);
+                    } else {
+                        v.navigate(ShellPage::Manage, cx);
+                    }
                     if v.desktop.is_none() {
                         w.activate_window();
                     }
@@ -831,6 +839,10 @@ impl Palette {
                                 chord.retire();
                             }
                             w.remove_window();
+                        }
+                        Ok(PanelReceipt::ScriptSettings) => {
+                            p.show_library_page(true, w, cx);
+                            return;
                         }
                         Ok(PanelReceipt::Confirmation(token)) => {
                             p.confirm = Some(token);

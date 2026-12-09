@@ -84,7 +84,7 @@ impl Script {
         self.validate_definition(false)
     }
 
-    pub(crate) fn validate_portable(&self) -> Result<(), String> {
+    pub fn validate_portable(&self) -> Result<(), String> {
         self.validate_definition(true)
     }
 

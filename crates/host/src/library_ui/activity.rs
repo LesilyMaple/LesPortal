@@ -132,6 +132,14 @@ impl LibraryWindow {
         .detach();
     }
     pub(super) fn request_exit(&mut self, cx: &mut Context<Self>) {
+        if !self.state.activity.closing
+            && self.guard_script_leave(super::script_settings::Leave::Exit, cx)
+        {
+            if let Some(desktop) = &self.desktop {
+                desktop.reveal();
+            }
+            return;
+        }
         if self.state.activity.closing {
             if let Some(desktop) = &self.desktop {
                 desktop.reveal();

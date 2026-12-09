@@ -133,6 +133,7 @@ fn referenced_modified_external_and_unregistered_files_are_preserved() -> io::Re
             ..Script::default()
         },
         false,
+        None,
     )?;
     let edited = import_file(
         &mut store,
