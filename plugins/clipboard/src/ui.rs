@@ -1,3 +1,4 @@
+mod history_row;
 mod placement;
 mod presentation;
 
@@ -250,6 +251,7 @@ struct HistoryWindow {
     status: Status,
     query: Entity<InputState>,
     text: String,
+    text_scale: f32,
     kind: Option<Kind>,
     pinned_only: bool,
     seq: u64,
@@ -309,6 +311,11 @@ impl HistoryWindow {
         cx.observe_window_activation(w, |v, w, cx| {
             if w.is_window_active() {
                 v.was_active = true;
+                let text_scale = lesportal_ui::system_text_scale();
+                if text_scale != v.text_scale {
+                    v.text_scale = text_scale;
+                    cx.notify();
+                }
                 if v.handoff.is_some() {
                     v.query.read(cx).focus_handle(cx).focus(w, cx);
                 }
@@ -337,6 +344,7 @@ impl HistoryWindow {
             status,
             query,
             text: String::new(),
+            text_scale: lesportal_ui::system_text_scale(),
             kind: None,
             pinned_only: false,
             seq: 0,
@@ -441,6 +449,10 @@ impl HistoryWindow {
                     .collect();
                 if !self.rows.iter().any(|r| Some(r.id) == self.selected) {
                     self.selected = self.rows.first().map(|r| r.id);
+                    if self.selected.is_some() {
+                        lesportal_ui::ScrollContainer::cancel(w, cx);
+                        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    }
                 }
             }
             UiEvent::Thumbnails {
@@ -657,6 +669,7 @@ impl HistoryWindow {
                         (i + 1) % n
                     };
                     self.selected = Some(self.rows[i].id);
+                    lesportal_ui::ScrollContainer::cancel(w, cx);
                     self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
                 }
                 ("f2", false) => self.details(),

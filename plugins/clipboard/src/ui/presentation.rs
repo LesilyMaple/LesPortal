@@ -1,12 +1,11 @@
 use super::*;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Sizable,
+    ActiveTheme, Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
     label::Label,
-    list::ListItem,
+    tab::{Tab, TabBar},
 };
 use lesportal_ui::{Input, ScrollContainer};
-use std::path::Path;
 
 fn hint(text: impl Into<SharedString>, cx: &App) -> Label {
     Label::new(text)
@@ -21,15 +20,6 @@ fn strip() -> Div {
         .gap(px(4.))
         .flex_wrap()
         .flex_shrink_0()
-}
-
-fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Text => "文本",
-        Kind::Link => "链接",
-        Kind::Files => "文件",
-        Kind::Image => "图片",
-    }
 }
 
 fn scope_name(scope: Clean) -> &'static str {
@@ -96,189 +86,86 @@ impl HistoryWindow {
         }
     }
 
-    fn row_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let render = cx.processor(|v, range: std::ops::Range<usize>, _, cx| {
-            let ids = v.thumbnails.visible(&v.rows[range.clone()]);
-            if !ids.is_empty() {
-                let seq = v.seq;
-                v.send(|execution| UiAction::Thumbnails {
-                    execution,
-                    seq,
-                    ids,
-                });
-            }
-            range
-                .map(|index| {
-                    let item = &v.rows[index];
-                    let id = item.id;
-                    let mut meta = vec![if item.kind == Kind::Text && !item.rich {
-                        "纯文本".to_owned()
-                    } else {
-                        kind_name(item.kind).to_owned()
-                    }];
-                    if item.rich {
-                        meta.push("富文本".into());
-                    }
-                    if item.pinned {
-                        meta.push("已固定".into());
-                    }
-                    if !item.source.is_empty() {
-                        meta.push(item.source.clone());
-                    }
-                    meta.push(placement::local_time(item.copied_ms));
-                    if item.kind == Kind::Files
-                        && let Some(first) = item
-                            .files
-                            .iter()
-                            .find(|f| {
-                                !v.text.is_empty()
-                                    && f.to_lowercase().contains(&v.text.to_lowercase())
-                            })
-                            .or(item.files.first())
-                    {
-                        meta.insert(
-                            1,
-                            Path::new(first)
-                                .parent()
-                                .unwrap_or(Path::new(first))
-                                .display()
-                                .to_string(),
-                        );
-                    }
-                    let meta = meta.join(" · ");
-                    let ordinal = v.marks.iter().position(|m| m.0 == id).map(|i| i + 1);
-                    let title = if item.kind == Kind::Image {
-                        format!("图片  {} × {}", item.width, item.height)
-                    } else {
-                        item.text.split_whitespace().collect::<Vec<_>>().join(" ")
-                    };
-                    ListItem::new(format!("clip-{id}"))
-                        .accessibility_label(format!("{title}，{meta}"))
-                        .w_full()
-                        .h(lesportal_ui::RESULT_ROW_HEIGHT)
-                        .selected(v.selected == Some(id))
-                        .when(v.multi, |row| {
-                            row.child(
-                                Label::new(
-                                    ordinal
-                                        .map(|n| format!("#{n}"))
-                                        .unwrap_or_else(|| "　".into()),
-                                )
-                                .w(px(34.))
-                                .text_color(cx.theme().primary),
-                            )
-                        })
-                        .when(item.kind == Kind::Image, |row| {
-                            row.child(div().w(px(44.)).h(px(36.)).when_some(
-                                v.thumbnails.image(id),
-                                |frame, image| {
-                                    frame.child(
-                                        img(image).size_full().object_fit(ObjectFit::Contain),
-                                    )
-                                },
-                            ))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .flex()
-                                .flex_col()
-                                .child(Label::new(title).truncate())
-                                .child(hint(meta, cx).truncate()),
-                        )
-                        .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
-                            if v.busy {
-                                return;
-                            }
-                            v.selected = Some(id);
-                            if v.multi || e.modifiers().control {
-                                v.toggle_mark(id);
-                            } else {
-                                v.use_items(false, false, w);
-                            }
+    fn history(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let categories = [
+            (None, "全部"),
+            (Some(Kind::Text), "文本"),
+            (Some(Kind::Image), "图片"),
+            (Some(Kind::Files), "文件"),
+            (Some(Kind::Link), "链接"),
+        ];
+        let mut tabs = TabBar::new("clipboard-categories")
+            .underline()
+            .small()
+            .w_full();
+        for (index, (kind, title)) in categories.into_iter().enumerate() {
+            let current = self.kind == kind;
+            tabs = tabs.when(current, |tabs| tabs.selected_index(index)).child(
+                Tab::new()
+                    .label(title)
+                    .disabled(self.busy)
+                    .when(current, |tab| tab.font_weight(FontWeight::SEMIBOLD))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if !v.busy {
+                            v.select_kind(kind, w, cx);
                             cx.notify();
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |v, _, _, cx| {
-                                if v.busy {
-                                    return;
-                                }
-                                v.selected = Some(id);
-                                v.details();
-                                cx.notify();
-                            }),
-                        )
-                })
-                .collect::<Vec<_>>()
-        });
-        ScrollContainer::uniform_list(
-            uniform_list("clipboard-rows", self.rows.len(), render)
-                .flex_1()
-                .min_h_0()
-                .w_full(),
-            &self.scroll,
-        )
-    }
-
-    fn history(&self, cx: &mut Context<Self>) -> Div {
-        let mut tabs = strip();
-        for (id, scope, title) in [
-            ("all", None, "全部"),
-            ("text", Some(Kind::Text), "文本"),
-            ("image", Some(Kind::Image), "图片"),
-            ("files", Some(Kind::Files), "文件"),
-            ("link", Some(Kind::Link), "链接"),
-        ] {
-            tabs = tabs.child(
-                self.control(id, title, cx, move |v, w, cx| v.select_kind(scope, w, cx))
-                    .toggled(self.kind == scope),
+                        }
+                    })),
             );
         }
-        tabs = tabs.child(
-            self.control("pinned", "仅固定", cx, |v, w, cx| {
-                v.pinned_only = !v.pinned_only;
-                v.select_kind(v.kind, w, cx);
+        let settings = self
+            .control("settings", "设置", cx, |v, _, _| {
+                v.page = Page::Settings;
+                v.notice = None;
+                v.request_stats(Clean::All);
             })
-            .toggled(self.pinned_only),
-        );
-        let settings = self.control("settings", "设置", cx, |v, _, _| {
-            v.page = Page::Settings;
-            v.notice = None;
-            v.request_stats(Clean::All);
-        });
-        let toggle_multi = self
-            .control(
-                "multi",
-                if self.multi { "结束多选" } else { "多选" },
-                cx,
-                |v, w, cx| {
-                    v.multi = !v.multi;
-                    if !v.multi {
-                        v.marks.clear();
-                    }
-                    v.notice = None;
-                    v.query.read(cx).focus_handle(cx).focus(w, cx);
-                },
+            .secondary();
+        let switches = strip()
+            .child(
+                self.control("pinned", "仅固定", cx, |v, w, cx| {
+                    v.pinned_only = !v.pinned_only;
+                    v.select_kind(v.kind, w, cx);
+                })
+                .selected(self.pinned_only)
+                .toggled(self.pinned_only),
             )
-            .toggled(self.multi);
+            .child(
+                self.control(
+                    "multi",
+                    if self.multi { "结束多选" } else { "多选" },
+                    cx,
+                    |v, w, cx| {
+                        v.multi = !v.multi;
+                        if !v.multi {
+                            v.marks.clear();
+                        }
+                        v.notice = None;
+                        v.query.read(cx).focus_handle(cx).focus(w, cx);
+                    },
+                )
+                .selected(self.multi)
+                .toggled(self.multi),
+            );
         let mut body = div()
-            .size_full()
+            .flex_1()
             .flex()
             .flex_col()
             .min_w_0()
             .min_h_0()
-            .gap(px(8.))
+            .gap(px(4.))
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(8.))
                     .child(
                         div().min_w_0().flex_1().child(
                             Input::new(&self.query)
+                                .compact_frame(
+                                    lesportal_ui::CompactControlSize::new(self.text_scale),
+                                    px(6.),
+                                )
                                 .cleanable(true)
                                 .aria_label("搜索剪贴板历史"),
                         ),
@@ -287,13 +174,21 @@ impl HistoryWindow {
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(tabs)
-                    .child(toggle_multi),
+                    .flex_shrink_0()
+                    .when(compact, |bar| bar.flex_col())
+                    .when(!compact, |bar| bar.items_center().gap(px(8.)))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .when(compact, |slot| slot.w_full())
+                            .when(!compact, |slot| slot.flex_1())
+                            .child(tabs),
+                    )
+                    .child(div().flex().flex_shrink_0().justify_end().child(switches)),
             );
         if self.rows.is_empty() {
             let msg = if !self.loaded && self.notice.is_some() {
@@ -314,6 +209,7 @@ impl HistoryWindow {
             body = body.child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -334,72 +230,99 @@ impl HistoryWindow {
                     }),
             );
         } else {
-            body = body.child(self.row_list(cx));
+            body = body.child(self.row_list(compact, cx));
         }
+        body.child(self.history_footer(compact, cx))
+    }
+
+    fn history_footer(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let selected = self
             .selected
             .and_then(|id| self.rows.iter().find(|r| r.id == id));
-        let mut footer = strip();
+        let mut actions = strip().min_w_0().max_w_full();
         if self.multi {
             let hidden = self
                 .marks
                 .iter()
                 .filter(|m| !self.rows.iter().any(|r| r.id == m.0))
                 .count();
-            let kind = if self.marks.first().is_some_and(|m| m.1 == Kind::Files) {
-                "个文件条目"
+            let summary = if self.marks.is_empty() {
+                "已选 0 项 · Insert 勾选".into()
             } else {
-                "段文字，按纯文本合并"
+                let kind = if self.marks[0].1 == Kind::Files {
+                    "个文件条目"
+                } else {
+                    "段文字"
+                };
+                format!("已选 {}{kind} · 筛选外 {hidden} 项", self.marks.len())
             };
-            let text = if self.marks.is_empty() {
-                "按顺序勾选文字或文件 · Insert 勾选 · Enter 使用".into()
-            } else {
-                format!("已选 {}{kind} · 当前筛选外 {} 项", self.marks.len(), hidden)
-            };
-            footer = footer.child(hint(text, cx)).child(
+            actions = actions.child(hint(summary, cx)).child(
                 self.control("combine", "使用所选", cx, |v, w, _| {
                     v.use_items(true, false, w)
                 })
                 .primary()
+                .tooltip("Insert 按顺序勾选，Enter 使用所选。文字按纯文本合并。")
                 .disabled(self.marks.is_empty() || self.busy),
             );
-        } else {
-            if let Some(item) = selected {
-                footer = footer.child(
-                    self.control("detail", "详情", cx, |v, _, _| v.details())
-                        .tooltip("查看内容（F2），也可右键条目"),
+        } else if let Some(item) = selected {
+            actions = actions.child(
+                self.control(
+                    "detail",
+                    if compact { "详情" } else { "详情  F2" },
+                    cx,
+                    |v, _, _| v.details(),
+                )
+                .secondary()
+                .tooltip("F2 查看详情，也可右键条目"),
+            );
+            if item.rich {
+                actions = actions.child(
+                    self.control(
+                        "plain",
+                        if compact {
+                            "纯文本"
+                        } else {
+                            "纯文本  Ctrl+Enter"
+                        },
+                        cx,
+                        |v, w, _| v.use_items(true, false, w),
+                    )
+                    .secondary()
+                    .tooltip("Ctrl+Enter 使用纯文本"),
                 );
-                if item.rich {
-                    footer = footer.child(
-                        self.control("plain", "纯文本", cx, |v, w, _| {
-                            v.use_items(true, false, w)
-                        })
-                        .tooltip("Ctrl+Enter"),
-                    );
-                }
-                footer = footer.child(self.control("copy-only", "仅复制", cx, |v, w, _| {
-                    v.use_items(false, true, w)
-                }));
             }
-            footer = footer.child(hint(
-                if selected.is_some_and(|i| i.rich) {
-                    "Enter 保留格式 · Ctrl+Enter 纯文本"
-                } else {
-                    "↑↓ 选择 · Enter 使用 · F2 详情"
-                },
-                cx,
-            ));
+            actions = actions.child(
+                self.control("copy-only", "仅复制", cx, |v, w, _| {
+                    v.use_items(false, true, w)
+                })
+                .secondary()
+                .tooltip("只写入剪贴板"),
+            );
+            if !compact {
+                actions = actions.child(hint(
+                    if item.rich {
+                        "Enter 保留格式"
+                    } else {
+                        "Enter 使用"
+                    },
+                    cx,
+                ));
+            }
         }
-        body.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap_1()
-                .child(footer)
-                .child(hint(self.record_status(), cx)),
-        )
+        div()
+            .w_full()
+            .flex()
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x(px(8.))
+            .gap_y(px(4.))
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(actions)
+            .child(div().ml_auto().child(hint(self.record_status(), cx)))
     }
 
     fn details_view(&self, id: i64, preview: &Preview, cx: &mut Context<Self>) -> Div {
@@ -723,9 +646,12 @@ impl HistoryWindow {
 }
 
 impl Render for HistoryWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.page {
-            Page::History => self.history(cx),
+            Page::History => self.history(
+                window.viewport_size().width < px(600.) * self.text_scale,
+                cx,
+            ),
             Page::Details(id, view) => self.details_view(*id, view, cx),
             Page::Settings => self.settings(cx),
             Page::Cleaning(scope, stats) => self.cleaning(*scope, *stats, cx),
@@ -742,13 +668,16 @@ impl Render for HistoryWindow {
             .text_color(cx.theme().foreground)
             .child(content)
             .when_some(self.notice.clone(), |d, text| {
-                d.child(
+                d.child(ScrollContainer::vertical(
                     div()
+                        .id("clipboard-notice")
+                        .max_h(px(50.) * self.text_scale)
+                        .flex_shrink_0()
                         .border_t_1()
                         .border_color(cx.theme().border)
                         .pt_1()
                         .child(Label::new(text)),
-                )
+                ))
             })
     }
 }

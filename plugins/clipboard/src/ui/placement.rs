@@ -3,7 +3,7 @@ pub(super) use lesportal_ui::foreground_window_handle as hwnd;
 use windows_sys::Win32::{
     Foundation::{FILETIME, POINT, SYSTEMTIME},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-    System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime},
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
@@ -58,14 +58,11 @@ pub(super) fn position(window: &Window) {
     }
 }
 
-pub(super) fn local_time(ms: i64) -> String {
-    let Some(ticks) = u64::try_from(ms)
+fn local_stamp(ms: i64) -> Option<SYSTEMTIME> {
+    let ticks = u64::try_from(ms)
         .ok()
         .and_then(|n| n.checked_mul(10_000))
-        .and_then(|n| n.checked_add(116_444_736_000_000_000))
-    else {
-        return "未知".into();
-    };
+        .and_then(|n| n.checked_add(116_444_736_000_000_000))?;
     let time = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -75,11 +72,54 @@ pub(super) fn local_time(ms: i64) -> String {
         if FileTimeToSystemTime(&time, &mut utc) == 0
             || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
         {
-            return "未知".into();
+            return None;
         }
     }
+    Some(local)
+}
+
+fn full_time(local: SYSTEMTIME) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
     )
+}
+
+pub(super) fn local_time(ms: i64) -> String {
+    local_stamp(ms)
+        .map(full_time)
+        .unwrap_or_else(|| "未知".into())
+}
+
+fn calendar_day(local: SYSTEMTIME) -> Option<u64> {
+    let midnight = SYSTEMTIME {
+        wYear: local.wYear,
+        wMonth: local.wMonth,
+        wDay: local.wDay,
+        ..Default::default()
+    };
+    let mut file = FILETIME::default();
+    // Convert the civil date alone so a DST change does not alter the day difference.
+    if unsafe { SystemTimeToFileTime(&midnight, &mut file) } == 0 {
+        return None;
+    }
+    let ticks = (u64::from(file.dwHighDateTime) << 32) | u64::from(file.dwLowDateTime);
+    Some(ticks / 864_000_000_000)
+}
+
+pub(super) fn today() -> Option<u64> {
+    calendar_day(local_stamp(crate::data::now_ms())?)
+}
+
+pub(super) fn copy_time(ms: i64, today: Option<u64>) -> (String, String) {
+    let Some(local) = local_stamp(ms) else {
+        return ("未知".into(), "未知".into());
+    };
+    let age = today.and_then(|today| today.checked_sub(calendar_day(local)?));
+    let date = match age {
+        Some(0) => format!("今天 {:02}:{:02}", local.wHour, local.wMinute),
+        Some(1) => format!("昨天 {:02}:{:02}", local.wHour, local.wMinute),
+        _ => format!("{:04}-{:02}-{:02}", local.wYear, local.wMonth, local.wDay),
+    };
+    (date, full_time(local))
 }
