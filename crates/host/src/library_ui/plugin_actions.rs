@@ -41,6 +41,34 @@ impl LibraryWindow {
         }
     }
 
+    pub(super) fn plugin_settings_actions(
+        &self,
+        package: &InstalledPackage,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if package.manifest.plugin_id == AI_PROVIDER {
+            return None;
+        }
+        if package.manifest.actions.is_empty() {
+            // Saved configurations can outlive the last action in a newer manifest.
+            return (!package.named_configs.is_empty()).then(|| {
+                self.surfaces.card(cx).child(self.config_shortcuts(
+                    package,
+                    &self.registered_action_keys(),
+                    cx,
+                ))
+            });
+        }
+        Some(self.plugin_actions_card(package, cx))
+    }
+
+    fn registered_action_keys(&self) -> BTreeSet<String> {
+        self.desktop
+            .as_ref()
+            .map(|desktop| desktop.registered_keys())
+            .unwrap_or_default()
+    }
+
     pub(super) fn plugin_actions_card(
         &self,
         package: &InstalledPackage,
@@ -72,29 +100,16 @@ impl LibraryWindow {
             );
         let ready = self.state.runtime_discoverable(plugin)
             && !self.state.pending_uninstalls.contains_key(plugin);
-        let registered = self
-            .desktop
-            .as_ref()
-            .map(|d| d.registered_keys())
-            .unwrap_or_default();
+        let registered = self.registered_action_keys();
         let mut rows = div().flex().flex_col().min_w_0();
         let mut available = 0;
         for action in &manifest.actions {
-            let (status, usable) = if !package.enabled {
-                (zh!("detail.disabled").into(), false)
-            } else if let Some(reason) = self
-                .state
-                .action_dependency_issue(plugin, &action.action_id)
-            {
-                (format!("{} · {reason}", zh!("manager.unavailable")), false)
-            } else if !ready {
-                (zh!("manager.unavailable").into(), false)
-            } else if self.state.activity.risk_policy(package, action) == "deny" {
-                (zh!("detail.actionDenied").into(), false)
-            } else {
+            let issue = self.shortcut_action_issue(package, action, ready);
+            let usable = issue.is_none();
+            if usable {
                 available += 1;
-                (zh!("manager.available").into(), true)
-            };
+            }
+            let status = issue.unwrap_or_else(|| zh!("manager.available").into());
             let title = manifest.action_title(action);
             let target = TargetId::action(plugin, &action.action_id);
             let mut actions = div()
@@ -158,6 +173,34 @@ impl LibraryWindow {
             card = card.child(self.config_shortcuts(package, &registered, cx));
         }
         card
+    }
+
+    pub(super) fn shortcut_action_issue(
+        &self,
+        package: &InstalledPackage,
+        action: &lesportal_protocol::ActionDefinition,
+        ready: bool,
+    ) -> Option<String> {
+        let plugin = &package.manifest.plugin_id;
+        if !package.enabled {
+            return Some(zh!("detail.disabled").into());
+        }
+        if let Some(reason) = self
+            .state
+            .action_dependency_issue(plugin, &action.action_id)
+        {
+            return Some(format!("{} · {reason}", zh!("manager.unavailable")));
+        }
+        if !ready {
+            let issue = self.state.issues.get(plugin);
+            let phase = self.state.sessions.get(plugin).map(|s| &s.phase);
+            return Some(match (issue, phase) {
+                (Some(reason), _) | (_, Some(SessionPhase::Failed(reason))) => reason.clone(),
+                _ => zh!("manager.unavailable").into(),
+            });
+        }
+        (self.state.activity.risk_policy(package, action) == "deny")
+            .then(|| zh!("detail.actionDenied").into())
     }
 
     pub(super) fn target_shortcut_controls(

@@ -60,7 +60,7 @@ impl LibraryWindow {
     pub(in crate::library_ui) fn plugin_settings_status(
         &self,
         package: &InstalledPackage,
-    ) -> Option<String> {
+    ) -> String {
         let id = &package.manifest.plugin_id;
         let summary = self.manager_summary(package);
         if let Some(operation) = summary.operation.as_deref() {
@@ -72,46 +72,31 @@ impl LibraryWindow {
                     UpgradePhase::Completed | UpgradePhase::RolledBack
                 )
             {
-                return Some(self.upgrade_phase_title(id, upgrade.phase).into());
+                return self.upgrade_phase_title(id, upgrade.phase).into();
             }
-            let progress = operation
+            return operation
                 .strip_prefix(zh!("manager.disabled"))
                 .and_then(|rest| rest.strip_prefix(" · "))
-                .unwrap_or(operation);
-            return Some(progress.to_owned());
+                .unwrap_or(operation)
+                .to_owned();
         }
         if !package.enabled {
-            return None;
+            return zh!("manager.disabled").into();
         }
-        let session = if !self.state.sessions.contains_key(id)
-            && package
-                .manifest
-                .runtime
-                .as_ref()
-                .is_some_and(|r| r.mode == "onDemand")
-            && summary.availability != Availability::Unavailable
+        if self
+            .state
+            .sessions
+            .get(id)
+            .is_some_and(|s| matches!(s.phase, SessionPhase::Failed(_)))
         {
-            zh!("host.runtime.onDemand")
-        } else {
-            summary.session_state
-        };
-        Some(format!("{} · {session}", summary.availability_label()))
-    }
-
-    pub(in crate::library_ui) fn plugin_settings_issues(
-        &self,
-        package: &InstalledPackage,
-    ) -> Vec<String> {
-        let id = &package.manifest.plugin_id;
-        let mut issues = self.package_issues(package);
-        if let Some(upgrade) = self.state.upgrades.get(id)
-            && upgrade.phase == UpgradePhase::RecoveryFailed
-            && !upgrade.detail.is_empty()
-            && !issues.contains(&upgrade.detail)
-        {
-            issues.push(upgrade.detail.clone());
+            return summary.session_state.into();
         }
-        issues
+        if summary.availability == Availability::Available
+            && let Some(note) = summary.note
+        {
+            return note.into();
+        }
+        summary.availability_label().into()
     }
 
     pub(in crate::library_ui) fn package_issues(&self, package: &InstalledPackage) -> Vec<String> {
@@ -210,7 +195,10 @@ impl LibraryWindow {
             upgrade,
             Some(UpgradePhase::Inspecting | UpgradePhase::Preview)
         ) {
-            (Some(zh!("manager.upgradeReview").into()), RowAction::Details)
+            (
+                Some(zh!("manager.upgradeReview").into()),
+                RowAction::Details,
+            )
         } else if !package.enabled {
             (None, RowAction::Enable)
         } else if matches!(

@@ -23,26 +23,6 @@ impl LibraryWindow {
         })
     }
 
-    pub(super) fn runtime_status_line(&self, package: &InstalledPackage) -> Option<Label> {
-        let background = self.background_status(package)?;
-        let id = &package.manifest.plugin_id;
-        let active = self.active_tasks(id);
-        let actions = if self.state.runtime_discoverable(id) {
-            lesportal_ui::zh!("host.runtime.accepting")
-        } else {
-            lesportal_ui::zh!("host.runtime.paused")
-        };
-        Some(
-            Label::new(format!(
-                lesportal_ui::zh!("host.runtime.overview"),
-                actions = actions,
-                background = background,
-                active = active
-            ))
-            .id("runtime-service"),
-        )
-    }
-
     fn active_tasks(&self, id: &str) -> usize {
         self.state.sessions.get(id).map_or(0, |s| {
             s.executions.iter().filter(|e| e.state.active()).count()

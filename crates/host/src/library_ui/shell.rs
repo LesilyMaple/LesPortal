@@ -292,86 +292,52 @@ impl LibraryWindow {
             )
     }
 
-    fn plugin_settings_overview(&self, package: &InstalledPackage, cx: &mut Context<Self>) -> Div {
-        let manifest = &package.manifest;
-        let scale = self.manager.text_scale;
-        let badge = div()
-            .rounded(main_style::STATUS_RADIUS)
-            .bg(self.surfaces.badge)
-            .px_2()
-            .py_0p5()
-            .child(
-                Label::new(if package.enabled {
-                    zh!("detail.enabled")
-                } else {
-                    zh!("detail.disabled")
-                })
-                .text_size(main_style::AUXILIARY * scale)
-                .line_height(px(20.) * scale),
-            );
-        let heading = div()
+    fn breadcrumb(&self, title: String, is_manager_list: bool, cx: &mut Context<Self>) -> Div {
+        let mut header = div()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap_2()
+            .when(!is_manager_list, |v| {
+                v.child(Icon::default().path("icons/panel-left.svg").size_4())
+            });
+        if matches!(self.page, ShellPage::ManagerDetail(_)) {
+            header = header.child(
+                crate::main_style::button("manager-back")
+                    .ghost()
+                    .label(zh!("host.shell.manage"))
+                    .track_focus(&self.manager_back)
+                    .on_click(cx.listener(|v, _, _, cx| v.navigate(ShellPage::Manage, cx))),
+            );
+        } else {
+            header = header.child(
+                Label::new(self.page.group())
+                    .text_size(main_style::AUXILIARY)
+                    .text_color(cx.theme().muted_foreground),
+            );
+        }
+        if matches!(
+            self.page,
+            ShellPage::Tasks | ShellPage::Keys | ShellPage::Ai
+        ) {
+            header = header.child(self.settings_link(ShellPage::Settings, cx));
+        }
+        header
             .child(
-                Label::new(manifest.name.clone())
-                    .min_w_0()
-                    .max_w_full()
-                    .text_size(main_style::PAGE_TITLE * scale)
-                    .line_height(px(32.) * scale)
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                Label::new("/")
+                    .text_size(main_style::AUXILIARY)
+                    .text_color(cx.theme().muted_foreground),
             )
-            .child(badge);
-        let mut overview = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .whitespace_normal()
-            .gap_2()
-            .child(heading);
-        let description = manifest.description.trim();
-        if !description.is_empty() {
-            overview = overview.child(
-                Label::new(description.to_owned())
-                    .text_size(main_style::BODY * scale)
-                    .line_height(px(24.) * scale),
-            );
-        }
-        if let Some(status) = self.plugin_settings_status(package) {
-            overview = overview.child(
-                Label::new(status)
-                    .text_size(main_style::BODY * scale)
-                    .line_height(px(24.) * scale),
-            );
-        }
-        for (index, issue) in self.plugin_settings_issues(package).into_iter().enumerate() {
-            overview = overview.child(
-                Label::new(issue)
-                    .id(("plugin-settings-issue", index))
-                    .text_size(main_style::BODY * scale)
-                    .line_height(px(24.) * scale),
-            );
-        }
-        if let Some(line) = self.runtime_status_line(package) {
-            overview = overview.child(
-                line.text_size(main_style::BODY * scale)
-                    .line_height(px(24.) * scale),
-            );
-        }
-        overview.child(
-            Label::new(format!(
-                "{} · v{}",
-                manifest.publisher.name, manifest.version
-            ))
-            .text_size(main_style::AUXILIARY * scale)
-            .line_height(px(20.) * scale)
-            .text_color(cx.theme().muted_foreground),
-        )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(main_style::AUXILIARY)
+                    .child(title),
+            )
     }
 
-    fn plugin_settings_page(&mut self, cx: &mut Context<Self>) -> Div {
-        let panel_index = self.home.index(&self.state, cx);
+    fn plugin_settings_page(&self, cx: &mut Context<Self>) -> Div {
         let Some(package) = self.package() else {
             return div();
         };
@@ -379,9 +345,8 @@ impl LibraryWindow {
             .flex()
             .flex_col()
             .gap(main_style::CARD_GAP)
-            .child(self.plugin_settings_overview(package, cx))
-            .child(self.plugin_actions_card(package, cx))
-            .child(self.plugin_settings_body(package, &panel_index, cx))
+            .children(self.plugin_settings_body(package, cx))
+            .children(self.plugin_settings_actions(package, cx))
     }
 
     fn shell_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -442,48 +407,19 @@ impl Render for LibraryWindow {
         if show_confirmation || self.state.install_review.is_some() {
             self.shortcut_edit = None;
         }
-        let mut header = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(!is_manager_list, |v| {
-                v.child(Icon::default().path("icons/panel-left.svg").size_4())
-            });
-        if matches!(self.page, ShellPage::ManagerDetail(_)) {
-            header = header.child(
-                crate::main_style::button("manager-back")
-                    .ghost()
-                    .label(zh!("host.shell.manage"))
-                    .track_focus(&self.manager_back)
-                    .on_click(cx.listener(|v, _, _, cx| v.navigate(ShellPage::Manage, cx))),
-            );
+        let header = if matches!(self.page, ShellPage::Plugin(_)) {
+            if show_confirmation || self.state.install_review.is_some() {
+                div().min_w_0().truncate().child(title.clone())
+            } else {
+                let index = self.home.index(&self.state, cx);
+                self.package().map_or_else(div, |package| {
+                    let usage = super::plugin_settings_body::panel_usage(package, &index);
+                    self.plugin_settings_header(package, usage, window, cx)
+                })
+            }
         } else {
-            header = header.child(
-                Label::new(self.page.group())
-                    .text_size(main_style::AUXILIARY)
-                    .text_color(cx.theme().muted_foreground),
-            );
-        }
-        if matches!(
-            self.page,
-            ShellPage::Tasks | ShellPage::Keys | ShellPage::Ai
-        ) {
-            header = header.child(self.settings_link(ShellPage::Settings, cx));
-        }
-        let header = header
-            .child(
-                Label::new("/")
-                    .text_size(main_style::AUXILIARY)
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(main_style::AUXILIARY)
-                    .child(title.clone()),
-            );
+            self.breadcrumb(title.clone(), is_manager_list, cx)
+        };
         let mut content = div()
             .flex()
             .flex_col()

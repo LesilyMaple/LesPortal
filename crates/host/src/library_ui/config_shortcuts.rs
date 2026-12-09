@@ -125,16 +125,12 @@ impl LibraryWindow {
                 action.map_or(config.action.as_str(), |a| manifest.action_title(a)),
                 config.name,
             );
-            let can_bind = ready
-                && config.parameters.is_ok()
-                && action.is_some_and(|action| {
-                    self.state.activity.risk_policy(package, action) != "deny"
-                        && self
-                            .state
-                            .action_dependency_issue(plugin, &action.action_id)
-                            .is_none()
-                });
-            let contract = if can_bind {
+            let issue = match (&config.parameters, action) {
+                (Err(reason), _) => Some(reason.clone()),
+                (_, None) => Some(zh!("invoke.actionRemoved").into()),
+                (_, Some(action)) => self.shortcut_action_issue(package, action, ready),
+            };
+            let contract = if issue.is_none() {
                 package.action_contract(&config.action)
             } else {
                 None
@@ -154,9 +150,9 @@ impl LibraryWindow {
                         .text_size(size.text_size())
                         .line_height(size.line_height()),
                 );
-            if let Err(reason) = &config.parameters {
+            if let Some(reason) = issue {
                 row = row.child(
-                    Label::new(reason.clone())
+                    Label::new(reason)
                         .min_w_0()
                         .whitespace_normal()
                         .text_size(main_style::AUXILIARY * self.manager.text_scale)

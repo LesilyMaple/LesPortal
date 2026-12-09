@@ -136,11 +136,24 @@ impl LibraryWindow {
                 .text_size(AUXILIARY),
             );
         }
-        if m.settings.is_empty() && p.unavailable_settings.is_empty() {
-            return panel;
+        if !m.settings.is_empty() || !p.unavailable_settings.is_empty() {
+            panel = panel.child(self.plugin_setting_fields(p, false, cx));
         }
-        panel =
-            panel.child(Label::new(lesportal_ui::zh!("library.settings")).text_size(CARD_TITLE));
+        panel
+    }
+
+    pub(super) fn plugin_setting_fields(
+        &self,
+        p: &InstalledPackage,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let m = &p.manifest;
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new(lesportal_ui::zh!("library.settings")).text_size(CARD_TITLE));
         for line in &p.unavailable_settings {
             panel = panel.child(Label::new(line.clone()).text_size(AUXILIARY));
         }
@@ -171,7 +184,7 @@ impl LibraryWindow {
                     Checkbox::new(("plugin-setting-bool", n))
                         .label(f.title.clone())
                         .checked(p.settings.get(&key).and_then(Value::as_bool) == Some(true))
-                        .disabled(self.pending.is_some())
+                        .disabled(read_only || self.pending.is_some())
                         .on_change(cx.listener(move |v, checked, _, cx| {
                             v.send(
                                 Command::Governance(GovernanceCommand::SaveSetting {
@@ -193,10 +206,10 @@ impl LibraryWindow {
                 .items_center()
                 .gap_2()
                 .child(Label::new(format!("{} · {}", f.title, label)));
-            if let Some(editor) = self
-                .setting_editor
-                .as_ref()
-                .filter(|e| e.plugin == id && e.hash == hash && e.source == source && e.key == key)
+            if !read_only
+                && let Some(editor) = self.setting_editor.as_ref().filter(|e| {
+                    e.plugin == id && e.hash == hash && e.source == source && e.key == key
+                })
             {
                 row = row
                     .child(main_style::input(&editor.input).aria_label(f.title.clone()))
@@ -228,6 +241,7 @@ impl LibraryWindow {
                         } else {
                             lesportal_ui::zh!("host.governance.edit")
                         })
+                        .disabled(read_only)
                         .on_click(cx.listener(move |v, _, w, cx| {
                             let input = cx.new(|cx| {
                                 let mut state = InputState::new(w, cx);

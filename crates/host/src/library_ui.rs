@@ -11,6 +11,7 @@ mod palette;
 mod panel_home;
 mod plugin_actions;
 mod plugin_settings_body;
+mod plugin_settings_header;
 mod shell;
 mod shortcut_recording;
 mod wheel_preview;

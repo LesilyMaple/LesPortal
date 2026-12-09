@@ -4,7 +4,7 @@ use crate::main_style;
 use gpui_kit::Div;
 use lesportal_ui::{CompactButtonStyle, CompactControlSize, compact_button, zh};
 
-fn panel_usage(package: &InstalledPackage, index: &[Candidate]) -> Option<String> {
+pub(super) fn panel_usage(package: &InstalledPackage, index: &[Candidate]) -> Option<String> {
     let manifest = &package.manifest;
     // Free-text variants follow the ordinary entries and share their targets.
     let mut entries = index
@@ -45,30 +45,31 @@ impl LibraryWindow {
     pub(super) fn plugin_settings_body(
         &self,
         package: &InstalledPackage,
-        panel_index: &[Candidate],
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Option<Div> {
         let manifest = &package.manifest;
-        let size = CompactControlSize::new(self.manager.text_scale);
         let has_fields = !manifest.settings.is_empty() || !package.unavailable_settings.is_empty();
-        let mut settings = self.surfaces.card(cx);
-        let notice = if has_fields {
-            self.settings_blocked_reason(package)
-        } else {
-            (manifest.plugin_id != AI_PROVIDER).then_some(zh!("host.shell.noPluginSettings"))
-        };
-        if let Some(notice) = notice {
-            settings = settings.child(
-                Label::new(notice)
-                    .whitespace_normal()
-                    .min_w_0()
-                    .text_size(main_style::BODY * self.manager.text_scale)
-                    .line_height(size.line_height()),
-            );
-        } else if has_fields {
-            settings = settings.child(self.governance_fields(package, cx));
+        let has_ai_settings = manifest.plugin_id == AI_PROVIDER;
+        if !has_fields && !has_ai_settings {
+            return None;
         }
-        if manifest.plugin_id == AI_PROVIDER {
+
+        let size = CompactControlSize::new(self.manager.text_scale);
+        let mut settings = self.surfaces.card(cx);
+        if has_fields {
+            let blocked = self.settings_blocked_reason(package);
+            if let Some(reason) = blocked {
+                settings = settings.child(
+                    Label::new(reason)
+                        .whitespace_normal()
+                        .min_w_0()
+                        .text_size(main_style::BODY * self.manager.text_scale)
+                        .line_height(size.line_height()),
+                );
+            }
+            settings = settings.child(self.plugin_setting_fields(package, blocked.is_some(), cx));
+        }
+        if has_ai_settings {
             settings = settings.child(div().flex().child(compact_button(
                 "plugin-ai-settings",
                 zh!("host.ai.title"),
@@ -81,49 +82,6 @@ impl LibraryWindow {
                 },
             )));
         }
-        if let Some(hint) = panel_usage(package, panel_index) {
-            settings = settings.child(
-                Label::new(hint)
-                    .whitespace_normal()
-                    .min_w_0()
-                    .text_size(main_style::BODY * self.manager.text_scale)
-                    .line_height(size.line_height()),
-            );
-        }
-
-        let plugin_id = manifest.plugin_id.clone();
-        let management = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(compact_button(
-                "shell-manage-plugin",
-                zh!("host.shell.manageThis"),
-                CompactButtonStyle::Outline,
-                false,
-                size,
-                cx,
-                |button| {
-                    button.on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_manager_detail(plugin_id.clone(), window, cx);
-                    }))
-                },
-            ))
-            .child(
-                Label::new(zh!("host.shell.manageScope"))
-                    .whitespace_normal()
-                    .min_w_0()
-                    .text_size(main_style::AUXILIARY * self.manager.text_scale)
-                    .line_height(size.line_height())
-                    .text_color(cx.theme().muted_foreground),
-            );
-        div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(main_style::CARD_GAP)
-            .child(settings)
-            .child(management)
+        Some(settings)
     }
 }
