@@ -1223,9 +1223,11 @@ impl Catalog {
                 AND (?5 IS NULL OR EXISTS(SELECT 1 FROM task_history WHERE plugin_id=?1 AND id=?5))")?;
             for (id, event) in events {
                 let (code, origin, level, execution) = match event {
-                    DiagnosticEvent::Host("PLUGIN_FAILED") => {
-                        ("PLUGIN_FAILED", "host", "error", None)
-                    }
+                    DiagnosticEvent::Host(
+                        code @ ("PLUGIN_FAILED"
+                        | "SHORTCUT_BIND_FAILED"
+                        | "SHORTCUT_CAPTURE_FAILED"),
+                    ) => (*code, "host", "error", None),
                     DiagnosticEvent::Host(code) => (*code, "host", "info", None),
                     DiagnosticEvent::ProcessExit(exit) => {
                         (exit.category.as_str(), "host", exit.level, None)

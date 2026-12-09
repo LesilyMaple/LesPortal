@@ -358,6 +358,7 @@ fn run(
             early: VecDeque::new(),
             integrity,
         }));
+        let capture_observer = super::shortcut_capture::KeyboardObserver::installed();
         super::selection::hooks_running(true);
         super::interaction::set_wheel(GetCurrentThreadId());
         let _ = ready.send(Ok(GetCurrentThreadId()));
@@ -391,6 +392,7 @@ fn run(
         DRIVER.take(); // Disconnect the replay queue; hooks still route in-flight releases.
         pump_sent_until(|| worker.is_finished());
         let _ = worker.join();
+        drop(capture_observer);
         super::selection::hooks_running(false);
         UnhookWindowsHookEx(mouse);
         UnhookWindowsHookEx(keyboard);

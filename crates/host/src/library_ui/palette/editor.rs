@@ -6,7 +6,6 @@ use serde_json::Map;
 pub(super) enum EditMode {
     Parameters,
     Rename,
-    Bind,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -103,7 +102,6 @@ impl Editor {
         let label = match self.mode {
             EditMode::Parameters => lesportal_ui::zh!("form.parameters"),
             EditMode::Rename => lesportal_ui::zh!("palette.rename"),
-            EditMode::Bind => lesportal_ui::zh!("palette.bind"),
         };
         let mut body = div()
             .id("parameter-form")
@@ -189,7 +187,6 @@ impl Editor {
         let name_label = match self.mode {
             EditMode::Parameters => lesportal_ui::zh!("form.saveAsName"),
             EditMode::Rename => lesportal_ui::zh!("form.name"),
-            EditMode::Bind => lesportal_ui::zh!("form.chord"),
         };
         body = body
             .child(Label::new(name_label).text_size(lesportal_ui::SECONDARY_TEXT_SIZE))
@@ -212,7 +209,6 @@ impl Editor {
                         .label(match self.mode {
                             EditMode::Parameters => lesportal_ui::zh!("form.saveAs"),
                             EditMode::Rename => lesportal_ui::zh!("form.saveName"),
-                            EditMode::Bind => lesportal_ui::zh!("form.saveBinding"),
                         })
                         .disabled(busy)
                         .on_click(cx.listener(|p, _, w, cx| p.finish_editor(false, w, cx))),
@@ -279,7 +275,7 @@ impl Palette {
             return;
         };
         let choice = c.choice();
-        if choice.id.is_script() && matches!(mode, EditMode::Rename | EditMode::Parameters) {
+        if choice.id.is_script() {
             self.error = Some("请在脚本管理窗口中编辑此脚本。".into());
             cx.notify();
             return;
@@ -354,28 +350,11 @@ impl Palette {
         }
         let initial = match mode {
             EditMode::Rename => title.clone(),
-            EditMode::Bind => self
-                .state
-                .activity
-                .bindings
-                .iter()
-                .find(|b| {
-                    b.plugin == choice.id.plugin
-                        && b.action == choice.id.action
-                        && b.config == choice.id.config
-                })
-                .map(|b| b.key.clone())
-                .unwrap_or_default(),
             EditMode::Parameters => String::new(),
-        };
-        let placeholder = if mode == EditMode::Bind {
-            "Ctrl+Alt+J"
-        } else {
-            lesportal_ui::zh!("form.namePlaceholder")
         };
         let name = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder(placeholder)
+                .placeholder(lesportal_ui::zh!("form.namePlaceholder"))
                 .default_value(initial)
         });
         let focus = fields
@@ -408,20 +387,6 @@ impl Palette {
         }
         let name = e.name.read(cx).value().trim().to_owned();
         let target = choice.id.clone();
-        if e.mode == EditMode::Bind {
-            self.mutate(
-                |r| PanelCommand::Bind {
-                    target,
-                    key: Some(name),
-                    expected_contract: Some(choice.contract),
-                    reply: Some(r),
-                },
-                lesportal_ui::zh!("form.bound"),
-                w,
-                cx,
-            );
-            return;
-        }
         if !run && name.is_empty() {
             self.error = Some(lesportal_ui::zh!("form.missingName").into());
             cx.notify();

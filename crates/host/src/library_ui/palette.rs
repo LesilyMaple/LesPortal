@@ -2,6 +2,7 @@ mod editor;
 mod text_entry;
 pub(super) use text_entry::TextEntry;
 
+use super::shortcut_recording::ShortcutRecording;
 use super::*;
 use crate::desktop::foreground::{Previous, Source};
 use crate::{
@@ -70,21 +71,6 @@ impl LibraryWindow {
             return;
         }
         let candidates = self.home.index(&self.state, cx);
-        if let PaletteStart::Bind { target, contract } = &start {
-            let result = self.state.panel_input(target).and_then(|_| {
-                candidates
-                    .iter()
-                    .find(|c| {
-                        !c.use_query && &c.entry.target == target && &c.entry.contract == contract
-                    })
-                    .ok_or_else(|| lesportal_ui::zh!("palette.stale").to_owned())
-            });
-            if let Err(reason) = result {
-                self.local_error = Some(reason);
-                cx.notify();
-                return;
-            }
-        }
         if let Some((handle, _)) = self.palette.take() {
             let _ = handle.update(cx, |_, w, _| w.remove_window());
         }
@@ -96,26 +82,22 @@ impl LibraryWindow {
         let owner = cx.weak_entity();
         let owner_window = window.window_handle();
         let previous = Previous::current();
-        let title = if matches!(start, PaletteStart::Bind { .. }) {
-            lesportal_ui::zh!("palette.bind")
-        } else {
-            lesportal_ui::zh!("palette.title")
-        };
-        let opened = lesportal_ui::open_window(title, options, cx, |w, app| {
-            app.new(|cx| {
-                Palette::new(
-                    self.state.clone(),
-                    candidates,
-                    self.commands.clone(),
-                    (owner, owner_window),
-                    previous,
-                    context,
-                    start,
-                    w,
-                    cx,
-                )
-            })
-        });
+        let opened =
+            lesportal_ui::open_window(lesportal_ui::zh!("palette.title"), options, cx, |w, app| {
+                app.new(|cx| {
+                    Palette::new(
+                        self.state.clone(),
+                        candidates,
+                        self.commands.clone(),
+                        (owner, owner_window),
+                        previous,
+                        context,
+                        start,
+                        w,
+                        cx,
+                    )
+                })
+            });
         match opened {
             Ok((handle, p)) => {
                 self.palette = Some((handle, p.downgrade()));
@@ -147,6 +129,10 @@ impl LibraryWindow {
                 if changed {
                     p.candidates = candidates;
                     p.filter(false, None, cx);
+                    if p.shortcut_recording.is_some() && p.current().is_none() {
+                        p.shortcut_recording = None;
+                        p.stale(cx);
+                    }
                 } else if reorder {
                     p.filter(false, None, cx);
                 }
@@ -169,10 +155,6 @@ pub(super) struct Choice {
 pub(super) enum PaletteStart {
     Normal,
     Edit(TargetId),
-    Bind {
-        target: TargetId,
-        contract: String,
-    },
     Preview {
         query: String,
         selected: Choice,
@@ -335,7 +317,8 @@ pub(super) struct Palette {
     browse_all: bool,
     menu: Option<usize>,
     editor: Option<Editor>,
-    standalone_binding: bool,
+    shortcut_recording: Option<ShortcutRecording>,
+    shortcut_focus: gpui_kit::FocusHandle,
     confirm: Option<String>,
     cancel_focus: gpui_kit::FocusHandle,
     pending: bool,
@@ -387,6 +370,7 @@ impl Palette {
             let previous = std::mem::replace(&mut p.last_query, query);
             p.browse_all = false;
             p.menu = None;
+            p.shortcut_recording = None;
             p.pressed = None;
             p.error = None;
             p.info = None;
@@ -450,7 +434,8 @@ impl Palette {
             ),
             menu: None,
             editor: None,
-            standalone_binding: matches!(start, PaletteStart::Bind { .. }),
+            shortcut_recording: None,
+            shortcut_focus: cx.focus_handle(),
             confirm: None,
             cancel_focus: cx.focus_handle(),
             pending: false,
@@ -468,13 +453,6 @@ impl Palette {
             } else {
                 p.error = Some(lesportal_ui::zh!("palette.unavailable").into());
             }
-        } else if let PaletteStart::Bind { target, contract } = start {
-            p.selected = Some(Choice {
-                use_query: false,
-                id: target,
-                contract,
-            });
-            p.open_editor(EditMode::Bind, w, cx);
         } else if let PaletteStart::Preview { selected, .. } = start {
             p.selected = Some(selected);
             if let Some(row) = p
@@ -548,33 +526,17 @@ impl Palette {
         input.focus_handle(cx).focus(w, cx);
     }
     fn leave_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.standalone_binding {
-            let owner_window = self.owner.1;
-            let active = w.is_window_active();
-            w.remove_window();
-            if active {
-                cx.defer(move |cx| {
-                    let _ = owner_window.update(cx, |_, owner, _| owner.activate_window());
-                });
-            }
-        } else {
-            self.editor = None;
-            self.query.focus_handle(cx).focus(w, cx);
-        }
+        self.editor = None;
+        self.query.focus_handle(cx).focus(w, cx);
     }
     fn on_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let nav = if self.standalone_binding
-            && key.key == "escape"
-            && key.modifiers == Default::default()
-        {
-            Navigation::Close
-        } else {
-            let Some(nav) = self.state.activity.desktop.navigation(key, |binding| {
-                cx.keyboard_mapper().map_key_equivalent(binding, true)
-            }) else {
-                return false;
-            };
-            nav
+        if self.shortcut_recording.is_some() {
+            return false;
+        }
+        let Some(nav) = self.state.activity.desktop.navigation(key, |binding| {
+            cx.keyboard_mapper().map_key_equivalent(binding, true)
+        }) else {
+            return false;
         };
         // Leave the composition editor in control of Enter, Esc and the arrows.
         let mut inputs = vec![self.query.clone()];
@@ -614,6 +576,9 @@ impl Palette {
             Navigation::Previous | Navigation::Next => {
                 let next = matches!(nav, Navigation::Next);
                 if let Some(i) = self.menu {
+                    if self.shortcut_focus.is_focused(w) {
+                        self.query.focus_handle(cx).focus(w, cx);
+                    }
                     self.menu = Some(if next {
                         (i + 1).min(self.menu_actions().len().saturating_sub(1))
                     } else {
@@ -805,14 +770,48 @@ impl Palette {
         self.query.focus_handle(cx).focus(w, cx);
         cx.notify();
     }
-    fn menu_actions(&self) -> Vec<(MenuAction, &'static str)> {
+    fn menu_binding(&self) -> Option<&crate::catalog::activity::Binding> {
+        let target = &self.current()?.entry.target;
+        self.state.activity.bindings.iter().find(|b| {
+            b.plugin == target.plugin && b.action == target.action && b.config == target.config
+        })
+    }
+
+    fn menu_registration_status(&self, cx: &App) -> Option<Label> {
+        if self.pending || self.shortcut_recording.is_some() {
+            return None;
+        }
+        let binding = self.menu_binding()?;
+        let owner = self.owner.0.upgrade()?;
+        let owner = owner.read(cx);
+        let registered = owner
+            .desktop
+            .as_ref()
+            .map(|d| d.registered_keys())
+            .unwrap_or_default();
+        let (status, error) = owner.shortcut_registration(binding, &registered);
+        let (text, color) = match error {
+            Some(reason) => (format!("{status} · {reason}"), cx.theme().danger),
+            None => (status.to_owned(), cx.theme().muted_foreground),
+        };
+        Some(
+            Label::new(text)
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
+                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
+                .text_color(color),
+        )
+    }
+
+    fn menu_actions(&self) -> Vec<(MenuAction, String)> {
         let Some(c) = self.current() else {
             return vec![];
         };
         if c.use_query {
             return vec![(
                 MenuAction::Parameters,
-                lesportal_ui::zh!("palette.parameters"),
+                lesportal_ui::zh!("palette.parameters").into(),
             )];
         }
         let e = &c.entry;
@@ -822,39 +821,62 @@ impl Palette {
                 lesportal_ui::zh!("palette.unfavorite")
             } else {
                 lesportal_ui::zh!("palette.favorite")
-            },
+            }
+            .into(),
         )];
         if !e.target.is_script() {
             ops.push((
                 MenuAction::Parameters,
-                lesportal_ui::zh!("palette.parameters"),
+                lesportal_ui::zh!("palette.parameters").into(),
             ));
         }
         if e.target.config.is_some() && !e.target.is_script() {
-            ops.push((MenuAction::Rename, lesportal_ui::zh!("palette.rename")));
+            ops.push((
+                MenuAction::Rename,
+                lesportal_ui::zh!("palette.rename").into(),
+            ));
         }
-        ops.push((MenuAction::Bind, lesportal_ui::zh!("palette.bind")));
-        if self.state.activity.bindings.iter().any(|b| {
-            b.plugin == e.target.plugin
-                && b.action == e.target.action
-                && b.config == e.target.config
-        }) {
-            ops.push((MenuAction::Unbind, lesportal_ui::zh!("palette.unbind")));
+        let bound = self.menu_binding();
+        let label = if self.shortcut_recording.is_some() {
+            lesportal_ui::zh!("shortcut.pressKeys").into()
+        } else if self.pending {
+            lesportal_ui::zh!("shortcut.saving").into()
+        } else if let Some(binding) = bound {
+            format!(
+                "{} · {}",
+                lesportal_ui::zh!("detail.changeShortcut"),
+                binding.key
+            )
+        } else {
+            lesportal_ui::zh!("palette.bind").into()
+        };
+        ops.push((MenuAction::Bind, label));
+        if bound.is_some() {
+            ops.push((
+                MenuAction::Unbind,
+                lesportal_ui::zh!("palette.unbind").into(),
+            ));
         }
         ops
     }
     fn apply_menu(&mut self, action: MenuAction, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
         let Some(c) = self.current() else {
             self.stale(cx);
             return;
         };
-        let target = c.entry.target.clone();
-        let enabled = !self.state.favorites.contains(&target);
-        self.menu = None;
+        let choice = c.choice();
+        let enabled = !self.state.favorites.contains(&choice.id);
+        if !matches!(action, MenuAction::Bind) {
+            self.shortcut_recording = None;
+            self.menu = None;
+        }
         match action {
             MenuAction::Favorite => self.mutate(
                 |r| PanelCommand::Favorite {
-                    target,
+                    target: choice.id,
                     enabled,
                     reply: Some(r),
                 },
@@ -864,7 +886,7 @@ impl Palette {
             ),
             MenuAction::Unbind => self.mutate(
                 |r| PanelCommand::Bind {
-                    target,
+                    target: choice.id,
                     key: None,
                     expected_contract: None,
                     reply: Some(r),
@@ -875,8 +897,61 @@ impl Palette {
             ),
             MenuAction::Parameters => self.open_editor(EditMode::Parameters, w, cx),
             MenuAction::Rename => self.open_editor(EditMode::Rename, w, cx),
-            MenuAction::Bind => self.open_editor(EditMode::Bind, w, cx),
+            MenuAction::Bind => self.record_shortcut(choice, w, cx),
         }
+    }
+    fn record_shortcut(&mut self, choice: Choice, w: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcut_recording.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.error = None;
+        self.info = None;
+        self.menu = self
+            .menu_actions()
+            .iter()
+            .position(|(action, _)| matches!(action, MenuAction::Bind));
+        let recording = ShortcutRecording::start(
+            w,
+            cx,
+            &self.shortcut_focus,
+            self.commands.clone(),
+            choice.id.plugin.clone(),
+            Self::cancel_shortcut_recording,
+            move |p, result, w, cx| {
+                p.shortcut_recording = None;
+                if p.menu.is_none() || p.selected.as_ref() != Some(&choice) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Some(key)) if p.candidate(&choice).is_some() => p.mutate(
+                        |reply| PanelCommand::Bind {
+                            target: choice.id,
+                            key: Some(key),
+                            expected_contract: Some(choice.contract),
+                            reply: Some(reply),
+                        },
+                        lesportal_ui::zh!("form.bound"),
+                        w,
+                        cx,
+                    ),
+                    Ok(Some(_)) => p.stale(cx),
+                    Ok(None) => {}
+                    Err(reason) => p.error = Some(reason),
+                }
+                cx.notify();
+            },
+        );
+        match recording {
+            Ok(recording) => self.shortcut_recording = Some(recording),
+            Err(reason) => self.error = Some(reason),
+        }
+        cx.notify();
+    }
+    fn cancel_shortcut_recording(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.shortcut_recording = None;
+        cx.notify();
     }
     fn mutate(
         &mut self,
@@ -908,11 +983,15 @@ impl Palette {
                     match result {
                         Ok(()) => {
                             p.info = Some(ok.into());
-                            p.leave_editor(w, cx);
+                            if p.menu.is_none() {
+                                p.leave_editor(w, cx);
+                            }
                         }
                         Err(e) => {
                             p.error = Some(e);
-                            p.restore_focus(w, cx);
+                            if p.menu.is_none() {
+                                p.restore_focus(w, cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -989,6 +1068,7 @@ impl Palette {
                                 if p.pending {
                                     return;
                                 }
+                                p.shortcut_recording = None;
                                 p.selected = Some(down.clone());
                                 p.pressed = Some(down.clone());
                                 p.query.focus_handle(cx).focus(w, cx);
@@ -1010,6 +1090,7 @@ impl Palette {
                                 if p.pending {
                                     return;
                                 }
+                                p.shortcut_recording = None;
                                 p.selected = Some(choice.clone());
                                 p.open_menu(w, cx);
                             }),
@@ -1182,14 +1263,32 @@ impl Render for Palette {
                     .border_1()
                     .border_color(cx.theme().border);
                 for (i, (action, label)) in self.menu_actions().into_iter().enumerate() {
-                    actions = actions.child(
-                        Button::new(("palette-operation", i))
-                            .outline()
-                            .selected(i == menu)
-                            .toggled(i == menu)
-                            .label(label)
-                            .on_click(cx.listener(move |p, _, w, cx| p.apply_menu(action, w, cx))),
-                    );
+                    let button = Button::new(("palette-operation", i))
+                        .outline()
+                        .disabled(self.pending)
+                        .when(matches!(action, MenuAction::Bind), |button| {
+                            button.track_focus(&self.shortcut_focus)
+                        })
+                        .selected(i == menu)
+                        .toggled(i == menu)
+                        .label(label)
+                        .on_click(cx.listener(move |p, _, w, cx| p.apply_menu(action, w, cx)));
+                    if matches!(action, MenuAction::Bind) {
+                        actions =
+                            actions.child(
+                                div()
+                                    .flex()
+                                    .when(self.shortcut_recording.is_some(), |target| {
+                                        target.on_mouse_down_out(cx.listener(|p, _, w, cx| {
+                                            p.cancel_shortcut_recording(w, cx)
+                                        }))
+                                    })
+                                    .child(button),
+                            );
+                        actions = actions.children(self.menu_registration_status(cx));
+                    } else {
+                        actions = actions.child(button);
+                    }
                 }
                 page = page.child(actions);
             }
@@ -1211,6 +1310,7 @@ impl Render for Palette {
                                 p.query.clear(w, cx);
                             }
                             p.menu = None;
+                            p.shortcut_recording = None;
                             p.error = None;
                             p.browse_all = browse;
                             p.filter(true, None, cx);
@@ -1226,6 +1326,7 @@ impl Render for Palette {
                     .disabled(self.current().is_none() || self.pending)
                     .on_click(cx.listener(|p, _, w, cx| {
                         if p.menu.take().is_some() {
+                            p.shortcut_recording = None;
                             cx.notify();
                         } else {
                             p.open_menu(w, cx);

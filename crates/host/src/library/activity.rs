@@ -125,11 +125,6 @@ pub(crate) enum ActivityCommand {
     },
     Confirm(String),
     Dismiss(String),
-    Bind {
-        plugin: String,
-        action: String,
-        key: Option<String>,
-    },
     HotkeyWithContext(Binding, String, PanelContext),
     Export(Option<String>, PathBuf),
     Clear(String),
@@ -853,19 +848,6 @@ impl Library {
             }
             ActivityCommand::Confirm(token) => {
                 return self.confirm_request(c, &token).map(|r| r.notice());
-            }
-            ActivityCommand::Bind {
-                plugin,
-                action,
-                key,
-            } => {
-                self.bind_target(
-                    c,
-                    &TargetId::action(&plugin, &action),
-                    key.as_deref(),
-                    true,
-                    None,
-                )?;
             }
             ActivityCommand::HotkeyWithContext(key, contract, context) => {
                 return self

@@ -229,6 +229,9 @@ pub(crate) enum PanelCommand {
         expected_contract: Option<String>,
         reply: WriteReply,
     },
+    ShortcutCaptureFailed {
+        plugin: String,
+    },
     Submit {
         target: TargetId,
         contract: String,
@@ -523,16 +526,19 @@ impl Library {
                 key,
                 expected_contract,
                 reply,
-            } => (
-                reply,
-                self.bind_target(
-                    c,
-                    &target,
-                    key.as_deref(),
-                    false,
-                    expected_contract.as_deref(),
-                ),
-            ),
+            } => {
+                let result =
+                    self.bind_target(c, &target, key.as_deref(), expected_contract.as_deref());
+                if result.is_err() {
+                    self.diagnostics
+                        .host(&target.plugin, "SHORTCUT_BIND_FAILED");
+                }
+                (reply, result)
+            }
+            PanelCommand::ShortcutCaptureFailed { plugin } => {
+                self.diagnostics.host(&plugin, "SHORTCUT_CAPTURE_FAILED");
+                return Ok(None);
+            }
             PanelCommand::Favorite {
                 target,
                 enabled,
@@ -588,12 +594,11 @@ impl Library {
         result.map(|()| Some(lesportal_ui::zh!("invoke.saved").into()))
     }
 
-    pub(super) fn bind_target(
+    fn bind_target(
         &mut self,
         c: &Catalog,
         target: &TargetId,
         key: Option<&str>,
-        legacy: bool,
         expected_contract: Option<&str>,
     ) -> Result<(), String> {
         if self.state.activity.closing {
@@ -603,26 +608,7 @@ impl Library {
             if target.plugin == lesportal_protocol::AI_PROVIDER {
                 return Err(lesportal_ui::zh!("host.ai.internalAction").into());
             }
-            let (package, action) = if legacy && target.config.is_none() {
-                let package = self
-                    .state
-                    .packages
-                    .iter()
-                    .find(|p| {
-                        p.manifest.plugin_id == target.plugin && p.pending_uninstall.is_none()
-                    })
-                    .ok_or(lesportal_ui::zh!("invoke.missingAction"))?;
-                let action = package
-                    .manifest
-                    .actions
-                    .iter()
-                    .find(|a| a.action_id == target.action)
-                    .ok_or(lesportal_ui::zh!("invoke.missingAction"))?;
-                (package, action)
-            } else {
-                let (package, action, _) = self.state.resolve_target(target)?;
-                (package, action)
-            };
+            let (package, action, _) = self.state.resolve_target(target)?;
             if expected_contract
                 .is_some_and(|expected| expected != selection_contract(package, action))
             {
@@ -659,7 +645,7 @@ impl Library {
                         && b.action == target.action
                         && b.config == target.config
                 })
-                .map_or(legacy, |b| b.use_saved);
+                .is_some_and(|b| b.use_saved);
             c.bind_action(
                 &target.plugin,
                 &target.action,
@@ -675,7 +661,7 @@ impl Library {
                 &target.action,
                 "",
                 target.config.as_deref(),
-                legacy,
+                false,
                 None,
             )
             .map_err(|e| e.to_string())?;

@@ -6,6 +6,7 @@ pub(crate) mod interaction;
 pub(crate) mod paste;
 mod preferences;
 mod selection;
+mod shortcut_capture;
 mod wheel;
 use crate::catalog::activity::Binding;
 use crate::library::{ActivityCommand, Command, ContextFields, LibraryState, SelectionTrigger};
@@ -16,6 +17,7 @@ pub(crate) use preferences::{
     probe_system_chord, save_change,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+pub(crate) use shortcut_capture::ShortcutCapture;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -745,6 +747,10 @@ unsafe extern "system" fn window_proc(
     if msg == WM_HOTKEY {
         // Release the callback registry borrow before asking an external window for context.
         let time = unsafe { GetMessageTime() } as u32;
+        let vk = (l as u32 >> 16) & 0xffff;
+        if shortcut_capture::cancelled_hotkey(vk, time) {
+            return 0;
+        }
         let route = WINDOWS.with_borrow(|m| {
             let r = m.get(&key)?;
             let route = r.keys.get(&(w as i32))?;

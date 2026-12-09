@@ -12,6 +12,7 @@ mod panel_home;
 mod plugin_actions;
 mod plugin_settings_body;
 mod shell;
+mod shortcut_recording;
 mod wheel_preview;
 
 use shell::ShellPage;
@@ -75,7 +76,8 @@ pub(crate) struct LibraryWindow {
     manager_focus_after_import: Option<String>,
     detail_sections: std::collections::HashSet<&'static str>,
     desktop: Option<std::rc::Rc<crate::desktop::Desktop>>,
-    chord_input: Entity<InputState>,
+    shortcut_edit: Option<plugin_actions::ShortcutEdit>,
+    shortcut_focus: Option<(crate::library::TargetId, gpui_kit::FocusHandle)>,
     page: ShellPage,
     rendered_page: ShellPage,
     home: panel_home::PanelHome,
@@ -107,7 +109,6 @@ pub(crate) struct LibraryWindow {
 
 impl LibraryWindow {
     pub fn new(connection: Connection, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let chord_input = cx.new(|cx| InputState::new(window, cx).placeholder("Ctrl+Alt+J"));
         let (tray_tx, tray_rx) = async_channel::unbounded();
         let (open_tx, open_rx) = async_channel::bounded(1);
         let (wheel_tx, wheel_rx) = async_channel::unbounded();
@@ -292,6 +293,11 @@ impl LibraryWindow {
                             window.activate_window();
                         }
                         view.sync_desktop(&state, cx);
+                        if replaced {
+                            view.shortcut_edit = None;
+                        } else {
+                            view.cancel_hidden_shortcut(&state);
+                        }
                         view.state = state;
                         if let Some(id) = background_page {
                             view.open_manager_detail(id, window, cx);
@@ -397,7 +403,8 @@ impl LibraryWindow {
             feedback_retried: Default::default(),
             feedback_loading: Default::default(),
             desktop,
-            chord_input,
+            shortcut_edit: None,
+            shortcut_focus: None,
             page: ShellPage::Panel,
             rendered_page: ShellPage::Panel,
             home: panel_home::PanelHome::new(window, cx),
@@ -461,6 +468,9 @@ impl LibraryWindow {
                         let errors = desktop.retry_missing_keys();
                         if v.key_errors != errors {
                             v.key_errors = errors;
+                            if let Some((_, palette)) = &v.palette {
+                                let _ = palette.update(cx, |_, cx| cx.notify());
+                            }
                             cx.notify();
                         }
                         desktop.has_missing_keys()
@@ -482,6 +492,7 @@ impl LibraryWindow {
 
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         ScrollContainer::cancel(window, cx);
+        self.shortcut_edit = None;
         self.setting_editor = None;
         self.selected = id;
         self.detail_sections.clear();

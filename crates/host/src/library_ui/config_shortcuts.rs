@@ -88,8 +88,9 @@ impl LibraryWindow {
                     button
                         .toggled(expanded)
                         .on_click(cx.listener(|view, _, _, cx| {
-                            view.shortcut_config_page =
-                                view.shortcut_config_page.is_none().then_some(0);
+                            view.set_shortcut_config_page(
+                                view.shortcut_config_page.is_none().then_some(0),
+                            );
                             cx.notify();
                         }))
                 },
@@ -101,7 +102,7 @@ impl LibraryWindow {
             requested,
             total,
             ["previous-shortcut-config-page", "next-shortcut-config-page"],
-            |view, page| view.shortcut_config_page = Some(page),
+            |view, page| view.set_shortcut_config_page(Some(page)),
             cx,
         );
         section = section.children(navigation);

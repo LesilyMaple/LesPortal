@@ -144,11 +144,11 @@ pub(super) unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -
     if code == HC_ACTION as i32 && l != 0 {
         replay::note_input_activity();
         let info = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
-        if matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
-            crate::desktop::hotkey::key_down(info);
-        }
         if info.flags & LLKHF_INJECTED == 0 && matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
             replay::note_physical_press();
+        }
+        if crate::desktop::hotkey::key_event(w as u32, info) {
+            return 1;
         }
         if info.vkCode == u32::from(VK_ESCAPE)
             && info.flags & LLKHF_INJECTED == 0

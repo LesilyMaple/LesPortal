@@ -81,6 +81,7 @@ impl LibraryWindow {
 
     pub(super) fn navigate(&mut self, page: ShellPage, cx: &mut Context<Self>) {
         if page != self.page {
+            self.shortcut_edit = None;
             self.material_strength.editing = None;
             self.setting_editor = None;
             self.ai_editor = None;
@@ -438,6 +439,9 @@ impl Render for LibraryWindow {
         let is_manager_list = self.page == ShellPage::Manage
             && !show_confirmation
             && self.state.install_review.is_none();
+        if show_confirmation || self.state.install_review.is_some() {
+            self.shortcut_edit = None;
+        }
         let mut header = div()
             .flex()
             .items_center()

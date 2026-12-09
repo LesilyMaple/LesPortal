@@ -215,9 +215,14 @@ pub(crate) fn probe_system_chord(mods: u32, vk: u32) -> Result<(), String> {
     }
     let hwnd = std::ptr::null_mut();
     if unsafe { RegisterHotKey(hwnd, 1, mods, vk) } == 0 {
+        let error = std::io::Error::last_os_error();
+        crate::plugin_process::host_log(format_args!(
+            "event=shortcut_registration_probe_failed win32={:?}",
+            error.raw_os_error()
+        ));
         return Err(format!(
             lesportal_ui::zh!("navigation.systemConflict"),
-            std::io::Error::last_os_error()
+            error
         ));
     }
     unsafe {

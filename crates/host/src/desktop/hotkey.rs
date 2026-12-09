@@ -91,7 +91,20 @@ pub(super) fn unregister(ids: &BTreeSet<i32>) {
     }
 }
 
-pub(super) fn key_down(info: &KBDLLHOOKSTRUCT) {
+pub(super) fn key_event(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
+    if super::shortcut_capture::key_event(message, info) {
+        if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            selection::note_input();
+        }
+        return true;
+    }
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        key_down(info);
+    }
+    false
+}
+
+fn key_down(info: &KBDLLHOOKSTRUCT) {
     selection::note_input();
     let Ok(mut keys) = REGISTERED.try_lock() else {
         return;
@@ -155,7 +168,10 @@ pub(super) fn take(id: i32, time: u32) -> (Option<Target>, Option<super::foregro
 
 // Keep contextual hotkeys available if wheel initialization fails. In that mode
 // Stamp also checks GetLastInputInfo because there is no wheel mouse hook.
-pub(super) struct FallbackHook(HHOOK);
+pub(super) struct FallbackHook {
+    hook: HHOOK,
+    _capture: super::shortcut_capture::KeyboardObserver,
+}
 
 impl FallbackHook {
     pub fn install() -> Option<Self> {
@@ -167,19 +183,25 @@ impl FallbackHook {
                 0,
             )
         };
-        (!hook.is_null()).then(|| Self(hook))
+        (!hook.is_null()).then(|| Self {
+            hook,
+            _capture: super::shortcut_capture::KeyboardObserver::installed(),
+        })
     }
 }
 
 impl Drop for FallbackHook {
     fn drop(&mut self) {
-        unsafe { UnhookWindowsHookEx(self.0) };
+        unsafe { UnhookWindowsHookEx(self.hook) };
     }
 }
 
 unsafe extern "system" fn observe_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && l != 0 && matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
-        key_down(unsafe { &*(l as *const KBDLLHOOKSTRUCT) });
+    if code == HC_ACTION as i32
+        && l != 0
+        && key_event(w as u32, unsafe { &*(l as *const KBDLLHOOKSTRUCT) })
+    {
+        return 1;
     }
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
 }

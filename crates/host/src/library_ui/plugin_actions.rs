@@ -1,5 +1,7 @@
+use super::shortcut_recording::ShortcutRecording;
 use super::*;
 use crate::{
+    catalog::activity::Binding,
     library::{PanelCommand, TargetId},
     main_style,
 };
@@ -7,7 +9,38 @@ use gpui_kit::{Div, FontWeight, px};
 use lesportal_ui::{CompactButtonStyle, CompactControlSize, compact_button, zh};
 use std::collections::BTreeSet;
 
+pub(super) struct ShortcutEdit {
+    target: TargetId,
+    state: EditState,
+}
+
+enum EditState {
+    Listening(ShortcutRecording),
+    Saving { _reply: gpui_kit::Task<()> },
+    Failed(String),
+}
+
 impl LibraryWindow {
+    pub(super) fn cancel_hidden_shortcut(&mut self, state: &LibraryState) {
+        if self.shortcut_edit.as_ref().is_some_and(|edit| {
+            matches!(edit.state, EditState::Listening(_))
+                && (!state.writable || state.panel_input(&edit.target).is_err())
+        }) {
+            self.shortcut_edit = None;
+        }
+    }
+
+    pub(super) fn set_shortcut_config_page(&mut self, page: Option<usize>) {
+        if self.shortcut_config_page != page {
+            if self.shortcut_edit.as_ref().is_some_and(|edit| {
+                edit.target.config.is_some() && matches!(edit.state, EditState::Listening(_))
+            }) {
+                self.shortcut_edit = None;
+            }
+            self.shortcut_config_page = page;
+        }
+    }
+
     pub(super) fn plugin_actions_card(
         &self,
         package: &InstalledPackage,
@@ -138,18 +171,27 @@ impl LibraryWindow {
         let binding = self.state.activity.bindings.iter().find(|b| {
             b.plugin == target.plugin && b.action == target.action && b.config == target.config
         });
-        let busy = !self.state.writable || self.pending.is_some() || self.state.activity.closing;
+        let editing = self.shortcut_edit.as_ref();
+        let state = editing
+            .filter(|edit| edit.target == target)
+            .map(|edit| &edit.state);
+        let busy = !self.state.writable
+            || self.pending.is_some()
+            || self.state.activity.closing
+            || editing.is_some_and(|edit| matches!(edit.state, EditState::Saving { .. }));
         let size = CompactControlSize::new(self.manager.text_scale);
         let mut controls = div().flex().min_w_0().flex_wrap().items_center().gap_2();
+        let mut registration_error = None;
         if let Some(bound) = binding {
-            let state =
-                if registered.contains(&bound.key) && self.state.binding_input(bound).is_some() {
-                    zh!("desktop.registered")
-                } else {
-                    zh!("desktop.unregistered")
-                };
+            let (state, error) = self.shortcut_registration(bound, registered);
+            registration_error = error;
+            let status = if target.is_script() && target.config.is_none() {
+                format!("{} · {state}", bound.key)
+            } else {
+                state.to_owned()
+            };
             controls = controls.child(
-                Label::new(format!("{} · {state}", bound.key))
+                Label::new(status)
                     .min_w_0()
                     .max_w_full()
                     .whitespace_normal()
@@ -168,35 +210,55 @@ impl LibraryWindow {
                     .line_height(size.line_height()),
             );
         } else {
-            let label = if binding.is_some() {
+            let label = match state {
+                Some(EditState::Listening(_)) => zh!("shortcut.pressKeys"),
+                Some(EditState::Saving { .. }) => zh!("shortcut.saving"),
+                _ => binding.map_or(zh!("palette.bind"), |b| b.key.as_str()),
+            };
+            let description = if binding.is_some() {
                 zh!("detail.changeShortcut")
             } else {
                 zh!("palette.bind")
             };
             let edit_target = target.clone();
-            controls = controls.child(compact_button(
+            let button = compact_button(
                 format!("action-key-edit-{target:?}"),
-                label,
+                label.to_owned(),
                 CompactButtonStyle::Outline,
                 busy || contract.is_none(),
                 size,
                 cx,
                 |button| {
+                    let button = if let Some(EditState::Listening(recorder)) = state {
+                        button.track_focus(&recorder.focus).toggled(true)
+                    } else if let Some((_, focus)) =
+                        self.shortcut_focus.as_ref().filter(|(id, _)| id == &target)
+                    {
+                        button.track_focus(focus)
+                    } else {
+                        button
+                    };
                     button
-                        .accessibility_label(format!("{title} · {label}"))
+                        .tooltip(description)
+                        .accessibility_label(format!("{title} · {description} · {label}"))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if let Some(contract) = &contract {
-                                view.open_palette_with(
-                                    Default::default(),
-                                    palette::PaletteStart::Bind {
-                                        target: edit_target.clone(),
-                                        contract: contract.clone(),
-                                    },
+                                view.record_action_shortcut(
+                                    edit_target.clone(),
+                                    contract.clone(),
                                     window,
                                     cx,
                                 );
                             }
                         }))
+                },
+            );
+            controls = controls.child(button.when(
+                matches!(state, Some(EditState::Listening(_))),
+                |button| {
+                    button.on_mouse_down_out(
+                        cx.listener(|view, _, window, cx| view.cancel_action_recording(window, cx)),
+                    )
                 },
             ));
         }
@@ -213,19 +275,149 @@ impl LibraryWindow {
                     button
                         .accessibility_label(format!("{title} · {label}"))
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            view.send(
-                                Command::Panel(PanelCommand::Bind {
-                                    target: target.clone(),
-                                    key: None,
-                                    expected_contract: None,
-                                    reply: None,
-                                }),
-                                cx,
-                            );
+                            view.save_action_shortcut(target.clone(), None, None, cx);
                         }))
                 },
             ));
         }
+        let error = match state {
+            Some(EditState::Failed(reason)) => Some(reason.as_str()),
+            _ => registration_error,
+        };
+        if let Some(reason) = error {
+            controls = controls.child(
+                Label::new(reason.to_owned())
+                    .min_w_0()
+                    .max_w_full()
+                    .whitespace_normal()
+                    .text_size(size.text_size())
+                    .line_height(size.line_height())
+                    .text_color(cx.theme().danger),
+            );
+        }
         controls
+    }
+
+    pub(super) fn shortcut_registration(
+        &self,
+        bound: &Binding,
+        registered: &BTreeSet<String>,
+    ) -> (&'static str, Option<&str>) {
+        if registered.contains(&bound.key) && self.state.binding_input(bound).is_some() {
+            return (zh!("desktop.registered"), None);
+        }
+        let error = self.key_errors.iter().find(|reason| {
+            reason
+                .strip_prefix(&bound.key)
+                .is_some_and(|suffix| suffix.starts_with(' '))
+        });
+        (zh!("desktop.unregistered"), error.map(String::as_str))
+    }
+
+    fn cancel_action_recording(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .shortcut_edit
+            .as_ref()
+            .is_some_and(|e| matches!(e.state, EditState::Listening(_)))
+        {
+            self.shortcut_edit = None;
+            cx.notify();
+        }
+    }
+
+    fn record_action_shortcut(
+        &mut self,
+        target: TargetId,
+        contract: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.shortcut_edit.take();
+        if previous
+            .as_ref()
+            .is_some_and(|e| e.target == target && matches!(e.state, EditState::Listening(_)))
+        {
+            cx.notify();
+            return;
+        }
+        drop(previous);
+        let focus = match &self.shortcut_focus {
+            Some((id, focus)) if id == &target => focus.clone(),
+            _ => {
+                let focus = cx.focus_handle();
+                self.shortcut_focus = Some((target.clone(), focus.clone()));
+                focus
+            }
+        };
+        let recorded_target = target.clone();
+        let recording = ShortcutRecording::start(
+            window,
+            cx,
+            &focus,
+            self.commands.clone(),
+            target.plugin.clone(),
+            Self::cancel_action_recording,
+            move |view, result, window, cx| {
+                view.cancel_action_recording(window, cx);
+                match result {
+                    Ok(Some(key)) => {
+                        view.save_action_shortcut(recorded_target, Some(contract), Some(key), cx)
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        view.shortcut_edit = Some(ShortcutEdit {
+                            target: recorded_target,
+                            state: EditState::Failed(reason),
+                        });
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        self.shortcut_edit = Some(ShortcutEdit {
+            target,
+            state: match recording {
+                Ok(recording) => EditState::Listening(recording),
+                Err(reason) => EditState::Failed(reason),
+            },
+        });
+        cx.notify();
+    }
+
+    fn save_action_shortcut(
+        &mut self,
+        target: TargetId,
+        expected_contract: Option<String>,
+        key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (reply, response) = async_channel::bounded(1);
+        let command = PanelCommand::Bind {
+            target: target.clone(),
+            expected_contract,
+            key,
+            reply: Some(reply),
+        };
+        let state = if self.commands.send(Command::Panel(command)).is_ok() {
+            let saved_target = target.clone();
+            let task = cx.spawn(async move |view, cx| {
+                let result = response
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err(zh!("palette.noReply").into()));
+                let _ = view.update(cx, |view, cx| {
+                    view.shortcut_edit = result.err().map(|reason| ShortcutEdit {
+                        target: saved_target,
+                        state: EditState::Failed(reason),
+                    });
+                    cx.notify();
+                });
+            });
+            EditState::Saving { _reply: task }
+        } else {
+            EditState::Failed(zh!("library.serviceEnded").into())
+        };
+        self.shortcut_edit = Some(ShortcutEdit { target, state });
+        cx.notify();
     }
 }
