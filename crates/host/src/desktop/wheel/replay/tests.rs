@@ -4,6 +4,112 @@ fn static_pair(token: u32) -> [INPUT; 2] {
     Click::native_events(Point(2, 3), Point(2, 3), token).unwrap()
 }
 
+fn accepted_down(tags: &mut Tags, generation: usize, activity: usize) -> (u32, u32) {
+    let (token, time) = tags.normal(1, 0, generation, activity, 100);
+    assert_eq!(
+        tags.route(token, true, time, generation, activity),
+        ButtonRoute::Forward
+    );
+    (token, time)
+}
+
+fn partial_events(state: &Mutex<ButtonStream>, activity: usize) -> [INPUT; 2] {
+    let (token, time) = accepted_down(&mut state.lock().unwrap().tags, 0, activity);
+    let mut events = static_pair(token);
+    for event in &mut events {
+        let mut mouse = unsafe { event.Anonymous.mi };
+        mouse.time = time;
+        event.Anonymous.mi = mouse;
+    }
+    events
+}
+
+#[test]
+fn queued_click_survives_a_repeated_move_at_its_release_position_only() {
+    let last = Cell::new(None);
+    let down = Point(10, 20);
+    let up = Point(11, 20);
+    for (message, point, changed) in [
+        (WM_RBUTTONDOWN, down, true),
+        (WM_RBUTTONUP, up, true),
+        (WM_MOUSEMOVE, up, false),
+        (WM_MOUSEMOVE, down, true),
+        (WM_MOUSEMOVE, up, true),
+        (WM_MOUSEWHEEL, up, true),
+    ] {
+        assert_eq!(mouse_activity_changed(&last, message, point), changed);
+    }
+}
+
+#[test]
+fn input_after_release_is_visible_across_threads() {
+    let at_release = input_activity();
+    thread::spawn(note_input_activity).join().unwrap();
+    assert_ne!(input_activity(), at_release);
+}
+
+#[test]
+fn preempted_submission_cannot_move_click_or_issue_a_standalone_release() {
+    for (generation, activity) in [(5, 9), (4, 10)] {
+        for move_first in [true, false] {
+            let mut tags = Tags::default();
+            let (token, time) = tags.normal(24, 26, 4, 9, 1000);
+            let stale = ButtonRoute::PairSuperseded(24);
+            if move_first {
+                assert_eq!(tags.move_route(token, time, generation, activity), stale);
+            }
+            assert_eq!(
+                tags.route(token, true, time, generation, activity),
+                if move_first {
+                    ButtonRoute::Suppress
+                } else {
+                    stale
+                }
+            );
+            assert_eq!(
+                tags.move_route(token, time, generation, activity),
+                ButtonRoute::Suppress
+            );
+            assert_eq!(
+                tags.route(token, false, time, generation, activity),
+                ButtonRoute::Suppress
+            );
+            let repair = tags
+                .repair(24, 26, generation, Some(activity), time)
+                .unwrap();
+            assert_eq!(
+                tags.route(repair, false, 0, generation, activity),
+                ButtonRoute::Suppress
+            );
+            assert_eq!(
+                tags.move_route(repair, 0, generation, activity),
+                ButtonRoute::Suppress
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_normal_callbacks_cannot_exhaust_or_borrow_the_next_click() {
+    let mut tags = Tags::default();
+    let tick = u64::from(u32::MAX) - 1;
+    let (token, first) = tags.normal(24, 26, 4, 9, tick);
+    let mut times = std::collections::BTreeSet::from([first]);
+    let mut latest = first;
+    for id in 25..300 {
+        let (next, time) = tags.normal(id, 0, 4, 9, tick);
+        assert_eq!(next, token);
+        assert!(time != 0 && times.insert(time));
+        latest = time;
+    }
+    assert_eq!(tags.trace_id(token, first), Some(0));
+    assert_eq!(tags.route(token, true, first, 4, 9), ButtonRoute::Suppress);
+    assert_eq!(tags.move_route(token, first, 4, 9), ButtonRoute::Suppress);
+    assert_eq!(tags.route(token, true, latest, 4, 9), ButtonRoute::Forward);
+    assert_eq!(tags.route(token, false, first, 4, 9), ButtonRoute::Suppress);
+    assert_eq!(tags.route(token, false, latest, 4, 9), ButtonRoute::Forward);
+}
+
 #[test]
 fn micro_movement_replays_each_physical_endpoint_and_finishes_at_release() {
     let (x, y, width, height) = unsafe {
@@ -44,7 +150,7 @@ fn micro_movement_replays_each_physical_endpoint_and_finishes_at_release() {
 #[test]
 fn stationary_click_uses_two_buttons_without_moving_the_pointer() {
     let mut tags = Tags::default();
-    let token = tags.normal(74);
+    let (token, time) = tags.normal(1, 74, 1, 7, 100);
     let events = static_pair(token);
     for (event, flag) in events
         .iter()
@@ -53,14 +159,14 @@ fn stationary_click_uses_two_buttons_without_moving_the_pointer() {
         let mouse = unsafe { event.Anonymous.mi };
         assert_eq!(mouse.dwFlags, flag);
         assert_eq!(mouse.dwExtraInfo, token as usize);
-        assert_eq!(tags.trace_id(mouse.dwExtraInfo as u32), Some(74));
+        assert_eq!(tags.trace_id(mouse.dwExtraInfo as u32, time), Some(74));
     }
     // Capture can move from a menu to the taskbar, and UP can reenter before
-    // CallNextHookEx returns for DOWN. Ordinary injected events always pass.
-    assert_eq!(tags.route(token, true, 1), ButtonRoute::Forward);
-    assert_eq!(tags.route(token, false, 2), ButtonRoute::Forward);
-    assert_eq!(tags.route(token, true, 3), ButtonRoute::Forward);
-    assert_eq!(tags.trace_id(0), None);
+    // CallNextHookEx returns for DOWN. Deliver the matching UP once.
+    assert_eq!(tags.route(token, true, time, 1, 7), ButtonRoute::Forward);
+    assert_eq!(tags.route(token, false, time, 2, 9), ButtonRoute::Forward);
+    assert_eq!(tags.route(token, false, time, 2, 9), ButtonRoute::Suppress);
+    assert_eq!(tags.trace_id(0, time), None);
 }
 
 #[test]
@@ -119,7 +225,7 @@ fn one_inserted_event_repairs_only_up_once_even_when_it_fails() {
             0,
             8,
             70,
-            &static_pair(81),
+            &partial_events(&right, 0),
             || None,
             |events| {
                 calls += 1;
@@ -133,11 +239,13 @@ fn one_inserted_event_repairs_only_up_once_even_when_it_fails() {
                         let mouse = unsafe { events[0].Anonymous.mi };
                         assert_eq!(mouse.dwFlags, MOUSEEVENTF_RIGHTUP);
                         let token = mouse.dwExtraInfo as u32;
-                        assert_ne!(token, 81);
                         let mut state = right.lock().unwrap();
-                        assert_eq!(state.tags.trace_id(token), Some(70));
+                        assert_eq!(state.tags.trace_id(token, 0), Some(70));
                         if repair_succeeds {
-                            assert_eq!(state.tags.route(token, false, 0), ButtonRoute::Forward);
+                            assert_eq!(
+                                state.tags.route(token, false, 0, 0, 0),
+                                ButtonRoute::Forward
+                            );
                             (1, None)
                         } else {
                             (0, Some(5))
@@ -181,10 +289,14 @@ fn partial_pair_never_releases_a_new_physical_or_forwarded_owner() {
     assert_eq!(failure.inserted, Some(1));
 
     let mut tags = Tags::default();
-    let first = tags.repair(300, 4, 2, None).unwrap();
-    let second = tags.repair(300, 6, 3, None).unwrap();
-    assert_eq!(tags.route(first, false, 3), ButtonRoute::Superseded(300));
-    assert_eq!(tags.route(second, false, 3), ButtonRoute::Forward);
+    let first = tags.repair(300, 4, 2, None, 99).unwrap();
+    let (_, time) = accepted_down(&mut tags, 3, 0);
+    let second = tags.repair(300, 6, 3, None, time).unwrap();
+    assert_eq!(
+        tags.route(first, false, 0, 3, 0),
+        ButtonRoute::Superseded(300)
+    );
+    assert_eq!(tags.route(second, false, 0, 3, 0), ButtonRoute::Forward);
 }
 
 #[test]
@@ -199,7 +311,7 @@ fn partial_micro_movement_restores_only_an_unchanged_pointer_and_route() {
         (down, 5, false, false),
     ] {
         let state = Mutex::new(ButtonStream::default());
-        let mut events = static_pair(73);
+        let mut events = partial_events(&state, 5);
         let mut original_up = unsafe { events[1].Anonymous.mi };
         original_up.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         original_up.dx = 893;
@@ -227,14 +339,20 @@ fn partial_micro_movement_restores_only_an_unchanged_pointer_and_route() {
                         (mouse.dwFlags, mouse.dx, mouse.dy),
                         (original_up.dwFlags, 893, 1234)
                     );
-                    assert!(state.tags.allow_move(token, 0, activity));
+                    assert_eq!(
+                        state.tags.move_route(token, 0, 0, activity),
+                        ButtonRoute::Forward
+                    );
                 } else {
                     assert_eq!(
                         (mouse.dwFlags, mouse.dx, mouse.dy),
                         (MOUSEEVENTF_RIGHTUP, 0, 0)
                     );
                 }
-                assert_eq!(state.tags.route(token, false, 0), ButtonRoute::Forward);
+                assert_eq!(
+                    state.tags.route(token, false, 0, 0, activity),
+                    ButtonRoute::Forward
+                );
                 (1, None)
             },
         )
@@ -247,11 +365,15 @@ fn partial_micro_movement_restores_only_an_unchanged_pointer_and_route() {
 fn delayed_repair_movement_cannot_override_new_input_even_after_button_up() {
     for (generation, activity) in [(2, 24), (3, 23)] {
         let mut tags = Tags::default();
-        let repair = tags.repair(300, 5, 2, Some(23)).unwrap();
-        assert_eq!(tags.route(repair, false, 2), ButtonRoute::Forward);
-        assert_eq!(tags.trace_id(repair), Some(5));
-        assert!(!tags.allow_move(repair, generation, activity));
-        assert_eq!(tags.trace_id(repair), None);
+        let (_, time) = accepted_down(&mut tags, 2, 23);
+        let repair = tags.repair(300, 5, 2, Some(23), time).unwrap();
+        assert_eq!(tags.route(repair, false, 0, 2, 23), ButtonRoute::Forward);
+        assert_eq!(tags.trace_id(repair, 0), Some(5));
+        assert_eq!(
+            tags.move_route(repair, 0, generation, activity),
+            ButtonRoute::Suppress
+        );
+        assert_eq!(tags.trace_id(repair, 0), None);
     }
 }
 
@@ -259,16 +381,18 @@ fn delayed_repair_movement_cannot_override_new_input_even_after_button_up() {
 fn regular_clicks_keep_working_when_repair_callbacks_are_missing() {
     let mut tags = Tags::default();
     let mut waiting = Vec::new();
-    while let Some(repair) = tags.repair(300, 8, 1, None) {
+    while let Some(repair) = tags.repair(300, 8, 1, None, 99) {
         waiting.push(repair);
     }
-    let normal = tags.normal(10);
-    assert_eq!(tags.route(normal, true, 1), ButtonRoute::Forward);
-    assert_eq!(tags.route(normal, false, 1), ButtonRoute::Forward);
+    let (normal, time) = accepted_down(&mut tags, 1, 0);
+    assert_eq!(tags.route(normal, false, time, 1, 0), ButtonRoute::Forward);
     for repair in waiting {
-        assert_eq!(tags.route(repair, false, 2), ButtonRoute::Superseded(300));
+        assert_eq!(
+            tags.route(repair, false, 0, 2, 0),
+            ButtonRoute::Superseded(300)
+        );
     }
-    assert!(tags.repair(300, 12, 2, None).is_some());
+    assert!(tags.repair(300, 12, 2, None, time).is_some());
 }
 
 #[test]
@@ -436,9 +560,9 @@ fn a_queued_repair_rejected_by_the_hook_reports_its_gesture_once_after_unlock() 
         observed.push(*issue);
     };
     // Neither an unrelated DOWN nor a repeated UP owns this diagnosis.
-    assert!(!route_button(&state, queued_up, true, &mut report));
-    assert!(!route_button(&state, queued_up, false, &mut report));
-    assert!(!route_button(&state, queued_up, false, &mut report));
+    assert!(!route_button(&state, queued_up, true, 0, &mut report));
+    assert!(!route_button(&state, queued_up, false, 0, &mut report));
+    assert!(!route_button(&state, queued_up, false, 0, &mut report));
     let [issue] = observed.as_slice() else {
         panic!("one rejection expected")
     };

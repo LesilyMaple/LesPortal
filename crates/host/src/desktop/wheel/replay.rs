@@ -24,7 +24,7 @@ use windows_sys::Win32::{
 };
 
 const MAX_REDIRECT_AGE: Duration = Duration::from_millis(250);
-static PHYSICAL_PRESSES: AtomicUsize = AtomicUsize::new(0);
+static INPUT_ACTIVITY: AtomicUsize = AtomicUsize::new(0);
 
 mod tokens;
 use tokens::{ButtonRoute, Tags};
@@ -47,37 +47,58 @@ struct ButtonStream {
 }
 
 thread_local! {
-    // The hook and the directed-message worker share only short, nonblocking
-    // state transitions. Never call SendInput or user-window code under this lock.
+    // The hook and both workers share the same button stream. Never call
+    // SendInput or synchronously message a target window under this lock.
     static RIGHT: Arc<Mutex<ButtonStream>> = Arc::default();
-    static INPUT_ACTIVITY: Cell<usize> = const { Cell::new(0) };
+    static LAST_POINTER: Cell<Option<Point>> = const { Cell::new(None) };
 }
 
 pub(super) fn note_input_activity() {
-    INPUT_ACTIVITY.set(INPUT_ACTIVITY.get().wrapping_add(1));
+    INPUT_ACTIVITY.fetch_add(1, Ordering::Release);
 }
 
-pub(super) fn allow_tagged_move(extra: usize) -> bool {
+fn input_activity() -> usize {
+    INPUT_ACTIVITY.load(Ordering::Acquire)
+}
+
+pub(super) fn note_mouse_activity(message: u32, point: Point) {
+    if LAST_POINTER.with(|last| mouse_activity_changed(last, message, point)) {
+        note_input_activity();
+    }
+}
+
+fn mouse_activity_changed(last: &Cell<Option<Point>>, message: u32, point: Point) -> bool {
+    // Windows may report another MOVE at the physical UP coordinates. A
+    // movement away and back still supersedes an outstanding click.
+    let previous = last.replace(Some(point));
+    message != WM_MOUSEMOVE || previous != Some(point)
+}
+
+pub(super) fn allow_tagged_move(extra: usize, time: u32) -> bool {
     RIGHT.with(|right| {
-        let mut state = right.lock().unwrap();
-        let generation = state.generation;
-        state
-            .tags
-            .allow_move(extra as u32, generation, INPUT_ACTIVITY.get())
+        let route = {
+            let mut state = right.lock().unwrap();
+            let generation = state.generation;
+            state
+                .tags
+                .move_route(extra as u32, time, generation, input_activity())
+        };
+        forward(route, super::diagnostics::report_from_hook)
     })
 }
 
-pub(super) fn tagged(extra: usize) -> Option<usize> {
+pub(super) fn tagged(extra: usize, time: u32) -> Option<usize> {
     let token = u32::try_from(extra).ok()?;
-    RIGHT.with(|right| right.lock().unwrap().tags.trace_id(token))
+    RIGHT.with(|right| right.lock().unwrap().tags.trace_id(token, time))
 }
 
-pub(super) fn allow_tagged(extra: usize, down: bool) -> bool {
+pub(super) fn allow_tagged(extra: usize, down: bool, time: u32) -> bool {
     RIGHT.with(|right| {
         route_button(
             right,
             extra as u32,
             down,
+            time,
             super::diagnostics::report_from_hook,
         )
     })
@@ -87,21 +108,33 @@ fn route_button(
     right: &Mutex<ButtonStream>,
     token: u32,
     down: bool,
+    time: u32,
     report: impl FnOnce(&ReplayFailure),
 ) -> bool {
     let route = {
         let mut state = right.lock().unwrap();
         let generation = state.generation;
-        state.tags.route(token, down, generation)
+        state
+            .tags
+            .route(token, down, time, generation, input_activity())
     };
+    forward(route, report)
+}
+
+fn forward(route: ButtonRoute, report: impl FnOnce(&ReplayFailure)) -> bool {
     match route {
         ButtonRoute::Forward => true,
         ButtonRoute::Suppress => false,
-        ButtonRoute::Superseded(id) => {
+        ButtonRoute::Superseded(id) | ButtonRoute::PairSuperseded(id) => {
+            let repair = matches!(route, ButtonRoute::Superseded(_));
             report(&ReplayFailure {
                 id,
-                stage: "partial_superseded",
-                inserted: Some(1),
+                stage: if repair {
+                    "partial_superseded"
+                } else {
+                    "native_superseded"
+                },
+                inserted: repair.then_some(1),
                 win32: None,
                 stale: true,
             });
@@ -126,10 +159,6 @@ pub(super) fn note_forwarded_right(down: bool) {
         state.generation = state.generation.wrapping_add(1);
         state.forwarded_down = down;
     });
-}
-
-pub(super) fn note_physical_press() {
-    PHYSICAL_PRESSES.fetch_add(1, Ordering::Release);
 }
 
 fn mouse_input(flags: u32, token: u32) -> INPUT {
@@ -196,7 +225,6 @@ pub(super) struct Click {
     id: usize,
     trace: usize,
     queued: Instant,
-    presses: usize,
     generation: usize,
     foreground: usize,
     activity: usize,
@@ -217,10 +245,9 @@ impl Click {
             id,
             trace,
             queued: Instant::now(),
-            presses: PHYSICAL_PRESSES.load(Ordering::Acquire),
             generation: RIGHT.with(|right| right.lock().unwrap().generation),
             foreground: unsafe { GetForegroundWindow() } as usize,
-            activity: INPUT_ACTIVITY.get(),
+            activity: input_activity(),
         }
     }
 
@@ -246,15 +273,27 @@ impl Click {
         Ok(self.up.point == Point(point.x, point.y))
     }
 
-    fn current(&self, foreground: usize, stopping: &AtomicBool) -> bool {
+    fn input_current(&self, stopping: &AtomicBool) -> bool {
         !stopping.load(Ordering::Acquire)
             && self.queued.elapsed() <= MAX_REDIRECT_AGE
-            && self.presses == PHYSICAL_PRESSES.load(Ordering::Acquire)
-            && foreground == unsafe { GetForegroundWindow() } as usize
+            && self.activity == input_activity()
     }
 
-    pub(super) fn submit(
+    fn current(&self, foreground: usize, stopping: &AtomicBool) -> bool {
+        self.input_current(stopping) && foreground == unsafe { GetForegroundWindow() } as usize
+    }
+
+    pub(super) fn queue(self, worker: &mpsc::Sender<Click>) {
+        timing::mark(self.trace, "replay_queued");
+        if let Err(error) = worker.send(self) {
+            timing::mark(error.0.trace, "replay_failed");
+            super::diagnostics::report_from_hook(&error.0.failure("replay_queue_closed", false));
+        }
+    }
+
+    fn submit(
         self,
+        right: &Mutex<ButtonStream>,
         directed: &mpsc::Sender<Click>,
         stopping: &AtomicBool,
     ) -> Result<(), ReplayFailure> {
@@ -275,7 +314,7 @@ impl Click {
             && self.up == Endpoint::capture(self.up.point)
             && let Some(events) = Self::native_events(self.down.point, self.up.point, 0)
         {
-            return RIGHT.with(|right| self.submit_native(right, stopping, events));
+            return self.submit_native(right, stopping, events);
         }
         timing::mark(self.trace, "direct_queued");
         directed
@@ -289,9 +328,13 @@ impl Click {
         stopping: &AtomicBool,
         mut events: [INPUT; 2],
     ) -> Result<(), ReplayFailure> {
+        if !self.current(self.foreground, stopping) || !self.cursor_at_release()? {
+            return Err(self.failure("native_superseded", true));
+        }
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
         let generation = {
             let mut state = right.lock().unwrap();
-            if !self.current(self.foreground, stopping)
+            if !self.input_current(stopping)
                 || state.generation != self.generation
                 || state.physical_down
                 || state.forwarded_down
@@ -299,10 +342,15 @@ impl Click {
                 return Err(self.failure("native_superseded", true));
             }
             state.generation = state.generation.wrapping_add(1);
-            let token = state.tags.normal(self.trace);
+            let generation = state.generation;
+            let (token, time) =
+                state
+                    .tags
+                    .normal(self.id, self.trace, generation, self.activity, now);
             for event in &mut events {
                 let mut mouse = unsafe { event.Anonymous.mi };
                 mouse.dwExtraInfo = token as usize;
+                mouse.time = time;
                 event.Anonymous.mi = mouse;
             }
             state.generation
@@ -320,7 +368,6 @@ impl Click {
 
     fn repair_move_activity(&self, stopping: &AtomicBool) -> Option<usize> {
         if self.down.point == self.up.point
-            || INPUT_ACTIVITY.get() != self.activity
             || !self.current(self.foreground, stopping)
             || self.up != Endpoint::capture(self.up.point)
             || !self.target.still_at(self.down.point)
@@ -340,7 +387,7 @@ impl Click {
             self.down.point,
             Point(cursor.x, cursor.y),
             self.activity,
-            INPUT_ACTIVITY.get(),
+            input_activity(),
         )
     }
 
@@ -418,13 +465,13 @@ impl Click {
                     self.failure("direct_superseded", true)
                 }
             })?;
-        if !self.cursor_at_release()? {
+        if !current() || !self.cursor_at_release()? {
             return Err(self.failure("direct_superseded", true));
         }
         post_directed(
             right,
             self.generation,
-            || self.current(foreground.get(), stopping),
+            || self.input_current(stopping),
             down.as_ref().map(|event| || self.target.post_button(event)),
             || self.target.post_button(&up),
             || self.target.recipient_valid(),
@@ -525,7 +572,9 @@ fn submit_pair(
                 }
                 state
                     .tags
-                    .repair(id, trace, generation, activity)
+                    .repair(id, trace, generation, activity, unsafe {
+                        events[0].Anonymous.mi.time
+                    })
                     .ok_or_else(|| failure("partial_repair_capacity", 1, code, false))?
             };
             let mut release = mouse_input(MOUSEEVENTF_RIGHTUP, repair);
@@ -550,12 +599,37 @@ fn submit_pair(
 pub(super) fn start(
     reporter: Reporter,
     stopping: Arc<AtomicBool>,
+) -> Result<(mpsc::Sender<Click>, [JoinHandle<()>; 2]), String> {
+    let right = RIGHT.with(Arc::clone);
+    let direct_state = right.clone();
+    let direct_stopping = stopping.clone();
+    let (directed, direct_worker) =
+        start_worker("lesportal-wheel-direct", reporter.clone(), move |click| {
+            click.direct(&direct_state, &direct_stopping)
+        })?;
+    // Hit testing and activation of a redirected click can wait for another
+    // application's UI thread. Keep those waits off the ordinary replay queue.
+    let native = start_worker("lesportal-wheel-replay", reporter, move |click| {
+        click.submit(&right, &directed, &stopping)
+    });
+    match native {
+        Ok((send, worker)) => Ok((send, [worker, direct_worker])),
+        Err(error) => {
+            let _ = direct_worker.join();
+            Err(error)
+        }
+    }
+}
+
+fn start_worker(
+    name: &'static str,
+    reporter: Reporter,
+    process: impl Fn(Click) -> Result<(), ReplayFailure> + Send + 'static,
 ) -> Result<(mpsc::Sender<Click>, JoinHandle<()>), String> {
     let (send, clicks) = mpsc::channel::<Click>();
     let (ready, startup) = mpsc::sync_channel(1);
-    let right = RIGHT.with(Arc::clone);
     let worker = thread::Builder::new()
-        .name("lesportal-wheel-replay".into())
+        .name(name.into())
         .spawn(move || {
             let previous =
                 unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -567,9 +641,10 @@ pub(super) fn start(
                 return;
             }
             for click in clicks {
-                if let Err(failure) = click.direct(&right, &stopping) {
+                let trace = click.trace;
+                if let Err(failure) = process(click) {
                     timing::mark(
-                        click.trace,
+                        trace,
                         if failure.stale {
                             "replay_superseded"
                         } else {

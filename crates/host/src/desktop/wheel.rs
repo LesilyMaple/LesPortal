@@ -310,7 +310,7 @@ fn run(
     let dispatch = dispatch_worker(commands, notices.clone())?;
     let (replay_reporter, log_worker) =
         diagnostics::Reporter::start(platform_dir, notices.clone()).map_err(|e| e.to_string())?;
-    let (replay, worker) = replay::start(replay_reporter.clone(), stopping.clone())?;
+    let (replay, workers) = replay::start(replay_reporter.clone(), stopping.clone())?;
     let integrity = target::host_integrity().ok_or(zh!("wheel.runtime.integrity"))?;
     let shell = ShellMonitor::start(tray_owner)?;
     unsafe {
@@ -400,8 +400,10 @@ fn run(
         }
         stopping.store(true, Ordering::Release);
         DRIVER.take(); // Disconnect the replay queue; hooks still route in-flight releases.
-        pump_sent_until(|| worker.is_finished());
-        let _ = worker.join();
+        pump_sent_until(|| workers.iter().all(|worker| worker.is_finished()));
+        for worker in workers {
+            let _ = worker.join();
+        }
         drop(capture_observer);
         super::selection::hooks_running(false);
         UnhookWindowsHookEx(mouse);
