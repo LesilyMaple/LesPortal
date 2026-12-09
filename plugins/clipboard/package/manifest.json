@@ -2,7 +2,7 @@
   "manifestVersion": {"major": 1, "minor": 0},
   "pluginId": "org.lesportal.clipboard",
   "name": "剪贴板历史",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "publisher": {"name": "LesPortal"},
   "description": "从获得后台授权后记录文字、图片、文件路径。历史保存在本地便携目录，能读取该目录的人也可读取历史。通过浮窗查找、合并并粘贴回原窗口。",
   "license": "NOASSERTION",

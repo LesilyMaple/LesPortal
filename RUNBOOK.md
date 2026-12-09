@@ -1,6 +1,6 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-12-07。此处提供 Windows x64 脚本动作、中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
+> 更新于 2026-12-09。此处提供 Windows x64 脚本动作、中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
 
 ## 构建后同步桌面程序
 
@@ -24,6 +24,19 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 
 ```powershell
 .\lesportal-host.exe --dev-plugin .\lesportal-example.exe
+```
+
+## 剪贴板历史 1.0.2
+
+在「插件管理 → 剪贴板历史 → 选择升级 ZIP」导入 [Windows x64 升级包](target/clipboard-releases/1.0.2/LesPortal-Clipboard-1.0.2-win-x64.zip)。此次更新历史窗口，可以继续使用已安装的 Host。升级后重新呼出窗口，核对图文混排、窄窗及跨分类勾选。[实机验收步骤与预期](plugins/clipboard/README.md#用户实机验收)
+
+ZIP 的 SHA-256 为 `E2228B314E583DF18B9A722A1F397D5FD9988A0DC7BACD2270643F97E28A7E78`。包内清单与仓库文件逐字节一致，程序的 SHA-256 与本次 Windows x64 Release 产物一致。
+
+在项目根目录的 MSVC x64 环境构建，使用已有 SDK 打包到新的 ZIP 路径。
+
+```bat
+cargo build -p lesportal-clipboard --bin lesportal-clipboard --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -j 6
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Plugin.ps1 -Manifest plugins\clipboard\package\manifest.json -Executable target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-clipboard.exe -OutputZip target\clipboard-releases\rebuild\LesPortal-Clipboard-1.0.2-win-x64.zip -Sdk target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-sdk.exe
 ```
 
 ## 脚本动作 1.1.1
