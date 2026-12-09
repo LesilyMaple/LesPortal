@@ -84,26 +84,6 @@ impl LibraryWindow {
         if let Some(operation) = status.operation {
             facts = facts.child(fact(zh!("detail.currentOperation"), operation, cx));
         }
-        if !manifest.actions.is_empty() {
-            let callable = if ready {
-                manifest
-                    .actions
-                    .iter()
-                    .filter(|a| {
-                        self.state
-                            .action_dependency_issue(id, &a.action_id)
-                            .is_none()
-                    })
-                    .count()
-            } else {
-                0
-            };
-            facts = facts.child(fact(
-                zh!("detail.callable"),
-                format!("{callable} / {}", manifest.actions.len()),
-                cx,
-            ));
-        }
         if let Some(background) = self.background_status(package) {
             facts = facts.child(fact(zh!("detail.background"), background, cx));
         }
@@ -163,7 +143,8 @@ impl LibraryWindow {
             .flex()
             .flex_col()
             .gap(main_style::CARD_GAP)
-            .child(summary);
+            .child(summary)
+            .child(self.plugin_actions_card(package, cx));
         if ordinary {
             let mut policies = self
                 .surfaces

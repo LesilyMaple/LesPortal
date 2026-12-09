@@ -219,7 +219,7 @@ impl ActivityState {
         Ok(())
     }
 
-    pub(super) fn risk_policy(
+    pub(crate) fn risk_policy(
         &self,
         package: &InstalledPackage,
         action: &lesportal_protocol::ActionDefinition,

@@ -379,6 +379,7 @@ impl LibraryWindow {
             .flex_col()
             .gap(main_style::CARD_GAP)
             .child(self.plugin_settings_overview(package, cx))
+            .child(self.plugin_actions_card(package, cx))
             .child(self.plugin_settings_body(package, &panel_index, cx))
     }
 
