@@ -4,13 +4,17 @@
 
 ## 构建后同步桌面程序
 
+构建前按可执行文件路径确认当前会话中本项目的 `lesportal-desktop.exe` 或 `lesportal-host.exe` 是否在运行。若在运行，记下启动路径、工作目录和参数，退出该实例并等到进程结束，再执行构建命令。
+
 每次本机构建成功产出 Host 后，执行 [桌面同步脚本](scripts/Update-Desktop.ps1)。将本次构建中包含 `lesportal-host.exe` 的目录传给 `-BuildDirectory`。例如在项目根目录使用 M4 产物：
 
 ```bat
 C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Update-Desktop.ps1 -BuildDirectory target\m4-build\cargo\x86_64-pc-windows-msvc\release
 ```
 
-脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。桌面只同步打开平台主窗口的「LesPortal」快捷方式。脚本回读该快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。若运行中的程序占用文件导致同步失败，待用户完全退出后重跑同步命令。
+脚本将 Host 更新到原桌面便携目录的 `lesportal-desktop.exe`，继续使用该目录下的数据库和插件。桌面只同步打开平台主窗口的「LesPortal」快捷方式。脚本回读该快捷方式，核对启动路径、工作目录、参数和 Host 的 SHA-256。
+
+如果构建前退出了 LesPortal，构建成功并完成适用的桌面同步与校验后，按记录的启动方式重新打开。构建前未运行、构建失败或同步校验失败时，保持关闭。
 
 ## 从命令行打开开发模式
 
