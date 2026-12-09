@@ -20,20 +20,8 @@ impl LibraryWindow {
                 ))
     }
 
-    pub(super) fn upgrade_panel(
-        &self,
-        id: &str,
-        progress: &UpgradeView,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::Div {
-        let phase = &progress.phase;
-        let stop = self
-            .state
-            .sessions
-            .get(id)
-            .and_then(|s| s.force_stop.as_ref());
-        let can_cancel = self.can_cancel_upgrade(id, phase);
-        let title = match phase {
+    pub(super) fn upgrade_phase_title(&self, id: &str, phase: UpgradePhase) -> &'static str {
+        match phase {
             UpgradePhase::Inspecting => lesportal_ui::zh!("host.upgrade.inspecting"),
             UpgradePhase::Preview => lesportal_ui::zh!("host.upgrade.preview"),
             UpgradePhase::Authorizing => lesportal_ui::zh!("host.upgrade.authorizing"),
@@ -55,7 +43,23 @@ impl LibraryWindow {
             UpgradePhase::Completed => lesportal_ui::zh!("host.upgrade.complete"),
             UpgradePhase::RolledBack => lesportal_ui::zh!("host.upgrade.rolledBack"),
             UpgradePhase::RecoveryFailed => lesportal_ui::zh!("host.upgrade.failed"),
-        };
+        }
+    }
+
+    pub(super) fn upgrade_panel(
+        &self,
+        id: &str,
+        progress: &UpgradeView,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let phase = &progress.phase;
+        let stop = self
+            .state
+            .sessions
+            .get(id)
+            .and_then(|s| s.force_stop.as_ref());
+        let can_cancel = self.can_cancel_upgrade(id, phase);
+        let title = self.upgrade_phase_title(id, *phase);
         let mut panel = div()
             .flex()
             .flex_col()

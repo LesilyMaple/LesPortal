@@ -8,8 +8,15 @@ pub(super) enum RowAction {
     Details,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Availability {
+    Available,
+    Partial,
+    Unavailable,
+}
+
 pub(in crate::library_ui) struct Summary {
-    pub(in crate::library_ui) availability: &'static str,
+    availability: Availability,
     pub(in crate::library_ui) session_state: &'static str,
     pub(in crate::library_ui) operation: Option<String>,
     pub(super) action: RowAction,
@@ -17,6 +24,14 @@ pub(in crate::library_ui) struct Summary {
 }
 
 impl Summary {
+    pub(in crate::library_ui) fn availability_label(&self) -> &'static str {
+        match self.availability {
+            Availability::Available => zh!("manager.available"),
+            Availability::Partial => zh!("manager.partial"),
+            Availability::Unavailable => zh!("manager.unavailable"),
+        }
+    }
+
     pub(super) fn row_text(&self, enabled: bool) -> String {
         let enabled_state = if enabled {
             zh!("detail.enabled")
@@ -34,7 +49,7 @@ impl Summary {
         }
         fields.push(enabled_state);
         if enabled || self.operation.is_some() {
-            fields.extend([self.availability, self.session_state]);
+            fields.extend([self.availability_label(), self.session_state]);
         }
         fields.extend(self.note);
         fields.join(" · ")
@@ -42,6 +57,103 @@ impl Summary {
 }
 
 impl LibraryWindow {
+    pub(in crate::library_ui) fn plugin_settings_status(
+        &self,
+        package: &InstalledPackage,
+    ) -> Option<String> {
+        let id = &package.manifest.plugin_id;
+        let summary = self.manager_summary(package);
+        if let Some(operation) = summary.operation.as_deref() {
+            if !self.state.pending_uninstalls.contains_key(id)
+                && package.pending_uninstall.is_none()
+                && let Some(upgrade) = self.state.upgrades.get(id)
+                && !matches!(
+                    upgrade.phase,
+                    UpgradePhase::Completed | UpgradePhase::RolledBack
+                )
+            {
+                return Some(self.upgrade_phase_title(id, upgrade.phase).into());
+            }
+            let progress = operation
+                .strip_prefix(zh!("manager.disabled"))
+                .and_then(|rest| rest.strip_prefix(" · "))
+                .unwrap_or(operation);
+            return Some(progress.to_owned());
+        }
+        if !package.enabled {
+            return None;
+        }
+        let session = if !self.state.sessions.contains_key(id)
+            && package
+                .manifest
+                .runtime
+                .as_ref()
+                .is_some_and(|r| r.mode == "onDemand")
+            && summary.availability != Availability::Unavailable
+        {
+            zh!("host.runtime.onDemand")
+        } else {
+            summary.session_state
+        };
+        Some(format!("{} · {session}", summary.availability_label()))
+    }
+
+    pub(in crate::library_ui) fn plugin_settings_issues(
+        &self,
+        package: &InstalledPackage,
+    ) -> Vec<String> {
+        let id = &package.manifest.plugin_id;
+        let mut issues = self.package_issues(package);
+        if let Some(upgrade) = self.state.upgrades.get(id)
+            && upgrade.phase == UpgradePhase::RecoveryFailed
+            && !upgrade.detail.is_empty()
+            && !issues.contains(&upgrade.detail)
+        {
+            issues.push(upgrade.detail.clone());
+        }
+        issues
+    }
+
+    pub(in crate::library_ui) fn package_issues(&self, package: &InstalledPackage) -> Vec<String> {
+        let id = &package.manifest.plugin_id;
+        let session = self.state.sessions.get(id);
+        let mut issues = Vec::new();
+        let mut push = |reason: String| {
+            if !issues.contains(&reason) {
+                issues.push(reason);
+            }
+        };
+        if let Some(reason) = self.state.issues.get(id) {
+            push(reason.clone());
+        }
+        if !package.unavailable_settings.is_empty() || !package.unavailable_configs.is_empty() {
+            push(format!(
+                zh!("detail.needsRepair"),
+                settings = package.unavailable_settings.len(),
+                configs = package.unavailable_configs.len(),
+            ));
+        }
+        if let Some(SessionPhase::Failed(reason)) = session.map(|s| &s.phase) {
+            push(reason.clone());
+        }
+        if let Some(reason) = self.state.dependency_issue(id) {
+            push(reason);
+        } else {
+            for action in &package.manifest.actions {
+                if let Some(reason) = self.state.action_dependency_issue(id, &action.action_id) {
+                    push(reason);
+                }
+            }
+        }
+        if self.state.pending_uninstalls.contains_key(id)
+            && let Some(ForceStopState::Failed(reason)) =
+                session.and_then(|s| s.force_stop.as_ref())
+        {
+            push(reason.clone());
+        }
+        issues
+    }
+
     pub(in crate::library_ui) fn manager_summary(&self, package: &InstalledPackage) -> Summary {
         let manifest = &package.manifest;
         let id = &manifest.plugin_id;
@@ -65,11 +177,11 @@ impl LibraryWindow {
             || whole_dependency
             || unavailable_actions > 0 && unavailable_actions == manifest.actions.len()
         {
-            (zh!("manager.unavailable"), RowAction::Inspect)
+            (Availability::Unavailable, RowAction::Inspect)
         } else if unavailable_actions > 0 {
-            (zh!("manager.partial"), RowAction::Inspect)
+            (Availability::Partial, RowAction::Inspect)
         } else {
-            (zh!("manager.available"), RowAction::Disable)
+            (Availability::Available, RowAction::Disable)
         };
         let session_state = match phase {
             Some(SessionPhase::Starting) => zh!("manager.processStarting"),

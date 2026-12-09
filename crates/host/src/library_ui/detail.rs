@@ -75,7 +75,11 @@ impl LibraryWindow {
                 },
                 cx,
             ))
-            .child(fact(zh!("detail.availability"), status.availability, cx))
+            .child(fact(
+                zh!("detail.availability"),
+                status.availability_label(),
+                cx,
+            ))
             .child(fact(zh!("detail.sessionState"), status.session_state, cx));
         if let Some(operation) = status.operation {
             facts = facts.child(fact(zh!("detail.currentOperation"), operation, cx));
@@ -104,23 +108,12 @@ impl LibraryWindow {
             facts = facts.child(fact(zh!("detail.background"), background, cx));
         }
         let mut summary = self.surfaces.card(cx).child(heading).child(facts);
-        if let Some(reason) = self.state.issues.get(id) {
-            summary = summary.child(Label::new(reason.clone()).text_color(cx.theme().danger));
-        }
-        if !package.unavailable_settings.is_empty() || !package.unavailable_configs.is_empty() {
+        for (index, reason) in self.package_issues(package).into_iter().enumerate() {
             summary = summary.child(
-                Label::new(format!(
-                    zh!("detail.needsRepair"),
-                    settings = package.unavailable_settings.len(),
-                    configs = package.unavailable_configs.len(),
-                ))
-                .text_color(cx.theme().danger),
+                Label::new(reason)
+                    .id(("detail-package-issue", index))
+                    .text_color(cx.theme().danger),
             );
-        }
-        if let Some(SessionPhase::Failed(reason)) = session.map(|s| &s.phase)
-            && self.state.issues.get(id) != Some(reason)
-        {
-            summary = summary.child(Label::new(reason.clone()).text_color(cx.theme().danger));
         }
         if package.enabled
             && !ready
@@ -128,22 +121,7 @@ impl LibraryWindow {
         {
             summary = summary.child(Label::new(self.package_status(package)));
         }
-        if let Some(reason) = self.state.dependency_issue(id) {
-            summary = summary.child(Label::new(reason).text_color(cx.theme().danger));
-        } else {
-            for action in &manifest.actions {
-                if let Some(reason) = self.state.action_dependency_issue(id, &action.action_id) {
-                    summary = summary.child(Label::new(reason).text_color(cx.theme().danger));
-                }
-            }
-        }
         if waiting {
-            if let Some(ForceStopState::Failed(reason)) =
-                session.and_then(|s| s.force_stop.as_ref())
-                && self.state.issues.get(id) != Some(reason)
-            {
-                summary = summary.child(Label::new(reason.clone()).text_color(cx.theme().danger));
-            }
             if let Some(target) = self.state.force_uninstall_target(id) {
                 summary = summary.child(self.force_uninstall(package, target, cx));
             }

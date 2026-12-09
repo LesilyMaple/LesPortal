@@ -291,38 +291,94 @@ impl LibraryWindow {
             )
     }
 
+    fn plugin_settings_overview(&self, package: &InstalledPackage, cx: &mut Context<Self>) -> Div {
+        let manifest = &package.manifest;
+        let scale = self.manager.text_scale;
+        let badge = div()
+            .rounded(main_style::STATUS_RADIUS)
+            .bg(self.surfaces.badge)
+            .px_2()
+            .py_0p5()
+            .child(
+                Label::new(if package.enabled {
+                    zh!("detail.enabled")
+                } else {
+                    zh!("detail.disabled")
+                })
+                .text_size(main_style::AUXILIARY * scale)
+                .line_height(px(20.) * scale),
+            );
+        let heading = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Label::new(manifest.name.clone())
+                    .min_w_0()
+                    .max_w_full()
+                    .text_size(main_style::PAGE_TITLE * scale)
+                    .line_height(px(32.) * scale)
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+            )
+            .child(badge);
+        let mut overview = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .whitespace_normal()
+            .gap_2()
+            .child(heading);
+        let description = manifest.description.trim();
+        if !description.is_empty() {
+            overview = overview.child(
+                Label::new(description.to_owned())
+                    .text_size(main_style::BODY * scale)
+                    .line_height(px(24.) * scale),
+            );
+        }
+        if let Some(status) = self.plugin_settings_status(package) {
+            overview = overview.child(
+                Label::new(status)
+                    .text_size(main_style::BODY * scale)
+                    .line_height(px(24.) * scale),
+            );
+        }
+        for (index, issue) in self.plugin_settings_issues(package).into_iter().enumerate() {
+            overview = overview.child(
+                Label::new(issue)
+                    .id(("plugin-settings-issue", index))
+                    .text_size(main_style::BODY * scale)
+                    .line_height(px(24.) * scale),
+            );
+        }
+        if let Some(line) = self.runtime_status_line(package) {
+            overview = overview.child(
+                line.text_size(main_style::BODY * scale)
+                    .line_height(px(24.) * scale),
+            );
+        }
+        overview.child(
+            Label::new(format!(
+                "{} · v{}",
+                manifest.publisher.name, manifest.version
+            ))
+            .text_size(main_style::AUXILIARY * scale)
+            .line_height(px(20.) * scale)
+            .text_color(cx.theme().muted_foreground),
+        )
+    }
+
     fn plugin_settings_page(&self, cx: &mut Context<Self>) -> Div {
         let Some(package) = self.package() else {
             return div();
         };
         let manifest = &package.manifest;
-        let mut card = self
-            .surfaces
-            .card(cx)
-            .child(
-                Label::new(format!(
-                    "{} · v{}",
-                    manifest.publisher.name, manifest.version
-                ))
-                .text_size(main_style::AUXILIARY),
-            )
-            .child(Label::new(self.package_status(package)))
-            .child(
-                Label::new(manifest.plugin_id.clone())
-                    .text_size(main_style::AUXILIARY)
-                    .text_color(cx.theme().muted_foreground),
-            );
-        if let Some(reason) = self.state.issues.get(&manifest.plugin_id) {
-            card = card.child(Label::new(reason.clone()).text_color(cx.theme().danger));
-        }
-        if let Some(line) = self.runtime_status_line(package) {
-            card = card.child(line);
-        }
         let mut body = div()
             .flex()
             .flex_col()
             .gap(main_style::CARD_GAP)
-            .child(card);
+            .child(self.plugin_settings_overview(package, cx));
         if manifest.plugin_id == AI_PROVIDER {
             body = body.child(self.settings_link(ShellPage::Ai, cx));
         }
@@ -488,14 +544,15 @@ impl Render for LibraryWindow {
             } else {
                 1.
             };
-            content = content
-                .child(
+            if !matches!(self.page, ShellPage::Plugin(_)) {
+                content = content.child(
                     Label::new(title)
                         .text_size(main_style::PAGE_TITLE * title_scale)
                         .line_height(px(32.) * title_scale)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                )
-                .child(self.shell_page(window, cx));
+                );
+            }
+            content = content.child(self.shell_page(window, cx));
             self.page.key()
         };
         let content_view = div()
