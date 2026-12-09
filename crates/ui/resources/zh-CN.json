@@ -378,7 +378,6 @@
   "invoke.objectRequired": "上下文动作必须声明对象输入。",
   "invoke.missingContext": "缺少必需的原始上下文 {source}。",
   "invoke.dismissed": "命令面板已关闭，本次风险确认已取消。",
-  "invoke.saved": "已保存。",
   "invoke.conflict": "{} 已由 {} / {}（{}）使用。请先解除原绑定或换用其他键位。",
   "invoke.original": "原动作",
   "config.missingAction": "当前清单未声明原动作 ID",

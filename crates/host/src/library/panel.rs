@@ -588,10 +588,14 @@ impl Library {
                 })(),
             ),
         };
-        if let Some(reply) = reply {
-            let _ = reply.try_send(result.clone());
+        // The initiating control presents its own result. Surface an error here
+        // only when no local receiver could take it.
+        if let Some(reply) = reply
+            && reply.try_send(result.clone()).is_ok()
+        {
+            return Ok(None);
         }
-        result.map(|()| Some(lesportal_ui::zh!("invoke.saved").into()))
+        result.map(|()| None)
     }
 
     fn bind_target(
