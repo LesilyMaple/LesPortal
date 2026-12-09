@@ -9,6 +9,13 @@ use gpui_kit::{
     px,
 };
 
+/// Main-window controls have a tighter radius than standalone plugin windows.
+pub const MAIN_CONTROL_RADIUS: Pixels = px(6.);
+
+pub fn main_window_button(id: impl Into<ElementId>) -> Button {
+    Button::new(id).rounded(MAIN_CONTROL_RADIUS)
+}
+
 /// Desktop controls keep a four-DIP pointer margin above and below their visible face.
 #[derive(Clone, Copy)]
 pub struct CompactControlSize {
@@ -84,7 +91,7 @@ pub fn compact_button<E: IntoElement>(
         .inset_0()
         .top(CompactControlSize::MARGIN)
         .bottom(CompactControlSize::MARGIN)
-        .rounded(px(6.))
+        .rounded(MAIN_CONTROL_RADIUS)
         .border_1()
         .border_color(stroke)
         .bg(fill)
@@ -93,11 +100,10 @@ pub fn compact_button<E: IntoElement>(
             face.group_hover(GROUP, |s| s.bg(hover))
                 .group_active(GROUP, |s| s.bg(pressed))
         });
-    let button = Button::new(id)
+    let button = main_window_button(id)
         .custom(ButtonCustomVariant::new(cx).foreground(foreground))
         .h(size.target_height())
         .min_w(px(44.))
-        .rounded(px(6.))
         .border_2()
         .border_color(theme.transparent)
         .shadow_none()

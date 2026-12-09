@@ -248,7 +248,7 @@ impl Editor {
     }
 
     pub(super) fn import_button(&self, cx: &mut Context<Self>) -> Button {
-        Button::new("import-actions")
+        self.button("import-actions")
             .outline()
             .small()
             .label("导入…")
@@ -258,7 +258,7 @@ impl Editor {
     }
 
     pub(super) fn export_button(&self, cx: &mut Context<Self>) -> Button {
-        Button::new("export-actions")
+        self.button("export-actions")
             .outline()
             .small()
             .label("导出…")
@@ -310,7 +310,7 @@ impl Editor {
     }
 
     pub(super) fn retry_sync_button(&self, cx: &mut Context<Self>) -> Button {
-        Button::new("retry-catalog-sync")
+        self.button("retry-catalog-sync")
             .outline()
             .small()
             .label("重试同步")
@@ -338,7 +338,7 @@ impl Editor {
                     .justify_between()
                     .flex_wrap()
                     .child(
-                        Button::new("leave-transfer")
+                        self.button("leave-transfer")
                             .outline()
                             .label(if self.embedded.is_some() && !self.editing {
                                 "返回脚本列表"

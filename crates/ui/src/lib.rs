@@ -11,7 +11,9 @@ mod layered_bitmap;
 mod material;
 mod scroll;
 mod titlebar;
-pub use compact::{CompactButtonStyle, CompactControlSize, compact_button};
+pub use compact::{
+    CompactButtonStyle, CompactControlSize, MAIN_CONTROL_RADIUS, compact_button, main_window_button,
+};
 #[cfg(windows)]
 pub use foreground::{foreground_window_handle, request_window_foreground};
 pub use input::Input;

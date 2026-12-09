@@ -8,10 +8,7 @@ use super::{
 use crate::model::{Script, Source};
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonVariants},
-        input::InputEvent,
-        label::Label,
+        ActiveTheme, Disableable, Sizable, button::ButtonVariants, input::InputEvent, label::Label,
     },
     prelude::*,
     *,
@@ -314,7 +311,7 @@ impl Editor {
                         content.child(Label::new(draft.body.clone()).font_family("Consolas"))
                     })
                     .child(
-                        Button::new("copy-disconnected")
+                        self.button("copy-disconnected")
                             .outline()
                             .label("复制草稿")
                             .tab_stop(true)
@@ -354,7 +351,7 @@ impl Editor {
         }
         if self.editing {
             let back = row().flex_wrap().child(
-                Button::new("script-back")
+                self.button("script-back")
                     .ghost()
                     .label("返回脚本列表")
                     .tab_stop(true)
@@ -406,7 +403,7 @@ impl Editor {
                     row()
                         .flex_wrap()
                         .child(
-                            Button::new("new-inline-script")
+                            self.button("new-inline-script")
                                 .primary()
                                 .label("新建脚本")
                                 .tab_stop(true)
@@ -442,7 +439,7 @@ impl Editor {
                 ))
                 .child(
                     row().child(
-                        Button::new("new-file-script")
+                        self.button("new-file-script")
                             .outline()
                             .label("引用已有文件…")
                             .tab_stop(true)
@@ -477,7 +474,7 @@ impl Editor {
         }
         if pages > 1 {
             let turn = |id: &'static str, label: &'static str, destination: Option<usize>| {
-                Button::new(id)
+                self.button(id)
                     .outline()
                     .small()
                     .label(label)
@@ -540,7 +537,8 @@ impl Editor {
             meta.push(if restricted { "只读" } else { "待配置" });
         }
         let focus = self.selected.as_ref() == Some(&id);
-        let title = Button::new(format!("edit-script-{id}"))
+        let title = self
+            .button(format!("edit-script-{id}"))
             .ghost()
             .tab_stop(true)
             .min_w_0()
@@ -566,7 +564,7 @@ impl Editor {
         if let Some(r) = active {
             let execution = r.execution.clone();
             controls = controls.child(
-                Button::new(format!("stop-script-{id}"))
+                self.button(format!("stop-script-{id}"))
                     .outline()
                     .small()
                     .label("停止")
@@ -582,7 +580,7 @@ impl Editor {
         } else if !issues.is_empty() {
             if !restricted {
                 controls = controls.child(
-                    Button::new(format!("configure-script-{id}"))
+                    self.button(format!("configure-script-{id}"))
                         .small()
                         .outline()
                         .label("去配置")
@@ -598,7 +596,7 @@ impl Editor {
             let invoke = e.hooks.run.clone();
             let revision = item.revision;
             controls = controls.child(
-                Button::new(format!("run-script-{id}"))
+                self.button(format!("run-script-{id}"))
                     .outline()
                     .small()
                     .label("运行")

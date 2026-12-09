@@ -41,9 +41,9 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Pack
 
 ## 脚本动作 1.2.0
 
-本版需要配套 Host 和脚本插件。在「插件管理 → 脚本动作」选择升级，导入 [1.2.0 Windows x64 插件 ZIP](target/script-actions-releases/1.2.0/LesPortal-Script-Actions-1.2.0-win-x64.zip)。升级后从侧栏「插件设置 → 脚本动作」进入列表。其他电脑可使用[配套 Host ZIP](target/script-actions-releases/1.2.0/LesPortal-Host-win-x64.zip)。[两份归档的 SHA-256](target/script-actions-releases/1.2.0/SHA256SUMS.txt) · [用户实机验收步骤](plugins/script-actions/README.md#用户实机验收)
+本版需要配套 Host 和脚本插件。在「插件管理 → 脚本动作」选择升级，导入 [1.2.0 Windows x64 插件 ZIP](target/script-actions-releases/1.2.0/LesPortal-Script-Actions-1.2.0-win-x64.zip)。升级后从侧栏「插件设置 → 脚本动作」进入列表。其他电脑可使用[含按钮圆角修正的配套 Host ZIP](target/script-actions-releases/1.2.0/LesPortal-Host-settings-win-x64.zip)。[用户实机验收步骤](plugins/script-actions/README.md#用户实机验收)
 
-已逐项核对两份归档中的程序和清单。桌面「LesPortal」快捷方式回读到原便携目录的 `lesportal-desktop.exe`，实际目标与本次构建的 SHA-256 均为 `94A1A0CA50447C3B90971F7AC18320F3435D56BC3B6F54BA7C10E43DA1A1511C`。已按原启动路径、工作目录和普通模式恢复运行。自动化和界面测试由用户执行。
+修订版 Host ZIP 的 SHA-256 为 `34220D0768935B1583116F6B1EDDA56E497E25B9FCFC85FBD75A71F7D6EB2BF8`。已核对归档中的程序、桌面「LesPortal」快捷方式的实际目标与本次构建，SHA-256 均为 `D28C106E893D53302055D70019D37E4127C4CD6DB1A210CEF48DB11677A6E72D`。已按原启动路径和工作目录恢复普通模式。自动化和界面测试由用户执行。[1.2.0 插件和初版 Host 的归档校验和](target/script-actions-releases/1.2.0/SHA256SUMS.txt)
 
 在 MSVC x64 环境执行以下命令可复建。SDK 校验并打包清单和插件程序，打包时使用新的 ZIP 路径。Host 按本页「构建后同步桌面程序」同步。
 

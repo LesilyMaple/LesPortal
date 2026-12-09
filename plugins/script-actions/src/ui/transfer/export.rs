@@ -141,7 +141,7 @@ impl Editor {
                 row()
                     .flex_wrap()
                     .child(
-                        Button::new("export-bundle")
+                        self.button("export-bundle")
                             .outline()
                             .label("动作包 .lescripts")
                             .toggled(!panel.plain)
@@ -155,7 +155,7 @@ impl Editor {
                             })),
                     )
                     .child(
-                        Button::new("export-plain")
+                        self.button("export-plain")
                             .outline()
                             .label("普通脚本文件")
                             .toggled(panel.plain)
@@ -185,7 +185,7 @@ impl Editor {
                     .justify_between()
                     .child(hint(format!("已选 {count} / {}", panel.items.len()), cx))
                     .child(
-                        Button::new("select-export-all")
+                        self.button("select-export-all")
                             .ghost()
                             .small()
                             .label(if all { "清除选择" } else { "全选" })
@@ -210,7 +210,8 @@ impl Editor {
                 .map(|i| v.export_item(i, p, false, cx))
                 .collect::<Vec<_>>()
         });
-        let primary = Button::new("export-confirm")
+        let primary = self
+            .button("export-confirm")
             .primary()
             .label(if panel.busy {
                 "正在导出…".into()
@@ -252,7 +253,7 @@ impl Editor {
             }
             if pages > 1 {
                 let turn = |id: &'static str, label: &'static str, page: Option<usize>| {
-                    Button::new(id)
+                    self.button(id)
                         .small()
                         .outline()
                         .label(label)

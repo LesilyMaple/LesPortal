@@ -13,7 +13,7 @@ pub(crate) const BODY: Pixels = px(16.);
 pub(crate) const AUXILIARY: Pixels = px(14.);
 pub(crate) const CONTROL_HEIGHT: Pixels = px(36.);
 pub(crate) const ROW_MIN_HEIGHT: Pixels = px(56.);
-pub(crate) const CONTROL_RADIUS: Pixels = px(6.);
+pub(crate) use lesportal_ui::MAIN_CONTROL_RADIUS as CONTROL_RADIUS;
 pub(crate) const STATUS_RADIUS: Pixels = px(4.);
 pub(crate) const CARD_RADIUS: Pixels = px(12.);
 pub(crate) const CARD_PADDING: Pixels = px(16.);
@@ -27,7 +27,7 @@ pub(crate) fn prepare(window: &mut Window) {
 }
 
 pub(crate) fn button(id: impl Into<ElementId>) -> Button {
-    Button::new(id).h(CONTROL_HEIGHT).rounded(CONTROL_RADIUS)
+    lesportal_ui::main_window_button(id).h(CONTROL_HEIGHT)
 }
 
 pub(crate) fn input(state: &Entity<InputState>) -> lesportal_ui::Input {

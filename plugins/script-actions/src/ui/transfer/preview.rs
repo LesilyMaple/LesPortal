@@ -339,7 +339,7 @@ impl Editor {
                     ),
                 )
                 .child(
-                    Button::new(id)
+                    self.button(id)
                         .small()
                         .outline()
                         .label("重新定位…")
@@ -513,7 +513,7 @@ impl Editor {
         }
         detail = detail.child(
             row().flex_wrap().child(
-                Button::new("preview-details")
+                self.button("preview-details")
                     .outline()
                     .small()
                     .label(if p.details {
@@ -562,7 +562,7 @@ impl Editor {
             if item.incoming != item.proposed {
                 detail = detail.child(
                     row().child(
-                        Button::new("source-settings")
+                        self.button("source-settings")
                             .ghost()
                             .small()
                             .label(if p.original {
@@ -611,7 +611,7 @@ impl Editor {
                 row()
                     .flex_wrap()
                     .child(
-                        Button::new("default-imports")
+                        self.button("default-imports")
                             .ghost()
                             .small()
                             .label("按默认方式选择")
@@ -627,7 +627,7 @@ impl Editor {
                             })),
                     )
                     .child(
-                        Button::new("skip-imports")
+                        self.button("skip-imports")
                             .ghost()
                             .small()
                             .label("全部跳过")
@@ -643,7 +643,8 @@ impl Editor {
                             })),
                     ),
             );
-        let primary = Button::new("commit-import")
+        let primary = self
+            .button("commit-import")
             .primary()
             .label(if p.busy {
                 "正在导入…".into()
@@ -733,7 +734,7 @@ impl Editor {
                     );
                     Some(
                         div().h(px(56.)).px(px(4.)).child(
-                            Button::new(("import-row", i))
+                            v.button(("import-row", i))
                                 .ghost()
                                 .toggled(i == p.index)
                                 .accessibility_label(format!("{}，{status}", item.proposed.name))

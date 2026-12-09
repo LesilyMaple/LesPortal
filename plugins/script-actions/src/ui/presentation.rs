@@ -41,6 +41,14 @@ fn input(state: &Line, label: &'static str, disabled: bool) -> Input {
 }
 
 impl Editor {
+    pub(super) fn button(&self, id: impl Into<ElementId>) -> Button {
+        if self.embedded.is_some() {
+            lesportal_ui::main_window_button(id)
+        } else {
+            Button::new(id)
+        }
+    }
+
     pub(super) fn choose(
         &self,
         id: impl Into<ElementId>,
@@ -52,7 +60,7 @@ impl Editor {
     ) -> impl IntoElement {
         let weak = cx.weak_entity();
         let choose = Rc::new(choose);
-        Button::new(id)
+        self.button(id)
             .outline()
             .label(current)
             .dropdown_caret(true)
@@ -174,7 +182,7 @@ impl Editor {
                         .child(input(state, label, self.pending)),
                 )
                 .child(
-                    Button::new(id)
+                    self.button(id)
                         .outline()
                         .label("浏览…")
                         .tab_stop(true)
@@ -195,7 +203,7 @@ impl Editor {
                 .justify_between()
                 .child(Label::new(title).font_weight(FontWeight::MEDIUM))
                 .child(
-                    Button::new(if profile {
+                    self.button(if profile {
                         "add-profile-arg"
                     } else {
                         "add-script-arg"
@@ -229,7 +237,7 @@ impl Editor {
                         ),
                     )
                     .child(
-                        Button::new((id, index))
+                        self.button((id, index))
                             .ghost()
                             .small()
                             .label("移除")
@@ -313,7 +321,7 @@ impl Editor {
         let mut content = column().child(field(
             "运行环境",
             row().flex_wrap().child(menu).child(
-                Button::new("locate")
+                self.button("locate")
                     .ghost()
                     .small()
                     .label("检查解释器")
@@ -345,7 +353,7 @@ impl Editor {
         }
         if binding.is_some() {
             let mut controls = row().flex_wrap().child(
-                Button::new("rebind-file")
+                self.button("rebind-file")
                     .ghost()
                     .small()
                     .label("重新定位解释器…")
@@ -354,7 +362,7 @@ impl Editor {
                     .on_click(cx.listener(|v, _, w, cx| v.pick(PathField::Binding, w, cx))),
             );
             controls = controls.child(
-                Button::new("rebind-auto")
+                self.button("rebind-auto")
                     .ghost()
                     .small()
                     .label("使用当前检测位置")
@@ -483,7 +491,7 @@ impl Editor {
         if run.active {
             let execution = run.execution.clone();
             header = header.child(
-                Button::new("stop")
+                self.button("stop")
                     .outline()
                     .small()
                     .label("停止")
@@ -497,7 +505,7 @@ impl Editor {
             );
         } else if !run.stdout.is_empty() || !run.stderr.is_empty() {
             header = header.child(
-                Button::new("copy-output")
+                self.button("copy-output")
                     .outline()
                     .small()
                     .label("复制输出")
@@ -605,7 +613,7 @@ impl Editor {
         {
             form = form.child(
                 row().child(
-                    Button::new("notepad-example")
+                    self.button("notepad-example")
                         .ghost()
                         .small()
                         .label("填入「打开记事本」示例")
@@ -639,7 +647,7 @@ impl Editor {
             row()
                 .flex_wrap()
                 .child(
-                    Button::new("options")
+                    self.button("options")
                         .outline()
                         .label(if self.settings {
                             "收起运行设置"
@@ -687,7 +695,7 @@ impl Editor {
                         .flex_wrap()
                         .when(self.embedded.is_some() && !delete, |bar| {
                             bar.child(
-                                Button::new("save-before-leaving")
+                                self.button("save-before-leaving")
                                     .primary()
                                     .label("保存并返回")
                                     .tab_stop(true)
@@ -706,7 +714,7 @@ impl Editor {
                             )
                         })
                         .child(
-                            Button::new("keep")
+                            self.button("keep")
                                 .outline()
                                 .label("继续编辑")
                                 .tab_stop(true)
@@ -716,7 +724,7 @@ impl Editor {
                                 })),
                         )
                         .child(
-                            Button::new("discard")
+                            self.button("discard")
                                 .danger()
                                 .label(if delete {
                                     "删除动作"
@@ -741,7 +749,7 @@ impl Editor {
                 .flex_wrap()
                 .child(row().when(self.selected.is_some(), |slot| {
                     slot.child(self.action_menu(cx)).child(
-                        Button::new("delete")
+                        self.button("delete")
                             .ghost()
                             .label("删除")
                             .tab_stop(true)
@@ -754,7 +762,7 @@ impl Editor {
                 .child(
                     row()
                         .child(
-                            Button::new("save")
+                            self.button("save")
                                 .primary()
                                 .label("保存")
                                 .tab_stop(true)
@@ -762,7 +770,7 @@ impl Editor {
                                 .on_click(cx.listener(|v, _, _, cx| v.save(false, cx))),
                         )
                         .child(
-                            Button::new("run")
+                            self.button("run")
                                 .outline()
                                 .label("保存并运行")
                                 .tab_stop(true)
