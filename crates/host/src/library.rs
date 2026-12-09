@@ -1,5 +1,5 @@
-mod panel;
 mod ai_settings;
+mod panel;
 pub(crate) use ai_settings::{AiSettingsCommand, ai_error_hint};
 mod selection;
 pub(crate) use selection::SelectionPermit;
@@ -41,6 +41,7 @@ use crate::session::{
 };
 
 pub(crate) enum Command {
+    PanelActivationFailed(crate::platform_log::PanelFailure),
     FromForeground(Arc<crate::desktop::foreground::Source>, Box<Command>),
     FromSurface(
         std::sync::Weak<crate::desktop::interaction::Origin>,
@@ -560,6 +561,18 @@ impl Library {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
+            if let Command::PanelActivationFailed(failure) = command {
+                if let Err(error) = failure.write(catalog.platform_dir()) {
+                    host_log(format_args!(
+                        "event=panel_diagnostic_write_failed request_id={} system_code={:?}",
+                        failure.request_id,
+                        error.raw_os_error()
+                    ));
+                    self.state.notice = Some(Err(format!("命令面板唤起诊断写入失败：{error}")));
+                    changed = true;
+                }
+                continue;
+            }
             let (foreground, command) = match command {
                 Command::FromForeground(source, inner) => (Some(source), *inner),
                 other => (None, other),
@@ -1075,8 +1088,8 @@ impl Library {
             Command::FromSurface(..) | Command::FromForeground(..) => {
                 unreachable!("source extracted before admission")
             }
-            Command::SelectionNeeded { .. } => {
-                unreachable!("read-only preflight handled by serve")
+            Command::PanelActivationFailed(_) | Command::SelectionNeeded { .. } => {
+                unreachable!("handled by serve")
             }
             Command::FeedbackOutcome { .. }
             | Command::FeedbackPresented(_)

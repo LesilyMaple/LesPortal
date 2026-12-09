@@ -164,10 +164,11 @@ impl LibraryWindow {
             let panel_commands = connection.commands.clone();
             cx.spawn_in(window, async move |view, cx| {
                 while let Ok(request) = open_rx.recv().await {
+                    let activation = request.activation();
                     match cx.update(|_, app| {
                         view.update(app, |v, cx| {
                             v.state.activity.closing
-                                || v.activate_palette(|| request.window_targets(), cx)
+                                || v.activate_palette(&activation, || request.window_targets(), cx)
                         })
                     }) {
                         Ok(Ok(true)) => continue,
@@ -178,8 +179,15 @@ impl LibraryWindow {
                         continue;
                     };
                     if !matches!(
-                        cx.update(|window, app| view
-                            .update(app, |v, cx| v.open_palette(context, None, window, cx))),
+                        cx.update(|window, app| view.update(app, |v, cx| {
+                            v.present_palette(
+                                context,
+                                palette::PaletteStart::Normal,
+                                activation,
+                                window,
+                                cx,
+                            )
+                        })),
                         Ok(Ok(()))
                     ) {
                         break;

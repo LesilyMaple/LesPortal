@@ -44,6 +44,7 @@ struct Press {
     time: u32,
     target: Option<Target>,
     chord: Option<super::foreground::ChordOrigin>,
+    previous: super::foreground::Previous,
 }
 
 struct Registered {
@@ -132,6 +133,7 @@ fn key_down(info: &KBDLLHOOKSTRUCT) {
         .last
         .as_ref()
         .is_some_and(|p| p.registration == registration && p.time == info.time);
+    let previous = super::foreground::Previous::current();
     let chord = (!ambiguous && keys.chord_targets.contains(&registration))
         .then(super::foreground::ChordOrigin::capture);
     let target = if ambiguous {
@@ -149,20 +151,38 @@ fn key_down(info: &KBDLLHOOKSTRUCT) {
         time: info.time,
         target,
         chord,
+        previous,
     });
 }
 
 pub(super) fn take(id: i32, time: u32) -> (Option<Target>, Option<super::foreground::ChordOrigin>) {
+    take_press(id, time).map_or((None, None), |press| (press.target, press.chord))
+}
+
+pub(super) fn take_panel(
+    id: i32,
+    time: u32,
+) -> (
+    Option<Target>,
+    Option<super::foreground::ChordOrigin>,
+    super::foreground::Previous,
+) {
+    take_press(id, time).map_or_else(
+        || (None, None, super::foreground::Previous::current()),
+        |press| (press.target, press.chord, press.previous),
+    )
+}
+
+fn take_press(id: i32, time: u32) -> Option<Press> {
     let mut keys = REGISTERED.lock().unwrap();
     if keys
         .last
         .as_ref()
         .is_some_and(|p| p.registration == id && p.time == time)
     {
-        let press = keys.last.take().unwrap();
-        (press.target, press.chord)
+        keys.last.take()
     } else {
-        (None, None)
+        None
     }
 }
 

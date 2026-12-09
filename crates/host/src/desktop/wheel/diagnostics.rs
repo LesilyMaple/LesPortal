@@ -2,24 +2,13 @@ use super::{Notices, WheelNotice, replay::ReplayFailure};
 use lesportal_ui::zh;
 use std::{
     cell::RefCell,
-    fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
+    io,
     path::{Path, PathBuf},
     sync::mpsc::{self, SyncSender, TrySendError},
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-};
-
 const HEADER: &[u8] = b"LesPortal wheel replay diagnostics v1\n";
-const LIMIT: u64 = 1024 * 1024;
 const NAME: &str = "wheel-errors.log";
 const BACKUP: &str = "wheel-errors.log.1";
 
@@ -97,73 +86,7 @@ fn notify(notices: &Notices, stale: bool, error: Option<String>) {
     }
 }
 
-// Keep both managed directories and their root from being replaced during the write.
-// Catalog creates them. A read-only or uninitialized installation cannot create them here.
-fn pin_directory(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other(zh!("wheel.runtime.replayLogUnsafe")));
-    }
-    Ok(file)
-}
-
-fn open_log(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    let (mut file, created) = match options.open(path) {
-        Ok(existing) => (existing, false),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            (options.create_new(true).open(path)?, true)
-        }
-        Err(e) => return Err(e),
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if !file.metadata()?.is_file()
-        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || info.nNumberOfLinks != 1
-        || u64::from(info.nFileSizeLow) > LIMIT
-        || info.nFileSizeHigh != 0
-    {
-        return Err(io::Error::other(zh!("wheel.runtime.replayLogUnsafe")));
-    }
-    if created {
-        file.write_all(HEADER)?;
-    } else {
-        let mut header = [0; HEADER.len()];
-        file.read_exact(&mut header)?;
-        if header.as_slice() != HEADER {
-            return Err(io::Error::other(zh!("wheel.runtime.replayLogUnsafe")));
-        }
-    }
-    Ok(file)
-}
-
 fn write_record(platform: &Path, record: &Record) -> io::Result<()> {
-    let data = platform
-        .parent()
-        .ok_or_else(|| io::Error::other(zh!("wheel.runtime.replayLogUnsafe")))?;
-    let root = data
-        .parent()
-        .ok_or_else(|| io::Error::other(zh!("wheel.runtime.replayLogUnsafe")))?;
-    let _guards = [
-        pin_directory(root)?,
-        pin_directory(data)?,
-        pin_directory(platform)?,
-    ];
-    let path = platform.join(NAME);
-    let mut file = open_log(&path)?;
     let stamp = record
         .at
         .duration_since(UNIX_EPOCH)
@@ -188,24 +111,13 @@ fn write_record(platform: &Path, record: &Record) -> io::Result<()> {
         line.push_str(&format!(" win32={win32}"));
     }
     line.push('\n');
-    if file.seek(SeekFrom::End(0))? + line.len() as u64 > LIMIT {
-        // Hold both verified files against writers and replacement throughout rotation.
-        // Flush the backup before retiring the same bytes from the active log.
-        let mut backup = open_log(&platform.join(BACKUP))?;
-        file.rewind()?;
-        backup.rewind()?;
-        let copied = io::copy(&mut file, &mut backup)?;
-        backup.set_len(copied)?;
-        backup.sync_data()?;
-        file.set_len(HEADER.len() as u64)?;
-        file.seek(SeekFrom::End(0))?;
-    }
-    file.write_all(line.as_bytes())
+    crate::platform_log::append(platform, NAME, BACKUP, HEADER, &line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform_log::LIMIT;
     use std::fs;
 
     fn issue(stale: bool) -> ReplayFailure {

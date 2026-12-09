@@ -1,10 +1,11 @@
 use super::{
+    PanelActivation,
+    foreground::Previous,
     hotkey,
     selection::{NativeSelection, Stamp, TrayWatch},
 };
 use crate::library::{Command, ContextFields, PanelContext, SelectionPermit, SelectionTrigger};
 use std::{
-    cell::Cell,
     sync::{Arc, Mutex, TryLockError, mpsc},
     time::{Duration, Instant},
 };
@@ -18,18 +19,29 @@ use windows_sys::Win32::{
 #[cfg(test)]
 mod tests;
 
-thread_local! { static PANEL_FIELDS:Cell<ContextFields> = const {Cell::new(ContextFields {app:false, selection:false, paste:false, handoff:false, chord:false})}; }
+// The GPUI settings and the dedicated registered-hotkey thread share this snapshot.
+static PANEL_FIELDS: Mutex<ContextFields> = Mutex::new(ContextFields {
+    app: false,
+    selection: false,
+    paste: false,
+    handoff: false,
+    chord: false,
+});
+
+fn panel_fields() -> ContextFields {
+    *PANEL_FIELDS.lock().unwrap()
+}
 
 pub(super) fn needs_chord() -> bool {
-    PANEL_FIELDS.get().chord
+    panel_fields().chord
 }
 
 pub(super) fn needs_selection() -> bool {
-    PANEL_FIELDS.get().selection
+    panel_fields().selection
 }
 
 pub(super) fn set_panel_fields(fields: ContextFields) {
-    PANEL_FIELDS.set(fields);
+    *PANEL_FIELDS.lock().unwrap() = fields;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -60,6 +72,8 @@ pub(super) const CAPTURE_BUDGET: Duration = Duration::from_millis(250);
 const TRAY_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct PanelRequest {
+    previous: Previous,
+    activation: Option<PanelActivation>,
     fields: ContextFields,
     target: Option<hotkey::Target>,
     open_menu_by: Option<Instant>,
@@ -69,6 +83,20 @@ pub(crate) struct PanelRequest {
 }
 
 impl PanelRequest {
+    pub(crate) fn activation(&self) -> PanelActivation {
+        self.activation
+            .clone()
+            .expect("only armed panel requests are dispatched")
+    }
+
+    pub(super) fn previous(&self) -> Previous {
+        self.previous
+    }
+
+    pub(super) fn arm(&mut self, activation: PanelActivation) {
+        self.activation = Some(activation);
+    }
+
     pub(super) fn open_tray(&self, hwnd: usize) {
         if let Some(chord) = &self.windows.chord {
             chord.open_tray(hwnd);
@@ -76,7 +104,7 @@ impl PanelRequest {
     }
 
     pub(crate) fn window_targets(&self) -> WindowTargets {
-        let current = PANEL_FIELDS.get();
+        let current = panel_fields();
         let paste = if !self.fields.paste || !current.paste {
             None
         } else if self.open_menu_by.is_some() {
@@ -101,8 +129,10 @@ impl PanelRequest {
         chord: Option<super::foreground::ChordOrigin>,
     ) -> Self {
         Self {
+            previous: Previous::current(),
+            activation: None,
             windows: WindowTargets { paste: None, chord },
-            fields: PANEL_FIELDS.get(),
+            fields: panel_fields(),
             target,
             open_menu_by: None,
             application: None,
@@ -112,7 +142,8 @@ impl PanelRequest {
 
     pub(super) fn tray() -> Self {
         let open_menu_by = Instant::now() + TRAY_OPEN_TIMEOUT;
-        let fields = PANEL_FIELDS.get();
+        let previous = Previous::current();
+        let fields = panel_fields();
         let chord = fields.chord.then(super::foreground::ChordOrigin::capture);
         let target = hotkey::Target::foreground();
         let tray_selection = target
@@ -124,6 +155,8 @@ impl PanelRequest {
             None
         };
         Self {
+            previous,
+            activation: None,
             windows: WindowTargets {
                 chord,
                 paste: target
@@ -151,7 +184,7 @@ impl PanelRequest {
     }
 
     pub(crate) async fn resolve(self, commands: mpsc::Sender<Command>) -> Option<TargetContext> {
-        let current = PANEL_FIELDS.get();
+        let current = panel_fields();
         let fields = ContextFields {
             handoff: false,
             chord: self.fields.chord && current.chord,
@@ -200,7 +233,7 @@ impl PanelRequest {
 
 impl TargetContext {
     pub(crate) fn capture() -> Self {
-        Self::capture_fields(PANEL_FIELDS.get())
+        Self::capture_fields(panel_fields())
     }
     pub(super) fn at_trigger(
         fields: ContextFields,

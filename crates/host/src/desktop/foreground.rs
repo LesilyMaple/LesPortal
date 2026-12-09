@@ -95,9 +95,42 @@ impl Previous {
             stamp: Stamp::now(),
         }
     }
+    pub(super) fn from_now(self) -> Self {
+        Self {
+            stamp: Stamp::now(),
+            ..self
+        }
+    }
     fn matches(self, hwnd: usize) -> bool {
         hwnd == self.hwnd
             && (hwnd == 0 || (self.thread != 0 && thread_pid(hwnd) == (self.thread, self.pid)))
+    }
+
+    /// An entrance may pass through its tray owner, then the panel. Once the
+    /// panel has acquired foreground, leaving it ends this invocation.
+    pub(super) fn panel_path(self, tray_owner: usize, panel: usize) -> Result<(), &'static str> {
+        if !observe::observable(self.stamp) {
+            return Err("observer");
+        }
+        let mut reached = false;
+        let allowed = observe::all_since(self.stamp, |event| {
+            if panel != 0 && event.hwnd == panel {
+                reached = true;
+                true
+            } else {
+                !reached && (event.hwnd == self.hwnd || event.hwnd == tray_owner)
+            }
+        });
+        let current = front();
+        if allowed
+            && ((panel != 0 && current == panel)
+                || (!reached
+                    && (self.matches(current) || (tray_owner != 0 && current == tray_owner))))
+        {
+            Ok(())
+        } else {
+            Err("cancelled")
+        }
     }
 }
 

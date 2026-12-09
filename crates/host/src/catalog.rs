@@ -241,6 +241,12 @@ impl Catalog {
         Ok(this)
     }
 
+    pub(crate) fn platform_dir(&self) -> &Path {
+        self.database
+            .parent()
+            .expect("catalog database has a platform directory")
+    }
+
     pub(crate) fn connection(&self) -> CatalogResult<Connection> {
         self.connection_with_timeout(Duration::from_secs(3))
     }

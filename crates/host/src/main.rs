@@ -5,6 +5,7 @@ mod desktop;
 mod library;
 mod library_ui;
 mod main_style;
+mod platform_log;
 mod plugin_process;
 mod private_data;
 mod session;

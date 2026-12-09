@@ -1,3 +1,4 @@
+mod activation;
 mod editor;
 mod text_entry;
 pub(super) use text_entry::TextEntry;
@@ -6,7 +7,7 @@ use super::shortcut_recording::ShortcutRecording;
 use super::*;
 use crate::desktop::foreground::{Previous, Source};
 use crate::{
-    desktop::{Navigation, TargetContext},
+    desktop::{Navigation, PanelActivation, TargetContext},
     library::{ActivityCommand, PanelCommand, PanelContext, PanelEntry, PanelReceipt, TargetId},
 };
 use editor::{EditMode, Editor};
@@ -21,26 +22,32 @@ use lesportal_ui::ScrollContainer;
 impl LibraryWindow {
     pub(super) fn activate_palette(
         &self,
+        activation: &PanelActivation,
         targets: impl FnOnce() -> crate::desktop::WindowTargets,
         cx: &mut Context<Self>,
     ) -> bool {
         self.palette.as_ref().is_some_and(|(handle, view)| {
             handle
                 .update(cx, |_, window, app| {
-                    if !window.is_window_active() {
-                        let _ = view.update(app, |palette, _| {
-                            palette.context.windows = targets();
-                            if let Some(chord) = &palette.context.windows.chord {
-                                chord.present(
-                                    crate::desktop::interaction::Origin::new(window).hwnd(),
-                                );
+                    view.update(app, |p, cx| {
+                        // An explicit second invocation must not steal the first plugin's handoff.
+                        if p.handoff.is_some() {
+                            return;
+                        }
+                        let hwnd = lesportal_ui::foreground_window_handle(window) as usize;
+                        if crate::desktop::foreground::front() != hwnd
+                            && activation.check(hwnd).is_ok()
+                        {
+                            p.context.windows = targets();
+                            if let Some(chord) = &p.context.windows.chord {
+                                chord.present(hwnd);
                             }
-                            palette.previous = Previous::current();
-                        });
-                    }
-                    window.activate_window();
+                            p.previous = activation.previous();
+                        }
+                        p.begin_activation(activation.clone(), true, window, cx);
+                    })
                 })
-                .is_ok()
+                .is_ok_and(|view| view.is_ok())
         })
     }
 
@@ -62,12 +69,27 @@ impl LibraryWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.present_palette(context, start, PanelActivation::host(), window, cx);
+    }
+
+    pub(super) fn present_palette(
+        &mut self,
+        context: TargetContext,
+        start: PaletteStart,
+        activation: PanelActivation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.state.activity.closing {
             return;
         }
         if matches!(start, PaletteStart::Normal)
-            && self.activate_palette(|| context.windows.clone(), cx)
+            && self.activate_palette(&activation, || context.windows.clone(), cx)
         {
+            return;
+        }
+        if let Err(error) = activation.check(0) {
+            activation::report_error(&self.commands, &activation, false, error);
             return;
         }
         let candidates = self.home.index(&self.state, cx);
@@ -75,34 +97,44 @@ impl LibraryWindow {
             let _ = handle.update(cx, |_, w, _| w.remove_window());
         }
         let options = WindowOptions {
+            focus: false,
             window_bounds: Some(WindowBounds::centered(size(px(584.), px(400.)), cx)),
             window_min_size: Some(size(px(360.), px(270.))),
             ..Default::default()
         };
         let owner = cx.weak_entity();
         let owner_window = window.window_handle();
-        let previous = Previous::current();
-        let opened =
-            lesportal_ui::open_window(lesportal_ui::zh!("palette.title"), options, cx, |w, app| {
-                app.new(|cx| {
-                    Palette::new(
-                        self.state.clone(),
-                        candidates,
-                        self.commands.clone(),
-                        (owner, owner_window),
-                        previous,
-                        context,
-                        start,
-                        w,
-                        cx,
-                    )
-                })
-            });
+        let previous = activation.previous();
+        let opened = lesportal_ui::open_window(lesportal_ui::zh!("palette.title"), options, cx, |w, app| {
+            app.new(|cx| {
+                let mut p = Palette::new(
+                    self.state.clone(),
+                    candidates,
+                    self.commands.clone(),
+                    (owner, owner_window),
+                    previous,
+                    context,
+                    start,
+                    w,
+                    cx,
+                );
+                p.begin_activation(activation.clone(), false, w, cx);
+                p
+            })
+        });
         match opened {
             Ok((handle, p)) => {
                 self.palette = Some((handle, p.downgrade()));
             }
             Err(e) => {
+                activation::report(
+                    &self.commands,
+                    &activation,
+                    false,
+                    "create_window",
+                    "unavailable",
+                    None,
+                );
                 self.local_error = Some(format!(lesportal_ui::zh!("palette.openFailed"), e = e));
                 cx.notify();
             }
@@ -303,6 +335,7 @@ enum MenuAction {
 
 pub(super) struct Palette {
     previous: Previous,
+    activation: Option<PanelActivation>,
     handoff: Option<Arc<Source>>,
     state: Arc<LibraryState>,
     commands: Sender<Command>,
@@ -330,6 +363,9 @@ pub(super) struct Palette {
 
 impl Drop for Palette {
     fn drop(&mut self) {
+        if let Some(request) = self.activation.take() {
+            request.cancel();
+        }
         if let Some(source) = self.handoff.take()
             && !source.released()
             && !source.expected_target()
@@ -380,6 +416,10 @@ impl Palette {
         });
         cx.observe_window_activation(w, |p, w, _| {
             if !w.is_window_active() {
+                if p.activation.is_some() {
+                    // The native verification owns cancellation and cleanup until it completes.
+                    return;
+                }
                 if let Some(source) = &p.handoff {
                     if source.released() || source.expected_target() || !source.cancelled() {
                         return;
@@ -414,6 +454,7 @@ impl Palette {
         }
         let mut p = Self {
             previous,
+            activation: None,
             handoff: None,
             state,
             commands,
@@ -636,6 +677,14 @@ impl Palette {
     ) {
         if self.pending {
             return;
+        }
+        if let Some(request) = self.activation.take() {
+            let hwnd = lesportal_ui::foreground_window_handle(w) as usize;
+            if crate::desktop::foreground::front() != hwnd || request.check(hwnd).is_err() {
+                self.activation = Some(request);
+                return;
+            }
+            request.cancel();
         }
         let (send, recv) = async_channel::bounded(1);
         let origin = crate::desktop::interaction::Origin::new(w);

@@ -3,6 +3,7 @@ mod context;
 pub(crate) mod foreground;
 mod hotkey;
 pub(crate) mod interaction;
+mod panel_activation;
 pub(crate) mod paste;
 mod preferences;
 mod selection;
@@ -12,6 +13,7 @@ use crate::catalog::activity::Binding;
 use crate::library::{ActivityCommand, Command, ContextFields, LibraryState, SelectionTrigger};
 pub(crate) use clipboard::{CopyError, copy_result};
 pub(crate) use context::{PanelRequest, TargetContext, WindowTargets};
+pub(crate) use panel_activation::{PanelActivation, PanelActivationError};
 pub(crate) use preferences::{
     Change, CloseMode, HomeOrder, Navigation, Preferences, load_preferences, migrate,
     probe_system_chord, save_change,
@@ -48,16 +50,21 @@ struct RegisteredKey {
     chord: String,
     destination: Destination,
     since: u64,
+    panel: Option<panel_activation::PanelHotkey>,
 }
 
 impl RegisteredKey {
     fn accepts(&self, message_time: u32) -> bool {
-        // WM_HOTKEY carries a 32-bit uptime timestamp. A message from the same
-        // tick as a rebinding is ambiguous and must not invoke the new route.
-        let now = unsafe { GetTickCount64() };
-        let age = u64::from((now as u32).wrapping_sub(message_time));
-        now.checked_sub(age).is_some_and(|time| time > self.since)
+        registered_at(self.since, message_time)
     }
+}
+
+fn registered_at(since: u64, message_time: u32) -> bool {
+    // WM_HOTKEY carries a 32-bit uptime timestamp. A message from the same
+    // tick as a rebinding is ambiguous and must not invoke the new route.
+    let now = unsafe { GetTickCount64() };
+    let age = u64::from((now as u32).wrapping_sub(message_time));
+    now.checked_sub(age).is_some_and(|time| time > since)
 }
 
 pub(crate) enum TrayCommand {
@@ -514,14 +521,20 @@ impl Desktop {
             }
             let mut removed = BTreeSet::new();
             r.keys.retain(|id, registration| {
-                if let Some(next) = wanted.remove(&registration.chord) {
+                let same_owner_thread = wanted.get(&registration.chord).is_some_and(|next| {
+                    matches!(next, Destination::Panel) == registration.panel.is_some()
+                });
+                if same_owner_thread {
+                    let next = wanted.remove(&registration.chord).unwrap();
                     if registration.destination != next {
                         registration.destination = next;
                         registration.since = unsafe { GetTickCount64() };
                     }
                     true
                 } else {
-                    unsafe { UnregisterHotKey(hwnd, *id) };
+                    if registration.panel.is_none() {
+                        unsafe { UnregisterHotKey(hwnd, *id) };
+                    }
                     removed.insert(*id);
                     false
                 }
@@ -561,10 +574,24 @@ impl Registration {
             // The supported modifiers occupy three bits (Alt, Ctrl, Shift).
             // Each supported VK therefore has its own stable ID below 0xc000.
             let id = ((vk << 3) | mods) as i32;
-            if unsafe { RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) } == 0 {
+            let registered = if binding == Destination::Panel {
+                panel_activation::PanelHotkey::register(
+                    id,
+                    mods,
+                    vk,
+                    self.open_panel.clone(),
+                    self.commands.clone(),
+                )
+                .map(Some)
+            } else if unsafe { RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(None)
+            };
+            if let Err(error) = registered {
                 transient_errors.push(format!(
                     lesportal_ui::zh!("keys.osRejected"),
-                    std::io::Error::last_os_error(),
+                    error,
                     key = key
                 ));
                 self.missing_keys.insert(key, binding);
@@ -576,6 +603,7 @@ impl Registration {
                         chord: key,
                         destination: binding,
                         since: unsafe { GetTickCount64() },
+                        panel: registered.unwrap(),
                     },
                 );
             }
@@ -724,7 +752,7 @@ unsafe extern "system" fn window_proc(
             ))
         });
         if let Some((point, context, open_panel, commands)) = route {
-            let context = context
+            let mut context = context
                 .menu_opened()
                 .unwrap_or_else(|| PanelRequest::pinned(None, None));
             context.open_tray(key);
@@ -737,7 +765,13 @@ unsafe extern "system" fn window_proc(
                     let _ = commands.try_send(TrayCommand::Quit);
                 }
                 TRAY_PANEL => {
-                    let _ = open_panel.try_send(context);
+                    let activation = PanelActivation::tray(context.previous(), key);
+                    context.arm(activation.clone());
+                    let host_commands =
+                        WINDOWS.with_borrow(|m| m.get(&key).map(|r| r.commands.clone()));
+                    if let Some(host_commands) = host_commands {
+                        activation.deliver(&open_panel, &host_commands, context);
+                    }
                 }
                 _ => {}
             }
@@ -754,20 +788,14 @@ unsafe extern "system" fn window_proc(
         let route = WINDOWS.with_borrow(|m| {
             let r = m.get(&key)?;
             let route = r.keys.get(&(w as i32))?;
-            route.accepts(time).then(|| {
-                (
-                    route.destination.clone(),
-                    r.open_panel.clone(),
-                    r.commands.clone(),
-                )
-            })
+            route
+                .accepts(time)
+                .then(|| (route.destination.clone(), r.commands.clone()))
         });
-        if let Some((route, open, commands)) = route {
+        if let Some((route, commands)) = route {
             let (target, chord) = hotkey::take(w as i32, time);
             match route {
-                Destination::Panel => {
-                    let _ = open.try_send(PanelRequest::pinned(target, chord));
-                }
+                Destination::Panel => {}
                 Destination::Action(binding, contract, mut fields) => {
                     let previous = target.map_or_else(foreground::Previous::current, |t| {
                         foreground::Previous::from_hwnd(t.window)
@@ -833,9 +861,11 @@ unsafe extern "system" fn window_proc(
         WINDOWS.with_borrow_mut(|m| {
             if let Some(r) = m.remove(&key) {
                 hotkey::unregister(&r.keys.keys().copied().collect());
-                for id in r.keys.keys() {
-                    unsafe {
-                        UnregisterHotKey(hwnd, *id);
+                for (id, registration) in &r.keys {
+                    if registration.panel.is_none() {
+                        unsafe {
+                            UnregisterHotKey(hwnd, *id);
+                        }
                     }
                 }
                 if r.icon {

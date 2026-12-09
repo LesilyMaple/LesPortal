@@ -207,6 +207,7 @@ fn tray_worker_releases_missing_and_dismissed_menus_but_keeps_an_open_menu() {
         open_menu_by: Some(opens_by),
         application: None,
         tray_selection: Some(open_source),
+        ..PanelRequest::pinned(None, None)
     }
     .menu_opened()
     .unwrap();
