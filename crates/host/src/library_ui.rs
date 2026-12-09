@@ -8,6 +8,7 @@ mod launch_hint;
 mod manager;
 mod palette;
 mod panel_home;
+mod plugin_settings_body;
 mod shell;
 mod wheel_preview;
 

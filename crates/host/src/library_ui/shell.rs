@@ -369,48 +369,17 @@ impl LibraryWindow {
         )
     }
 
-    fn plugin_settings_page(&self, cx: &mut Context<Self>) -> Div {
+    fn plugin_settings_page(&mut self, cx: &mut Context<Self>) -> Div {
+        let panel_index = self.home.index(&self.state, cx);
         let Some(package) = self.package() else {
             return div();
         };
-        let manifest = &package.manifest;
-        let mut body = div()
+        div()
             .flex()
             .flex_col()
             .gap(main_style::CARD_GAP)
-            .child(self.plugin_settings_overview(package, cx));
-        if manifest.plugin_id == AI_PROVIDER {
-            body = body.child(self.settings_link(ShellPage::Ai, cx));
-        }
-        let can_edit_settings = self.state.writable
-            && package.pending_uninstall.is_none()
-            && !self
-                .state
-                .pending_uninstalls
-                .contains_key(&manifest.plugin_id)
-            && !self.state.pending_disables.contains(&manifest.plugin_id)
-            && !self
-                .state
-                .upgrades
-                .get(&manifest.plugin_id)
-                .is_some_and(|p| p.phase.blocks());
-        if can_edit_settings
-            && (!manifest.settings.is_empty() || !package.unavailable_settings.is_empty())
-        {
-            body = body.child(
-                self.surfaces
-                    .card(cx)
-                    .child(self.governance_fields(package, cx)),
-            );
-        }
-        body.child(
-            main_style::button("shell-manage-plugin")
-                .outline()
-                .label(zh!("host.shell.manageThis"))
-                .on_click(cx.listener(|v, _, window, cx| {
-                    v.open_manager_detail(v.selected.clone(), window, cx);
-                })),
-        )
+            .child(self.plugin_settings_overview(package, cx))
+            .child(self.plugin_settings_body(package, &panel_index, cx))
     }
 
     fn shell_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
