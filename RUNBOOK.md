@@ -6,6 +6,8 @@
 
 构建前按可执行文件路径确认当前会话中本项目的 `lesportal-desktop.exe` 或 `lesportal-host.exe` 是否在运行。若在运行，记下启动路径、工作目录和参数，退出该实例并等到进程结束，再执行构建命令。
 
+Windows 下，执行构建的 Agent 可按已核实的 PID 和主窗口属性 `LesPortal.Host.ActivationMessage` 定位主线程，向该线程投递 `WM_QUIT`。Host 离开消息循环后会等待服务与写入线程收尾。以原进程句柄结束为准，进程正在收尾时继续等待。[主窗口标识](crates/host/src/single_instance.rs) · [Host 退出流程](crates/host/src/main.rs)
+
 每次本机构建成功产出 Host 后，执行 [桌面同步脚本](scripts/Update-Desktop.ps1)。将本次构建中包含 `lesportal-host.exe` 的目录传给 `-BuildDirectory`。例如在项目根目录使用 M4 产物：
 
 ```bat
