@@ -3434,6 +3434,7 @@ dependencies = [
 name = "lesportal-protocol"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "semver",
  "serde",
  "serde_json",

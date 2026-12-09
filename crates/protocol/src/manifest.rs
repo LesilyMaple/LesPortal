@@ -306,6 +306,29 @@ fn distinct(list: &[String], field: &str) -> io::Result<()> {
 }
 
 impl Manifest {
+    // Presentation fields are optional. Keep the full extension intact when a
+    // package is serialized, including unknown keys and malformed old values.
+    fn metadata_text(&self, field: &str) -> Option<&str> {
+        let value = self
+            .extensions
+            .other
+            .get("lesportal.metadata")?
+            .get(field)?
+            .as_str()?;
+        let text = value.trim();
+        (!text.is_empty() && value.len() <= 4096).then_some(text)
+    }
+
+    pub fn author(&self) -> Option<&str> {
+        self.metadata_text("author")
+    }
+
+    /// Returns the declared version release time with its original UTC offset.
+    pub fn published_at(&self) -> Option<&str> {
+        self.metadata_text("publishedAt")
+            .filter(|text| chrono::DateTime::parse_from_rfc3339(text).is_ok())
+    }
+
     pub fn foreground_chord(&self, action: &str) -> Option<ForegroundChord> {
         self.extensions.chords.as_ref()?.get(action).copied()
     }
@@ -795,6 +818,31 @@ mod foreground_tests {
 
     fn parse(input: &Value) -> io::Result<Manifest> {
         Manifest::parse(&serde_json::to_vec(input).unwrap())
+    }
+
+    #[test]
+    fn release_metadata_is_optional_and_preserved() {
+        let mut input = example();
+        let legacy = parse(&input).unwrap();
+        assert_eq!(legacy.author(), None);
+        assert_eq!(legacy.published_at(), None);
+
+        let field = "lesportal.metadata";
+        let release = "2026-12-09T10:00:00+08:00";
+        input["extensions"][field] =
+            serde_json::json!({"author": "工具团队", "publishedAt": release, "future": 1});
+        let manifest = parse(&input).unwrap();
+        assert_eq!(manifest.author(), Some("工具团队"));
+        assert_eq!(manifest.published_at(), Some(release));
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap()["extensions"][field],
+            input["extensions"][field]
+        );
+
+        input["extensions"][field]["publishedAt"] = "2026-12-09T10:00:00".into();
+        let malformed = parse(&input).unwrap();
+        assert_eq!(malformed.author(), Some("工具团队"));
+        assert_eq!(malformed.published_at(), None);
     }
 
     #[test]

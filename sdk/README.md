@@ -96,6 +96,21 @@ if ($LASTEXITCODE) { throw 'Rust 编译失败' }
 
 例如，可让外部编辑器为 `echo` 增加可选布尔参数 `uppercase`。同步调整清单的 `input.properties`、Rust 处理函数和一份合成输入，再运行 `check` 和离线构建。模板在编译时嵌入清单。更改清单后需重编 EXE，使运行时注册与正式包中的契约一致。
 
+### 声明插件作者与版本发布时间
+
+在 `manifest.json` 的 `extensions` 对象中加入以下成员。作者和发布时间可以单独提供。使用 RFC 3339 填写本版本实际发布的时间，包含 `Z` 或数值时区偏移。
+
+```json
+{
+  "lesportal.metadata": {
+    "author": "示例工具团队",
+    "publishedAt": "2026-12-09T10:00:00+08:00"
+  }
+}
+```
+
+用户在插件设置页的详情图标上可查看这些资料。作者缺省时，Host 显示 `publisher.name` 并标注「发布者」。版本发布时间缺省时省略该行。已有插件包可以继续使用，支持该扩展的 Host 会展示新资料。
+
 ## 生成正式包
 
 ```powershell
