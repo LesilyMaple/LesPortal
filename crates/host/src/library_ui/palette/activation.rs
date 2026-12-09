@@ -16,6 +16,10 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    pub(super) fn id(&self) -> u64 {
+        self.request.id()
+    }
+
     pub(super) fn change(&self, enabled: bool) -> Result<(), PanelActivationError> {
         lesportal_ui::set_window_temporarily_topmost(self.hwnd, enabled).map_err(|code| {
             PanelActivationError {
@@ -83,16 +87,21 @@ impl Palette {
         cx.spawn_in(w, async move |view, cx| {
             let desired = cx.update(|_, app| {
                 view.read_with(app, |p, _| {
-                    (p.layer.as_ref()?.request.id() == layer.request.id() && p.activation.is_none())
+                    (p.layer.as_ref()?.id() == layer.id() && p.activation.is_none())
                         .then(|| p.handoff.is_none() && foreground::front() == layer.hwnd as usize)
                 })
             });
             if let Ok(Ok(Some(raised))) = desired
+                && (!raised || layer.request.is_latest())
                 && let Err(error) = layer.change(raised)
             {
                 report_error(&commands, &layer.request, layer.reused, error);
                 // A retained, inactive panel must never cover the user's current window.
-                let _ = cx.update(|w, _| w.remove_window());
+                let _ = cx.update(|w, _| {
+                    if layer.request.is_latest() {
+                        w.remove_window();
+                    }
+                });
             }
         })
         .detach();
@@ -135,7 +144,7 @@ impl Palette {
                 let receipt = request.activate(hwnd);
                 let mut accepted = false;
                 loop {
-                    request.check(hwnd)?;
+                    request.check_pending(hwnd)?;
                     if Instant::now() >= deadline {
                         return Err(PanelActivationError {
                             stage: "foreground_verified",
@@ -189,21 +198,24 @@ impl Palette {
             ) {
                 return;
             }
-            let lowered = result.is_ok() || layer.lower(&commands);
+            let lowered = result.is_ok() || !request.is_latest() || layer.lower(&commands);
             let hide = cx.update(|w, app| {
-                view.update(app, |p, _| {
+                view.update(app, |p, cx| {
                     if p.activation.as_ref().map(PanelActivation::id) != Some(request.id()) {
                         return false;
                     }
                     p.activation = None;
                     request.cancel();
+                    // A newer hotkey can already be queued while GPUI still holds this entity.
+                    // Preserve it for that request, including its editor and pending input.
+                    if !request.is_latest() || matches!(result, Err(e) if e.stage == "superseded") {
+                        p.sync_layer(w, cx);
+                        return false;
+                    }
                     let Err(error) = result else { return false };
                     p.layer = None;
                     let stage = error.stage;
                     report_error(&commands, &request, reused, error);
-                    if stage == "superseded" {
-                        return false;
-                    }
                     if reused && !p.state.activity.desktop.close_on_blur {
                         // A retained editor keeps its text, selected row and composition state.
                         return !lowered || stage != "cancelled";
@@ -212,7 +224,7 @@ impl Palette {
                     false
                 })
             });
-            if matches!(hide, Ok(Ok(true))) {
+            if matches!(hide, Ok(Ok(true))) && request.is_latest() {
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
                         hwnd as _,

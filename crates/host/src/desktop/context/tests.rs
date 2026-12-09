@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 use std::{ptr::null_mut, sync::Weak, thread};
 use windows_sys::Win32::UI::Controls::EM_SETSEL;
 

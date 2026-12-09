@@ -26,6 +26,11 @@ impl LibraryWindow {
         targets: impl FnOnce() -> crate::desktop::WindowTargets,
         cx: &mut Context<Self>,
     ) -> bool {
+        // A request may return from selection capture after a newer entrance was delivered.
+        if !activation.is_latest() {
+            activation.cancel();
+            return true;
+        }
         self.palette.as_ref().is_some_and(|(handle, view)| {
             handle
                 .update(cx, |_, window, app| {
@@ -96,6 +101,10 @@ impl LibraryWindow {
             return;
         }
         let candidates = self.home.index(&self.state, cx);
+        if !activation.is_latest() {
+            activation.cancel();
+            return;
+        }
         if let Some((handle, _)) = self.palette.take() {
             let _ = handle.update(cx, |_, w, _| w.remove_window());
         }
@@ -667,14 +676,29 @@ impl Palette {
         let (owner, handle) = self.owner.clone();
         let layer = self.layer.clone();
         let commands = self.commands.clone();
+        let generation = PanelActivation::latest_id();
+        let layer_id = layer.as_ref().map(activation::Layer::id);
+        let hwnd = lesportal_ui::foreground_window_handle(w) as usize;
         cx.spawn_in(w, async move |view, cx| {
-            if view.read_with(cx, |_, _| ()).is_err() {
+            let current = || generation == PanelActivation::latest_id();
+            if !current()
+                || crate::desktop::foreground::front() != hwnd
+                || !view
+                    .read_with(cx, |p, _| {
+                        p.layer.as_ref().map(activation::Layer::id) == layer_id
+                    })
+                    .unwrap_or(false)
+            {
                 return;
             }
             if let Some(layer) = layer {
                 layer.lower(&commands);
             }
-            if cx.update(|w, _| w.remove_window()).is_err() {
+            if !current()
+                || crate::desktop::foreground::front() != hwnd
+                || cx.update(|w, _| w.remove_window()).is_err()
+                || !current()
+            {
                 return;
             }
             let desktop = handle.update(cx, |_, w, app| {
@@ -687,7 +711,9 @@ impl Palette {
                     v.desktop.clone()
                 })
             });
-            if let Ok(Ok(Some(desktop))) = desktop {
+            if let Ok(Ok(Some(desktop))) = desktop
+                && current()
+            {
                 desktop.reveal();
             }
         })

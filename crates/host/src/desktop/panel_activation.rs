@@ -4,7 +4,7 @@ use std::{
     io,
     ptr::null_mut,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -18,6 +18,7 @@ use windows_sys::Win32::{
 };
 
 const WINDOW_WAIT: Duration = Duration::from_secs(2);
+const TRANSFER_WAIT: Duration = Duration::from_millis(500);
 static LATEST: Mutex<u64> = Mutex::new(0);
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +57,8 @@ struct Entrance {
     started: Instant,
     previous: Previous,
     guard: Previous,
+    host_input: Option<u32>,
+    submitted: OnceLock<Instant>,
     tray_owner: usize,
     worker: Option<mpsc::Sender<ActivateWindow>>,
     cancelled: AtomicBool,
@@ -75,6 +78,12 @@ impl PanelActivation {
             entry,
             started: Instant::now(),
             previous,
+            // An in-app button still works when the desktop observer could
+            // not start. Never downgrade a request that has lost its history.
+            host_input: (entry == "host" && previous.unobserved_host())
+                .then(last_input_time)
+                .flatten(),
+            submitted: OnceLock::new(),
             // Tray menus may remain open indefinitely. Keep the original HWND
             // for the plugin, and guard *new* focus changes after menu selection.
             guard: if entry == "tray" {
@@ -99,6 +108,12 @@ impl PanelActivation {
     pub(crate) fn id(&self) -> u64 {
         self.0.id
     }
+    pub(crate) fn latest_id() -> u64 {
+        *LATEST.lock().unwrap()
+    }
+    pub(crate) fn is_latest(&self) -> bool {
+        Self::latest_id() == self.id()
+    }
     pub(crate) fn entry(&self) -> &'static str {
         self.0.entry
     }
@@ -114,7 +129,20 @@ impl PanelActivation {
     }
 
     pub(crate) fn check(&self, hwnd: usize) -> Result<(), PanelActivationError> {
-        if self.0.cancelled.load(Ordering::Acquire) || *LATEST.lock().unwrap() != self.id() {
+        self.check_path(hwnd, false)
+    }
+
+    pub(crate) fn check_pending(&self, hwnd: usize) -> Result<(), PanelActivationError> {
+        let allow_zero = self
+            .0
+            .submitted
+            .get()
+            .is_some_and(|time| time.elapsed() < TRANSFER_WAIT);
+        self.check_path(hwnd, allow_zero)
+    }
+
+    fn check_path(&self, hwnd: usize, allow_zero: bool) -> Result<(), PanelActivationError> {
+        if self.0.cancelled.load(Ordering::Acquire) || !self.is_latest() {
             return Err(PanelActivationError::at("superseded"));
         }
         if hwnd != 0 {
@@ -124,9 +152,21 @@ impl PanelActivation {
                 return Err(PanelActivationError::at("target"));
             }
         }
+        if let Some(tick) = self.0.host_input {
+            if self.elapsed() > TRANSFER_WAIT {
+                return Err(PanelActivationError::at("foreground_verified"));
+            }
+            return if last_input_time() == Some(tick)
+                && self.0.guard.local_panel_path(hwnd, allow_zero)
+            {
+                Ok(())
+            } else {
+                Err(PanelActivationError::at("cancelled"))
+            };
+        }
         self.0
             .guard
-            .panel_path(self.0.tray_owner, hwnd)
+            .panel_path(self.0.tray_owner, hwnd, allow_zero)
             .map_err(PanelActivationError::at)
     }
 
@@ -169,6 +209,7 @@ impl PanelActivation {
         if super::foreground::front() == hwnd {
             return Ok(());
         }
+        let _ = self.0.submitted.set(Instant::now());
         unsafe {
             SetLastError(0);
         }
@@ -216,6 +257,29 @@ impl PanelActivation {
     }
 }
 
+fn last_input_time() -> Option<u32> {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    (unsafe { GetLastInputInfo(&mut last) } != 0).then_some(last.dwTime)
+}
+
+fn active_hotkey(message: &MSG, id: i32, since: u64) -> bool {
+    let vk = (message.lParam as u32 >> 16) & 0xffff;
+    message.message == WM_HOTKEY
+        && message.wParam == id as usize
+        && super::registered_at(since, message.time)
+        && !super::shortcut_capture::cancelled_hotkey(vk, message.time)
+}
+
+fn another_hotkey(id: i32, since: u64) -> bool {
+    // Leave even a valid message queued for the main loop to deliver once.
+    let mut message = MSG::default();
+    (unsafe { PeekMessageW(&mut message, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_NOREMOVE) } != 0)
+        && active_hotkey(&message, id, since)
+}
+
 /// A registered hotkey is delivered to its registering thread. Keep that
 /// handler alive while GPUI obtains context and prepares the actual HWND.
 pub(super) struct PanelHotkey {
@@ -252,10 +316,7 @@ impl PanelHotkey {
                     while !stop.load(Ordering::Acquire)
                         && unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0
                     {
-                        if message.message == WM_HOTKEY
-                            && message.wParam == id as usize
-                            && super::registered_at(since, message.time)
-                        {
+                        if active_hotkey(&message, id, since) {
                             let (target, chord, previous) = hotkey::take_panel(id, message.time);
                             let (send, window) = mpsc::channel();
                             let activation =
@@ -265,7 +326,7 @@ impl PanelHotkey {
                             if activation.deliver(&open, &commands, request) {
                                 let entrance = Arc::downgrade(&activation.0);
                                 drop(activation);
-                                wait_for_window(entrance, &window, &stop);
+                                wait_for_window(entrance, &window, &stop, id, since);
                             }
                         }
                     }
@@ -290,17 +351,14 @@ fn wait_for_window(
     entrance: Weak<Entrance>,
     window: &mpsc::Receiver<ActivateWindow>,
     stop: &AtomicBool,
+    id: i32,
+    since: u64,
 ) {
-    let mut pending = MSG::default();
     loop {
         let Some(activation) = entrance.upgrade().map(PanelActivation) else {
             return;
         };
-        if stop.load(Ordering::Acquire)
-            || unsafe {
-                PeekMessageW(&mut pending, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_NOREMOVE) != 0
-            }
-        {
+        if stop.load(Ordering::Acquire) || another_hotkey(id, since) {
             activation.cancel();
             return;
         }
@@ -313,11 +371,7 @@ fn wait_for_window(
                 let Some(activation) = entrance.upgrade().map(PanelActivation) else {
                     return;
                 };
-                let result = if stop.load(Ordering::Acquire)
-                    || unsafe {
-                        PeekMessageW(&mut pending, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_NOREMOVE)
-                            != 0
-                    } {
+                let result = if stop.load(Ordering::Acquire) || another_hotkey(id, since) {
                     activation.cancel();
                     Err(PanelActivationError::at("superseded"))
                 } else {

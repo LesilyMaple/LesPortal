@@ -106,9 +106,26 @@ impl Previous {
             && (hwnd == 0 || (self.thread != 0 && thread_pid(hwnd) == (self.thread, self.pid)))
     }
 
+    pub(super) fn unobserved_host(self) -> bool {
+        !observe::installed() && self.pid == std::process::id() && self.matches(front())
+    }
+
+    pub(super) fn local_panel_path(self, target: usize, allow_zero: bool) -> bool {
+        let current = front();
+        self.matches(self.hwnd)
+            && (current == self.hwnd
+                || (target != 0 && current == target)
+                || (allow_zero && current == 0))
+    }
+
     /// An entrance may pass through its tray owner, then the panel. Once the
     /// panel has acquired foreground, leaving it ends this invocation.
-    pub(super) fn panel_path(self, tray_owner: usize, panel: usize) -> Result<(), &'static str> {
+    pub(super) fn panel_path(
+        self,
+        tray_owner: usize,
+        panel: usize,
+        allow_zero: bool,
+    ) -> Result<(), &'static str> {
         if !observe::observable(self.stamp) {
             return Err("observer");
         }
@@ -125,7 +142,9 @@ impl Previous {
         if allowed
             && ((panel != 0 && current == panel)
                 || (!reached
-                    && (self.matches(current) || (tray_owner != 0 && current == tray_owner))))
+                    && (self.matches(current)
+                        || (tray_owner != 0 && current == tray_owner)
+                        || (allow_zero && current == 0))))
         {
             Ok(())
         } else {
