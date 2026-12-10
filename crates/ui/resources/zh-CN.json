@@ -403,6 +403,8 @@
   "feedback.errorCode": "失败 · {code}",
   "feedback.unknownMode": "未知的结果反馈方式",
   "feedback.removed": "插件已移除",
+  "wheel.unbound": "未绑定",
+  "wheel.appEmpty": "此应用不执行",
   "wheel.editor": "鼠标轮盘编辑器",
   "wheel.openEditor": "编辑鼠标轮盘",
   "wheel.openError": "无法打开鼠标轮盘编辑器 · {}",

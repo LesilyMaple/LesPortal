@@ -15,6 +15,7 @@ mod plugin_settings_header;
 mod script_settings;
 mod shell;
 mod shortcut_recording;
+mod wheel_board;
 mod wheel_preview;
 
 use shell::ShellPage;
