@@ -1,7 +1,10 @@
 use super::*;
 use crate::catalog::activity::{PolicyChange, RiskPolicy};
+use lesportal_protocol::ActionEntrypoint;
 use rusqlite::params;
 use serde_json::{Value, json};
+
+mod entrypoint_tests;
 
 const PLUGIN: &str = "org.lesportal.example";
 fn catalog_fixture(risk: &str) -> (tempfile::TempDir, Catalog, Library) {
@@ -154,7 +157,7 @@ fn trusted_package_with_default_policy_reaches_runtime_admission_without_a_promp
         &catalog,
         TargetId::action(PLUGIN, "echo"),
         json!({"text":"synthetic", "delayMs":0}),
-        true,
+        Some(ActionEntrypoint::Palette),
         Default::default(),
     );
     assert!(matches!(receipt, Err(error) if error.starts_with("ACTION_UNAVAILABLE")));
@@ -431,7 +434,7 @@ fn selection_preflight_rechecks_denial_binding_and_installation() {
                 Some(&entry.contract),
                 None,
                 PanelContext::default(),
-                false
+                ActionEntrypoint::Wheel
             )
             .unwrap_err(),
         activity::RISK_DENIED
@@ -528,7 +531,7 @@ fn m3_panel_changed_target_and_revoked_grant_cannot_be_submitted() {
         Some("changed"),
         None,
         PanelContext::default(),
-        true,
+        ActionEntrypoint::Palette,
     );
     assert!(stale.is_err());
     assert!(lib.state.activity.prompt.is_none());
@@ -539,7 +542,7 @@ fn m3_panel_changed_target_and_revoked_grant_cannot_be_submitted() {
             Some(&entry.contract),
             None,
             PanelContext::default(),
-            true,
+            ActionEntrypoint::Palette,
         )
         .unwrap();
     let PanelReceipt::Confirmation(token) = receipt else {
@@ -626,7 +629,7 @@ fn script_chord_is_pinned_to_the_listed_revision_and_needs_an_external_trigger()
             &catalog,
             target.clone(),
             input.clone(),
-            true,
+            Some(ActionEntrypoint::Palette),
             Default::default()
         )
         .unwrap_err()
@@ -654,7 +657,7 @@ fn script_chord_is_pinned_to_the_listed_revision_and_needs_an_external_trigger()
             Some(&old_contract),
             None,
             Default::default(),
-            true
+            ActionEntrypoint::Palette
         )
         .is_err()
     );
@@ -686,19 +689,19 @@ fn script_management_navigates_without_running_and_named_scripts_remain_governed
         )
         .unwrap();
     lib.refresh(&catalog).unwrap();
-    let submit = |lib: &mut Library, target: TargetId, panel: bool| {
-        lib.prepare_target(&catalog, target, None, None, PanelContext::default(), panel)
+    let submit = |lib: &mut Library, target: TargetId, entry| {
+        lib.prepare_target(&catalog, target, None, None, PanelContext::default(), entry)
     };
     for action in [SCRIPT_MANAGE, SCRIPT_RUN] {
         let target = TargetId::action(SCRIPT_PLUGIN, action);
         let previous = lib.state.activity.script_settings_request;
         assert!(matches!(
-            submit(&mut lib, target.clone(), true),
+            submit(&mut lib, target.clone(), ActionEntrypoint::Palette),
             Ok(PanelReceipt::ScriptSettings)
         ));
         assert_eq!(lib.state.activity.script_settings_request, previous);
         assert!(matches!(
-            submit(&mut lib, target, false),
+            submit(&mut lib, target, ActionEntrypoint::Wheel),
             Ok(PanelReceipt::ScriptSettings)
         ));
         assert_ne!(lib.state.activity.script_settings_request, previous);
@@ -708,7 +711,7 @@ fn script_management_navigates_without_running_and_named_scripts_remain_governed
         action: SCRIPT_RUN.into(),
         config: Some(id),
     };
-    assert!(submit(&mut lib, named.clone(), false).is_err());
+    assert!(submit(&mut lib, named.clone(), ActionEntrypoint::Wheel).is_err());
     assert!(lib.state.activity.prompt.is_none());
     catalog
         .set_activity_policy(
@@ -720,7 +723,7 @@ fn script_management_navigates_without_running_and_named_scripts_remain_governed
         .unwrap();
     lib.read_activity(&catalog).unwrap();
     assert!(matches!(
-        submit(&mut lib, named, true),
+        submit(&mut lib, named, ActionEntrypoint::Palette),
         Ok(PanelReceipt::Confirmation(_))
     ));
     assert!(lib.live.is_empty());

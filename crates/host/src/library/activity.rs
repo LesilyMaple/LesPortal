@@ -1,5 +1,6 @@
 use super::*;
 use crate::catalog::activity::{Binding, PolicyChange, Preferences, TaskRow};
+use lesportal_protocol::ActionEntrypoint;
 use std::time::Instant;
 
 #[derive(Default)]
@@ -164,7 +165,8 @@ pub(crate) struct RiskPrompt {
     pub action_notice: Option<String>,
     input: Value,
     config: Option<String>,
-    from_panel: bool,
+    entrypoint: Option<ActionEntrypoint>,
+    shortcut: Option<Binding>,
 }
 #[derive(Clone)]
 pub(crate) struct FeedbackPlan {
@@ -293,11 +295,12 @@ impl RiskPrompt {
             hash: String::new(),
             input: Value::Null,
             config: None,
-            from_panel: false,
+            entrypoint: None,
+            shortcut: None,
         }
     }
     pub(crate) fn is_panel(&self) -> bool {
-        self.from_panel
+        self.entrypoint == Some(ActionEntrypoint::Palette)
     }
 
     pub(crate) fn action_label<'a>(&'a self, state: &'a LibraryState) -> &'a str {
@@ -359,6 +362,14 @@ impl LibraryState {
             a.action_id == b.action
                 && a.contract_version.split('.').next() == b.contract.split('.').next()
         })?;
+        let target = TargetId {
+            plugin: b.plugin.clone(),
+            action: b.action.clone(),
+            config: b.config.clone(),
+        };
+        if !self.action_entrypoint_enabled(&target, a, ActionEntrypoint::Shortcut) {
+            return None;
+        }
         if let Some(config) = &b.config {
             let input = p
                 .named_configs
@@ -376,6 +387,18 @@ impl LibraryState {
             return None;
         }
         let saved = p.configs.get(&b.action);
+        if saved.is_some()
+            && !self.action_entrypoint_enabled(
+                &TargetId {
+                    config: Some("saved".into()),
+                    ..target
+                },
+                a,
+                ActionEntrypoint::Shortcut,
+            )
+        {
+            return None;
+        }
         Some((p, a, saved.unwrap_or(&a.defaults), saved.is_some()))
     }
     fn closing_or_unavailable(&self, b: &Binding) -> bool {
@@ -582,7 +605,7 @@ impl Library {
         if super::panel::selection_contract(package, definition) != contract {
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
-        self.request_target(c, target, input, false, Default::default())
+        self.request_target(c, target, input, None, Default::default())
     }
 
     pub(super) fn request_target(
@@ -590,7 +613,7 @@ impl Library {
         c: &Catalog,
         target: TargetId,
         input: Value,
-        from_panel: bool,
+        entrypoint: Option<ActionEntrypoint>,
         mut windows: crate::desktop::WindowTargets,
     ) -> Result<PanelReceipt, String> {
         if TargetId::is_script_settings(&target.plugin, &target.action, target.config.is_some()) {
@@ -598,7 +621,7 @@ impl Library {
             if !input.as_object().is_some_and(|v| v.is_empty()) {
                 return Err("脚本管理入口不接受运行参数，请选择已保存的脚本。".into());
             }
-            if !from_panel {
+            if entrypoint != Some(ActionEntrypoint::Palette) {
                 self.state.activity.script_settings_origin = self
                     .entry_foreground
                     .as_ref()
@@ -694,7 +717,8 @@ impl Library {
                 self.state.activity.prompt = Some(RiskPrompt {
                     windows,
                     token: token.clone(),
-                    from_panel,
+                    entrypoint,
+                    shortcut: None,
                     config,
                     plugin,
                     action,
@@ -748,6 +772,22 @@ impl Library {
             config: p.config,
         };
         let (pkg, a, _) = self.state.resolve_target(&target)?;
+        if let Some(entry) = p.entrypoint {
+            self.state
+                .require_entrypoint(&target, entry)
+                .inspect_err(|_| {
+                    self.diagnostics
+                        .host(&target.plugin, "ACTION_ENTRYPOINT_DISABLED");
+                })?;
+        }
+        if let Some(binding) = &p.shortcut
+            && (!self.state.activity.bindings.contains(binding)
+                || self.state.resolve_binding(binding).is_none())
+        {
+            self.diagnostics
+                .host(&target.plugin, "SHORTCUT_TARGET_CHANGED");
+            return Err(lesportal_ui::zh!("shortcut.targetChanged").into());
+        }
         if pkg.content_hash != p.hash
             || pkg.source != p.source
             || self.state.activity.risk_policy(pkg, a) == "deny"
@@ -779,23 +819,43 @@ impl Library {
         if !self.state.activity.bindings.contains(&key) {
             return Err("快捷键绑定已改变。".into());
         }
-        let (_, _, input, explicit) = self
-            .state
-            .resolve_binding(&key)
-            .ok_or("快捷键对应的动作或配置不可用。")?;
+        let (_, _, input, explicit) = self.state.resolve_binding(&key).ok_or_else(|| {
+            self.diagnostics
+                .host(&key.plugin, "SHORTCUT_TARGET_UNAVAILABLE");
+            "快捷键对应的动作或配置不可用。"
+        })?;
         let input = explicit.then(|| input.clone());
         // 从 v5 迁移的绑定继续跟随旧保存槽。新绑定到原动作时使用定义的默认参数。
         let legacy = key.use_saved && key.config.is_none() && explicit;
         let target = TargetId {
-            plugin: key.plugin,
-            action: key.action,
+            plugin: key.plugin.clone(),
+            action: key.action.clone(),
             config: if legacy {
                 Some("saved".into())
             } else {
-                key.config
+                key.config.clone()
             },
         };
-        self.prepare_target(c, target, Some(contract), input, context, false)
+        let receipt = self.prepare_target(
+            c,
+            target,
+            Some(contract),
+            input,
+            context,
+            ActionEntrypoint::Shortcut,
+        )?;
+        if let PanelReceipt::Confirmation(token) = &receipt
+            && let Some(prompt) = self
+                .state
+                .activity
+                .prompt
+                .as_mut()
+                .filter(|p| &p.token == token)
+        {
+            // A migrated binding may target the original action while using the saved config.
+            prompt.shortcut = Some(key);
+        }
+        Ok(receipt)
     }
 
     pub(super) fn activity_command(

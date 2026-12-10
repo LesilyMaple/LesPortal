@@ -350,15 +350,6 @@ impl Desktop {
             let fields = state.panel_context_fields();
             context::set_panel_fields(fields);
         }
-        let mut events = self.selection_events.borrow_mut();
-        if context::needs_selection() {
-            if events.is_none() {
-                *events = selection::Observer::start();
-            }
-        } else {
-            events.take();
-        }
-        drop(events);
         if let Some(wheel) = &self.wheel
             && (routes_changed
                 || !std::sync::Arc::ptr_eq(&previous.wheel, &state.wheel)
@@ -376,10 +367,31 @@ impl Desktop {
                 }
             });
         }
-        (routes_changed
+        let key_errors = (routes_changed
             || prefs.panel_key != previous.activity.desktop.panel_key
             || !std::sync::Arc::ptr_eq(&state.activity.bindings, &previous.activity.bindings))
-        .then(|| self.sync_keys(state))
+        .then(|| self.sync_keys(state));
+        // Wheel-only and shortcut-only actions still need selection identity
+        // tracking. The palette's own capture fields remain limited to its entries.
+        let needs_selection = context::needs_selection()
+            || self
+                .wheel
+                .as_ref()
+                .is_some_and(wheel::Driver::needs_selection)
+            || WINDOWS.with_borrow(|windows| {
+                windows
+                    .get(&self.window)
+                    .is_some_and(Registration::needs_selection)
+            });
+        let mut events = self.selection_events.borrow_mut();
+        if needs_selection {
+            if events.is_none() {
+                *events = selection::Observer::start();
+            }
+        } else {
+            events.take();
+        }
+        key_errors
     }
 
     pub(crate) fn apply_close_policy(&self) -> bool {
@@ -561,6 +573,14 @@ impl Desktop {
 }
 
 impl Registration {
+    fn needs_selection(&self) -> bool {
+        self.keys
+            .values()
+            .map(|key| &key.destination)
+            .chain(self.missing_keys.values())
+            .any(|destination| matches!(destination, Destination::Action(_, _, fields) if fields.selection))
+    }
+
     fn register_missing(&mut self, hwnd: HWND) -> Vec<String> {
         let mut transient_errors = Vec::new();
         for (key, binding) in std::mem::take(&mut self.missing_keys) {

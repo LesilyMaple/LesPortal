@@ -1,5 +1,6 @@
 use super::*;
 use crate::catalog::wheel::{WheelBinding, WheelLayout};
+use lesportal_protocol::ActionEntrypoint;
 
 #[derive(Clone)]
 pub(crate) struct WheelTrigger {
@@ -26,6 +27,7 @@ impl WheelTrigger {
             return Err("此槽位的生效绑定已改变，请重新唤起轮盘。".into());
         }
         let (pkg, action, input) = state.resolve_target(&self.binding.target)?;
+        state.require_entrypoint(&self.binding.target, ActionEntrypoint::Wheel)?;
         if super::panel::invocation_contract(
             pkg,
             action,
@@ -69,6 +71,7 @@ impl LibraryState {
     pub(crate) fn wheel_entry(&self, binding: &WheelBinding) -> Result<PanelEntry, String> {
         let target = &binding.target;
         let (pkg, action, input) = self.resolve_target(target)?;
+        self.require_entrypoint(target, ActionEntrypoint::Wheel)?;
         if binding.contract.split('.').next() != action.contract_version.split('.').next() {
             return Err(format!(
                 "原绑定的动作契约 {} 与当前版本 {} 不兼容。",
@@ -85,7 +88,7 @@ impl LibraryState {
             })
             .map(|c| c.name.as_str())
             .unwrap_or_else(|| pkg.manifest.action_title(action));
-        Ok(self.panel_entry(pkg, action, target.config.clone(), title, input))
+        Ok(self.panel_entry(pkg, action, target.clone(), title, input))
     }
 }
 
@@ -141,6 +144,9 @@ impl Library {
                                 &trigger.binding.target.plugin,
                                 "SCRIPT_WHEEL_TARGET_CHANGED",
                             );
+                        } else {
+                            self.diagnostics
+                                .host(&trigger.binding.target.plugin, "WHEEL_TARGET_UNAVAILABLE");
                         }
                     })?;
                     self.prepare_target(
@@ -149,7 +155,7 @@ impl Library {
                         Some(&trigger.contract),
                         None,
                         context,
-                        false,
+                        ActionEntrypoint::Wheel,
                     )
                 })();
                 let _ = reply.try_send(result.clone());

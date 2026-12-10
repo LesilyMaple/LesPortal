@@ -175,9 +175,20 @@ impl LibraryWindow {
                 if changed {
                     p.candidates = candidates;
                     p.filter(false, None, cx);
-                    if p.shortcut_recording.is_some() && p.current().is_none() {
+                    if p.shortcut_recording.is_some()
+                        && !p.current().is_some_and(|c| {
+                            p.state.entrypoint_enabled(
+                                &c.entry.target,
+                                lesportal_protocol::ActionEntrypoint::Shortcut,
+                            )
+                        })
+                    {
                         p.shortcut_recording = None;
-                        p.stale(cx);
+                        if p.current().is_some() {
+                            p.error = Some(lesportal_ui::zh!("shortcut.entrypointDisabled").into());
+                        } else {
+                            p.stale(cx);
+                        }
                     }
                 } else if reorder {
                     p.filter(false, None, cx);
@@ -987,7 +998,12 @@ impl Palette {
         } else {
             lesportal_ui::zh!("palette.bind").into()
         };
-        ops.push((MenuAction::Bind, label));
+        if self
+            .state
+            .entrypoint_enabled(&e.target, lesportal_protocol::ActionEntrypoint::Shortcut)
+        {
+            ops.push((MenuAction::Bind, label));
+        }
         if bound.is_some() {
             ops.push((
                 MenuAction::Unbind,
@@ -1039,6 +1055,14 @@ impl Palette {
     }
     fn record_shortcut(&mut self, choice: Choice, w: &mut Window, cx: &mut Context<Self>) {
         if self.shortcut_recording.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if !self
+            .state
+            .entrypoint_enabled(&choice.id, lesportal_protocol::ActionEntrypoint::Shortcut)
+        {
+            self.error = Some(lesportal_ui::zh!("shortcut.entrypointDisabled").into());
             cx.notify();
             return;
         }

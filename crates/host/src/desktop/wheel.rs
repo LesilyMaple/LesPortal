@@ -104,6 +104,14 @@ impl Driver {
             hooks_closed,
         })
     }
+    pub(super) fn needs_selection(&self) -> bool {
+        self.latest.lock().is_ok_and(|latest| {
+            latest
+                .as_ref()
+                .is_some_and(|inputs| inputs.enabled && !inputs.selection_sources.is_empty())
+        })
+    }
+
     pub fn update(
         &self,
         state: &LibraryState,

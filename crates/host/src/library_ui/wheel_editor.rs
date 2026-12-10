@@ -179,7 +179,7 @@ impl WheelEditor {
             }
         })
         .detach();
-        let candidates = state.panel_entries();
+        let candidates = state.entries_for(lesportal_protocol::ActionEntrypoint::Wheel);
         let matches = (0..candidates.len()).collect();
         Self {
             draft: Draft::new(&state.wheel),
@@ -200,7 +200,7 @@ impl WheelEditor {
 
     fn sync(&mut self, state: Arc<LibraryState>, cx: &mut Context<Self>) {
         if state.panel_index_changed(&self.state) {
-            self.candidates = state.panel_entries();
+            self.candidates = state.entries_for(lesportal_protocol::ActionEntrypoint::Wheel);
             self.filter(cx);
         }
         if !self.saving && state.wheel.revision > self.draft.saved.revision {

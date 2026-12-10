@@ -1,5 +1,6 @@
 use super::*;
-use lesportal_protocol::ActionDefinition;
+use lesportal_protocol::{ActionDefinition, ActionEntrypoint};
+use std::ops::ControlFlow;
 
 /// Binding and panel selection always pin the stable triple, independent of the display order.
 #[derive(Clone)]
@@ -234,6 +235,13 @@ pub(crate) enum PanelCommand {
         expected_contract: Option<String>,
         reply: WriteReply,
     },
+    SetEntrypoint {
+        target: TargetId,
+        entry: ActionEntrypoint,
+        enabled: bool,
+        expected_contract: String,
+        reply: WriteReply,
+    },
     ShortcutCaptureFailed {
         plugin: String,
     },
@@ -251,12 +259,25 @@ pub(crate) enum PanelCommand {
 }
 
 impl LibraryState {
+    pub(super) fn require_entrypoint(
+        &self,
+        target: &TargetId,
+        entry: ActionEntrypoint,
+    ) -> Result<(), String> {
+        if self.entrypoint_enabled(target, entry) {
+            Ok(())
+        } else {
+            Err(lesportal_ui::zh!("invoke.entrypointDisabled").into())
+        }
+    }
+
     pub(crate) fn panel_input(&self, target: &TargetId) -> Result<&Value, String> {
         self.resolve_target(target).map(|(_, _, input)| input)
     }
 
     pub(crate) fn panel_index_changed(&self, prev: &Self) -> bool {
         self.activity.closing != prev.activity.closing
+            || !Arc::ptr_eq(&self.entrypoint_preferences, &prev.entrypoint_preferences)
             || self.ai_ready() != prev.ai_ready()
             || self.packages.len() != prev.packages.len()
             || self.packages.iter().zip(&prev.packages).any(|(p, old)| {
@@ -288,53 +309,53 @@ impl LibraryState {
 
     pub(crate) fn panel_context_fields(&self) -> ContextFields {
         let mut fields = ContextFields::default();
-        if self.activity.closing {
-            return fields;
-        }
-        let available = self.published_actions();
-        for pkg in &self.packages {
-            if pkg.manifest.plugin_id == lesportal_protocol::AI_PROVIDER {
-                continue;
-            }
-            for a in &pkg.manifest.actions {
-                if self.activity.risk_policy(pkg, a) == "deny"
-                    || !available.contains(&(pkg.manifest.plugin_id.clone(), a.action_id.clone()))
-                    || self
-                        .pending_uninstalls
-                        .contains_key(&pkg.manifest.plugin_id)
-                {
-                    continue;
-                }
-                let needed = ContextFields::for_action(pkg, a, &a.defaults, false);
-                fields.app |= needed.app;
-                fields.selection |= needed.selection;
-                fields.paste |= needed.paste;
-                fields.chord |= needed.chord;
-                // Capture the external window before the palette takes focus, even when
-                // only an individual named script (not its base action) sends a chord.
-                if !fields.chord
-                    && a.action_id == lesportal_protocol::SCRIPT_RUN
-                    && pkg.manifest.supports_script_chords()
-                {
-                    fields.chord = pkg.named_configs.iter().any(|c| {
-                        c.action == a.action_id
-                            && c.parameters
-                                .as_ref()
-                                .is_ok_and(|input| input.get("chord").is_some())
-                    });
+        self.visit_entries(
+            ActionEntrypoint::Palette,
+            |target, pkg, action, _, input| {
+                if self.activity.risk_policy(pkg, action) != "deny" {
+                    let needed =
+                        ContextFields::for_action(pkg, action, input, target.config.is_some());
+                    fields.app |= needed.app;
+                    fields.selection |= needed.selection;
+                    fields.paste |= needed.paste;
+                    fields.chord |= needed.chord;
                 }
                 if fields.app && fields.selection && fields.paste && fields.chord {
-                    return fields;
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
-            }
-        }
+            },
+        );
         fields
     }
 
     pub(crate) fn panel_entries(&self) -> Vec<PanelEntry> {
+        self.entries_for(ActionEntrypoint::Palette)
+    }
+
+    pub(crate) fn entries_for(&self, entry: ActionEntrypoint) -> Vec<PanelEntry> {
         let mut entries = Vec::new();
+        self.visit_entries(entry, |target, pkg, action, title, input| {
+            entries.push(self.panel_entry(pkg, action, target, title, input));
+            ControlFlow::Continue(())
+        });
+        entries
+    }
+
+    fn visit_entries(
+        &self,
+        entry: ActionEntrypoint,
+        mut visit: impl FnMut(
+            TargetId,
+            &InstalledPackage,
+            &ActionDefinition,
+            &str,
+            &Value,
+        ) -> ControlFlow<()>,
+    ) {
         if self.activity.closing {
-            return entries;
+            return;
         }
         let published = self.published_actions();
         for pkg in &self.packages {
@@ -355,41 +376,43 @@ impl LibraryState {
                     {
                         continue;
                     }
-                    entries.push(self.panel_entry(
-                        pkg,
-                        a,
-                        None,
-                        pkg.manifest.action_title(a),
-                        &a.defaults,
-                    ));
+                    let target = TargetId::action(plugin, &a.action_id);
+                    if self.action_entrypoint_enabled(&target, a, entry)
+                        && visit(target, pkg, a, pkg.manifest.action_title(a), &a.defaults)
+                            .is_break()
+                    {
+                        return;
+                    }
                 }
             }
             for config in pkg.named_configs.iter() {
                 if let Some(a) = available.get(config.action.as_str())
                     && let Ok(input) = &config.parameters
                 {
-                    entries.push(self.panel_entry(
-                        pkg,
-                        a,
-                        Some(config.id.clone()),
-                        &config.name,
-                        input,
-                    ));
+                    let target = TargetId {
+                        plugin: plugin.clone(),
+                        action: a.action_id.clone(),
+                        config: Some(config.id.clone()),
+                    };
+                    if self.action_entrypoint_enabled(&target, a, entry)
+                        && visit(target, pkg, a, &config.name, input).is_break()
+                    {
+                        return;
+                    }
                 }
             }
         }
-        entries
     }
 
     pub(super) fn panel_entry(
         &self,
         pkg: &InstalledPackage,
         a: &ActionDefinition,
-        config: Option<String>,
+        target: TargetId,
         title: &str,
         input: &Value,
     ) -> PanelEntry {
-        let fields = ContextFields::for_action(pkg, a, input, config.is_some());
+        let fields = ContextFields::for_action(pkg, a, input, target.config.is_some());
         let context_input = |source: &str, needed: bool| {
             let Some(field) = a.context_inputs.get(source) else {
                 return ContextInput::Unused;
@@ -408,13 +431,8 @@ impl LibraryState {
         let palette_text_field = pkg
             .manifest
             .palette_text_field(&a.action_id)
-            .filter(|_| config.is_none())
+            .filter(|_| target.config.is_none())
             .map(str::to_owned);
-        let target = TargetId {
-            plugin: pkg.manifest.plugin_id.clone(),
-            action: a.action_id.clone(),
-            config,
-        };
         let handoff =
             TargetId::is_script_settings(&target.plugin, &target.action, target.config.is_some())
                 || (fields.handoff && self.activity.risk_policy(pkg, a) == "allow");
@@ -511,9 +529,15 @@ impl Library {
         contract: Option<&str>,
         edited: Option<Value>,
         mut context: PanelContext,
-        from_panel: bool,
+        entry: ActionEntrypoint,
     ) -> Result<PanelReceipt, String> {
         let (pkg, action, saved) = self.state.resolve_target(&target)?;
+        self.state
+            .require_entrypoint(&target, entry)
+            .inspect_err(|_| {
+                self.diagnostics
+                    .host(&target.plugin, "ACTION_ENTRYPOINT_DISABLED");
+            })?;
         if contract
             .is_some_and(|v| v != invocation_contract(pkg, action, target.config.is_some(), saved))
         {
@@ -538,9 +562,9 @@ impl Library {
             action,
             input,
             explicit,
-            from_panel && target.config.is_none(),
+            entry == ActionEntrypoint::Palette && target.config.is_none(),
         )?;
-        self.request_target(c, target, input, from_panel, context.windows)
+        self.request_target(c, target, input, Some(entry), context.windows)
     }
 
     pub(super) fn panel_command(
@@ -556,7 +580,14 @@ impl Library {
                 context,
                 reply,
             } => {
-                let r = self.prepare_target(c, target, Some(&contract), input, context, true);
+                let r = self.prepare_target(
+                    c,
+                    target,
+                    Some(&contract),
+                    input,
+                    context,
+                    ActionEntrypoint::Palette,
+                );
                 if reply.try_send(r.clone()).is_err()
                     && matches!(&r, Ok(PanelReceipt::Confirmation(_)))
                 {
@@ -587,6 +618,20 @@ impl Library {
             PanelCommand::ShortcutCaptureFailed { plugin } => {
                 self.diagnostics.host(&plugin, "SHORTCUT_CAPTURE_FAILED");
                 return Ok(None);
+            }
+            PanelCommand::SetEntrypoint {
+                target,
+                entry,
+                enabled,
+                expected_contract,
+                reply,
+            } => {
+                let result = self.set_entrypoint(c, &target, entry, enabled, &expected_contract);
+                if result.is_err() {
+                    self.diagnostics
+                        .host(&target.plugin, "ACTION_ENTRYPOINT_SAVE_FAILED");
+                }
+                (reply, result)
             }
             PanelCommand::Favorite {
                 target,
@@ -662,6 +707,8 @@ impl Library {
                 return Err(lesportal_ui::zh!("host.ai.internalAction").into());
             }
             let (package, action, input) = self.state.resolve_target(target)?;
+            self.state
+                .require_entrypoint(target, ActionEntrypoint::Shortcut)?;
             if expected_contract.is_some_and(|expected| {
                 expected != selection_contract(package, action)
                     && expected
