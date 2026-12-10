@@ -1,7 +1,7 @@
 {
   "manifestVersion": {"major": 1, "minor": 0},
   "pluginId": "org.lesportal.translation",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "name": "翻译",
   "publisher": {"name": "LesPortal"},
   "description": "在同一个窗口选择平台 AI、有道或同时使用两者翻译中英文。支持面板原文、外部选区和手动输入。",

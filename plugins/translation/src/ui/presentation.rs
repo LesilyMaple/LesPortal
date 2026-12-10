@@ -7,9 +7,9 @@ use gpui_kit::component::{
     label::Label,
     radio::RadioGroup,
 };
-use lesportal_ui::{SECONDARY_TEXT_SIZE, ScrollContainer};
+use lesportal_ui::{ReadingSurface, SECONDARY_TEXT_SIZE, ScrollContainer};
 
-fn card(cx: &App) -> Div {
+fn card(surface: ReadingSurface, window: &Window, cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
@@ -17,7 +17,7 @@ fn card(cx: &App) -> Div {
         .p(px(16.))
         .gap(px(8.))
         .rounded(cx.theme().radius_lg)
-        .bg(cx.theme().popover)
+        .bg(surface.color(window, cx))
         .border_1()
         .border_color(cx.theme().border)
 }
@@ -41,7 +41,7 @@ fn body(text: impl Into<SharedString>) -> Label {
 }
 
 impl TranslationWindow {
-    fn source_card(&self, cx: &mut Context<Self>) -> Div {
+    fn source_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let sources = div()
             .flex()
             .items_center()
@@ -97,7 +97,7 @@ impl TranslationWindow {
                     .disabled(!enabled || self.source.trim().is_empty() || self.opening())
                     .on_click(cx.listener(|v, _, _, cx| v.submit(cx))),
             );
-        card(cx)
+        card(ReadingSurface::Group, window, cx)
             .flex_shrink_0()
             .child(heading("原文"))
             .child(Textarea::new(&self.input).aria_label("翻译原文"))
@@ -245,6 +245,7 @@ impl TranslationWindow {
         &self,
         provider: Source,
         scroll_inside: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let panel = self.panel(provider);
@@ -338,18 +339,17 @@ impl TranslationWindow {
                         }),
                 )
             });
-        let card =
-            card(cx)
-                .id(region)
-                .child(header)
-                .when_some(panel.notice.as_ref(), |card, notice| {
-                    let label = secondary(notice.message, cx);
-                    card.child(if notice.failed {
-                        label.text_color(cx.theme().danger)
-                    } else {
-                        label
-                    })
-                });
+        let card = card(ReadingSurface::Text, window, cx)
+            .id(region)
+            .child(header)
+            .when_some(panel.notice.as_ref(), |card, notice| {
+                let label = secondary(notice.message, cx);
+                card.child(if notice.failed {
+                    label.text_color(cx.theme().danger)
+                } else {
+                    label
+                })
+            });
         if scroll_inside {
             card.flex_1()
                 .min_h_0()
@@ -376,7 +376,7 @@ impl Render for TranslationWindow {
         for provider in [Source::Ai, Source::Youdao] {
             if self.selected(provider) {
                 panels = panels.child(
-                    self.result_card(provider, !page_scroll, cx)
+                    self.result_card(provider, !page_scroll, w, cx)
                         .when(page_scroll && columns, |card| card.flex_1())
                         .when(page_scroll && !columns, |card| {
                             card.w_full().flex_shrink_0()
@@ -394,7 +394,7 @@ impl Render for TranslationWindow {
             .gap(px(12.))
             .p(px(12.))
             .text_color(cx.theme().foreground)
-            .child(self.source_card(cx))
+            .child(self.source_card(w, cx))
             .child(if self.selected.ai || self.selected.youdao {
                 panels
             } else {
