@@ -183,6 +183,22 @@ struct Pointer {
 }
 
 impl Pointer {
+    fn press(
+        &mut self,
+        slot: Option<u8>,
+        position: Point<Pixels>,
+        scope: &str,
+        bindings: &[Option<WheelBinding>],
+    ) {
+        self.dragging = false;
+        self.pressed = slot.map(|slot| PressedSlot {
+            slot,
+            position,
+            scope: scope.to_owned(),
+            binding: bindings.get(usize::from(slot)).cloned().flatten(),
+        });
+    }
+
     fn drag_started(&self, position: Point<Pixels>) -> bool {
         self.pressed.as_ref().is_some_and(|start| {
             start.binding.is_some() && (position - start.position).magnitude() > 2.
@@ -430,25 +446,26 @@ pub(super) fn render_board(
         }
     }
 
-    let bindings: Vec<_> = slots.iter().map(|slot| slot.binding.clone()).collect();
+    // A read-only board never starts a drag and needs no copies of binding target IDs.
+    let bindings = if editable {
+        slots
+            .iter()
+            .map(|slot| slot.binding.clone())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let press_origin = origin.clone();
     let press_pointer = pointer.clone();
     let press_scope = scope.to_owned();
     board = board.on_mouse_down(MouseButton::Left, move |event, _, cx| {
         let hit = slot_at(geometry, press_origin.get(), event.position);
         press_pointer.update(cx, |state, cx| {
-            state.dragging = false;
-            state.pressed = hit.map(|slot| PressedSlot {
-                slot,
-                position: event.position,
-                scope: press_scope.clone(),
-                binding: if editable {
-                    bindings[slot as usize].clone()
-                } else {
-                    None
-                },
-            });
-            cx.notify();
+            let was_dragging = state.dragging;
+            state.press(hit, event.position, &press_scope, &bindings);
+            if was_dragging {
+                cx.notify();
+            }
         });
     });
 
@@ -456,18 +473,21 @@ pub(super) fn render_board(
     let move_pointer = pointer.clone();
     board = board.on_mouse_move(move |event, _, cx| {
         let hit = slot_at(geometry, move_origin.get(), event.position);
-        move_pointer.update(cx, |state, cx| {
-            let dragging =
-                event.dragging() && (state.dragging || state.drag_started(event.position));
-            if !event.dragging() {
-                state.pressed = None;
-            }
-            if state.hovered != hit || state.dragging != dragging {
+        let state = move_pointer.read(cx);
+        let dragging = event.dragging() && (state.dragging || state.drag_started(event.position));
+        let repaint = state.hovered != hit || state.dragging != dragging;
+        if repaint || (!event.dragging() && state.pressed.is_some()) {
+            move_pointer.update(cx, |state, cx| {
+                if !event.dragging() {
+                    state.pressed = None;
+                }
                 state.hovered = hit;
                 state.dragging = dragging;
-                cx.notify();
-            }
-        });
+                if repaint {
+                    cx.notify();
+                }
+            });
+        }
     });
     let scope = scope.to_owned();
     let release_origin = origin.clone();
@@ -478,8 +498,11 @@ pub(super) fn render_board(
         .on_mouse_up(MouseButton::Left, move |event, window, cx| {
             let hit = slot_at(geometry, release_origin.get(), event.position);
             let action = release_pointer.update(cx, |state, cx| {
+                let was_dragging = state.dragging;
                 let action = state.release(hit, event.position, &scope, editable);
-                cx.notify();
+                if was_dragging {
+                    cx.notify();
+                }
                 action
             });
             if let Some(action) = action {
@@ -499,8 +522,10 @@ pub(super) fn render_board(
             if outside_pointer.read(cx).pressed.is_some() {
                 outside_pointer.update(cx, |state, cx| {
                     state.pressed = None;
-                    state.dragging = false;
-                    cx.notify();
+                    if state.dragging {
+                        state.dragging = false;
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -513,4 +538,82 @@ pub(super) fn render_board(
             }
         });
     div().flex_none().child(board)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::TargetId;
+
+    #[test]
+    fn config_board_limits_outward_hits_to_the_eight_arrows() {
+        let radius = 150;
+        let half = radius + MARGIN;
+        let geometry = WheelGeometry {
+            center: WheelPoint(half, half),
+            radius,
+            dpi: 96,
+            relocated: false,
+        };
+        let origin = point(px(103.5), px(71.25));
+        let center = origin + point(px(half as f32), px(half as f32));
+        let at = |dx: i32, dy: i32| {
+            slot_at(
+                geometry,
+                origin,
+                center + point(px(dx as f32), px(dy as f32)),
+            )
+        };
+        assert_eq!(at(0, 0), None);
+        assert_eq!(at(0, -geometry.middle()), None);
+        assert_eq!(at(geometry.inner(), 0), Some(2));
+        assert_eq!(at(geometry.inner() + 1, 0), Some(10));
+        assert_eq!(at(radius, 0), Some(10));
+        for slot in 0..24 {
+            let offset = geometry.slot_offset(slot, ARROW_OFFSET);
+            assert_eq!(at(offset.0, offset.1), Some(slot));
+        }
+        // Inside the diagram's bounding square but outside any extension control.
+        assert_eq!(at(half - 1, half - 1), None);
+        assert_eq!(at(radius, -60), None);
+    }
+
+    #[test]
+    fn config_board_drag_keeps_press_binding_and_rejects_cross_scope_or_blank_drop() {
+        let original = WheelBinding {
+            target: TargetId {
+                plugin: "p".into(),
+                action: "first".into(),
+                config: None,
+            },
+            contract: "1".into(),
+        };
+        let mut bindings = [Some(original.clone())];
+        let mut pointer = Pointer::default();
+        let start = point(px(10.), px(10.));
+        let end = point(px(90.), px(30.));
+        pointer.press(Some(0), start, "one.exe", &bindings);
+        bindings[0].as_mut().unwrap().target.action = "replacement".into();
+        let Some(BoardEvent::Drop {
+            scope,
+            from,
+            to,
+            binding,
+        }) = pointer.release(Some(18), end, "one.exe", true)
+        else {
+            panic!("expected a drop");
+        };
+        assert_eq!(
+            (scope.as_str(), from, to, &binding),
+            ("one.exe", 0, 18, &original)
+        );
+        assert!(pointer.release(Some(18), end, "one.exe", true).is_none());
+
+        pointer.press(Some(0), start, "one.exe", &bindings);
+        assert!(pointer.release(Some(18), end, "two.exe", true).is_none());
+        pointer.press(Some(0), start, "one.exe", &bindings);
+        assert!(pointer.release(None, end, "one.exe", true).is_none());
+        pointer.press(Some(0), start, "one.exe", &bindings);
+        assert!(pointer.release(Some(18), end, "one.exe", false).is_none());
+    }
 }
