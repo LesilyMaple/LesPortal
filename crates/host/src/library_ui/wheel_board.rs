@@ -1,84 +1,18 @@
 //! The two configuration windows share slot descriptions and the runtime wheel's polar geometry.
-use super::wheel_editor::{entry_title, scope_name, unavailable_title};
-use crate::catalog::wheel::{WheelBinding, WheelLayout};
+mod slots;
+use crate::catalog::wheel::WheelBinding;
 use crate::desktop::{WheelGeometry, WheelPoint};
-use crate::library::LibraryState;
 use gpui_kit::component::{ActiveTheme, label::Label};
 use gpui_kit::{
     App, ClickEvent, Div, FontWeight, Hsla, MouseButton, PathBuilder, Pixels, Point, Window,
     canvas, div, point, prelude::*, px,
 };
 use lesportal_ui::zh;
+pub(super) use slots::{
+    DIRECTIONS, RINGS, SlotInfo, describe_slot, describe_slots, entry_title, position, scope_name,
+    unavailable_title,
+};
 use std::{cell::Cell, f32::consts::FRAC_PI_4, rc::Rc};
-
-pub(super) struct SlotInfo {
-    pub slot: u8,
-    pub title: String,
-    pub origin: &'static str,
-    pub local: bool,
-    pub binding: Option<WheelBinding>,
-    pub unavailable: Option<String>,
-    short_title: String,
-}
-
-pub(super) fn describe_slots(
-    state: &LibraryState,
-    layout: &WheelLayout,
-    scope: &str,
-) -> Vec<SlotInfo> {
-    (0..24)
-        .map(|slot| describe_slot(state, layout, scope, slot))
-        .collect()
-}
-
-pub(super) fn describe_slot(
-    state: &LibraryState,
-    layout: &WheelLayout,
-    scope: &str,
-    slot: u8,
-) -> SlotInfo {
-    let (binding, local) = layout.effective(scope, slot);
-    let origin = if scope.is_empty() {
-        zh!("wheel.scopeGlobal")
-    } else if local {
-        zh!("wheel.scopeLocal")
-    } else {
-        zh!("wheel.scopeInherited")
-    };
-    let (title, short_title, unavailable) = match binding {
-        Some(b) => match state.wheel_entry(b) {
-            Ok(entry) => (entry_title(&entry), entry.title, None),
-            Err(reason) => {
-                let title = unavailable_title(state, b);
-                (title.clone(), title, Some(reason))
-            }
-        },
-        None => {
-            let title = if local {
-                zh!("wheel.appEmpty")
-            } else {
-                zh!("wheel.unbound")
-            };
-            (title.to_owned(), String::new(), None)
-        }
-    };
-    // Titles supplied by plugins often start with a plugin name followed by a full-width colon.
-    let short_title = short_title
-        .split_once('：')
-        .map(|(_, suffix)| suffix.trim())
-        .filter(|suffix| !suffix.is_empty())
-        .unwrap_or(&short_title)
-        .to_owned();
-    SlotInfo {
-        slot,
-        title,
-        origin,
-        local,
-        binding: binding.cloned(),
-        unavailable,
-        short_title,
-    }
-}
 
 pub(super) enum BoardEvent {
     Select(u8),

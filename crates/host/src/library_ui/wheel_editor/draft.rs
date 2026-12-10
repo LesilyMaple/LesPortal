@@ -34,6 +34,30 @@ impl Draft {
         self.layout.slots != self.saved.slots
     }
 
+    /// Count stored overrides and global records, including an explicit empty application slot.
+    pub fn changed_counts(&self) -> (usize, usize) {
+        let mut slots = 0;
+        let mut scopes = 0;
+        let sources = self
+            .saved
+            .slots
+            .keys()
+            .chain(self.layout.slots.keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        for scope in sources {
+            let saved = self.saved.slots.get(scope);
+            let working = self.layout.slots.get(scope);
+            let count = (0..24)
+                .filter(|slot| {
+                    saved.and_then(|rows| rows.get(slot)) != working.and_then(|rows| rows.get(slot))
+                })
+                .count();
+            slots += count;
+            scopes += usize::from(count > 0);
+        }
+        (slots, scopes)
+    }
+
     fn remove(&mut self, scope: &str, slot: u8) {
         if let Some(slots) = self.layout.slots.get_mut(scope) {
             slots.remove(&slot);
@@ -107,6 +131,22 @@ mod tests {
             },
             contract: "1".into(),
         }
+    }
+
+    #[test]
+    fn wheel_draft_counts_stored_overrides_even_when_the_command_is_inherited() {
+        let mut global = Draft::new(&WheelLayout::default());
+        global.set("", 2, Some(config("first")));
+        let mut draft = Draft::new(&global.layout);
+        draft.set("edge.exe", 2, Some(config("first")));
+        assert_eq!(draft.changed_counts(), (1, 1));
+        draft.set("editor.exe", 3, None);
+        assert_eq!(draft.changed_counts(), (2, 2));
+        draft.restore("edge.exe", 2);
+        draft.restore("editor.exe", 3);
+        assert_eq!(draft.changed_counts(), (0, 0));
+        draft.set("", 2, Some(config("second")));
+        assert_eq!(draft.changed_counts(), (1, 1));
     }
 
     #[test]

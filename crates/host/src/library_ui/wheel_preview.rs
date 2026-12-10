@@ -1,5 +1,6 @@
-use super::wheel_board::{BoardEvent, SlotInfo, describe_slots, render_board};
-use super::wheel_editor::{position, scope_name};
+use super::wheel_board::{
+    BoardEvent, DIRECTIONS, RINGS, SlotInfo, describe_slots, position, render_board, scope_name,
+};
 use super::*;
 use crate::main_style;
 use gpui_kit::{
@@ -11,22 +12,6 @@ use gpui_kit::{
     px,
 };
 use lesportal_ui::zh;
-
-const RINGS: [&str; 3] = [
-    zh!("wheel.inner"),
-    zh!("wheel.outer"),
-    zh!("wheel.overview.extension"),
-];
-const DIRECTIONS: [&str; 8] = [
-    zh!("wheel.up"),
-    zh!("wheel.upRight"),
-    zh!("wheel.right"),
-    zh!("wheel.downRight"),
-    zh!("wheel.down"),
-    zh!("wheel.downLeft"),
-    zh!("wheel.left"),
-    zh!("wheel.upLeft"),
-];
 
 pub(super) fn wheel_button(
     id: impl Into<gpui_kit::ElementId>,
@@ -228,7 +213,11 @@ impl LibraryWindow {
             let slot = info.slot;
             let index = usize::from(slot % 8);
             let chosen = slot == self.preview_slot;
-            let title = if info.unavailable.is_some() { format!(zh!("wheel.unavailable"), info.title) } else { info.title.clone() };
+            let title = if info.unavailable.is_some() {
+                format!(zh!("wheel.unavailable"), info.title)
+            } else {
+                info.title.clone()
+            };
             let mut text = div().min_w_0().flex_1().flex().flex_col().child(
                 Label::new(title.clone())
                     .truncate()

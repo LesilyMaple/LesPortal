@@ -1,35 +1,60 @@
+mod choices;
 mod draft;
+mod index;
+mod presentation;
 
+use super::palette::TextEntry;
+use super::wheel_board::{
+    self, BoardEvent, DIRECTIONS, RINGS, SlotInfo, entry_title, position, scope_name,
+    unavailable_title,
+};
 use super::*;
-use crate::catalog::wheel::{WheelBinding, app_key};
+use crate::catalog::wheel::{WheelBinding, WheelLayout, app_key};
 use crate::library::{PanelEntry, WheelCommand};
 use draft::{Draft, DropChoice, DropPlan};
-use gpui_kit::component::input::InputEvent;
-use gpui_kit::{UniformListScrollHandle, WindowBounds, WindowOptions, px, size, uniform_list};
-use lesportal_ui::{ScrollContainer, zh};
+use gpui_kit::{
+    AnyWindowHandle, App, Axis, Div, FocusHandle, FontWeight, InputPreference, ScrollHandle,
+    ScrollStrategy, UniformListScrollHandle, WeakEntity, WindowBounds, WindowOptions, px, size,
+    uniform_list,
+};
+use lesportal_ui::{ReadingSurface, ScrollContainer, zh};
+use std::{cell::Cell, rc::Rc};
 
 impl LibraryWindow {
-    pub(super) fn open_wheel_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_wheel_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.activity.closing || !self.state.writable {
             return;
         }
-        if let Some((handle, _)) = &self.wheel_editor
-            && handle.update(cx, |_, w, _| w.activate_window()).is_ok()
-        {
-            return;
+        let scope = self.preview_scope.clone();
+        let slot = self.preview_slot;
+        if let Some((handle, view)) = &self.wheel_editor {
+            let located = handle.update(cx, |_, w, app| {
+                let result = view.update(app, |editor, cx| {
+                    editor.request_location(scope.clone(), slot, w, cx)
+                });
+                if result.is_ok() {
+                    w.activate_window();
+                }
+                result.is_ok()
+            });
+            if matches!(located, Ok(true)) {
+                return;
+            }
         }
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1056.), px(674.)), cx)),
             window_min_size: Some(size(px(710.), px(450.))),
             ..Default::default()
         };
+        let owner = (cx.weak_entity(), window.window_handle());
         match lesportal_ui::open_window(zh!("wheel.editor"), options, cx, |w, app| {
             app.new(|cx| {
                 WheelEditor::new(
                     self.state.clone(),
                     self.commands.clone(),
-                    self.preview_scope.clone(),
-                    self.preview_slot,
+                    owner,
+                    scope,
+                    slot,
                     w,
                     cx,
                 )
@@ -63,17 +88,31 @@ impl LibraryWindow {
 pub(super) struct WheelEditor {
     state: Arc<LibraryState>,
     commands: Sender<Command>,
+    owner: (WeakEntity<LibraryWindow>, AnyWindowHandle),
     draft: Draft,
     scope: String,
+    selected: u8,
     app_name: Entity<InputState>,
-    search: Entity<InputState>,
+    search: TextEntry,
     candidates: Vec<PanelEntry>,
     matches: Vec<usize>,
     choices_scroll: UniformListScrollHandle,
-    selected: u8,
+    choice: Option<WheelBinding>,
+    choosing: bool,
+    adding_app: bool,
+    more: bool,
+    list_view: bool,
+    narrow_detail: bool,
+    close_prompt: bool,
+    pending_location: Option<(String, u8)>,
     drop_plan: Option<DropPlan>,
     saving: bool,
     error: Option<String>,
+    _keys: gpui_kit::Subscription,
+    change_focus: FocusHandle,
+    row_focus: [FocusHandle; 24],
+    rows_scroll: Entity<ScrollHandle>,
+    reveal: Rc<Cell<Option<u8>>>,
 }
 
 #[derive(Clone)]
@@ -96,127 +135,169 @@ impl Render for Dragged {
     }
 }
 
-const RINGS: [&str; 3] = [zh!("wheel.inner"), zh!("wheel.outer"), zh!("wheel.hidden")];
-const DIRECTIONS: [&str; 8] = [
-    zh!("wheel.up"),
-    zh!("wheel.upRight"),
-    zh!("wheel.right"),
-    zh!("wheel.downRight"),
-    zh!("wheel.down"),
-    zh!("wheel.downLeft"),
-    zh!("wheel.left"),
-    zh!("wheel.upLeft"),
-];
-
-pub(super) fn position(slot: u8) -> String {
-    format!(
-        zh!("wheel.position"),
-        RINGS[(slot / 8) as usize],
-        slot % 8 + 1,
-        DIRECTIONS[(slot % 8) as usize]
-    )
-}
-pub(super) fn scope_name(scope: &str) -> &str {
-    if scope.is_empty() {
-        zh!("wheel.scopeGlobal")
-    } else {
-        scope
-    }
-}
-pub(super) fn entry_title(e: &PanelEntry) -> String {
-    if e.target.config.is_some() {
-        format!(zh!("wheel.actionConfig"), e.action_title, e.title)
-    } else {
-        e.action_title.clone()
-    }
-}
-
-pub(super) fn unavailable_title(state: &LibraryState, binding: &WheelBinding) -> String {
-    let target = &binding.target;
-    let pkg = state
-        .packages
-        .iter()
-        .chain(&state.retained)
-        .find(|p| p.manifest.plugin_id == target.plugin);
-    let action = pkg
-        .and_then(|p| {
-            p.manifest
-                .actions
-                .iter()
-                .find(|a| a.action_id == target.action)
-                .map(|a| p.manifest.action_title(a))
-        })
-        .unwrap_or(&target.action);
-    let Some(config_id) = target.config.as_deref() else {
-        return action.into();
-    };
-    let config = pkg
-        .and_then(|p| {
-            p.named_configs
-                .iter()
-                .find(|c| c.id == config_id && c.action == target.action)
-        })
-        .map(|c| c.name.as_str())
-        .unwrap_or(config_id);
-    format!(zh!("wheel.actionConfig"), action, config)
-}
-
 impl WheelEditor {
     fn new(
         state: Arc<LibraryState>,
         commands: Sender<Command>,
+        owner: (WeakEntity<LibraryWindow>, AnyWindowHandle),
         scope: String,
         selected: u8,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let app_name = cx.new(|cx| InputState::new(w, cx).placeholder(zh!("wheel.appField")));
-        let search = cx.new(|cx| InputState::new(w, cx).placeholder(zh!("wheel.targetFilter")));
-        cx.subscribe_in(&search, w, |v, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                v.filter(cx);
-                cx.notify();
+        let search = TextEntry::line(
+            cx.new(|cx| InputState::new(w, cx).placeholder(zh!("wheel.targetFilter"))),
+        );
+        search.on_change(w, cx, |v: &mut Self, w, cx| {
+            v.filter(false, cx);
+            ScrollContainer::cancel(w, cx);
+            cx.notify();
+        });
+        let own = w.window_handle();
+        let view = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |event, w, app| {
+            if w.window_handle() != own
+                || event.input_preference == InputPreference::CharacterInput
+                || event.keystroke.modifiers != Default::default()
+            {
+                return;
             }
-        })
-        .detach();
+            let _ = view.update(app, |v: &mut Self, cx| {
+                if v.choosing
+                    && !v.busy()
+                    && v.search.focus_handle(cx).is_focused(w)
+                    && !v.search.composing(w, cx)
+                    && v.search_key(&event.keystroke.key, w, cx)
+                {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                }
+            });
+        });
+        let view = cx.weak_entity();
+        w.on_window_should_close(cx, move |_, app| {
+            view.update(app, |v: &mut Self, cx| {
+                if v.saving {
+                    return false;
+                }
+                if v.draft.dirty() {
+                    v.close_prompt = true;
+                    cx.notify();
+                    return false;
+                }
+                true
+            })
+            .unwrap_or(true)
+        });
         let candidates = state.entries_for(lesportal_protocol::ActionEntrypoint::Wheel);
-        let matches = (0..candidates.len()).collect();
         Self {
             draft: Draft::new(&state.wheel),
             state,
             commands,
+            owner,
             scope,
             selected,
             app_name,
             search,
+            matches: (0..candidates.len()).collect(),
             candidates,
-            matches,
+            choice: None,
+            choosing: false,
+            adding_app: false,
+            more: false,
+            list_view: false,
+            narrow_detail: true,
+            close_prompt: false,
+            pending_location: None,
             choices_scroll: UniformListScrollHandle::new(),
             drop_plan: None,
             saving: false,
             error: None,
+            _keys: keys,
+            change_focus: cx.focus_handle(),
+            row_focus: std::array::from_fn(|_| cx.focus_handle()),
+            rows_scroll: cx.new(|_| ScrollHandle::new()),
+            reveal: Rc::new(Cell::new(Some(selected))),
         }
+    }
+
+    fn conflict(&self) -> bool {
+        !self.saving && self.draft.dirty() && self.state.wheel.revision > self.draft.saved.revision
+    }
+
+    fn committed(&self) -> &WheelLayout {
+        if self.state.wheel.revision > self.draft.saved.revision {
+            &self.state.wheel
+        } else {
+            &self.draft.saved
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.saving || self.drop_plan.is_some() || self.close_prompt || !self.state.writable
     }
 
     fn sync(&mut self, state: Arc<LibraryState>, cx: &mut Context<Self>) {
-        if state.panel_index_changed(&self.state) {
-            self.candidates = state.entries_for(lesportal_protocol::ActionEntrypoint::Wheel);
-            self.filter(cx);
-        }
-        if !self.saving && state.wheel.revision > self.draft.saved.revision {
-            if self.draft.dirty() {
-                self.error = Some(zh!("wheel.changed").into());
-            } else {
-                self.draft = Draft::new(&state.wheel);
-                self.drop_plan = None;
-            }
+        let catalog_changed = state.panel_index_changed(&self.state);
+        if !self.saving && state.wheel.revision > self.draft.saved.revision && !self.draft.dirty() {
+            self.draft = Draft::new(&state.wheel);
+            self.drop_plan = None;
         }
         self.state = state;
+        if catalog_changed {
+            self.candidates = self
+                .state
+                .entries_for(lesportal_protocol::ActionEntrypoint::Wheel);
+            self.filter(true, cx);
+        }
         cx.notify();
     }
 
-    fn filter(&mut self, cx: &gpui_kit::App) {
-        let needle = self.search.read(cx).value().trim().to_lowercase();
+    fn request_location(
+        &mut self,
+        scope: String,
+        slot: u8,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving || self.drop_plan.is_some() || self.close_prompt {
+            self.pending_location = Some((scope, slot));
+        } else {
+            self.locate(scope, slot, w, cx);
+        }
+    }
+
+    fn finish_location(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((scope, slot)) = self.pending_location.take() {
+            self.locate(scope, slot, w, cx);
+        }
+    }
+
+    fn locate(&mut self, scope: String, slot: u8, w: &mut Window, cx: &mut Context<Self>) {
+        self.scope = scope;
+        self.selected = slot;
+        self.choosing = false;
+        self.adding_app = false;
+        self.more = false;
+        self.narrow_detail = true;
+        self.error = None;
+        self.reveal.set(Some(slot));
+        self.change_focus.focus(w, cx);
+        cx.notify();
+    }
+
+    fn show_positions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.list_view = true;
+        self.narrow_detail = false;
+        self.choosing = false;
+        self.reveal.set(Some(self.selected));
+        self.row_focus[self.selected as usize].focus(w, cx);
+        cx.notify();
+    }
+
+    fn filter(&mut self, preserve_choice: bool, cx: &App) {
+        let needle = self.search.value(cx).trim().to_lowercase();
         self.matches = self
             .candidates
             .iter()
@@ -232,24 +313,103 @@ impl WheelEditor {
                     ]
                     .iter()
                     .any(|s| s.to_lowercase().contains(&needle))
+                    || e.target
+                        .config
+                        .as_ref()
+                        .is_some_and(|s| s.to_lowercase().contains(&needle))
             })
             .map(|(i, _)| i)
             .collect();
-    }
-
-    fn busy(&self) -> bool {
-        self.saving || self.drop_plan.is_some() || !self.state.writable
-    }
-
-    fn switch_scope(&mut self, scope: String, cx: &mut Context<Self>) {
-        if !self.busy() {
-            self.scope = scope;
-            self.error = None;
-            cx.notify();
+        if preserve_choice {
+            // A renamed configuration can remain callable while disappearing from this search.
+            // Keep Enter tied to a visible result, even if the catalogue changed under the cursor.
+            if let Some(index) = self.choice.as_ref().and_then(|binding| {
+                self.matches
+                    .iter()
+                    .position(|i| self.candidates[*i].wheel_binding() == *binding)
+            }) {
+                self.choices_scroll
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
+            } else {
+                self.choice = None;
+            }
+            return;
         }
+        self.choice = self
+            .matches
+            .first()
+            .map(|i| self.candidates[*i].wheel_binding());
+        self.choices_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    fn open_app(&mut self, cx: &mut Context<Self>) {
+    fn start_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.choosing = true;
+        self.more = false;
+        if !self.search.value(cx).is_empty() {
+            self.search.clear(w, cx);
+        }
+        self.filter(false, cx);
+        self.search.focus_handle(cx).focus(w, cx);
+        cx.notify();
+    }
+
+    fn close_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.choosing = false;
+        self.change_focus.focus(w, cx);
+        cx.notify();
+    }
+
+    fn search_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        match key {
+            "escape" => self.close_search(w, cx),
+            "up" | "down" => {
+                if let Some(last) = self.matches.len().checked_sub(1) {
+                    let current = self
+                        .matches
+                        .iter()
+                        .position(|i| Some(self.candidates[*i].wheel_binding()) == self.choice);
+                    let row = match (key, current) {
+                        ("up", Some(i)) => i.saturating_sub(1),
+                        (_, Some(i)) => (i + 1).min(last),
+                        ("up", None) => last,
+                        _ => 0,
+                    };
+                    self.choice = Some(self.candidates[self.matches[row]].wheel_binding());
+                    self.choices_scroll
+                        .scroll_to_item(row, ScrollStrategy::Nearest);
+                    cx.notify();
+                }
+            }
+            "enter" => {
+                if let Some(binding) = self.choice.clone() {
+                    self.bind_choice(&binding, w, cx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn bind_choice(&mut self, binding: &WheelBinding, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        match self.state.wheel_entry(binding) {
+            Ok(_) => {
+                self.draft
+                    .set(&self.scope, self.selected, Some(binding.clone()));
+                self.error = None;
+                self.close_search(w, cx);
+            }
+            Err(reason) => self.error = Some(reason),
+        }
+        cx.notify();
+    }
+
+    fn open_app(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
         let raw = self.app_name.read(cx).value();
         let raw = raw.trim();
         let app = app_key(raw);
@@ -263,13 +423,21 @@ impl WheelEditor {
         {
             self.error = Some(zh!("wheel.appInvalid").into());
             cx.notify();
-            return;
+        } else {
+            self.locate(app, self.selected, w, cx);
         }
-        self.switch_scope(app, cx);
+    }
+
+    fn discard(&mut self, cx: &mut Context<Self>) {
+        self.draft = Draft::new(self.committed());
+        self.error = None;
+        self.drop_plan = None;
+        self.choosing = false;
+        cx.notify();
     }
 
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || !self.draft.dirty() {
+        if self.busy() || self.conflict() || !self.draft.dirty() {
             return;
         }
         let (reply, rx) = async_channel::bounded(1);
@@ -283,6 +451,7 @@ impl WheelEditor {
             cx.notify();
             return;
         }
+        self.choosing = false;
         self.error = None;
         self.saving = true;
         cx.notify();
@@ -291,530 +460,29 @@ impl WheelEditor {
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err(zh!("wheel.ended").into()));
-            let _ = view.update(cx, |v, cx| {
-                v.saving = false;
-                match result {
-                    Ok(revision) => {
-                        v.draft.layout.revision = revision;
-                        v.draft = if v.state.wheel.revision >= revision {
-                            Draft::new(&v.state.wheel)
-                        } else {
-                            Draft::new(&v.draft.layout)
-                        };
+            let _ = cx.update(|w, app| {
+                let _ = view.update(app, |v, cx| {
+                    v.saving = false;
+                    match result {
+                        Ok(revision) => {
+                            // A successful reply can reach this window before the published snapshot.
+                            v.draft.layout.revision = revision;
+                            v.draft = if v.state.wheel.revision >= revision {
+                                Draft::new(&v.state.wheel)
+                            } else {
+                                Draft::new(&v.draft.layout)
+                            };
+                            v.finish_location(w, cx);
+                        }
+                        Err(e) => {
+                            v.pending_location = None;
+                            v.error = Some(e);
+                        }
                     }
-                    Err(e) => v.error = Some(e),
-                }
-                cx.notify();
+                    cx.notify();
+                });
             });
         })
         .detach();
-    }
-
-    fn toolbar(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let dirty = self.draft.dirty();
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                Label::new(format!(zh!("wheel.currentScope"), scope_name(&self.scope)))
-                    .text_lg()
-                    .truncate(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Label::new(if self.saving {
-                            zh!("wheel.saving")
-                        } else if dirty {
-                            zh!("wheel.unsaved")
-                        } else {
-                            zh!("wheel.saved")
-                        })
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                        .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        Button::new("discard-wheel")
-                            .outline()
-                            .label(zh!("wheel.discard"))
-                            .disabled(self.saving || !dirty)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                // The DB snapshot can be one notification behind a successful save.
-                                v.draft = if v.state.wheel.revision > v.draft.saved.revision {
-                                    Draft::new(&v.state.wheel)
-                                } else {
-                                    Draft::new(&v.draft.saved)
-                                };
-                                v.error = None;
-                                v.drop_plan = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("save-wheel")
-                            .primary()
-                            .label(zh!("wheel.save"))
-                            .disabled(
-                                !dirty
-                                    || self.busy()
-                                    || self.state.wheel.revision > self.draft.saved.revision,
-                            )
-                            .on_click(cx.listener(|v, _, w, cx| v.save(w, cx))),
-                    ),
-            )
-    }
-
-    fn scope_bar(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let mut bar = div().flex().flex_col().gap_1().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Button::new("wheel-global")
-                        .outline()
-                        .label(zh!("wheel.scopeGlobal"))
-                        .disabled(self.busy())
-                        .selected(self.scope.is_empty())
-                        .toggled(self.scope.is_empty())
-                        .on_click(cx.listener(|v, _, _, cx| v.switch_scope(String::new(), cx))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&self.app_name).aria_label(zh!("wheel.appField"))),
-                )
-                .child(
-                    Button::new("wheel-app")
-                        .outline()
-                        .label(zh!("wheel.appOpen"))
-                        .disabled(self.busy())
-                        .on_click(cx.listener(|v, _, _, cx| v.open_app(cx))),
-                ),
-        );
-        let mut apps = div().id("wheel-saved-apps").flex().min_w_0().gap_1();
-        let mut count = 0;
-        for (i, app) in self
-            .draft
-            .layout
-            .slots
-            .keys()
-            .filter(|s| !s.is_empty())
-            .enumerate()
-        {
-            let app = app.clone();
-            apps = apps.child(
-                Button::new(("wheel-saved-app", i))
-                    .ghost()
-                    .flex_none()
-                    .label(app.clone())
-                    .selected(app == self.scope)
-                    .toggled(app == self.scope)
-                    .disabled(self.busy())
-                    .on_click(cx.listener(move |v, _, _, cx| v.switch_scope(app.clone(), cx))),
-            );
-            count += 1;
-        }
-        if count > 0 {
-            bar = bar.child(ScrollContainer::horizontal(apps).vertical_wheel_as_horizontal());
-        }
-        bar
-    }
-
-    fn source_label(&self, local: bool) -> &'static str {
-        if self.scope.is_empty() {
-            zh!("wheel.scopeGlobal")
-        } else if local {
-            zh!("wheel.scopeLocal")
-        } else {
-            zh!("wheel.scopeInherited")
-        }
-    }
-
-    fn cell(&self, slot: u8, cx: &mut Context<Self>) -> impl IntoElement {
-        let (binding, local) = self.draft.layout.effective(&self.scope, slot);
-        let resolved = binding.map(|b| self.state.wheel_entry(b));
-        let title = match (binding, &resolved) {
-            (_, Some(Ok(e))) => entry_title(e),
-            (Some(b), _) => format!(zh!("wheel.unavailable"), unavailable_title(&self.state, b)),
-            _ => zh!("wheel.empty").into(),
-        };
-        let style = cx.theme();
-        let border = if self.selected == slot {
-            style.primary
-        } else {
-            style.border
-        };
-        let title_color = if matches!(resolved, Some(Err(_))) {
-            style.danger
-        } else {
-            style.foreground
-        };
-        let mut cell = div()
-            .id(("wheel-cell", slot as usize))
-            .flex_1()
-            .min_w(px(0.))
-            .h(px(47.))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .px_2()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .when(self.selected == slot, |s| s.bg(style.accent))
-            .cursor_pointer()
-            .tab_index(slot as isize)
-            .aria_label(format!(
-                "{} · {} · {}",
-                position(slot),
-                title,
-                self.source_label(local)
-            ))
-            .focus(|s| s.border_color(style.primary))
-            .child(
-                Label::new(title.clone())
-                    .truncate()
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                    .text_color(title_color),
-            )
-            .child(
-                Label::new(self.source_label(local))
-                    .text_xs()
-                    .text_color(style.muted_foreground),
-            )
-            .on_click(cx.listener(move |v, _, _, cx| {
-                if !v.busy() {
-                    v.selected = slot;
-                    v.error = None;
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(move |v, e: &gpui_kit::KeyDownEvent, _, cx| {
-                if !v.busy() && matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                    v.selected = slot;
-                    v.error = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }));
-        if !self.busy() {
-            cell = cell
-                .drag_over::<Dragged>(|s, _, _, cx| {
-                    s.bg(cx.theme().accent).border_color(cx.theme().primary)
-                })
-                .on_drop(cx.listener(move |v, d: &Dragged, _, cx| {
-                    if v.scope == d.scope && !v.busy() {
-                        v.drop_plan = v.draft.plan(&v.scope, d.from, slot, &d.binding);
-                        v.error = None;
-                        cx.notify();
-                    }
-                }));
-            if let Some(b) = binding {
-                let dragged = Dragged {
-                    scope: self.scope.clone(),
-                    from: slot,
-                    binding: b.clone(),
-                    label: title,
-                };
-                cell = cell.on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()));
-            }
-        }
-        cell
-    }
-
-    fn board(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut labels = div().flex().gap_1().child(div().w(px(66.)));
-        for ring in RINGS {
-            labels = labels.child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(Label::new(ring).text_size(lesportal_ui::SECONDARY_TEXT_SIZE)),
-            );
-        }
-        let mut rows = div()
-            .id("wheel-slots")
-            .flex_1()
-            .min_w(px(0.))
-            .tab_group()
-            .child(div().flex().flex_col().gap_1().child(labels));
-        for d in 0..8u8 {
-            let mut row = div().flex().gap_1().mt_1().items_center().child(
-                div().w(px(66.)).child(
-                    Label::new(format!("{} {}", d + 1, DIRECTIONS[d as usize]))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                ),
-            );
-            for ring in 0..3 {
-                row = row.child(self.cell(ring * 8 + d, cx));
-            }
-            rows = rows.child(row);
-        }
-        ScrollContainer::vertical(rows)
-    }
-
-    fn drop_menu(&self, p: &DropPlan, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let choices = if p.replaced.is_some() {
-            [
-                (zh!("wheel.overwrite"), DropChoice::Overwrite),
-                (zh!("wheel.swap"), DropChoice::Swap),
-            ]
-        } else {
-            [
-                (zh!("wheel.move"), DropChoice::Move),
-                (zh!("wheel.copy"), DropChoice::Copy),
-            ]
-        };
-        let mut menu = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(Label::new(format!(
-                zh!("wheel.dropTitle"),
-                position(p.from),
-                position(p.to)
-            )))
-            .child(
-                Label::new(if p.replaced.is_some() {
-                    zh!("wheel.dropOccupied")
-                } else {
-                    zh!("wheel.dropEmpty")
-                })
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-            );
-        for (index, (label, choice)) in choices.into_iter().enumerate() {
-            menu = menu.child(
-                Button::new(("wheel-drop-choice", index))
-                    .outline()
-                    .label(label)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(plan) = v.drop_plan.take() {
-                            v.draft.apply(&plan, choice);
-                            v.selected = plan.to;
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        menu.child(
-            Button::new("wheel-cancel-drop")
-                .ghost()
-                .label(zh!("wheel.cancelDrop"))
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.drop_plan = None;
-                    cx.notify();
-                })),
-        )
-    }
-
-    fn bind_choice(&mut self, binding: &WheelBinding, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
-        }
-        match self.state.wheel_entry(binding) {
-            Ok(_) => {
-                self.draft
-                    .set(&self.scope, self.selected, Some(binding.clone()));
-                self.error = None;
-            }
-            Err(reason) => self.error = Some(reason),
-        }
-        cx.notify();
-    }
-
-    fn choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let render = cx.processor(|v, range: std::ops::Range<usize>, _, cx| {
-            range
-                .map(|i| {
-                    let e = &v.candidates[v.matches[i]];
-                    let binding = e.wheel_binding();
-                    let active = v.draft.layout.effective(&v.scope, v.selected).0 == Some(&binding);
-                    let title = entry_title(e);
-                    let key_binding = binding.clone();
-                    let sub = format!(
-                        "{} · {}",
-                        e.plugin_name,
-                        if e.target.config.is_none() {
-                            zh!("wheel.rawAction")
-                        } else {
-                            e.target.config.as_deref().unwrap_or_default()
-                        }
-                    );
-                    div()
-                        .id(format!("wheel-choice-{:?}", binding.target))
-                        .tab_index(i as isize)
-                        .aria_label(title.clone())
-                        .focus(|s| s.border_1().border_color(cx.theme().primary))
-                        .h(px(48.))
-                        .px_2()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .when(active, |s| s.bg(cx.theme().accent))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().muted))
-                        .child(
-                            Label::new(title)
-                                .truncate()
-                                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                        )
-                        .child(
-                            Label::new(sub)
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .on_key_down(cx.listener(move |v, e: &gpui_kit::KeyDownEvent, _, cx| {
-                            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                                v.bind_choice(&key_binding, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .on_click(cx.listener(move |v, _, _, cx| v.bind_choice(&binding, cx)))
-                })
-                .collect::<Vec<_>>()
-        });
-        let list = uniform_list("wheel-targets", self.matches.len(), render)
-            .flex_1()
-            .min_h(px(0.));
-        ScrollContainer::uniform_list(list, &self.choices_scroll)
-    }
-
-    fn inspector(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let (binding, local) = self.draft.layout.effective(&self.scope, self.selected);
-        let mut pane = div()
-            .w(px(275.))
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pl_3()
-            .border_l_1()
-            .border_color(cx.theme().border);
-        if let Some(ref plan) = self.drop_plan {
-            return pane.child(self.drop_menu(plan, cx));
-        }
-        pane = pane
-            .child(Label::new(position(self.selected)).text_lg())
-            .child(
-                Label::new(self.source_label(local))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                    .text_color(cx.theme().muted_foreground),
-            );
-        if let Some(b) = binding {
-            match self.state.wheel_entry(b) {
-                Ok(e) => pane = pane.child(Label::new(entry_title(&e))),
-                Err(reason) => {
-                    pane = pane
-                        .child(
-                            Label::new(unavailable_title(&self.state, b))
-                                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                        )
-                        .child(
-                            Label::new(reason)
-                                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                                .text_color(cx.theme().danger),
-                        )
-                }
-            }
-        }
-        let mut edits = div().flex().gap_1().flex_wrap().child(
-            Button::new("wheel-clear")
-                .outline()
-                .label(zh!("wheel.clear"))
-                .disabled(self.busy() || binding.is_none())
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.draft.set(&v.scope, v.selected, None);
-                    v.error = None;
-                    cx.notify();
-                })),
-        );
-        if !self.scope.is_empty() {
-            if !local {
-                pane = pane.child(
-                    Label::new(zh!("wheel.inheritedEdit"))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                );
-            }
-            edits = edits
-                .child(
-                    Button::new("wheel-restore")
-                        .outline()
-                        .label(zh!("wheel.restore"))
-                        .disabled(self.busy() || !local)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.draft.restore(&v.scope, v.selected);
-                            v.error = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("wheel-upstream")
-                        .ghost()
-                        .label(zh!("wheel.upstream"))
-                        .disabled(self.busy())
-                        .on_click(cx.listener(|v, _, _, cx| v.switch_scope(String::new(), cx))),
-                );
-        }
-        pane = pane
-            .child(edits)
-            .child(Label::new(zh!("wheel.bindToSlot")).text_size(lesportal_ui::SECONDARY_TEXT_SIZE))
-            .child(Input::new(&self.search).aria_label(zh!("wheel.targetFilter")));
-        if self.matches.is_empty() {
-            pane.child(
-                Label::new(if self.candidates.is_empty() {
-                    zh!("wheel.noCandidates")
-                } else {
-                    zh!("wheel.noMatches")
-                })
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-            )
-        } else {
-            pane.child(self.choices(cx))
-        }
-    }
-}
-impl Render for WheelEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut root = div()
-            .id("wheel-editor")
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .font_family("Microsoft YaHei UI")
-            .text_color(cx.theme().foreground)
-            .child(self.toolbar(cx))
-            .child(self.scope_bar(cx));
-        let conflict = self.state.wheel.revision > self.draft.saved.revision
-            && self.draft.dirty()
-            && !self.saving;
-        if let Some(error) = if conflict {
-            Some(zh!("wheel.changed"))
-        } else {
-            self.error.as_deref()
-        } {
-            root = root.child(
-                Label::new(error.to_owned())
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                    .text_color(cx.theme().danger),
-            );
-        }
-        root.child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h(px(0.))
-                .gap_3()
-                .child(self.board(cx))
-                .child(self.inspector(cx)),
-        )
     }
 }
