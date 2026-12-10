@@ -22,6 +22,7 @@
 | 接入或调整 Host 与插件窗口的滚动容器 | [公共组件与专用容器适配](crates/ui/src/scroll/container.rs)、[按窗口路由和动画](crates/ui/src/scroll.rs)、[滚轮曲线](crates/ui/src/scroll/curve.rs)、[Windows 步长](crates/ui/src/scroll/wheel_input.rs) |
 | 领取 M4 鼠标轮盘，核对 16 个主责与 API-008 | [发行包和复建命令](RUNBOOK.md)、[Win10 顺序验收清单](07_质量测试与验收/21_M4_鼠标轮盘_Win10统一验收.md)、[逐条覆盖与后台证据](07_质量测试与验收/22_M4_需求覆盖与后台验证.md) |
 | 调整右键轮盘的材质、轮廓、扇区和文字 | [圆形磨砂与高斯背景](crates/ui/src/material/wheel.rs)、[浮层](crates/host/src/desktop/wheel/overlay.rs)、[像素覆盖率与描边](crates/host/src/desktop/wheel/overlay/raster.rs)、[文字合成](crates/host/src/desktop/wheel/overlay/labels.rs)、[共享透明位图](crates/ui/src/layered_bitmap.rs) |
+| 评审「轮盘手势」配置页的生效总览、改绑草稿及组件来源 | [改版评审与两幅线框](04_交互与视觉/09_轮盘手势配置页改版评审.md) |
 | 修改 M4 数据、编辑器或真实手势 | [v7 布局与继承](crates/host/src/catalog/wheel.rs)、[统一服务](crates/host/src/library/wheel.rs)、[独立编辑器](crates/host/src/library_ui/wheel_editor.rs)、[Win32 输入与浮层](crates/host/src/desktop/wheel.rs)、[Shell 状态与托盘命中判断](crates/host/src/desktop/wheel/shell.rs)、[几何与可见状态](crates/host/src/desktop/wheel/geometry.rs) |
 | 定位桌面和其他应用的短右键送达失败 | [钩子入口](crates/host/src/desktop/wheel/input.rs)、[短按补发](crates/host/src/desktop/wheel/replay.rs)、[接收窗口身份与权限](crates/host/src/desktop/wheel/target.rs)、[本地失败日志](crates/host/src/desktop/wheel/diagnostics.rs)、[送达验收](RISKS.md#短右键的系统分发与定向补发2026-12-02) |
 | 定位桌面和其他应用的短右键延迟 | [诊断入口](scripts/Trace-RightClick.cmd)、[实机操作与预期](RISKS.md#桌面右键响应2026-11-24待实机复核)、[短按补发](crates/host/src/desktop/wheel/replay.rs)、[计时记录](crates/host/src/desktop/wheel/timing.rs) |

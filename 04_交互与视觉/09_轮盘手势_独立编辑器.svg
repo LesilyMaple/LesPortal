@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1056" height="674" viewBox="0 0 1056 674" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">鼠标轮盘编辑器 · 独立窗口</title>
+  <desc id="desc">1056 × 674 DIP 的编辑器线框。示例为选好候选命令、尚未保存的状态。左侧轮盘中内圈右向被选中，右侧对照继承全局的浏览器下一个标签命令，以及保存后 msedge.exe 应用覆盖的浏览器新建标签命令。</desc>
+  <style>
+    text { font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; fill: #dddee3; }
+    .ui { font-size: 14px; }
+    .body { font-size: 16px; }
+    .heading { font-size: 18px; font-weight: 600; }
+    .value { font-size: 20px; font-weight: 600; }
+    .muted { fill: #aeb0b9; }
+    .accent { fill: #a7b9f3; }
+    .slot { text-anchor: middle; font-size: 14px; }
+    .center { text-anchor: middle; }
+    .surface { fill: #202024; }
+    .control { fill: #29292e; stroke: #53545d; }
+    .divider { stroke: #424249; fill: none; }
+    .line-icon { fill: none; stroke: #aeb0b9; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+  </style>
+  <defs>
+    <path id="spoke" d="M45.55 18.87 L157.06 65.06"/>
+    <g id="ext-arrow" class="line-icon">
+      <path d="M0 -181 V-202 M-5 -197 L0 -202 L5 -197"/>
+    </g>
+    <g id="down-chevron" class="line-icon">
+      <path d="M-4 -2 L0 2 L4 -2"/>
+    </g>
+  </defs>
+  <rect width="1056" height="674" fill="#161619"/>
+  <g aria-label="独立窗口标题栏">
+    <rect width="1056" height="44" class="surface"/>
+    <circle cx="27" cy="23" r="9" fill="none" stroke="#aeb0b9" stroke-width="1.5"/>
+    <path d="M23 18 L31 27 M23 27 L31 18" stroke="#aeb0b9" stroke-width="1.25"/>
+    <circle cx="27" cy="23" r="2" fill="#aeb0b9"/>
+    <text x="48" y="28" class="body" font-weight="600">鼠标轮盘编辑器</text>
+    <g class="line-icon">
+      <path d="M928 23 H940 M978 17 h10 v10 h-10 z M1023 17 l10 10 M1033 17 l-10 10"/>
+    </g>
+  </g>
+  <g aria-label="编辑范围">
+    <text x="28" y="90" class="body">编辑范围</text>
+    <rect x="110" y="65" width="178" height="36" rx="6" class="control"/>
+    <text x="124" y="89" class="body">msedge.exe</text>
+    <use xlink:href="#down-chevron" x="269" y="84"/>
+    <path d="M0 121 H1056" class="divider"/>
+  </g>
+  <path d="M611 122 V610" class="divider"/>
+  <g aria-label="轮盘和位置列表视图">
+    <rect x="28" y="141" width="179" height="34" rx="6" class="control"/>
+    <rect x="30" y="143" width="75" height="30" rx="5" fill="#404045"/>
+    <path d="M48 170 H87" stroke="#a7b9f3" stroke-width="2"/>
+    <text x="67" y="164" class="ui center" font-weight="600">轮盘</text>
+    <text x="156" y="164" class="ui muted center">位置列表</text>
+    <text x="580" y="163" text-anchor="end" class="ui muted">盘外箭头表示扩展方向</text>
+  </g>
+  <g transform="translate(307 392)" aria-label="二层轮盘，内外各八等分，正上起始，内圈右向选中">
+    <!-- The center, dividing ring, and outer ring use the same normalized radii as the runtime. -->
+    <circle r="170" fill="#252529" stroke="#73747c" stroke-width="1.5"/>
+    <circle r="107.1" fill="#2c2c31" stroke="#73747c" stroke-width="1.3"/>
+    <g fill="none" stroke="#56565f" stroke-width="1.2">
+      <use xlink:href="#spoke"/>
+      <use xlink:href="#spoke" transform="rotate(45)"/>
+      <use xlink:href="#spoke" transform="rotate(90)"/>
+      <use xlink:href="#spoke" transform="rotate(135)"/>
+      <use xlink:href="#spoke" transform="rotate(180)"/>
+      <use xlink:href="#spoke" transform="rotate(225)"/>
+      <use xlink:href="#spoke" transform="rotate(270)"/>
+      <use xlink:href="#spoke" transform="rotate(315)"/>
+    </g>
+    <path d="M45.55 -18.87 L98.95 -40.99 A107.1 107.1 0 0 1 98.95 40.99 L45.55 18.87 A49.3 49.3 0 0 0 45.55 -18.87 Z" fill="#404451" stroke="#a7b9f3" stroke-width="2"/>
+    <circle r="49.3" fill="#1d1d21" stroke="#74757c" stroke-width="1.3"/>
+    <text class="ui center" y="-3">msedge.exe</text>
+    <text class="ui muted center" y="16">松开取消</text>
+    <g class="slot">
+      <text x="0" y="-79"><tspan x="0">回到</tspan><tspan x="0" dy="17">顶部</tspan></text>
+      <text x="-78" y="-4"><tspan x="-78">上一个</tspan><tspan x="-78" dy="17">标签</tspan></text>
+      <text x="79" y="-4" font-weight="600"><tspan x="79">新建</tspan><tspan x="79" dy="17">标签</tspan></text>
+      <text x="0" y="144">跳到底部</text>
+    </g>
+    <path d="M55 -1 L58 2 L63 -4" fill="none" stroke="#a7b9f3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <g>
+      <use xlink:href="#ext-arrow"/>
+      <use xlink:href="#ext-arrow" transform="rotate(45)"/>
+      <use xlink:href="#ext-arrow" transform="rotate(90)"/>
+      <use xlink:href="#ext-arrow" transform="rotate(135)"/>
+      <use xlink:href="#ext-arrow" transform="rotate(180)"/>
+      <use xlink:href="#ext-arrow" transform="rotate(225)"/>
+      <use xlink:href="#ext-arrow" transform="rotate(270)"/>
+      <use xlink:href="#ext-arrow" transform="rotate(315)"/>
+    </g>
+  </g>
+  <g aria-label="内圈向右的绑定详情与草稿">
+    <text x="638" y="161" class="ui muted">当前槽位</text>
+    <text x="638" y="201" font-size="26" font-weight="600">内圈 → 右</text>
+    <path d="M638 222 H1028" class="divider"/>
+    <text x="638" y="256" class="body muted">已生效</text>
+    <text x="638" y="291" class="value">浏览器：下一个标签</text>
+    <text x="638" y="317" class="ui muted">继承全局</text>
+    <rect x="638" y="345" width="390" height="115" rx="8" class="surface"/>
+    <path d="M639 355 V450" stroke="#a7b9f3" stroke-width="2"/>
+    <text x="655" y="372" class="body accent">保存后</text>
+    <text x="655" y="405" class="value">浏览器：新建标签</text>
+    <text x="655" y="433" class="ui muted">msedge.exe 应用覆盖</text>
+    <rect x="638" y="486" width="132" height="36" rx="6" class="control"/>
+    <text x="704" y="509" class="ui center">更换命令</text>
+    <text x="638" y="563" class="ui muted">更多槽位操作</text>
+    <use xlink:href="#down-chevron" x="740" y="558"/>
+  </g>
+  <g aria-label="固定保存栏">
+    <rect x="0" y="610" width="1056" height="64" class="surface"/>
+    <path d="M0 610 H1056" class="divider"/>
+    <circle cx="32" cy="643" r="4" fill="#a7b9f3"/>
+    <text x="46" y="648" class="body">1 个槽位待保存</text>
+    <rect x="790" y="624" width="106" height="36" rx="6" class="control"/>
+    <text x="843" y="647" class="ui center">放弃草稿</text>
+    <rect x="908" y="624" width="120" height="36" rx="6" fill="#a7b9f3"/>
+    <text x="968" y="647" class="ui center" font-weight="600" style="fill:#252732">保存轮盘</text>
+  </g>
+</svg>
