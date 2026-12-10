@@ -1,4 +1,5 @@
 mod ai_settings;
+mod entrypoints;
 mod panel;
 pub(crate) use ai_settings::{AiSettingsCommand, ai_error_hint};
 mod selection;
@@ -173,6 +174,7 @@ pub(crate) struct LibraryState {
     pub wheel: Arc<crate::catalog::wheel::WheelLayout>,
     pub runtime: RuntimeState,
     pub favorites: Arc<BTreeSet<TargetId>>,
+    entrypoint_preferences: Arc<crate::catalog::EntrypointPreferences>,
     usage: Arc<sum_tree::TreeMap<TargetId, (u64, i64)>>,
     dependencies: governance::DependencyCache,
     pub packages: Vec<InstalledPackage>,
@@ -906,6 +908,11 @@ impl Library {
             .collect();
         let packages = catalog.list()?;
         let retained = catalog.list_retained()?;
+        self.state.entrypoint_preferences = Arc::new(
+            catalog
+                .entrypoint_preferences()
+                .map_err(|e| e.to_string())?,
+        );
         self.state.ai = catalog.ai_settings().map_err(|e| e.to_string())?;
         self.state.favorites = Arc::new(catalog.favorites().map_err(|e| e.to_string())?);
         self.state.wheel = Arc::new(catalog.wheel_layout().map_err(|e| e.to_string())?);

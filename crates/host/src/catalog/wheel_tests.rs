@@ -88,7 +88,7 @@ fn m4_v6_upgrade_transaction_and_reopen() -> CatalogResult<()> {
     let db = c.connection()?;
     let columns: (i64,String,String) = db.query_row("SELECT (SELECT user_version FROM pragma_user_version),
         (SELECT contract_version FROM action_configs), (SELECT contract_version FROM named_configs)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-    assert_eq!(columns, (13, "1.1.3".into(), "1.0.2".into()));
+    assert_eq!(columns, (14, "1.1.3".into(), "1.0.2".into()));
     let old_task = c.task_rows(Some(id))?.pop().unwrap();
     assert_eq!(old_task.id, "v6-run");
     assert_eq!(old_task.copy_status, activity::FeedbackStatus::NoFailure);

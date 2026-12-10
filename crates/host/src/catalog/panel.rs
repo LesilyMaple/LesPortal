@@ -270,6 +270,10 @@ impl Catalog {
                 "DELETE FROM favorites WHERE plugin_id=?1 AND action_id=?2 AND config_id=?3",
                 owner,
             )?;
+            tx.execute(
+                "DELETE FROM disabled_action_entrypoints WHERE plugin_id=?1 AND action_id=?2 AND config_id=?3",
+                owner,
+            )?;
             // Wheel slots retain the unavailable identity, as for uninstalled actions.
         }
         tx.commit()?;

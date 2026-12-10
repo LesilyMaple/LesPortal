@@ -2,6 +2,8 @@
 pub(crate) mod activity;
 pub(crate) mod ai;
 mod archive;
+mod entrypoints;
+pub(crate) use entrypoints::EntrypointPreferences;
 mod panel;
 #[cfg(test)]
 mod panel_tests;
@@ -169,7 +171,7 @@ impl Catalog {
                 );
                 PRAGMA user_version = 1;",
             )?,
-            1..=13 => {}
+            1..=14 => {}
             other => return Err(format!("不支持的平台数据库版本 {other}").into()),
         }
         if schema < 2 {
@@ -233,6 +235,9 @@ impl Catalog {
         }
         if schema < 13 {
             presentation::migrate_notification_default(&tx)?;
+        }
+        if schema < 14 {
+            entrypoints::migrate(&tx)?;
         }
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS task_history_time ON task_history(submitted)",

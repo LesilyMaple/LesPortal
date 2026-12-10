@@ -217,6 +217,7 @@ fn v10_risk_migration_keeps_restrictions_and_defaults_allow_after_upgrade() -> C
                  DROP TABLE ai_background;
                  DROP TABLE ai_connections;
                  DROP TABLE ai_setup_failures;
+                 DROP TABLE disabled_action_entrypoints;
                  PRAGMA user_version=10;",
             )?;
             db.execute(
@@ -236,7 +237,7 @@ fn v10_risk_migration_keeps_restrictions_and_defaults_allow_after_upgrade() -> C
             let version: i64 = catalog
                 .connection()?
                 .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 13);
+            assert_eq!(version, 14);
         }
     }
     Ok(())
@@ -251,6 +252,7 @@ fn v12_plugin_notifications_require_opt_in_after_upgrade() -> CatalogResult<()> 
         db.execute_batch(
             "ALTER TABLE activity_preferences DROP COLUMN notify;
              ALTER TABLE activity_preferences ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
+             DROP TABLE disabled_action_entrypoints;
              PRAGMA user_version=12;",
         )?;
         db.execute(

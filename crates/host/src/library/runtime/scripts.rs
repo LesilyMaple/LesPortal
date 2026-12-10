@@ -32,7 +32,7 @@ impl Library {
             return Err("SCRIPT_VERSION_CHANGED · 脚本已更新，请重新选择。".into());
         }
         let input = input.clone();
-        self.request_target(catalog, target, input, false, Default::default())
+        self.request_target(catalog, target, input, None, Default::default())
     }
 
     pub(in crate::library) fn validate_script_run(
@@ -164,9 +164,11 @@ impl Library {
         // Publish the same committed snapshot to the three existing trigger surfaces.
         let packages = catalog.list()?;
         let favorites = catalog.favorites().map_err(|e| e.to_string())?;
+        let entrypoints = catalog.entrypoint_preferences().map_err(|e| e.to_string())?;
         let bindings = catalog.bindings().map_err(|e| e.to_string())?;
         self.state.packages = packages;
         self.state.favorites = Arc::new(favorites);
+        self.state.entrypoint_preferences = Arc::new(entrypoints);
         self.state.activity.set_bindings(bindings);
         Ok(())
     }
