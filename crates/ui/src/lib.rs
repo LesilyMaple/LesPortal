@@ -10,6 +10,7 @@ mod layered_bitmap;
 #[cfg(windows)]
 mod material;
 mod scroll;
+mod surface;
 mod titlebar;
 pub use compact::{
     CompactButtonStyle, CompactControlSize, MAIN_CONTROL_RADIUS, compact_button, main_window_button,
@@ -22,6 +23,7 @@ pub use layered_bitmap::LayeredBitmap;
 #[cfg(windows)]
 pub use material::{WheelBackdrop, set_window_temporarily_topmost, wheel_backdrop_inset};
 pub use scroll::ScrollContainer;
+pub use surface::ReadingSurface;
 pub use titlebar::open_window;
 
 /// Native Windows build used when selecting supported desktop window behavior.

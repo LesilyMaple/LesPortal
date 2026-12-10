@@ -49,7 +49,7 @@ pub(crate) struct Surfaces {
 impl Surfaces {
     pub(crate) fn for_window(window: &Window, cx: &App) -> Self {
         let theme = cx.theme();
-        let Some(backdrop_tint) = lesportal_ui::window_backdrop_tint(window, cx) else {
+        let Some(card_fill) = lesportal_ui::ReadingSurface::Group.glass_color(window, cx) else {
             return Self {
                 glass: false,
                 card_fill: theme.popover,
@@ -58,14 +58,9 @@ impl Surfaces {
             };
         };
 
-        // Composite over the tint already painted by WindowFrame. A thinner system
-        // frost needs more backing beneath secondary text than the default frost.
-        let outer_tint = backdrop_tint.a;
-        let coverage = if theme.is_dark() { 0.81 } else { 0.90 };
-        let card_alpha = ((coverage - outer_tint) / (1. - outer_tint)).clamp(0.28, 0.84);
         Self {
             glass: true,
-            card_fill: theme.background.alpha(card_alpha),
+            card_fill,
             list: theme.colors.list.alpha(0.28),
             badge: theme.foreground.alpha(0.08),
         }

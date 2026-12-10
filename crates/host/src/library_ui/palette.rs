@@ -17,7 +17,7 @@ use gpui_kit::{
     ScrollStrategy, Subscription, UniformListScrollHandle, WeakEntity, WindowBounds, WindowOptions,
     px, size, uniform_list,
 };
-use lesportal_ui::ScrollContainer;
+use lesportal_ui::{ReadingSurface, ScrollContainer};
 
 impl LibraryWindow {
     pub(super) fn activate_palette(
@@ -1236,14 +1236,14 @@ impl Palette {
                 .collect::<Vec<_>>()
         });
         let list = uniform_list("palette-results", self.visible.len(), render)
-            .bg(cx.theme().colors.list)
             .flex_grow(1.)
             .min_h(px(0.));
         ScrollContainer::uniform_list(list, &self.scroll)
     }
 
-    fn result_area(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+    fn result_area(&self, window: &Window, cx: &mut Context<Self>) -> gpui_kit::Div {
         let mut body = div()
+            .bg(ReadingSurface::List.color(window, cx))
             .flex()
             .flex_col()
             .flex_grow(1.)
@@ -1309,7 +1309,7 @@ impl Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut page = div()
             .id("command-palette")
             .size_full()
@@ -1390,7 +1390,7 @@ impl Render for Palette {
                     self.pending,
                     |input| input.bg(cx.theme().colors.list).cleanable(true),
                 ))
-                .child(self.result_area(cx));
+                .child(self.result_area(window, cx));
             if let Some(menu) = self.menu {
                 let mut actions = div()
                     .flex()
