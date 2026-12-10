@@ -49,14 +49,14 @@ Rust Windows 绑定、序列化、SQLite 绑定、异步运行时均未确定具
 
 该 GPUI 包发布于 2025-10-22，registry SHA-256 为 `979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707`。截至本记录日期，该版本仍可从 crates.io 获取且未撤回。Zed 主仓近期仍合入 GPUI 修复，旧发布版是否有独立维护分支无法确认。[注册表记录](https://index.crates.io/gp/ui/gpui) · [上游维护记录](https://github.com/zed-industries/zed/commit/9f1c56d6f227f8d2341b007a94160eb4c061acc9)
 
-本地示例和进程管理仅依赖 Rust 标准库。首台机器由用户生成并保存项目的 `Cargo.lock`，两台机器均以同一锁文件构建，传递依赖的版本、许可和兼容性随之核对。当前固定了 Rust 与 GPUI 的候选输入。最低 Windows build、GPU/驱动和发行依赖仍以用户实测及后续许可审查为准。[M0 PowerShell 验证](../07_质量测试与验收/07_M0_PowerShell验证.md)
+本地示例和进程管理仅依赖 Rust 标准库。首台机器由用户生成并保存项目的 `Cargo.lock`，两台机器均以同一锁文件构建，传递依赖的版本、许可和兼容性随之核对。当前固定了 Rust 与 GPUI 的候选输入。最低 Windows build、GPU/驱动和发行依赖仍以用户实测及后续许可审查为准。M0 PowerShell 验证
 
 ### 本轮构建与运行验证分工
 
-2026-11-19 用户委托 Agent 构建，用户执行测试和运行验证。构建机已生成项目[锁文件](../Cargo.lock)。本次选择 Release，通过 SDK 的 `fxc.exe` 在构建时编译 GPUI 着色器，两种 Windows 可使用同一对 EXE 进行运行对比。实际构建结果见[运行手册](../RUNBOOK.md)，两台验收机器分别记录 OS、GPU/驱动、DPI 和运行证据。[上游构建脚本](https://docs.rs/crate/gpui/0.2.2/source/build.rs) · [验收步骤](../07_质量测试与验收/07_M0_PowerShell验证.md)
+2026-11-19 用户委托 Agent 构建，用户执行测试和运行验证。构建机已生成项目[锁文件](../Cargo.lock)。本次选择 Release，通过 SDK 的 `fxc.exe` 在构建时编译 GPUI 着色器，两种 Windows 可使用同一对 EXE 进行运行对比。实际构建结果见本机运行手册，两台验收机器分别记录 OS、GPU/驱动、DPI 和运行证据。[上游构建脚本](https://docs.rs/crate/gpui/0.2.2/source/build.rs) · M0 PowerShell 验收步骤
 
 ## 2026-11-19 · Host 组件库与当前工具链
 
 - **直接依赖。** `gpui-kit = "=0.10.0"`，由 Longbridge 维护，crate 声明 Apache-2.0。用户选择该库以复用桌面控件与主题。使用默认的 `component` 和 `assets` 特性。该版于 2026-11-16 发布，近一个月连续发布 0.8、0.9 和 0.10 系列。发布源码修订为 `f697c3133d55c64fa8a5b67926147fb3dadd276d`。[发布记录](https://index.crates.io/gp/ui/gpui-kit) · [发布包](https://docs.rs/crate/gpui-kit/0.10.0) · [官方入门](https://gpui-kit.com/docs/getting-started/)
 - **配套运行时。** Kit 提供 `gpui-base`、`gpui-component` 和 `gpui-kit-assets` 0.10.0，并指定 `gpui-pre` 0.3.12。该 GPUI 快照与 Zed 修订 `d2a4fb6ded7c470be25d1541281da3882495b65b` 对应，因此采用相同的 Rust 1.98.1 构建，目标为 `x86_64-pc-windows-msvc`。Host 从 Kit 导入窗口和组件类型。插件进程与 Host 通过既有生命周期协议协作。[上游工具链](https://raw.githubusercontent.com/zed-industries/zed/d2a4fb6ded7c470be25d1541281da3882495b65b/rust-toolchain.toml) · [Kit 安装条件](https://gpui-kit.com/docs/installation/) · [工程锁文件](../Cargo.lock)
-- **运行验收。** 本轮由用户在 Win10 x64 核对中文空状态、组件按钮的键鼠输入、真实子进程退出及清理。Release 构建使用 SDK 的 `fxc.exe` 预编译 HLSL。Win11 x64 保留为项目支持目标。[Windows 后端构建脚本](https://docs.rs/crate/gpui-pre-windows/0.3.12/source/build.rs) · [验证步骤](../07_质量测试与验收/07_M0_PowerShell验证.md)
+- **运行验收。** 本轮由用户在 Win10 x64 核对中文空状态、组件按钮的键鼠输入、真实子进程退出及清理。Release 构建使用 SDK 的 `fxc.exe` 预编译 HLSL。Win11 x64 保留为项目支持目标。[Windows 后端构建脚本](https://docs.rs/crate/gpui-pre-windows/0.3.12/source/build.rs) · M0 PowerShell 验证步骤

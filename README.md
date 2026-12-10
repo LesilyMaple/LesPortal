@@ -2,9 +2,35 @@
 
 面向 Windows 10/11 x64 的插件驱动桌面效率平台。用户可以通过键盘命令面板和 24 位鼠标轮盘调用同一注册动作。首版以离线便携包交付 Host，默认不附带业务工具。开发者用 Rust 编写插件，自定义窗口使用 GPUI。
 
-M2 已提供 Windows x64 便携包，平台、SDK 和示例分别分发。可从插件库导入本地 ZIP，配置插件、查看任务与诊断，卸载时默认保留数据。同一稳定 ID 重装后可恢复兼容配置，重新确认信任后启用。Win10 后台验证已执行，原生桌面验收待用户核对。[平台包](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73/LesPortal-M2-win-x64.zip) · [SDK 和全部示例](target/m2-complete-packages/LesPortal-releases/20261120T135736Z-a7eacc50261345b795dae5d0cfb56d73) · [后台验证记录](07_质量测试与验收/18_M2_完整版本_Win10后台验证记录.md) · [统一验收清单](07_质量测试与验收/17_M2_完整开发交付与统一验收.md)
+在插件库中导入本地 ZIP，核对来源与权限后启用，即可为动作配置入口、查看任务与诊断。卸载默认保留数据。重装同一稳定 ID 的插件后，可以恢复兼容配置并重新授权。
 
-- 项目进度和阅读顺序见 [项目索引](PROJECT_INDEX.md)。
-- 首版范围与业务预装延期决定见 [生效裁决](00_文档治理/04_V2.7最终收敛裁决与优先级.md)。
-- 首个工程里程碑及阶段退出条件见 [实施路线](08_实施规划与AI协作/02_MVP与迭代路线图.md)。
-- 工具链锁版和双平台实测要求见 [Gate0 清单](07_质量测试与验收/04_Rust_GPUI_Gate0实施验收清单.md)。
+## 从源码构建 Host
+
+在 Windows x64 上准备 rustup、Visual Studio 2022 的 MSVC v143 x64 C++ 工具集，以及包含 `fxc.exe` 的 Windows SDK。在已加载 x64 MSVC 环境的 PowerShell 中进入仓库根目录，执行以下命令。[Rust 工具链](rust-toolchain.toml) · [工作区依赖锁文件](Cargo.lock)
+
+```powershell
+rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal
+cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host -p lesportal-sdk
+.\target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-host.exe
+```
+
+首次构建需要下载依赖。工具链和 Cargo 依赖都已在本机缓存时，可给 `cargo build` 加上 `--offline`。
+
+## 打包插件
+
+以下以剪贴板历史为例，使用上一步生成的 SDK 将插件打成可导入的 ZIP。在仓库根目录执行，输出文件名须尚未被占用。
+
+```powershell
+$pluginName = 'clipboard'
+$releaseDir = '.\target\m4-build\cargo\x86_64-pc-windows-msvc\release'
+cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p "lesportal-$pluginName"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Plugin.ps1 -Manifest ".\plugins\$pluginName\package\manifest.json" -Executable "$releaseDir\lesportal-$pluginName.exe" -OutputZip ".\target\packages\$pluginName.zip" -Sdk "$releaseDir\lesportal-sdk.exe"
+```
+
+将 `$pluginName` 改为 `ai-provider`、`browser`、`script-actions`、`translation` 或 `volume` 可打包相应插件。截图插件按功能阶段打包，OCR 和录屏还需额外资源。[截图插件构建与资源来源](plugins/screenshot/README.md#构建与资源来源)
+
+## 开发文档
+
+- 开发自己的插件、生成模板与示例包，见 [SDK 指南](sdk/README.md)。
+- 查阅清单字段、能力授权与版本要求，见 [插件契约](05_平台能力与插件/01_插件契约与清单规范.md) 和 [信任模型](06_数据隐私与安全/02_信任模型与执行风险.md)。
+- 了解 Host 与插件进程如何协作，见 [产品架构](02_产品架构/00_产品架构总纲.md) 和 [IPC 消息与错误契约](11_工程契约/02_IPC消息与错误契约.md)。

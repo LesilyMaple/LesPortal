@@ -14,7 +14,7 @@
 1. 使用支持 `desktop.interaction` 和受管资源清单的 LesPortal Host。四期均可独立安装。完整版 `LesPortal-Screenshot-0.4.9-win-x64.zip` 带齐识别模型、字典和媒体工具。与支持 `windows.foregroundHandoff` 的 Host 配合时，光标所在屏幕的框选层取得键盘焦点后才能开始选区，其他屏幕可继续参与跨屏框选。
 2. 打开「插件库 → 导入 ZIP」，核对名称、来源、受管内容 SHA-256 和声明权限 `screen.capture`。选择「信任此来源，安装并启用」。若选择「仅安装」，可稍后在插件库启用。
 3. 在命令面板选择「截图（框选）」即可冻结桌面。已信任并启用的插件默认直接执行。需要逐次确认时，可在插件的高风险动作策略中选择「每次确认」，也可随时选回「使用默认（直接执行）」。轮盘和快捷键绑定使用同一策略。
-4. 升级前先结束当前截图，保存或保留正在录制的内容。在「插件库 → 截图 → 选择升级 ZIP」选择所属阶段的 0.x.9，或直接升级至完整版 0.4.9。四期沿用同一插件 ID、动作 ID 和契约版本。新包的内容指纹不同，在 Host 的升级流程中核对安装来源和声明权限。[Host 运行手册](../../RUNBOOK.md) · [打包入口](package.py)
+4. 升级前先结束当前截图，保存或保留正在录制的内容。在「插件库 → 截图 → 选择升级 ZIP」选择所属阶段的 0.x.9，或直接升级至完整版 0.4.9。四期沿用同一插件 ID、动作 ID 和契约版本。新包的内容指纹不同，在 Host 的升级流程中核对安装来源和声明权限。[从源码构建 Host](../../README.md#从源码构建-host) · [打包入口](package.py)
 
 ## 与 LesTool 的逐项对照
 
@@ -95,10 +95,10 @@ LesPortal 使用 GPUI Kit 和 Windows 原生存储对话框。窄屏上的工具
 
 ## 构建与资源来源
 
-在仓库根目录的 Windows x64 MSVC 开发环境执行。Rust 工具链与 SDK 版本见 [RUNBOOK.md](../../RUNBOOK.md)。下列命令只构建插件和 SDK；安装时配用本次支持截图交互及资源校验的 Host。
+在仓库根目录的 Windows x64 MSVC 开发环境执行。先按项目首页准备工具链与配套 Host，再构建插件和 SDK。[从源码构建 Host](../../README.md#从源码构建-host)
 
 ~~~bat
-cargo build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-screenshot -p lesportal-sdk
+cargo build --release --locked --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-screenshot -p lesportal-sdk
 python plugins\screenshot\tools\prepare_media.py
 python plugins\screenshot\package.py --output target\screenshot-packages\local-01
 ~~~
