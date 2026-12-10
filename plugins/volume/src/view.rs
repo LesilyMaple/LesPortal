@@ -16,7 +16,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use lesportal_ui::{RESULT_ROW_HEIGHT, SECONDARY_TEXT_SIZE, ScrollContainer};
+use lesportal_ui::{RESULT_ROW_HEIGHT, ReadingSurface, SECONDARY_TEXT_SIZE, ScrollContainer};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -490,6 +490,7 @@ impl MixerView {
 
 impl Render for MixerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let surface = lesportal_ui::window_surface(window, cx);
         let mut device = div()
             .flex()
             .flex_col()
@@ -540,7 +541,7 @@ impl Render for MixerView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(cx.theme().colors.list)
+            .bg(ReadingSurface::List.color(window, cx))
             .rounded(cx.theme().radius)
             .px(px(8.));
         if self.snapshot.apps.is_empty() {
@@ -582,7 +583,7 @@ impl Render for MixerView {
             .border_1()
             .border_color(cx.theme().border)
             .rounded(cx.theme().window_radius)
-            .bg(lesportal_ui::window_surface(window, cx))
+            .bg(surface)
             .text_color(cx.theme().foreground)
             .child(device)
             .child(ScrollContainer::vertical(list))

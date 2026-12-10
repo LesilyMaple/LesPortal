@@ -2,7 +2,7 @@
   "manifestVersion": {"major": 1, "minor": 0},
   "pluginId": "org.lesportal.volume",
   "name": "音量混音器",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": {"name": "LesPortal"},
   "description": "查看默认输出设备和活动音频会话，分别调节主音量、应用音量与静音。",
   "license": "NOASSERTION",
