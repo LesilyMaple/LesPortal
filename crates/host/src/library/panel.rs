@@ -334,6 +334,15 @@ impl LibraryState {
         self.entries_for(ActionEntrypoint::Palette)
     }
 
+    pub(crate) fn has_entry_for(&self, entry: ActionEntrypoint) -> bool {
+        let mut found = false;
+        self.visit_entries(entry, |_, _, _, _, _| {
+            found = true;
+            ControlFlow::Break(())
+        });
+        found
+    }
+
     pub(crate) fn entries_for(&self, entry: ActionEntrypoint) -> Vec<PanelEntry> {
         let mut entries = Vec::new();
         self.visit_entries(entry, |target, pkg, action, title, input| {

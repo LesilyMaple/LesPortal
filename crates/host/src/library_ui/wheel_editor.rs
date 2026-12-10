@@ -9,7 +9,7 @@ use gpui_kit::{UniformListScrollHandle, WindowBounds, WindowOptions, px, size, u
 use lesportal_ui::{ScrollContainer, zh};
 
 impl LibraryWindow {
-    pub(super) fn open_wheel_editor(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_wheel_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.state.activity.closing || !self.state.writable {
             return;
         }

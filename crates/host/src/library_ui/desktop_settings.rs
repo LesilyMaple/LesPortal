@@ -16,11 +16,15 @@ pub(super) struct DesktopSettings {
     editing: Option<EditedKey>,
     key: Entity<InputState>,
     threshold: Entity<InputState>,
+    threshold_open: bool,
+    threshold_invalid: bool,
 }
 impl DesktopSettings {
     pub(super) fn new(window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
         Self {
             editing: None,
+            threshold_open: false,
+            threshold_invalid: false,
             threshold: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(lesportal_ui::zh!("wheel.thresholdField"))
             }),
@@ -52,91 +56,151 @@ impl LibraryWindow {
     }
 
     pub(super) fn wheel_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let threshold = self
-            .state
-            .activity
-            .desktop
-            .wheel_threshold
+        use super::wheel_preview::wheel_button;
+        let current = self.state.activity.desktop.wheel_threshold;
+        let threshold = current
             .map(|v| format!(lesportal_ui::zh!("wheel.thresholdValue"), v))
             .unwrap_or_else(|| lesportal_ui::zh!("wheel.thresholdSystem").into());
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                Label::new(lesportal_ui::zh!("wheel.settingsTitle"))
-                    .text_size(main_style::CARD_TITLE),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        main_style::button("open-wheel-editor")
-                            .primary()
-                            .label(lesportal_ui::zh!("wheel.openEditor"))
-                            .disabled(!self.state.writable || self.state.activity.closing)
-                            .on_click(cx.listener(|v, _, _, cx| v.open_wheel_editor(cx))),
-                    )
-                    .child(
-                        main_style::button("wheel-settings-import")
-                            .outline()
-                            .label(lesportal_ui::zh!("wheel.settingsImport"))
-                            .disabled(
-                                !self.state.writable || self.pending.is_some() || self.picking,
-                            )
-                            .on_click(cx.listener(|v, _, window, cx| {
-                                v.pick_package_source(None, true, window, cx);
-                            })),
-                    ),
-            )
-            .child(
-                Label::new(format!(
-                    lesportal_ui::zh!("wheel.thresholdCurrent"),
+        let scale = self.manager.text_scale;
+        let open = self.desktop_settings.threshold_open;
+        let disabled = !self.state.writable || self.state.activity.closing;
+        let mut section = self.surfaces.card(cx).py(if open { main_style::CARD_PADDING } else { gpui_kit::px(4.) }).child(
+            main_style::button("wheel-threshold-section")
+                .w_full()
+                .h_auto()
+                .min_h(main_style::CONTROL_HEIGHT * scale)
+                .ghost()
+                .accessibility_label(format!(
+                    "{} · {}",
+                    lesportal_ui::zh!("wheel.overview.settings"),
                     threshold
                 ))
-                .text_size(main_style::AUXILIARY),
-            )
+                .toggled(open)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(gpui_kit::component::Icon::default().size_4().path(
+                                    if open {
+                                        "icons/chevron-down.svg"
+                                    } else {
+                                        "icons/chevron-right.svg"
+                                    },
+                                ))
+                                .child(
+                                    Label::new(lesportal_ui::zh!("wheel.overview.settings"))
+                                        .text_size(main_style::BODY * scale),
+                                ),
+                        )
+                        .child(
+                            Label::new(format!(
+                                lesportal_ui::zh!("wheel.thresholdCurrent"),
+                                threshold
+                            ))
+                            .text_size(main_style::AUXILIARY * scale)
+                            .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                .on_click(cx.listener(|v, _, w, cx| {
+                    v.desktop_settings.threshold_open = !v.desktop_settings.threshold_open;
+                    v.desktop_settings.threshold_invalid = false;
+                    if v.desktop_settings.threshold_open {
+                        let value = v
+                            .state
+                            .activity
+                            .desktop
+                            .wheel_threshold
+                            .map(|n| n.to_string())
+                            .unwrap_or_default();
+                        v.desktop_settings
+                            .threshold
+                            .update(cx, |s, cx| s.set_value(value, w, cx));
+                    }
+                    cx.notify();
+                })),
+        );
+        if !open {
+            return section;
+        }
+        section = section
             .child(
                 main_style::input(&self.desktop_settings.threshold)
                     .aria_label(lesportal_ui::zh!("wheel.thresholdField")),
             )
+            .when(self.desktop_settings.threshold_invalid, |s| {
+                s.child(
+                    Label::new(lesportal_ui::zh!("wheel.thresholdInvalid"))
+                        .text_size(main_style::AUXILIARY * scale)
+                        .text_color(cx.theme().danger),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        main_style::button("wheel-custom-threshold")
-                            .outline()
-                            .label(lesportal_ui::zh!("wheel.thresholdApply"))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                let raw = v.desktop_settings.threshold.read(cx).value();
-                                match raw.trim().parse::<u16>() {
-                                    Ok(value @ 1..=128) => v.send(
+                        wheel_button(
+                            "wheel-custom-threshold",
+                            lesportal_ui::zh!("wheel.thresholdApply"),
+                            scale,
+                        )
+                        .outline()
+                        .disabled(disabled)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            let raw = v.desktop_settings.threshold.read(cx).value();
+                            match raw.trim().parse::<u16>() {
+                                Ok(value @ 1..=128) => {
+                                    v.desktop_settings.threshold_invalid = false;
+                                    v.send(
                                         Command::Activity(ActivityCommand::Desktop(
                                             Change::WheelThreshold(Some(value)),
                                         )),
                                         cx,
-                                    ),
-                                    _ => {
-                                        v.local_error = Some(
-                                            lesportal_ui::zh!("wheel.thresholdInvalid").into(),
-                                        );
-                                        cx.notify();
-                                    }
+                                    );
                                 }
-                            })),
+                                _ => {
+                                    v.desktop_settings.threshold_invalid = true;
+                                    cx.notify();
+                                }
+                            }
+                        })),
                     )
-                    .child(self.desktop_choice(
-                        "wheel-system-threshold",
-                        lesportal_ui::zh!("wheel.thresholdSystem"),
-                        self.state.activity.desktop.wheel_threshold.is_none(),
-                        Change::WheelThreshold(None),
-                        cx,
-                    )),
-            )
+                    .child(
+                        wheel_button(
+                            "wheel-system-threshold",
+                            lesportal_ui::zh!("wheel.thresholdSystem"),
+                            scale,
+                        )
+                        .outline()
+                        .selected(current.is_none())
+                        .toggled(current.is_none())
+                        .disabled(disabled)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.desktop_settings.threshold_invalid = false;
+                            v.desktop_settings
+                                .threshold
+                                .update(cx, |s, cx| s.set_value("", w, cx));
+                            v.send(
+                                Command::Activity(ActivityCommand::Desktop(
+                                    Change::WheelThreshold(None),
+                                )),
+                                cx,
+                            );
+                        })),
+                    ),
+            );
+        section
     }
 
     fn edit_key_button(
@@ -188,7 +252,8 @@ impl LibraryWindow {
                 cx,
             ));
 
-        self.surfaces.card(cx)
+        self.surfaces
+            .card(cx)
             .child(
                 Label::new(lesportal_ui::zh!("host.shell.panelSettings"))
                     .text_size(main_style::CARD_TITLE),

@@ -378,8 +378,8 @@ impl LibraryWindow {
                 .flex()
                 .flex_col()
                 .gap(main_style::CARD_GAP)
-                .child(self.wheel_preview(cx))
-                .child(self.surfaces.card(cx).child(self.wheel_settings_view(cx))),
+                .child(self.wheel_preview(window, cx))
+                .child(self.wheel_settings_view(cx)),
             ShellPage::Settings => self.platform_settings(window, cx),
             ShellPage::Ai => self.ai_settings(cx),
             ShellPage::Keys => self.shortcut_settings_view(cx),
@@ -475,7 +475,7 @@ impl Render for LibraryWindow {
             content = content.child(self.install_review(cx));
             "shell-install-review".to_owned()
         } else {
-            let title_scale = if is_manager_list {
+            let title_scale = if is_manager_list || matches!(self.page, ShellPage::Wheel) {
                 self.manager.text_scale
             } else {
                 1.
