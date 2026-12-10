@@ -6,6 +6,7 @@ use crate::{
     main_style,
 };
 use gpui_kit::{Div, FontWeight, px};
+use lesportal_protocol::{ActionDefinition, ActionEntrypoint};
 use lesportal_ui::{CompactButtonStyle, CompactControlSize, compact_button, zh};
 use std::collections::BTreeSet;
 
@@ -16,7 +17,10 @@ pub(super) struct ShortcutEdit {
 
 enum EditState {
     Listening(ShortcutRecording),
-    Saving { _reply: gpui_kit::Task<()> },
+    Saving {
+        shortcut: bool,
+        _reply: gpui_kit::Task<()>,
+    },
     Failed(String),
 }
 
@@ -24,7 +28,9 @@ impl LibraryWindow {
     pub(super) fn cancel_hidden_shortcut(&mut self, state: &LibraryState) {
         if self.shortcut_edit.as_ref().is_some_and(|edit| {
             matches!(edit.state, EditState::Listening(_))
-                && (!state.writable || state.panel_input(&edit.target).is_err())
+                && (!state.writable
+                    || !state.entrypoint_enabled(&edit.target, ActionEntrypoint::Shortcut)
+                    || state.panel_input(&edit.target).is_err())
         }) {
             self.shortcut_edit = None;
         }
@@ -121,13 +127,12 @@ impl LibraryWindow {
                 .gap_2()
                 .child(secondary(status));
             if plugin != AI_PROVIDER {
-                let contract = usable.then(|| {
-                    crate::catalog::action_contract(action, &package.content_hash, &package.source)
-                });
-                actions = actions.child(self.target_shortcut_controls(
+                actions = actions.child(self.target_trigger_controls(
+                    package,
+                    Some(action),
                     target,
                     title,
-                    contract,
+                    usable,
                     &registered,
                     cx,
                 ));
@@ -245,39 +250,121 @@ impl LibraryWindow {
             .find(|a| a.action_id == target.action);
         let ready = self.state.runtime_discoverable(&target.plugin)
             && !self.state.pending_uninstalls.contains_key(&target.plugin);
-        let editable = self.state.writable
-            && !self.state.activity.closing
-            && action.is_some_and(|a| {
-                self.shortcut_action_issue(package, a, ready, true)
-                    .is_none()
-            });
-        if !editable {
-            let key = self
-                .state
-                .activity
-                .bindings
-                .iter()
-                .find(|b| {
-                    b.plugin == target.plugin
-                        && b.action == target.action
-                        && b.config == target.config
-                })
-                .map_or(zh!("task.noBinding"), |b| b.key.as_str());
-            return Label::new(key.to_owned())
-                .text_color(cx.theme().muted_foreground)
-                .into_any_element();
-        }
-        let contract = package.action_contract(&target.action);
-        self.target_shortcut_controls(target, name, contract, &self.registered_action_keys(), cx)
-            .into_any_element()
+        let usable = action.is_some_and(|a| {
+            self.shortcut_action_issue(package, a, ready, true)
+                .is_none()
+        });
+        self.target_trigger_controls(
+            package,
+            action,
+            target,
+            name,
+            usable,
+            &self.registered_action_keys(),
+            cx,
+        )
+        .into_any_element()
     }
 
-    pub(super) fn target_shortcut_controls(
+    pub(super) fn target_trigger_controls(
+        &self,
+        package: &InstalledPackage,
+        action: Option<&ActionDefinition>,
+        target: TargetId,
+        title: &str,
+        usable: bool,
+        registered: &BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let contract = action.map(|action| {
+            crate::catalog::action_contract(action, &package.content_hash, &package.source)
+        });
+        let busy = self.settings_blocked_reason(package).is_some()
+            || self.state.activity.closing
+            || self.pending.is_some()
+            || self
+                .shortcut_edit
+                .as_ref()
+                .is_some_and(|edit| matches!(edit.state, EditState::Saving { .. }));
+        let mut controls = div().min_w_0().max_w_full().flex().flex_col().gap_1();
+        if let (Some(action), Some(contract)) = (action, &contract)
+            && !(target.is_script() && target.config.is_none())
+        {
+            let size = CompactControlSize::new(self.manager.text_scale);
+            let mut entries = div()
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2();
+            for (entry, label) in [
+                (ActionEntrypoint::Palette, zh!("library.palette")),
+                (ActionEntrypoint::Wheel, zh!("detail.wheelEntrypoint")),
+                (ActionEntrypoint::Shortcut, zh!("detail.shortcutEntrypoint")),
+            ] {
+                let supported = action.supports_entrypoint(entry);
+                let label = if supported {
+                    label.to_owned()
+                } else {
+                    format!(zh!("detail.unsupportedEntrypoint"), label)
+                };
+                let check_target = target.clone();
+                let contract = contract.clone();
+                entries = entries.child(
+                    Checkbox::new(format!("action-entry-{entry:?}-{target:?}"))
+                        .accessibility_label(format!("{title} · {label}"))
+                        .label(label)
+                        .text_size(size.text_size())
+                        .min_h(size.target_height())
+                        .checked(self.state.action_entrypoint_enabled(&target, action, entry))
+                        .disabled(busy || !supported)
+                        .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                            let target = check_target.clone();
+                            let enabled = *checked;
+                            view.save_target_edit(
+                                target.clone(),
+                                |reply| PanelCommand::SetEntrypoint {
+                                    target,
+                                    entry,
+                                    enabled,
+                                    expected_contract: contract.clone(),
+                                    reply: Some(reply),
+                                },
+                                cx,
+                            );
+                        })),
+                );
+            }
+            controls = controls.child(entries);
+        }
+        let shortcut_contract = contract.filter(|_| {
+            usable
+                && action.is_some_and(|action| {
+                    self.state.action_entrypoint_enabled(
+                        &target,
+                        action,
+                        ActionEntrypoint::Shortcut,
+                    )
+                })
+        });
+        controls.child(self.target_shortcut_controls(
+            target,
+            title,
+            shortcut_contract,
+            registered,
+            busy,
+            cx,
+        ))
+    }
+
+    fn target_shortcut_controls(
         &self,
         target: TargetId,
         title: &str,
         contract: Option<String>,
         registered: &BTreeSet<String>,
+        busy: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let binding = self.state.activity.bindings.iter().find(|b| {
@@ -287,10 +374,6 @@ impl LibraryWindow {
         let state = editing
             .filter(|edit| edit.target == target)
             .map(|edit| &edit.state);
-        let busy = !self.state.writable
-            || self.pending.is_some()
-            || self.state.activity.closing
-            || editing.is_some_and(|edit| matches!(edit.state, EditState::Saving { .. }));
         let size = CompactControlSize::new(self.manager.text_scale);
         let mut controls = div().flex().min_w_0().flex_wrap().items_center().gap_2();
         let mut registration_error = None;
@@ -324,7 +407,7 @@ impl LibraryWindow {
         } else {
             let label = match state {
                 Some(EditState::Listening(_)) => zh!("shortcut.pressKeys"),
-                Some(EditState::Saving { .. }) => zh!("shortcut.saving"),
+                Some(EditState::Saving { shortcut: true, .. }) => zh!("shortcut.saving"),
                 _ => binding.map_or(zh!("palette.bind"), |b| b.key.as_str()),
             };
             let description = if binding.is_some() {
@@ -391,6 +474,19 @@ impl LibraryWindow {
                         }))
                 },
             ));
+        }
+        if matches!(
+            state,
+            Some(EditState::Saving {
+                shortcut: false,
+                ..
+            })
+        ) {
+            controls = controls.child(
+                Label::new(zh!("detail.savingEntrypoints"))
+                    .text_size(size.text_size())
+                    .text_color(cx.theme().muted_foreground),
+            );
         }
         let error = match state {
             Some(EditState::Failed(reason)) => Some(reason.as_str()),
@@ -503,13 +599,27 @@ impl LibraryWindow {
         key: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.save_target_edit(
+            target.clone(),
+            |reply| PanelCommand::Bind {
+                target,
+                expected_contract,
+                key,
+                reply: Some(reply),
+            },
+            cx,
+        );
+    }
+
+    fn save_target_edit(
+        &mut self,
+        target: TargetId,
+        command: impl FnOnce(async_channel::Sender<Result<(), String>>) -> PanelCommand,
+        cx: &mut Context<Self>,
+    ) {
         let (reply, response) = async_channel::bounded(1);
-        let command = PanelCommand::Bind {
-            target: target.clone(),
-            expected_contract,
-            key,
-            reply: Some(reply),
-        };
+        let command = command(reply);
+        let shortcut = matches!(command, PanelCommand::Bind { .. });
         let state = if self.commands.send(Command::Panel(command)).is_ok() {
             let saved_target = target.clone();
             let task = cx.spawn(async move |view, cx| {
@@ -525,7 +635,10 @@ impl LibraryWindow {
                     cx.notify();
                 });
             });
-            EditState::Saving { _reply: task }
+            EditState::Saving {
+                shortcut,
+                _reply: task,
+            }
         } else {
             EditState::Failed(zh!("library.serviceEnded").into())
         };

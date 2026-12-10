@@ -130,11 +130,7 @@ impl LibraryWindow {
                 (_, None) => Some(zh!("invoke.actionRemoved").into()),
                 (_, Some(action)) => self.shortcut_action_issue(package, action, ready, true),
             };
-            let contract = if issue.is_none() {
-                package.action_contract(&config.action)
-            } else {
-                None
-            };
+            let usable = issue.is_none();
             let mut row = div()
                 .flex()
                 .flex_col()
@@ -159,9 +155,10 @@ impl LibraryWindow {
                         .text_color(cx.theme().danger),
                 );
             }
-            section = section.child(
-                row.child(self.target_shortcut_controls(target, &title, contract, registered, cx)),
-            );
+            section =
+                section.child(row.child(self.target_trigger_controls(
+                    package, action, target, &title, usable, registered, cx,
+                )));
         }
         section
     }
