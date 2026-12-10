@@ -17,6 +17,7 @@
 | 看决策与证据缺口 | [决策](DECISIONS.md)、[风险](RISKS.md)、[运行手册](RUNBOOK.md) |
 | 调整 Host 单实例与重复启动唤起 | [启动入口](crates/host/src/main.rs)、[Windows 单实例协调](crates/host/src/single_instance.rs)、[SYS-005 需求](03_需求规格/08_主程序运行与系统集成PRD.md#sys-005--host严格单实例) |
 | 调整 Host 和 SDK 窗口标题栏、边界与背景模糊 | [共享开窗入口](crates/ui/src/titlebar.rs)、[窗口材质](crates/ui/src/material.rs)、[窗框裁剪](crates/ui/src/material/frame.rs)、[圆角抗锯齿](crates/ui/src/material/corners.rs)、[高斯效果](crates/ui/src/material/effect.rs)、[主题与参数](04_交互与视觉/04_视觉设计与主题规范.md#整窗磨砂与实色回退) |
+| 调整命令面板结果、混音器应用列表和翻译卡片的磨砂底色 | [共享阅读底色与实色回退](crates/ui/src/surface.rs)、[卡片与控件的材质约定](04_交互与视觉/04_视觉设计与主题规范.md#主窗口的卡片与控件) |
 | 调整搜索框和表单输入框的描边与焦点 | [共享输入框](crates/ui/src/input.rs)、[圆角和像素覆盖率](crates/ui/src/input/frame.rs)、[主题与组件来源](04_交互与视觉/04_视觉设计与主题规范.md#组件来源与缺口) |
 | 接入或调整 Host 与插件窗口的滚动容器 | [公共组件与专用容器适配](crates/ui/src/scroll/container.rs)、[按窗口路由和动画](crates/ui/src/scroll.rs)、[滚轮曲线](crates/ui/src/scroll/curve.rs)、[Windows 步长](crates/ui/src/scroll/wheel_input.rs) |
 | 领取 M4 鼠标轮盘，核对 16 个主责与 API-008 | [发行包和复建命令](RUNBOOK.md)、[Win10 顺序验收清单](07_质量测试与验收/21_M4_鼠标轮盘_Win10统一验收.md)、[逐条覆盖与后台证据](07_质量测试与验收/22_M4_需求覆盖与后台验证.md) |

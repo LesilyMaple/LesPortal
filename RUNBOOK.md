@@ -1,6 +1,6 @@
 # RUNBOOK — 运行与验证手册
 
-> 更新于 2026-12-09。此处提供 Windows x64 脚本动作、中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
+> 更新于 2026-12-10。此处提供 Windows x64 音量混音器、脚本动作、中英翻译、AI 基础服务、剪贴板历史、截图插件及配套 Host。M2、M3 和 M4 的发行与验收记录见下方。
 
 ## 构建后同步桌面程序
 
@@ -25,6 +25,19 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 ```powershell
 .\lesportal-host.exe --dev-plugin .\lesportal-example.exe
 ```
+
+## 独立窗口阅读底色（2026-12-10）
+
+桌面「LesPortal」已同步本次 Host，按原工作目录和普通模式重新启动。快捷方式目标与构建产物的 SHA-256 均为 `43D11EBEEFDBE5354817322116E8828B3819BA46BC4E9985A7CCF9BBB2BEBFC6`。从快捷键呼出独立命令面板可查看新的结果区。[面板实机验收](04_交互与视觉/04_视觉设计与主题规范.md#主窗口的卡片与控件)
+
+在「插件管理」分别升级以下两包。包内清单和可执行文件均已与源码清单及 Release 产物核对。
+
+| 插件包 | ZIP SHA-256 | 用户实机验收 |
+| --- | --- | --- |
+| [音量混音器 1.0.1](target/volume-releases/1.0.1/LesPortal-Volume-1.0.1-win-x64.zip) | `7A758B3C3E89EFEC3E0C82DAE80475427D3FCC5913285CA0A80E6EF4AE8F32F0` | [应用列表、焦点与静音状态](plugins/volume/README.md#用户实机验收) |
+| [中英翻译 0.3.1](target/translation-releases/0.3.1/LesPortal-Translation-0.3.1-win-x64.zip) | `5B3F8A4AC69F04450BF730B5407CF2083A751B1EE53C9C758AC4BC0304D54C89` | [原文、长译文和实色回退](plugins/translation/README.md#用户实机验收) |
+
+本批在 MSVC x64 环境的构建命令为 `cargo build --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target/m4-build/cargo -p lesportal-host -p lesportal-volume -p lesportal-translation -j 6`。插件按下方「音量混音器 1.0.0」的打包命令替换清单、程序和输出路径。
 
 ## 剪贴板历史 1.0.2
 
