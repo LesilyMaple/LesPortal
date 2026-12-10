@@ -26,6 +26,18 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 .\lesportal-host.exe --dev-plugin .\lesportal-example.exe
 ```
 
+## 轮盘手势配置页（2026-12-10）
+
+Windows x64 Release Host 已同步到桌面「LesPortal」，按原工作目录以普通模式重新启动。快捷方式实际目标与本次产物的 SHA-256 均为 `C5C41A7B0937A84F121B358A5C404129992453A7FA98A72B372F33F8D3AB0292`。
+
+在 MSVC x64 构建环境使用以下命令复建，再按本页顶部步骤同步桌面程序。
+
+```bat
+cargo build --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host --bins -j 6
+```
+
+盘图与列表联动、应用改绑、关闭草稿、明暗主题和键盘操作待用户实机验收。盘外命中、拖动时的绑定、草稿计数和并发保存均有对应的回归用例，命令和预期结果见[配置页验收步骤](04_交互与视觉/09_轮盘手势配置页改版评审.md#7-实施后由用户复核)。
+
 ## 动作触发入口（2026-12-10）
 
 桌面「LesPortal」已同步新版 Host 并按原普通模式重启。快捷方式实际目标与本次 Release 产物的 SHA-256 均为 `EB9CF0BE27B0485E8714CB708090A6796A4F353BAB0AD7AF722799F606971CBA`。在「插件管理 → 选择插件 → 提供的动作」可分别勾选命令面板、轮盘手势和快捷键。已有插件可直接设置。[实机验收步骤](04_交互与视觉/08_插件管理页改版评审.md#动作触发入口待用户实机验收)
