@@ -9,7 +9,7 @@ pub(crate) mod presentation;
 pub(crate) mod wheel;
 #[cfg(test)]
 mod wheel_tests;
-pub(crate) use panel::{NamedConfig, TargetId};
+pub(crate) use panel::{NamedConfig, TargetId, script_chord};
 mod governance;
 mod package_files;
 pub(crate) use governance::InstallPreview;

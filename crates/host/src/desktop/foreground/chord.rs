@@ -10,6 +10,7 @@ pub(crate) struct ChordOrigin {
     previous: Previous,
     target: Result<Target, (&'static str, Option<u32>)>,
     surface: Arc<Mutex<Surface>>,
+    trigger_key: Option<u16>,
 }
 
 #[derive(Debug, Default)]
@@ -32,7 +33,19 @@ impl ChordOrigin {
             },
             previous,
             surface: Default::default(),
+            trigger_key: None,
         }
+    }
+
+    pub(crate) fn for_hotkey(key: u16) -> Self {
+        Self {
+            trigger_key: Some(key),
+            ..Self::capture()
+        }
+    }
+
+    pub(crate) fn trigger_key(&self) -> Option<u16> {
+        self.trigger_key
     }
 
     pub(crate) fn target(&self) -> Result<&Target, (&'static str, Option<u32>)> {

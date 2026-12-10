@@ -81,7 +81,13 @@ impl SelectionTrigger {
                 let resolved = state
                     .resolve_binding(binding)
                     .ok_or("快捷键对应的动作或配置不可用。")?;
-                if super::panel::selection_contract(resolved.0, resolved.1) != *contract {
+                if super::panel::invocation_contract(
+                    resolved.0,
+                    resolved.1,
+                    binding.config.is_some(),
+                    resolved.2,
+                ) != *contract
+                {
                     return Err(lesportal_ui::zh!("invoke.replaced").into());
                 }
                 resolved
@@ -155,7 +161,7 @@ pub(crate) struct RiskPrompt {
     hash: String,
     source: String,
     ai_connection: Option<(String, i64)>,
-    pub ai_notice: Option<String>,
+    pub action_notice: Option<String>,
     input: Value,
     config: Option<String>,
     from_panel: bool,
@@ -282,7 +288,7 @@ impl RiskPrompt {
             action: description,
             source,
             ai_connection: None,
-            ai_notice: None,
+            action_notice: None,
             windows: Default::default(),
             hash: String::new(),
             input: Value::Null,
@@ -308,7 +314,7 @@ impl RiskPrompt {
     }
 
     pub(crate) fn scope(&self) -> &str {
-        self.ai_notice.as_deref().unwrap_or(&self.source)
+        self.action_notice.as_deref().unwrap_or(&self.source)
     }
 }
 impl LibraryState {
@@ -321,7 +327,10 @@ impl LibraryState {
         let mut fields = ContextFields::for_action(pkg, action, input, explicit);
         fields.handoff = TargetId::is_script_settings(&b.plugin, &b.action, b.config.is_some())
             || (fields.handoff && self.activity.risk_policy(pkg, action) == "allow");
-        Some((super::panel::selection_contract(pkg, action), fields))
+        Some((
+            super::panel::invocation_contract(pkg, action, b.config.is_some(), input),
+            fields,
+        ))
     }
 
     fn resolve_binding(
@@ -600,7 +609,15 @@ impl Library {
             return Ok(PanelReceipt::ScriptSettings);
         }
         if target.is_script() {
-            self.validate_script_run(&target, &input)?;
+            self.validate_script_run(&target, &input)
+                .inspect_err(|error| {
+                    let step = if error.starts_with("SCRIPT_ALREADY_RUNNING") {
+                        "SCRIPT_ALREADY_RUNNING"
+                    } else {
+                        "SCRIPT_TARGET_CHANGED"
+                    };
+                    self.diagnostics.host(&target.plugin, step);
+                })?;
         }
         let TargetId {
             plugin,
@@ -633,9 +650,19 @@ impl Library {
         windows.paste = windows
             .paste
             .filter(|_| pkg.manifest.permits_clipboard_paste(a));
-        windows.chord = windows
-            .chord
-            .filter(|_| pkg.manifest.foreground_chord(&a.action_id).is_some());
+        let saved_chord = crate::catalog::script_chord(&pkg.manifest, &action, &input)?;
+        windows.chord = windows.chord.filter(|_| {
+            saved_chord.is_some() || pkg.manifest.foreground_chord(&a.action_id).is_some()
+        });
+        if saved_chord.is_some()
+            && windows.chord.is_none()
+            && self.state.activity.risk_policy(pkg, a) != "deny"
+        {
+            self.diagnostics.host(&plugin, "CHORD_NO_TRIGGER_TARGET");
+            return Err(
+                "NO_TRIGGER_TARGET · 请切到目标应用，再从命令面板、轮盘或触发快捷键运行。".into(),
+            );
+        }
         match self.state.activity.risk_policy(pkg, a) {
             "deny" => {
                 self.diagnostics.host(&plugin, "RISK_DENIED");
@@ -652,6 +679,18 @@ impl Library {
                         && !c.model.is_empty()
                         && self.state.action_uses_ai(&plugin, &action)
                 });
+                let ai_notice = ai.map(|c| {
+                    format!(
+                        "本次动作可向 {} 发送一次 AI 请求（{}，{}），由服务商计费。",
+                        c.endpoint, c.name, c.model
+                    )
+                });
+                let chord_notice =
+                    saved_chord.map(|chord| format!("向触发时的前台窗口发送 {chord}。"));
+                let action_notice = match (chord_notice, ai_notice) {
+                    (Some(chord), Some(ai)) => Some(format!("{chord}{ai}")),
+                    (chord, ai) => chord.or(ai),
+                };
                 self.state.activity.prompt = Some(RiskPrompt {
                     windows,
                     token: token.clone(),
@@ -663,12 +702,7 @@ impl Library {
                     hash: pkg.content_hash.clone(),
                     source: pkg.source.clone(),
                     ai_connection: ai.map(|c| (c.id.clone(), c.revision)),
-                    ai_notice: ai.map(|c| {
-                        format!(
-                            "本次动作可向 {} 发送一次 AI 请求（{}，{}），由服务商计费。",
-                            c.endpoint, c.name, c.model
-                        )
-                    }),
+                    action_notice,
                 });
                 return Ok(PanelReceipt::Confirmation(token));
             }

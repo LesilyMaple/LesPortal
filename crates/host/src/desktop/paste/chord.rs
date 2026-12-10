@@ -1,6 +1,6 @@
 use super::{Target, last_code};
 use crate::desktop::hotkey;
-use lesportal_protocol::ForegroundChord;
+use lesportal_protocol::AppChord;
 use std::{
     cell::RefCell,
     ptr::null_mut,
@@ -21,40 +21,41 @@ type Failure = (&'static str, Option<u32>);
 type Report = (&'static str, &'static str, Option<u32>);
 
 struct Keys {
-    main: u16,
-    shift: bool,
-}
-
-impl From<ForegroundChord> for Keys {
-    fn from(chord: ForegroundChord) -> Self {
-        use ForegroundChord::*;
-        let (main, shift) = match chord {
-            CtrlHome => (VK_HOME, false),
-            CtrlEnd => (VK_END, false),
-            CtrlShiftTab => (VK_TAB, true),
-            CtrlTab => (VK_TAB, false),
-            CtrlR => (VK_R, false),
-            CtrlShiftT => (VK_T, true),
-            CtrlT => (VK_T, false),
-            CtrlW => (VK_W, false),
-        };
-        Self { main, shift }
-    }
+    chord: AppChord,
+    trigger_key: Option<u16>,
 }
 
 impl Keys {
     fn released(&self) -> bool {
-        [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, self.main]
-            .into_iter()
-            .all(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } >= 0)
+        [
+            VK_CONTROL,
+            VK_SHIFT,
+            VK_MENU,
+            VK_LWIN,
+            VK_RWIN,
+            self.chord.vk(),
+        ]
+        .into_iter()
+        .chain(self.trigger_key)
+        .all(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } >= 0)
+    }
+
+    fn modifiers(&self) -> impl Iterator<Item = (u16, u32)> {
+        [
+            (self.chord.ctrl(), VK_CONTROL, MOD_CONTROL),
+            (self.chord.alt(), VK_MENU, MOD_ALT),
+            (self.chord.shift(), VK_SHIFT, MOD_SHIFT),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, vk, modifier)| enabled.then_some((vk, modifier)))
     }
 
     fn input(&self, tag: usize) -> Vec<INPUT> {
-        let mut keys = vec![VK_CONTROL];
-        if self.shift {
-            keys.push(VK_SHIFT);
-        }
-        keys.push(self.main);
+        let keys: Vec<_> = self
+            .modifiers()
+            .map(|(vk, _)| vk)
+            .chain([self.chord.vk()])
+            .collect();
         keys.iter()
             .map(|&vk| (vk, 0))
             .chain(keys.iter().rev().map(|&vk| (vk, KEYEVENTF_KEYUP)))
@@ -64,7 +65,22 @@ impl Keys {
                     ki: KEYBDINPUT {
                         wVk: vk,
                         dwFlags: flags
-                            | if matches!(vk, VK_HOME | VK_END) {
+                            | if matches!(
+                                vk,
+                                VK_HOME
+                                    | VK_END
+                                    | VK_LEFT
+                                    | VK_RIGHT
+                                    | VK_UP
+                                    | VK_DOWN
+                                    | VK_PRIOR
+                                    | VK_NEXT
+                                    | VK_INSERT
+                                    | VK_DELETE
+                                    | VK_DIVIDE
+                                    | VK_NUMLOCK
+                                    | VK_SNAPSHOT
+                            ) {
                                 KEYEVENTF_EXTENDEDKEY
                             } else {
                                 0
@@ -78,13 +94,53 @@ impl Keys {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_key_batch_releases_modifiers_in_reverse_and_preserves_navigation_keys() {
+        let keys = Keys {
+            chord: "Ctrl+Alt+Shift+Home".parse().unwrap(),
+            trigger_key: None,
+        };
+        let input = keys.input(42);
+        let physical: Vec<_> = input
+            .iter()
+            .map(|event| {
+                let key = unsafe { event.Anonymous.ki };
+                assert_eq!(key.dwExtraInfo, 42);
+                (key.wVk, key.dwFlags)
+            })
+            .collect();
+        assert_eq!(
+            physical,
+            [
+                (VK_CONTROL, 0),
+                (VK_MENU, 0),
+                (VK_SHIFT, 0),
+                (VK_HOME, KEYEVENTF_EXTENDEDKEY),
+                (VK_HOME, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                (VK_SHIFT, KEYEVENTF_KEYUP),
+                (VK_MENU, KEYEVENTF_KEYUP),
+                (VK_CONTROL, KEYEVENTF_KEYUP)
+            ]
+        );
+        let plain = Keys {
+            chord: "F5".parse().unwrap(),
+            trigger_key: None,
+        };
+        assert_eq!(plain.input(1).len(), 2);
+    }
+}
+
 #[derive(Default)]
 struct Receipt {
     observed: usize,
     expected: Option<usize>,
     failure: Option<Failure>,
     // Synthetic key downs passed by the hook and still needing a release.
-    down: [bool; 3],
+    down: [bool; 4],
     main_down: bool,
     retire_at: Option<Instant>,
 }
@@ -112,8 +168,11 @@ impl Batch {
     }
 
     fn verify(&self) -> Result<(), Failure> {
-        let mods = MOD_CONTROL | if self.keys.shift { MOD_SHIFT } else { 0 };
-        if hotkey::registered_chord(mods, self.keys.main) {
+        let mods = self
+            .keys
+            .modifiers()
+            .fold(0, |mask, (_, modifier)| mask | modifier);
+        if hotkey::registered_chord(mods, self.keys.chord.vk()) {
             return Err(("OUTPUT_HOTKEY_REGISTERED", None));
         }
         if !(self.guard)().map_err(|step| (step, None))? {
@@ -133,7 +192,8 @@ impl Batch {
         let slot = match info.vkCode as u16 {
             VK_CONTROL | VK_LCONTROL | VK_RCONTROL => 0,
             VK_SHIFT | VK_LSHIFT | VK_RSHIFT => 1,
-            vk if vk == self.keys.main => 2,
+            VK_MENU | VK_LMENU | VK_RMENU => 2,
+            vk if vk == self.keys.chord.vk() => 3,
             _ => return false,
         };
         let mut r = self.receipt.lock().unwrap();
@@ -148,7 +208,7 @@ impl Batch {
             }
             let accepted = r.failure.is_none();
             r.down[slot] = accepted;
-            r.main_down |= accepted && slot == 2;
+            r.main_down |= accepted && slot == 3;
             accepted
         };
         r.observed += 1;
@@ -252,11 +312,12 @@ fn start_verifier(batch: Arc<Batch>) -> Result<u32, Failure> {
 impl Target {
     pub(crate) fn send_chord(
         &self,
-        chord: ForegroundChord,
+        chord: AppChord,
+        trigger_key: Option<u16>,
         guard: impl Fn() -> Result<bool, &'static str> + Send + Sync + 'static,
         running: impl Fn() -> bool,
     ) -> Report {
-        let keys = Keys::from(chord);
+        let keys = Keys { chord, trigger_key };
         let until = Instant::now() + Duration::from_millis(500);
         loop {
             if !running() {

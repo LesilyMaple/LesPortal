@@ -421,6 +421,14 @@ impl Session<'_> {
                         }
                     },
                     Message::ForegroundProceed { .. } | Message::ForegroundResult { .. } => {}
+                    Message::ForegroundChordResult {
+                        execution_id,
+                        status,
+                        step,
+                        system_code,
+                    } => {
+                        self.finish_shortcut(execution_id, &status, &step, system_code)?;
+                    }
                     Message::ScriptHostResult {
                         request_id,
                         status,
@@ -439,11 +447,15 @@ impl Session<'_> {
                         .wire
                         .send(Message::BackgroundState { enabled: false })?,
                     Message::PrepareUpgrade {
-                        from_schema: 1..=3,
-                        to_schema: 3,
-                    } if mode == "upgrade-check" && self.store.is_ok() => {
+                        from_schema,
+                        to_schema,
+                    } if mode == "upgrade-check"
+                        && self.store.is_ok()
+                        && self.wire.manifest.can_upgrade_data_from(from_schema)
+                        && self.wire.manifest.data_schema_version() == to_schema =>
+                    {
                         self.wire.send(Message::UpgradePrepared {
-                            data_schema_version: 3,
+                            data_schema_version: to_schema,
                         })?
                     }
                     Message::PrepareUpgrade { .. } if mode == "upgrade-check" => {

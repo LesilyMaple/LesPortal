@@ -26,9 +26,17 @@ impl WheelTrigger {
             return Err("此槽位的生效绑定已改变，请重新唤起轮盘。".into());
         }
         let (pkg, action, input) = state.resolve_target(&self.binding.target)?;
-        if super::panel::selection_contract(pkg, action) != self.contract
+        if super::panel::invocation_contract(
+            pkg,
+            action,
+            self.binding.target.config.is_some(),
+            input,
+        ) != self.contract
             || self.binding.contract.split('.').next() != action.contract_version.split('.').next()
         {
+            if self.binding.target.is_script() {
+                return Err("SCRIPT_VERSION_CHANGED · 脚本入口已更新，请重新唤起轮盘。".into());
+            }
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
         Ok((pkg, action, input))
@@ -127,7 +135,14 @@ impl Library {
                 reply,
             } => {
                 let result = (|| {
-                    trigger.resolve(&self.state)?;
+                    trigger.resolve(&self.state).inspect_err(|_| {
+                        if trigger.binding.target.is_script() {
+                            self.diagnostics.host(
+                                &trigger.binding.target.plugin,
+                                "SCRIPT_WHEEL_TARGET_CHANGED",
+                            );
+                        }
+                    })?;
                     self.prepare_target(
                         c,
                         trigger.binding.target,

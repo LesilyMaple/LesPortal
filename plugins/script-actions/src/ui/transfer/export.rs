@@ -8,7 +8,7 @@ struct Item {
     revision: u64,
     name: String,
     source: Source,
-    path: String,
+    detail: String,
     plain_name: Option<String>,
     selected: bool,
     attach: bool,
@@ -31,7 +31,20 @@ impl ExportPanel {
                 revision: e.revision,
                 name: e.script.name.clone(),
                 source: e.script.source,
-                path: e.script.path.clone(),
+                detail: match e.script.source {
+                    Source::Inline => e.script.source.label().to_owned(),
+                    Source::Shortcut => format!(
+                        "{} · {}",
+                        e.script.source.label(),
+                        e.script
+                            .chord
+                            .map(|chord| chord.to_string())
+                            .unwrap_or_default()
+                    ),
+                    Source::File | Source::Program => {
+                        format!("{} · {}", e.script.source.label(), e.script.path)
+                    }
+                },
                 plain_name: filenames::native_filename(&e.script),
                 selected: selected == Some(&e.id) || (selected.is_none() && entries.len() == 1),
                 attach: e.script.source == Source::File,
@@ -66,11 +79,6 @@ impl Editor {
     fn export_item(&self, i: usize, p: &ExportPanel, compact: bool, cx: &mut Context<Self>) -> Div {
         let item = &p.items[i];
         let locked = p.busy || self.picking;
-        let detail = if item.source == Source::Inline {
-            "内联脚本".to_owned()
-        } else {
-            format!("{} · {}", item.source.label(), item.path)
-        };
         row()
             .when(!compact, |row| row.h(px(64.)))
             .when(compact, |row| row.flex_wrap().py(px(6.)))
@@ -97,7 +105,7 @@ impl Editor {
                                 cx.notify();
                             })),
                     )
-                    .child(hint(detail, cx).truncate()),
+                    .child(hint(item.detail.clone(), cx).truncate()),
             )
             .when(!p.plain && item.source == Source::File, |r| {
                 r.child(

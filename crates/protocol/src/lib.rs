@@ -1,3 +1,4 @@
+mod app_chord;
 mod json;
 mod manifest;
 pub mod package;
@@ -11,6 +12,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use app_chord::AppChord;
 pub use manifest::{
     ActionDefinition, Capability, Dependency, ForegroundChord, ForegroundMode, ForegroundWindow,
     Manifest, PluginSetting, Publisher, WindowDefinition,
@@ -19,6 +21,7 @@ pub use schema::Schema;
 
 pub const HOST_API: &str = "0.1.0";
 pub const SCRIPT_CATALOG: &str = "scriptActions.catalog";
+pub const SCRIPT_CHORD: &str = "scriptActions.foregroundChord.v1";
 pub const SCRIPT_PLUGIN: &str = "org.lesportal.script-actions";
 pub const SCRIPT_RUN: &str = "script-actions.run";
 pub const SCRIPT_MANAGE: &str = "script-actions.manage";
@@ -35,6 +38,7 @@ pub const AI_MODELS_ACTION: &str = "ai.provider.models";
 pub const AI_VERIFY_ACTION: &str = "ai.provider.verify";
 pub const FEATURES: &[&str] = &[
     SCRIPT_CATALOG,
+    SCRIPT_CHORD,
     script_editor::FEATURE,
     AI_CAPABILITY,
     AI_STREAM,
@@ -139,6 +143,8 @@ pub struct ScriptCatalogItem {
     pub script_id: String,
     pub name: String,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chord: Option<AppChord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

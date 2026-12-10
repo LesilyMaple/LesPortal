@@ -3,6 +3,7 @@ mod embedded;
 mod fields;
 pub mod import_types;
 mod presentation;
+mod shortcut;
 mod source_health;
 mod transfer;
 
@@ -13,6 +14,7 @@ pub use embedded::{EmbeddedHooks, EmbeddedSignal};
 use gpui_kit::{prelude::*, *};
 use import_types::{ImportDecision, ImportRow};
 use serde::{Deserialize, Serialize};
+pub use shortcut::ChordRecorder;
 use std::path::PathBuf;
 use std::sync::{
     Arc,

@@ -1,17 +1,17 @@
 {
   "manifestVersion": {"major": 1, "minor": 0},
   "pluginId": "org.lesportal.script-actions",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "name": "脚本动作",
   "publisher": {"name": "LesPortal"},
-  "description": "在插件设置中编写、导入和导出脚本，把本机命令、脚本文件和应用保存为动作，从命令面板、轮盘和快捷键运行。",
+  "description": "把终端脚本、程序或发送给前台应用的快捷键保存为动作，通过命令面板、轮盘和全局快捷键调用，支持导入与导出。",
   "license": "NOASSERTION",
   "entrypoint": "lesportal-script-actions.exe",
   "target": {"os": "windows", "arch": "x86_64"},
   "hostApi": {"minInclusive": "0.1.0", "maxExclusive": "0.2.0"},
   "wireProtocol": {"major": 1, "minMinor": 0, "maxMinor": 0},
-  "requiredFeatures": ["actions.invoke", "actions.cancel", "windows.open", "runtime.control", "scriptActions.catalog", "upgrade.prepare"],
-  "optionalFeatures": ["windows.foregroundHandoff", "diagnostics.events", "scriptActions.editor.v1"],
+  "requiredFeatures": ["actions.invoke", "actions.cancel", "windows.open", "runtime.control", "scriptActions.catalog", "scriptActions.editor.v1", "scriptActions.foregroundChord.v1", "input.foregroundChord", "upgrade.prepare"],
+  "optionalFeatures": ["windows.foregroundHandoff", "diagnostics.events"],
   "extensions": {"windows.foregroundHandoff": {"script-actions.manage": {"windowId": "scripts", "mode": "normal"}}},
   "roles": ["actions", "windows"],
   "runtime": {"mode": "onDemand"},
@@ -26,7 +26,7 @@
     {
       "actionId": "script-actions.run", "contractVersion": "1.0.0", "titleKey": "action.run",
       "visibility": "public",
-      "input": {"type": "object", "properties": {"scriptId": {"type": "string"}, "revision": {"type": "integer", "minimum": 1}}},
+      "input": {"type": "object", "properties": {"scriptId": {"type": "string"}, "revision": {"type": "integer", "minimum": 1}, "chord": {"type": "string"}}},
       "defaults": {},
       "output": {"type": "object", "properties": {"outcome": {"type": "string", "required": true}, "exitCode": {"type": "integer"}}},
       "feedback": "task", "risk": "privileged", "concurrency": "parallel", "maxParallel": 32,
@@ -34,8 +34,8 @@
     }
   ],
   "windows": [{"windowId": "scripts", "titleKey": "window.scripts"}],
-  "requestedPermissions": ["scriptActions.catalog"], "dependencies": [],
+  "requestedPermissions": ["scriptActions.catalog", "input.foregroundChord"], "dependencies": [],
   "resources": {"zh-CN": {"action.manage": "管理脚本动作", "action.run": "运行脚本动作", "window.scripts": "脚本动作"}},
-  "dataSchemaVersion": 3,
-  "dataMigrationsFrom": [1, 2]
+  "dataSchemaVersion": 4,
+  "dataMigrationsFrom": [1, 2, 3]
 }

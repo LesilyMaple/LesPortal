@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    model::RunMode,
+    model::{RunMode, Source},
     runner::{self, RunError, RunResult},
 };
 use std::time::Instant;
@@ -8,7 +8,7 @@ use std::time::Instant;
 pub(super) struct Job {
     pub cancel: Arc<AtomicBool>,
     script_id: String,
-    mode: RunMode,
+    process_mode: Option<RunMode>,
     start: Instant,
 }
 
@@ -49,7 +49,12 @@ impl Session<'_> {
         for item in &self.previews {
             self.ui(item.event())?;
         }
-        for (id, job) in &self.jobs {
+        // Foreground input is submitted immediately. Only process jobs have a local stop handle.
+        for (id, job) in self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.process_mode.is_some())
+        {
             self.ui(Event::Run {
                 id: job.script_id.clone(),
                 execution: id.clone(),
@@ -100,8 +105,49 @@ impl Session<'_> {
                 return self.fail(id, "SCRIPT_CONFIGURATION_REQUIRED", None, &reason);
             }
         };
+        // Host authorizes the keys from the named configuration. The local revision
+        // must describe exactly that same action before we request any foreground input.
+        let expected = script.chord.map(|chord| Value::String(chord.to_string()));
+        if parameters.get("chord") != expected.as_ref() {
+            self.sync_catalog(Pending::Refresh)?;
+            return self.fail(
+                id,
+                "SCRIPT_TARGET_CHANGED",
+                None,
+                "动作的按键配置已变化，请重新选择。",
+            );
+        }
         if self.jobs.values().any(|job| job.script_id == script_id) {
             return self.fail(id, "SCRIPT_ALREADY_RUNNING", None, "这条脚本正在运行。");
+        }
+        if script.source == Source::Shortcut {
+            if !self.wire.manifest.supports_script_chords()
+                || ![
+                    lesportal_protocol::SCRIPT_CHORD,
+                    lesportal_protocol::FOREGROUND_CHORD,
+                ]
+                .iter()
+                .all(|needed| self.wire.features.iter().any(|f| f == *needed))
+            {
+                return self.fail(
+                    id,
+                    "CHORD_NOT_DECLARED",
+                    None,
+                    "当前主程序未启用发送按键功能。",
+                );
+            }
+            self.jobs.insert(
+                id.clone(),
+                Job {
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    script_id: script_id.to_owned(),
+                    process_mode: None,
+                    start: Instant::now(),
+                },
+            );
+            self.wire
+                .send(Message::ForegroundChordRequest { execution_id: id })?;
+            return Ok(());
         }
         // Pin this revision before the worker can race with an update or deletion.
         let leases = match runner::AssetLeases::acquire(&store.execution_assets(script_id)) {
@@ -143,7 +189,7 @@ impl Session<'_> {
             Job {
                 cancel,
                 script_id: script_id.into(),
-                mode,
+                process_mode: Some(mode),
                 start: Instant::now(),
             },
         );
@@ -162,6 +208,9 @@ impl Session<'_> {
 
     pub(super) fn finish_job(&mut self, completed: Completed) -> io::Result<()> {
         let id = completed.id;
+        let Some(mode) = self.jobs.get(&id).and_then(|job| job.process_mode) else {
+            return Ok(());
+        };
         let Some(job) = self.jobs.remove(&id) else {
             return Ok(());
         };
@@ -214,7 +263,7 @@ impl Session<'_> {
                     diagnostics::record(Some(&id), "SCRIPT_EXIT", None, code, Some(elapsed));
                     self.fail(id, "SCRIPT_NONZERO_EXIT", None, &preview.summary)?;
                 } else {
-                    let summary = match job.mode {
+                    let summary = match mode {
                         RunMode::Launch => "已启动应用",
                         RunMode::Terminal => "已打开终端",
                         RunMode::Silent => "脚本执行完成",
@@ -235,6 +284,86 @@ impl Session<'_> {
                 }
             }
         }
+        self.publish_preview(preview)
+    }
+
+    pub(super) fn finish_shortcut(
+        &mut self,
+        id: String,
+        status: &str,
+        step: &str,
+        system: Option<u32>,
+    ) -> io::Result<()> {
+        // Late or repeated receipts cannot complete another job or submit input again.
+        if !self
+            .jobs
+            .get(&id)
+            .is_some_and(|job| job.process_mode.is_none())
+        {
+            return Ok(());
+        }
+        let job = self.jobs.remove(&id).expect("checked pending shortcut");
+        let elapsed = job.start.elapsed().as_millis() as u64;
+        let valid_step = !step.is_empty()
+            && step.len() <= 54
+            && step
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        let status = match status {
+            "sent" if step == "SEND_INPUT" && system.is_none() => status,
+            "inputRejected" | "cancelled" if valid_step => status,
+            _ => "invalid",
+        };
+        let code = if status != "invalid" {
+            format!("CHORD_{step}")
+        } else {
+            "CHORD_RECEIPT_INVALID".to_owned()
+        };
+        let system = system.map(|c| c as i32);
+        let message = match (status, step) {
+            ("sent", _) => "按键已发送",
+            ("cancelled", "NO_TRIGGER_TARGET") => {
+                "已取消。请先切到目标应用，再通过命令面板、轮盘或快捷键触发。"
+            }
+            ("cancelled", "PIN_EXTERNAL_WINDOW") => {
+                "已取消。请先把目标应用切到前台，再触发这个动作。"
+            }
+            ("cancelled", "OUTPUT_HOTKEY_REGISTERED") => {
+                "已取消。要发送的按键已绑定为 LesPortal 全局快捷键。请更改发送的按键，或解除对应的全局快捷键绑定。"
+            }
+            ("cancelled", "SCRIPT_VERSION_CHANGED") => "动作已修改或删除，请从入口重新选择。",
+            ("cancelled", "PERMISSION") => "按键权限已变化，请检查插件的调用权限。",
+            ("cancelled", "WAIT_FOR_KEY_RELEASE") => "已取消。请松开触发键和修饰键后重试。",
+            ("cancelled", "EXECUTION_STOPPED" | "EXECUTION_INACTIVE") => "本次发送已取消。",
+            ("cancelled", _) => "已取消。请确认目标窗口仍在前台后重试。",
+            ("inputRejected", _) => "Windows 未确认完整发送按键，请检查目标应用和本地诊断。",
+            _ => "主程序返回了无效的按键回执，请查看本地诊断。",
+        };
+        let summary = match system {
+            Some(value) => format!("{message}（系统错误 {value}）"),
+            None => message.to_owned(),
+        };
+        match status {
+            "sent" => {
+                diagnostics::record(Some(&id), &code, system, None, Some(elapsed));
+                self.result(id.clone(), json!({"outcome":message}))?;
+            }
+            "cancelled" => {
+                diagnostics::record(Some(&id), &code, system, None, Some(elapsed));
+                self.cancel(id.clone())?;
+            }
+            _ => self.fail(id.clone(), &code, system, &summary)?,
+        }
+        self.publish_preview(Preview {
+            script_id: job.script_id.clone(),
+            id,
+            summary,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+
+    fn publish_preview(&mut self, preview: Preview) -> io::Result<()> {
         if self.window.is_some() || self.embedded.is_some() {
             self.ui(preview.event())?;
         }

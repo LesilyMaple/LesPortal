@@ -80,7 +80,7 @@ pub fn script_extension(filename: &str) -> io::Result<String> {
 
 pub fn native_filename(script: &Script) -> Option<String> {
     let ext = match script.source {
-        Source::Program => return None,
+        Source::Program | Source::Shortcut => return None,
         Source::File => {
             return script
                 .path

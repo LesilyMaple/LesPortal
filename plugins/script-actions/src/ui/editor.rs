@@ -69,6 +69,8 @@ pub struct Editor {
     generation: u64,
     probe: u64,
     pub(super) picking: bool,
+    pub(super) recording: Option<super::shortcut::Recording>,
+    pub(super) record_focus: FocusHandle,
 }
 
 impl Editor {
@@ -126,6 +128,8 @@ impl Editor {
             generation: 0,
             probe: 0,
             picking: false,
+            recording: None,
+            record_focus: cx.focus_handle(),
         }
     }
 
@@ -330,6 +334,7 @@ impl Editor {
     }
 
     pub(super) fn clear_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.recording = None;
         self.baseline = Script::default();
         self.fields = Fields::new(&self.baseline, w, cx);
         self.revision = 0;
@@ -345,6 +350,7 @@ impl Editor {
     pub(super) fn dirty(&self, cx: &App) -> bool {
         self.editing
             && (self.fields.script(cx) != self.baseline
+                || (self.fields.source == Source::Shortcut && self.fields.chord.incomplete())
                 || (self.shell_confirmed
                     && self
                         .selected
@@ -371,6 +377,7 @@ impl Editor {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.recording = None;
         self.revision = entry.as_ref().map_or(0, |e| e.revision);
         self.shell_confirmed = false;
         self.selected = entry.as_ref().map(|e| e.id.clone());
@@ -416,6 +423,7 @@ impl Editor {
         {
             return;
         }
+        self.recording = None;
         if self.dirty(cx) || matches!(nav, Navigation::Delete) {
             self.confirmation = Some(nav);
         } else {
@@ -440,12 +448,17 @@ impl Editor {
                     None,
                     Script {
                         source,
+                        mode: if source == Source::Program {
+                            RunMode::Launch
+                        } else {
+                            RunMode::Silent
+                        },
                         ..Script::default()
                     },
                     w,
                     cx,
                 );
-                if source == Source::File {
+                if matches!(source, Source::File | Source::Program) {
                     self.pick(PathField::Content, w, cx);
                 } else {
                     self.fields.name.focus_handle(cx).focus(w, cx);
@@ -490,6 +503,15 @@ impl Editor {
         if self.pending || !self.live() || self.handoff || self.confirmation.is_some() {
             return;
         }
+        self.recording = None;
+        if self.fields.source == Source::Shortcut
+            && let Err(error) = self.fields.chord.value()
+        {
+            self.notice = error;
+            cx.notify();
+            return;
+        }
+        let run = run && self.fields.source != Source::Shortcut;
         let mut script = self.fields.script(cx);
         script.name = script.name.trim().to_owned();
         match script.validate() {
@@ -525,6 +547,7 @@ impl Editor {
 
     pub(super) fn set_source(&mut self, source: Source, cx: &mut Context<Self>) {
         if self.fields.source != source {
+            self.recording = None;
             self.fields.source = source;
             self.fields.mode = if source == Source::Program {
                 RunMode::Launch
@@ -541,7 +564,7 @@ impl Editor {
         self.distributions.clear();
         self.probe = self.probe.wrapping_add(1);
         let probe = self.probe;
-        if self.fields.source == Source::Program {
+        if matches!(self.fields.source, Source::Program | Source::Shortcut) {
             return;
         }
         let interpreter = self.fields.interpreter;

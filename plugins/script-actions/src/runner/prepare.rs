@@ -60,7 +60,7 @@ pub(super) fn home() -> Result<PathBuf> {
 }
 
 pub fn pin_interpreter(s: &mut Script) {
-    if s.source == Source::Program {
+    if matches!(s.source, Source::Program | Source::Shortcut) {
         s.interpreter_path = None;
         return;
     }
@@ -232,6 +232,12 @@ fn inline_powershell(s: &Script, spec: &mut Spec) -> Result<()> {
 pub(super) fn prepare(s: &Script, temp: &Path, home: &Path) -> Result<Spec> {
     s.validate()
         .map_err(|m| RunError::message("INVALID_SCRIPT", m))?;
+    if s.source == Source::Shortcut {
+        return Err(RunError::message(
+            "INVALID_SCRIPT",
+            "发送按键须由主程序处理。",
+        ));
+    }
     let supplied_dir = s.working_directory.trim();
     let (mut cwd, mut target, linux_file) = resolve_locations(s, home);
     if s.source == Source::Program

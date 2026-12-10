@@ -20,6 +20,8 @@ use std::{
 };
 
 pub struct EmbeddedHooks {
+    pub supports_chords: bool,
+    pub record_chord: super::ChordRecorder,
     pub run: Rc<dyn Fn(&str, u64, &mut Window, &mut App)>,
     pub shortcut: Rc<dyn Fn(&str, u64, &str, &mut Window, &mut App) -> AnyElement>,
 }
@@ -47,7 +49,7 @@ impl ActionSink {
 }
 
 pub(super) struct Embedded {
-    hooks: EmbeddedHooks,
+    pub(super) hooks: EmbeddedHooks,
     pub(super) health: super::source_health::SourceHealth,
     query: Line,
     page: usize,
@@ -256,6 +258,7 @@ impl Editor {
             e.disconnected = true;
             e.after_save = None;
         }
+        self.recording = None;
         self.active.store(false, Ordering::Release);
         self.pending = false;
         self.picking = false;
@@ -389,7 +392,6 @@ impl Editor {
             .collect();
         let pages = rows.len().div_ceil(PAGE_SIZE);
         let current = e.page.min(pages.saturating_sub(1));
-        let disabled = self.is_busy() || self.confirmation.is_some();
         let mut content = column().gap(px(12.)).child(
             row()
                 .justify_between()
@@ -402,16 +404,7 @@ impl Editor {
                 .child(
                     row()
                         .flex_wrap()
-                        .child(
-                            self.button("new-inline-script")
-                                .primary()
-                                .label("新建脚本")
-                                .tab_stop(true)
-                                .disabled(disabled)
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.navigate(Navigation::New(Source::Inline), w, cx)
-                                })),
-                        )
+                        .child(self.new_action_menu("create-script-action", cx))
                         .child(self.import_button(cx))
                         .when(w.viewport_size().width >= px(840.), |bar| {
                             bar.child(self.export_button(cx))
@@ -432,23 +425,14 @@ impl Editor {
                 ),
         );
         if self.entries.is_empty() {
-            content = content
-                .child(hint(
-                    "还没有脚本。可以写一条命令，也可以导入已有脚本文件。",
-                    cx,
-                ))
-                .child(
-                    row().child(
-                        self.button("new-file-script")
-                            .outline()
-                            .label("引用已有文件…")
-                            .tab_stop(true)
-                            .disabled(disabled)
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.navigate(Navigation::New(Source::File), w, cx)
-                            })),
-                    ),
-                );
+            content = content.child(hint(
+                if e.hooks.supports_chords {
+                    "还没有动作。可以编写命令、发送快捷键，或导入已有脚本。"
+                } else {
+                    "还没有动作。可以编写命令，或导入已有脚本。"
+                },
+                cx,
+            ));
         } else {
             content = content.child(Input::new(&e.query).aria_label("按名称搜索脚本"));
             if rows.is_empty() {
@@ -516,13 +500,21 @@ impl Editor {
         let locked = self.is_busy() || self.confirmation.is_some();
         let id = item.id.clone();
         let script = &item.script;
+        let chord = script
+            .chord
+            .map(|chord| chord.to_string())
+            .unwrap_or_default();
         let mut meta = vec![script.source.label()];
-        if script.source != Source::Program {
-            meta.push(script.interpreter.label());
-        }
-        meta.push(script.mode.label());
-        if script.elevated {
-            meta.push("管理员");
+        if script.source == Source::Shortcut {
+            meta.push(chord.as_str());
+        } else {
+            if script.source != Source::Program {
+                meta.push(script.interpreter.label());
+            }
+            meta.push(script.mode.label());
+            if script.elevated {
+                meta.push("管理员");
+            }
         }
         let mut issues = item.pending.clone();
         if let Some(reasons) = e.health.issues.get(&id) {
@@ -592,7 +584,7 @@ impl Editor {
                         })),
                 );
             }
-        } else {
+        } else if script.source != Source::Shortcut {
             let invoke = e.hooks.run.clone();
             let revision = item.revision;
             controls = controls.child(
@@ -608,6 +600,9 @@ impl Editor {
                         move |_, w, cx| invoke(&id, revision, w, cx)
                     }),
             );
+        }
+        if script.source == Source::Shortcut {
+            controls = controls.child(hint("触发快捷键", cx));
         }
         controls = controls.child((e.hooks.shortcut)(&id, item.revision, &script.name, w, cx));
         let mut choices = vec!["导出动作包…".to_owned()];

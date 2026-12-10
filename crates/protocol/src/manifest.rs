@@ -333,6 +333,21 @@ impl Manifest {
         self.extensions.chords.as_ref()?.get(action).copied()
     }
 
+    pub fn supports_script_chords(&self) -> bool {
+        self.plugin_id == crate::SCRIPT_PLUGIN
+            && [
+                crate::SCRIPT_CHORD,
+                crate::FOREGROUND_CHORD,
+                crate::SCRIPT_CATALOG,
+                crate::script_editor::FEATURE,
+            ]
+            .iter()
+            .all(|feature| self.required_features.iter().any(|f| f == feature))
+            && [crate::FOREGROUND_CHORD, crate::SCRIPT_CATALOG]
+                .iter()
+                .all(|permission| self.requested_permissions.iter().any(|p| p == permission))
+    }
+
     fn check_foreground_chords(&self) -> io::Result<()> {
         let Some(bindings) = &self.extensions.chords else {
             return Ok(());
@@ -697,6 +712,27 @@ impl Manifest {
         self.check_foreground_windows()?;
         self.check_foreground_chords()?;
         self.check_palette_text()?;
+        if self
+            .required_features
+            .iter()
+            .chain(&self.optional_features)
+            .any(|f| f == crate::SCRIPT_CHORD)
+            && (!self.supports_script_chords()
+                || self.foreground_chord(crate::SCRIPT_RUN).is_some()
+                || self.foreground_window(crate::SCRIPT_RUN).is_some()
+                || !self.actions.iter().any(|a| {
+                    a.action_id == crate::SCRIPT_RUN
+                        && a.visibility == "public"
+                        && a.input.properties().get("chord").is_some_and(|field| {
+                            field.type_name() == "string" && !field.required && !field.nullable()
+                        })
+                }))
+        {
+            return Err(at(
+                "/requiredFeatures",
+                "前台按键需要脚本编辑、目录及输入权限，且公开的运行动作须声明可选的 chord 字符串，由命名条目提供按键",
+            ));
+        }
         if self.plugin_id == crate::SCRIPT_PLUGIN {
             let declared = self
                 .required_features

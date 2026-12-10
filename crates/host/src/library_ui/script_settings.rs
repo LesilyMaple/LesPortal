@@ -57,6 +57,15 @@ impl LibraryWindow {
         let run_owner = owner.clone();
         let view = cx.weak_entity();
         let hooks = EmbeddedHooks {
+            supports_chords: self
+                .state
+                .packages
+                .iter()
+                .any(|package| package.manifest.supports_script_chords()),
+            record_chord: Rc::new(|window| {
+                crate::desktop::ShortcutCapture::start_app_chord(window)
+                    .map(|(guard, events)| (Box::new(guard) as Box<dyn std::any::Any>, events))
+            }),
             run: Rc::new(move |id, revision, _, _| {
                 let _ = commands.send(Command::Runtime(RuntimeCommand::ScriptEditorRun {
                     owner: run_owner.clone(),
@@ -150,6 +159,9 @@ impl LibraryWindow {
         if mount.leaving_after_save {
             return true;
         }
+        mount
+            .editor
+            .update(cx, |editor, cx| editor.cancel_chord_recording(cx));
         let editor = mount.editor.read(cx);
         if editor.has_unsaved(cx) || editor.is_busy() {
             self.script_leave = Some(destination);

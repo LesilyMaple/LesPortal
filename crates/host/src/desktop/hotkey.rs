@@ -135,7 +135,7 @@ fn key_down(info: &KBDLLHOOKSTRUCT) {
         .is_some_and(|p| p.registration == registration && p.time == info.time);
     let previous = super::foreground::Previous::current();
     let chord = (!ambiguous && keys.chord_targets.contains(&registration))
-        .then(super::foreground::ChordOrigin::capture);
+        .then(|| super::foreground::ChordOrigin::for_hotkey(vk as u16));
     let target = if ambiguous {
         None
     } else {

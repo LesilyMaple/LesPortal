@@ -580,18 +580,91 @@ fn m3_panel_index_keeps_five_thousand_configuration_inputs_lazy() {
     assert_eq!(updated.panel_input(&selected).unwrap()["text"], "值4997");
 }
 
-#[test]
-fn script_management_navigates_without_running_and_named_scripts_remain_governed() {
-    use lesportal_protocol::{SCRIPT_MANAGE, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalogItem};
+fn script_catalog_fixture() -> (tempfile::TempDir, Catalog, Library) {
     let root = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(root.path()).unwrap();
     let manifest = include_bytes!("../../../../plugins/script-actions/package/manifest.json");
     catalog.connection().unwrap().execute(
         "INSERT INTO installations(plugin_id,manifest,content_hash,source,enabled) VALUES(?1,?2,'synthetic','local',1)",
-        params![SCRIPT_PLUGIN,manifest.as_slice()]
+        params![lesportal_protocol::SCRIPT_PLUGIN,manifest.as_slice()]
     ).unwrap();
     let mut lib = Library::default();
     lib.refresh(&catalog).unwrap();
+    (root, catalog, lib)
+}
+
+#[test]
+fn script_chord_is_pinned_to_the_listed_revision_and_needs_an_external_trigger() {
+    use lesportal_protocol::{SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalogItem};
+    let (_root, catalog, mut lib) = script_catalog_fixture();
+    let mut item = ScriptCatalogItem {
+        script_id: uuid::Uuid::new_v4().to_string(),
+        name: "编辑".into(),
+        revision: 1,
+        chord: Some("Ctrl+S".parse().unwrap()),
+    };
+    let target = TargetId {
+        plugin: SCRIPT_PLUGIN.into(),
+        action: SCRIPT_RUN.into(),
+        config: Some(item.script_id.clone()),
+    };
+    catalog
+        .sync_script_configs(&lib.state.packages[0], std::slice::from_ref(&item))
+        .unwrap();
+    lib.refresh(&catalog).unwrap();
+    let old_contract = lib
+        .state
+        .panel_entries()
+        .into_iter()
+        .find(|e| e.target == target)
+        .unwrap()
+        .contract;
+    assert!(lib.state.panel_context_fields().chord);
+    let mut input = lib.state.panel_input(&target).unwrap().clone();
+    assert!(
+        lib.request_target(
+            &catalog,
+            target.clone(),
+            input.clone(),
+            true,
+            Default::default()
+        )
+        .unwrap_err()
+        .contains("NO_TRIGGER_TARGET")
+    );
+    input["chord"] = json!("Ctrl+W");
+    assert!(lib.validate_script_run(&target, &input).is_err());
+
+    item.chord = None;
+    assert!(
+        catalog
+            .sync_script_configs(&lib.state.packages[0], std::slice::from_ref(&item))
+            .is_err()
+    );
+    item.revision = 2;
+    catalog
+        .sync_script_configs(&lib.state.packages[0], std::slice::from_ref(&item))
+        .unwrap();
+    lib.refresh(&catalog).unwrap();
+    assert!(!lib.state.panel_context_fields().chord);
+    assert!(
+        lib.prepare_target(
+            &catalog,
+            target,
+            Some(&old_contract),
+            None,
+            Default::default(),
+            true
+        )
+        .is_err()
+    );
+    assert!(lib.live.is_empty());
+}
+
+#[test]
+fn script_management_navigates_without_running_and_named_scripts_remain_governed() {
+    use lesportal_protocol::{SCRIPT_MANAGE, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalogItem};
+    let (_root, catalog, mut lib) = script_catalog_fixture();
     let id = uuid::Uuid::new_v4().to_string();
     catalog
         .sync_script_configs(
@@ -600,6 +673,7 @@ fn script_management_navigates_without_running_and_named_scripts_remain_governed
                 script_id: id.clone(),
                 name: "Example script".into(),
                 revision: 3,
+                chord: None,
             }],
         )
         .unwrap();

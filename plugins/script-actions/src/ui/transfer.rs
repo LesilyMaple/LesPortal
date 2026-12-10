@@ -107,6 +107,7 @@ impl Editor {
         if self.picking || self.pending || self.transfer.busy() || !self.live() {
             return;
         }
+        self.recording = None;
         self.picking = true;
         let directory = matches!(
             intent,
@@ -278,6 +279,7 @@ impl Editor {
         if self.picking || self.pending || self.transfer.busy() || self.confirmation.is_some() {
             return;
         }
+        self.recording = None;
         self.transfer = Transfer::Export(ExportPanel::new(
             self.selected.as_ref(),
             &self.entries,

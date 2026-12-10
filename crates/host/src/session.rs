@@ -307,9 +307,17 @@ struct StopSignal {
     force_process: Mutex<Option<ForceProcess>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ScriptChordGrant {
+    pub chord: lesportal_protocol::AppChord,
+    pub revision: u64,
+    pub current: Arc<Mutex<bool>>,
+}
+
 #[derive(Default)]
 pub(crate) struct InvocationOrigin {
     pub chord: Option<crate::desktop::foreground::ChordOrigin>,
+    pub script_chord: Option<ScriptChordGrant>,
     pub surface: std::sync::Weak<crate::desktop::interaction::Origin>,
     pub paste: Option<crate::desktop::paste::Target>,
     pub foreground: Option<Arc<crate::desktop::foreground::Source>>,

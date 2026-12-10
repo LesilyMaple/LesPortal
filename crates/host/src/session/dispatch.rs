@@ -19,6 +19,8 @@ struct Interaction {
     paste: Option<crate::desktop::paste::Target>,
     paste_reply: Option<Message>,
     chord_origin: Option<crate::desktop::foreground::ChordOrigin>,
+    chord: Option<lesportal_protocol::AppChord>,
+    script_chord: Option<ScriptChordGrant>,
     chord_reply: Option<Message>,
 }
 
@@ -26,7 +28,7 @@ impl Interaction {
     fn chord_once(
         &mut self,
         id: &str,
-        chord: lesportal_protocol::ForegroundChord,
+        chord: lesportal_protocol::AppChord,
         state: &Shared,
         stopping: &StopSignal,
         runtime: &str,
@@ -35,6 +37,10 @@ impl Interaction {
             return reply.clone();
         }
         let policy = stopping.risk.lock().unwrap();
+        let current = self
+            .script_chord
+            .as_ref()
+            .map(|grant| grant.current.lock().unwrap());
         let running = || {
             state_of(state, id) == Some(ExecutionState::Running)
                 && !stopping.requested.load(Ordering::Acquire)
@@ -42,16 +48,20 @@ impl Interaction {
         };
         let (status, step, system_code) = match self.chord_origin.take() {
             _ if !self.risk.is_some_and(|r| policy.valid(r)) => ("cancelled", "PERMISSION", None),
+            _ if current.as_deref() == Some(&false) => {
+                ("cancelled", "SCRIPT_VERSION_CHANGED", None)
+            }
             _ if !running() => ("cancelled", "EXECUTION_STOPPED", None),
             None => ("cancelled", "NO_TRIGGER_TARGET", None),
             Some(origin) => match origin.target() {
                 Ok(target) => {
                     let route = origin.clone();
-                    target.send_chord(chord, move || route.guard(), running)
+                    target.send_chord(chord, origin.trigger_key(), move || route.guard(), running)
                 }
                 Err((step, code)) => ("cancelled", step, code),
             },
         };
+        drop(current);
         drop(policy);
         host_log(format_args!(
             "event=foreground_chord runtime_id={runtime} execution_id={id} status={status} step={step} system_code={system_code:?}"
@@ -241,7 +251,7 @@ fn receive(
         Message::Result { output, .. } if call.accepted => {
             let action = find_action(&manifest.actions, &call.action)
                 .ok_or_else(|| invalid("动作契约缺失"))?;
-            if manifest.foreground_chord(&call.action).is_some()
+            if call.interaction.chord.is_some()
                 && !matches!(&call.interaction.chord_reply, Some(Message::ForegroundChordResult { status, .. }) if status == "sent")
             {
                 ExecutionState::platform_error("CHORD_NOT_SENT", "未确认向原目标窗口发出按键")
@@ -306,8 +316,9 @@ fn receive(
                     .iter()
                     .any(|f| f == lesportal_protocol::FOREGROUND_CHORD) =>
         {
-            let chord = manifest
-                .foreground_chord(&call.action)
+            let chord = call
+                .interaction
+                .chord
                 .ok_or_else(|| invalid("当前动作未声明前台组合键"))?;
             let reply =
                 call.interaction
@@ -674,7 +685,12 @@ pub(super) fn drive(
                     let (request_id, valid, management) = match &message {
                         Message::ScriptCatalogSync { request_id, items } => (
                             request_id,
-                            items.len() <= lesportal_protocol::MAX_SCRIPT_ITEMS,
+                            items.len() <= lesportal_protocol::MAX_SCRIPT_ITEMS
+                                && (items.iter().all(|item| item.chord.is_none())
+                                    || (manifest.supports_script_chords()
+                                        && features
+                                            .iter()
+                                            .any(|f| f == lesportal_protocol::SCRIPT_CHORD))),
                             None,
                         ),
                         Message::ScriptRunRequest {
@@ -1288,6 +1304,36 @@ pub(super) fn drive(
             }
             let id = request.id;
             let action = request.action_id;
+            let chord = if let Some(grant) = &request.origin.script_chord {
+                if action != lesportal_protocol::SCRIPT_RUN
+                    || !manifest.supports_script_chords()
+                    || !features
+                        .iter()
+                        .any(|f| f == lesportal_protocol::SCRIPT_CHORD)
+                    || !features
+                        .iter()
+                        .any(|f| f == lesportal_protocol::FOREGROUND_CHORD)
+                    || request.risk.is_none()
+                {
+                    record_state(
+                        state,
+                        stopping,
+                        &id,
+                        ExecutionState::platform_error(
+                            "SCRIPT_CHORD_UNSUPPORTED",
+                            "脚本插件没有本次发送快捷键所需的授权",
+                        ),
+                    )?;
+                    continue;
+                }
+                Some(grant.chord)
+            } else if identity.plugin_id == lesportal_protocol::SCRIPT_PLUGIN
+                && action == lesportal_protocol::SCRIPT_RUN
+            {
+                None
+            } else {
+                manifest.foreground_chord(&action).map(Into::into)
+            };
             let mut launch = request.foreground;
             if let Some(source) = &mut launch
                 && let Some(status) = source.interruption()
@@ -1393,6 +1439,8 @@ pub(super) fn drive(
                         origin: request.origin.surface,
                         paste: request.origin.paste,
                         chord_origin: request.origin.chord,
+                        chord,
+                        script_chord: request.origin.script_chord,
                         paste_panel,
                         risk: request.risk,
                         ..Default::default()

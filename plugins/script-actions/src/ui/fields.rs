@@ -1,4 +1,4 @@
-use super::editor::Editor;
+use super::{editor::Editor, shortcut::ChordInput};
 use crate::model::{Interpreter, Passing, Profile, RunMode, Script, Source};
 use gpui_kit::{
     component::input::{InputState, TextareaState},
@@ -34,6 +34,7 @@ pub(super) struct Fields {
     pub profile_args: Vec<Line>,
     pub passing: Passing,
     pub source: Source,
+    pub chord: ChordInput,
     pub interpreter: Interpreter,
     pub interpreter_path: Option<String>,
     pub environment_chosen: bool,
@@ -72,6 +73,7 @@ impl Fields {
                 .collect(),
             passing: profile.passing,
             source: script.source,
+            chord: ChordInput::from(script.chord),
             interpreter: script.interpreter,
             interpreter_path: script.interpreter_path.clone(),
             environment_chosen: script.interpreter_path.is_some(),
@@ -131,7 +133,16 @@ impl Fields {
     }
 
     pub fn script(&self, cx: &App) -> Script {
+        if self.source == Source::Shortcut {
+            return Script {
+                name: self.name.read(cx).value().to_string(),
+                source: self.source,
+                chord: self.chord.value().ok().flatten(),
+                ..Default::default()
+            };
+        }
         Script {
+            chord: None,
             name: self.name.read(cx).value().to_string(),
             source: self.source,
             body: if self.source == Source::Inline {

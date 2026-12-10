@@ -161,6 +161,9 @@ impl Resolver<'_> {
 
     fn script(&mut self, s: &Script, managed: Option<&ManagedFile>, dir: &Path) -> HashSet<String> {
         let mut refs = HashSet::new();
+        if s.source == Source::Shortcut {
+            return refs;
+        }
         let supplied = s.working_directory.trim();
         let mut cwd = self
             .home

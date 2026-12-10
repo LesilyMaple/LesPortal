@@ -160,6 +160,7 @@ pub fn write_native(
     script.validate_portable().map_err(invalid)?;
     script_extension(path.file_name().and_then(|s| s.to_str()).unwrap_or(""))?;
     match script.source {
+        Source::Shortcut => Err(invalid("发送按键动作请导出为 .lescripts 动作包。")),
         Source::Program => Err(invalid("程序动作只支持在动作包中保存引用。")),
         Source::Inline => {
             let bytes = crate::runner::inline_file_bytes(script).map_err(|e| invalid(e.message))?;

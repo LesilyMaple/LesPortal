@@ -52,6 +52,12 @@ cargo build -p lesportal-clipboard --bin lesportal-clipboard --release --locked 
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\Package-Plugin.ps1 -Manifest plugins\clipboard\package\manifest.json -Executable target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-clipboard.exe -OutputZip target\clipboard-releases\rebuild\LesPortal-Clipboard-1.0.2-win-x64.zip -Sdk target\m4-build\cargo\x86_64-pc-windows-msvc\release\lesportal-sdk.exe
 ```
 
+## 脚本动作 1.3.0
+
+在「插件管理 → 脚本动作」选择升级，导入 [1.3.0 Windows x64 插件 ZIP](target/script-actions-releases/1.3.0/LesPortal-Script-Actions-1.3.0-win-x64.zip)，查看新增的前台按键权限。新装用户可在插件管理中导入同一文件。其他电脑先更新[配套 Host](target/script-actions-releases/1.3.0/LesPortal-Host-win-x64.zip)。[归档 SHA-256](target/script-actions-releases/1.3.0/SHA256SUMS.txt)
+
+打开「插件设置 → 脚本动作」，选择「新建动作 → 发送快捷键」。桌面验收覆盖三个入口、切窗取消、快捷键冲突和新旧动作包。[使用方法与预期结果](plugins/script-actions/README.md#用户实机验收)
+
 ## 脚本动作 1.2.0
 
 本版需要配套 Host 和脚本插件。在「插件管理 → 脚本动作」选择升级，导入 [1.2.0 Windows x64 插件 ZIP](target/script-actions-releases/1.2.0/LesPortal-Script-Actions-1.2.0-win-x64.zip)。升级后从侧栏「插件设置 → 脚本动作」进入列表。其他电脑可使用[含按钮圆角修正的配套 Host ZIP](target/script-actions-releases/1.2.0/LesPortal-Host-settings-win-x64.zip)。[用户实机验收步骤](plugins/script-actions/README.md#用户实机验收)

@@ -225,14 +225,30 @@ impl Library {
     ) -> Result<String, String> {
         let script =
             id == lesportal_protocol::SCRIPT_PLUGIN && action == lesportal_protocol::SCRIPT_RUN;
-        if script {
+        let script_chord = if script {
             let target = TargetId {
                 plugin: id.into(),
                 action: action.into(),
                 config: config.map(str::to_owned),
             };
             self.validate_script_run(&target, &input)?;
-        }
+            let (pkg, def, saved) = self.state.resolve_target(&target)?;
+            match crate::catalog::script_chord(&pkg.manifest, &def.action_id, saved)? {
+                Some(chord) => {
+                    if windows.chord.is_none() {
+                        return Err("NO_TRIGGER_TARGET · 请从目标应用重新触发。".into());
+                    }
+                    Some(crate::session::ScriptChordGrant {
+                        chord,
+                        revision: saved["revision"].as_u64().ok_or("SCRIPT_CATALOG_INVALID")?,
+                        current: Arc::new(std::sync::Mutex::new(true)),
+                    })
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         if self.state.upgrade_blocks(id)
             || self.state.pending_disables.contains(id)
             || self.state.pending_uninstalls.contains_key(id)
@@ -308,6 +324,7 @@ impl Library {
                 surface: self.entry_surface.clone(),
                 paste: windows.paste,
                 chord: windows.chord,
+                script_chord: script_chord.clone(),
             },
             queued,
             &self.awaiting_feedback,
@@ -343,10 +360,13 @@ impl Library {
             }
         };
         if script && let Some(script_id) = config {
-            self.runtime
-                .scripts
-                .active
-                .insert(script_id.into(), execution.clone());
+            self.runtime.scripts.active.insert(
+                script_id.into(),
+                scripts::ActiveScript {
+                    execution: execution.clone(),
+                    chord: script_chord,
+                },
+            );
         }
         self.awaiting_feedback.insert(execution.clone());
         let usage = Arc::make_mut(&mut self.state.usage);

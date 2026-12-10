@@ -73,6 +73,14 @@ pub(super) fn propose(
     profiles: &mut Vec<Profile>,
 ) -> (Script, bool) {
     let mut s = portable(&c.script);
+    if s.source == Source::Shortcut {
+        if let (Some(existing), Some(origin)) = (existing, origin)
+            && s.name == origin.name
+        {
+            s.name.clone_from(&existing.script.name);
+        }
+        return (s, false);
+    }
     let ext = c
         .attachment
         .as_ref()
@@ -108,7 +116,8 @@ pub(super) fn propose(
             s.interpreter = local.interpreter;
             s.distribution.clone_from(&local.distribution);
         }
-        if local.interpreter == s.interpreter
+        if local.source != Source::Shortcut
+            && local.interpreter == s.interpreter
             && (s.interpreter != Interpreter::Custom || local.profile == s.profile)
         {
             s.interpreter_path.clone_from(&local.interpreter_path);
@@ -168,6 +177,9 @@ pub(in crate::store) fn requirements(
     target_unset: bool,
     approved: &[String],
 ) -> Vec<String> {
+    if s.source == Source::Shortcut {
+        return Vec::new();
+    }
     let mut problems = Vec::new();
     let cwd = Path::new(s.working_directory.trim());
     let linux = s.source != Source::Program && s.interpreter == Interpreter::Wsl;
@@ -257,6 +269,19 @@ pub(super) fn apply_repairs(
     d: &ImportDecision,
     shell_unset: bool,
 ) -> io::Result<bool> {
+    if s.source == Source::Shortcut {
+        if d.target_path.is_some()
+            || d.working_directory.is_some()
+            || d.interpreter.is_some()
+            || d.interpreter_path.is_some()
+            || d.distribution.is_some()
+        {
+            return Err(io::Error::other(
+                "发送按键动作没有脚本文件、解释器或工作目录。",
+            ));
+        }
+        return Ok(false);
+    }
     if let Some(path) = &d.target_path {
         if c.attachment.is_some() || s.source == Source::Inline {
             return Err(io::Error::other("此动作没有待重新定位的目标文件。"));

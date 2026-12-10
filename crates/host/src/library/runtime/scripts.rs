@@ -4,8 +4,13 @@ use lesportal_protocol::{SCRIPT_MANAGE, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalog
 #[derive(Default)]
 pub(super) struct ScriptRoutes {
     pub(super) editor: Option<super::script_editor::Editor>,
-    pub(super) active: BTreeMap<String, String>,
+    pub(super) active: BTreeMap<String, ActiveScript>,
     confirmation: Option<ScriptConfirmation>,
+}
+
+pub(super) struct ActiveScript {
+    pub(super) execution: String,
+    pub(super) chord: Option<crate::session::ScriptChordGrant>,
 }
 
 struct ScriptConfirmation {
@@ -16,6 +21,20 @@ struct ScriptConfirmation {
 }
 
 impl Library {
+    pub(super) fn request_saved_script(
+        &mut self,
+        catalog: &Catalog,
+        target: TargetId,
+        revision: u64,
+    ) -> Result<PanelReceipt, String> {
+        let input = self.state.panel_input(&target)?;
+        if input["revision"].as_u64() != Some(revision) {
+            return Err("SCRIPT_VERSION_CHANGED · 脚本已更新，请重新选择。".into());
+        }
+        let input = input.clone();
+        self.request_target(catalog, target, input, false, Default::default())
+    }
+
     pub(in crate::library) fn validate_script_run(
         &self,
         target: &TargetId,
@@ -30,11 +49,17 @@ impl Library {
         {
             return Err("SCRIPT_VERSION_CHANGED · 脚本已更新，请重新选择。".into());
         }
-        if self.runtime.scripts.active.get(config).is_some_and(|id| {
-            self.live
-                .get(SCRIPT_PLUGIN)
-                .is_some_and(|s| s.has_execution(id))
-        }) {
+        if self
+            .runtime
+            .scripts
+            .active
+            .get(config)
+            .is_some_and(|active| {
+                self.live
+                    .get(SCRIPT_PLUGIN)
+                    .is_some_and(|s| s.has_execution(&active.execution))
+            })
+        {
             return Err("SCRIPT_ALREADY_RUNNING · 这个脚本正在运行。".into());
         }
         Ok(())
@@ -111,6 +136,21 @@ impl Library {
             .iter()
             .find(|p| p.manifest.plugin_id == SCRIPT_PLUGIN && p.enabled)
             .ok_or("SCRIPT_CATALOG_UNAVAILABLE")?;
+        // A send already in progress finishes under its original revision. Once
+        // the replacement index commits, queued requests for that revision lose
+        // the permission, even if the plugin still has an old execution ID.
+        let mut superseded = Vec::new();
+        for (id, active) in &self.runtime.scripts.active {
+            if let Some(grant) = &active.chord
+                && !items.iter().any(|item| {
+                    item.script_id == *id
+                        && item.revision == grant.revision
+                        && item.chord == Some(grant.chord)
+                })
+            {
+                superseded.push(grant.current.lock().unwrap());
+            }
+        }
         catalog.sync_script_configs(package, items).map_err(|error| {
             let os_code = error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error);
             let sqlite = error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error())
@@ -118,6 +158,9 @@ impl Library {
             host_log(format_args!("event=script_catalog_failed request_id={request_id} step=sync_index system_code={os_code:?} sqlite_code={sqlite:?}"));
             error.to_string()
         })?;
+        for mut valid in superseded {
+            *valid = false;
+        }
         // Publish the same committed snapshot to the three existing trigger surfaces.
         let packages = catalog.list()?;
         let favorites = catalog.favorites().map_err(|e| e.to_string())?;
@@ -130,10 +173,10 @@ impl Library {
 
     pub(super) fn advance_scripts(&mut self, catalog: &Catalog) -> bool {
         let editor_changed = self.advance_script_editor();
-        self.runtime.scripts.active.retain(|_, execution| {
+        self.runtime.scripts.active.retain(|_, active| {
             self.live
                 .get(SCRIPT_PLUGIN)
-                .is_some_and(|s| s.has_execution(execution))
+                .is_some_and(|s| s.has_execution(&active.execution))
         });
         let stale = self
             .runtime
@@ -225,9 +268,7 @@ impl Library {
                             action: SCRIPT_RUN.into(),
                             config: Some(script_id.clone()),
                         };
-                        let expected =
-                            serde_json::json!({"scriptId":script_id,"revision":revision});
-                        self.request_target(catalog, target, expected, false, Default::default())
+                        self.request_saved_script(catalog, target, revision)
                             .and_then(|receipt| match receipt {
                                 PanelReceipt::ScriptSettings => {
                                     Err("SCRIPT_TARGET_REQUIRED".into())

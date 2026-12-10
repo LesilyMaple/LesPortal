@@ -76,7 +76,11 @@ impl ContextFields {
             app: needs("app", "context.app"),
             selection: needs("selection", "context.selection"),
             paste: pkg.manifest.permits_clipboard_paste(a),
-            chord: pkg.manifest.foreground_chord(&a.action_id).is_some(),
+            chord: pkg.manifest.foreground_chord(&a.action_id).is_some()
+                || (explicit
+                    && a.action_id == lesportal_protocol::SCRIPT_RUN
+                    && input.get("chord").is_some()
+                    && pkg.manifest.supports_script_chords()),
             handoff: pkg.manifest.foreground_window(&a.action_id).is_some(),
         }
     }
@@ -301,12 +305,24 @@ impl LibraryState {
                 {
                     continue;
                 }
-                // Named configurations can override inputs of their base action, never add a source.
                 let needed = ContextFields::for_action(pkg, a, &a.defaults, false);
                 fields.app |= needed.app;
                 fields.selection |= needed.selection;
                 fields.paste |= needed.paste;
                 fields.chord |= needed.chord;
+                // Capture the external window before the palette takes focus, even when
+                // only an individual named script (not its base action) sends a chord.
+                if !fields.chord
+                    && a.action_id == lesportal_protocol::SCRIPT_RUN
+                    && pkg.manifest.supports_script_chords()
+                {
+                    fields.chord = pkg.named_configs.iter().any(|c| {
+                        c.action == a.action_id
+                            && c.parameters
+                                .as_ref()
+                                .is_ok_and(|input| input.get("chord").is_some())
+                    });
+                }
                 if fields.app && fields.selection && fields.paste && fields.chord {
                     return fields;
                 }
@@ -402,13 +418,14 @@ impl LibraryState {
         let handoff =
             TargetId::is_script_settings(&target.plugin, &target.action, target.config.is_some())
                 || (fields.handoff && self.activity.risk_policy(pkg, a) == "allow");
+        let contract = invocation_contract(pkg, a, target.config.is_some(), input);
         PanelEntry {
             ranking: self.panel_ranking(&target),
             target,
             title: title.into(),
             plugin_name: pkg.manifest.name.clone(),
             action_title: pkg.manifest.action_title(a).into(),
-            contract: selection_contract(pkg, a),
+            contract,
             palette_text_field,
             selection,
             app,
@@ -467,6 +484,25 @@ pub(super) fn selection_contract(pkg: &InstalledPackage, a: &ActionDefinition) -
     crate::catalog::action_contract(a, &pkg.content_hash, &pkg.source)
 }
 
+// Persist bindings using their normal action contract. A pending gesture or
+// panel selection additionally pins the revision the user actually selected.
+pub(super) fn invocation_contract(
+    pkg: &InstalledPackage,
+    action: &ActionDefinition,
+    named: bool,
+    input: &Value,
+) -> String {
+    let contract = selection_contract(pkg, action);
+    if named
+        && pkg.manifest.plugin_id == lesportal_protocol::SCRIPT_PLUGIN
+        && action.action_id == lesportal_protocol::SCRIPT_RUN
+        && let Some(revision) = input["revision"].as_u64()
+    {
+        return format!("{contract}#script-{revision}");
+    }
+    contract
+}
+
 impl Library {
     pub(super) fn prepare_target(
         &mut self,
@@ -478,7 +514,14 @@ impl Library {
         from_panel: bool,
     ) -> Result<PanelReceipt, String> {
         let (pkg, action, saved) = self.state.resolve_target(&target)?;
-        if contract.is_some_and(|v| v != selection_contract(pkg, action)) {
+        if contract
+            .is_some_and(|v| v != invocation_contract(pkg, action, target.config.is_some(), saved))
+        {
+            if target.is_script() {
+                self.diagnostics
+                    .host(&target.plugin, "SCRIPT_VERSION_CHANGED");
+                return Err("SCRIPT_VERSION_CHANGED · 脚本入口已更新，请重新选择。".into());
+            }
             return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
         // Report a denied invocation even when it requires context that we did not collect.
@@ -618,10 +661,12 @@ impl Library {
             if target.plugin == lesportal_protocol::AI_PROVIDER {
                 return Err(lesportal_ui::zh!("host.ai.internalAction").into());
             }
-            let (package, action, _) = self.state.resolve_target(target)?;
-            if expected_contract
-                .is_some_and(|expected| expected != selection_contract(package, action))
-            {
+            let (package, action, input) = self.state.resolve_target(target)?;
+            if expected_contract.is_some_and(|expected| {
+                expected != selection_contract(package, action)
+                    && expected
+                        != invocation_contract(package, action, target.config.is_some(), input)
+            }) {
                 return Err(lesportal_ui::zh!("invoke.replaced").into());
             }
             let chord = self.state.activity.desktop.validate_plugin_chord(key)?;

@@ -96,6 +96,7 @@ impl Output {
                             entry.script = crate::model::Script {
                                 name: entry.script.name,
                                 source: entry.script.source,
+                                chord: entry.script.chord,
                                 mode: entry.script.mode,
                                 interpreter: entry.script.interpreter,
                                 elevated: entry.script.elevated,

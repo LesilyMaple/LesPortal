@@ -325,8 +325,7 @@ impl Library {
             action: SCRIPT_RUN.into(),
             config: Some(script.into()),
         };
-        let input = serde_json::json!({"scriptId":script,"revision":revision});
-        match self.request_target(catalog, target, input, false, Default::default()) {
+        match self.request_saved_script(catalog, target, revision) {
             Ok(PanelReceipt::Confirmation(token)) => {
                 self.runtime.scripts.editor.as_mut().unwrap().confirmation = Some(token);
             }

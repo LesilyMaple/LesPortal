@@ -1,6 +1,6 @@
 use super::{Catalog, CatalogResult, upgrade};
 use lesportal_protocol::{
-    ActionDefinition, Manifest, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalogItem,
+    ActionDefinition, AppChord, Manifest, SCRIPT_PLUGIN, SCRIPT_RUN, ScriptCatalogItem,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
@@ -41,6 +41,28 @@ pub(crate) struct NamedConfig {
     pub action: String,
     pub name: String,
     pub parameters: Result<Value, String>,
+}
+
+// Only the installed official package can publish a chord for a named script.
+// Input without this field is also the on-disk representation from earlier versions.
+pub(crate) fn script_chord(
+    manifest: &Manifest,
+    action: &str,
+    input: &Value,
+) -> Result<Option<AppChord>, String> {
+    if manifest.plugin_id != SCRIPT_PLUGIN || action != SCRIPT_RUN {
+        return Ok(None);
+    }
+    let Some(raw) = input.get("chord") else {
+        return Ok(None);
+    };
+    if !manifest.supports_script_chords() {
+        return Err("SCRIPT_CHORD_UNSUPPORTED · 当前插件版本不支持发送快捷键。".into());
+    }
+    raw.as_str()
+        .ok_or_else(|| "SCRIPT_CHORD_INVALID · 快捷键格式无效。".to_owned())?
+        .parse::<AppChord>()
+        .map(Some)
 }
 
 pub(super) fn migrate(db: &Connection) -> CatalogResult<()> {
@@ -115,7 +137,11 @@ pub(super) fn named_configs(db: &Connection, m: &Manifest) -> CatalogResult<Vec<
                     actions.get(action.as_str()).copied(),
                     Some(&r.get::<_, String>(4)?),
                     &raw,
-                ),
+                )
+                .and_then(|input| {
+                    script_chord(m, &action, &input)?;
+                    Ok(input)
+                }),
                 None => Err(lesportal_ui::zh!("config.sealed").into()),
             };
             Ok(NamedConfig {
@@ -173,9 +199,16 @@ impl Catalog {
                 return Err("SCRIPT_CATALOG_INVALID".into());
             }
             let name = config_name(&item.name)?;
-            let input = serde_json::json!({"scriptId":item.script_id, "revision":item.revision});
+            let mut input =
+                serde_json::json!({"scriptId":item.script_id, "revision":item.revision});
+            if let Some(chord) = item.chord {
+                if !manifest.supports_script_chords() {
+                    return Err("SCRIPT_CHORD_UNSUPPORTED".into());
+                }
+                input["chord"] = Value::String(chord.to_string());
+            }
             action.input.validate(&input)?;
-            entries.push((&item.script_id, name, input.to_string()));
+            entries.push((item, name, input));
         }
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -189,27 +222,41 @@ impl Catalog {
         if !installed {
             return Err("SCRIPT_CATALOG_UNAVAILABLE".into());
         }
-        let mut existing =
-            tx.prepare("SELECT id FROM named_configs WHERE plugin_id=?1 AND action_id=?2")?;
+        let mut existing = tx.prepare(
+            "SELECT id,name,parameters FROM named_configs WHERE plugin_id=?1 AND action_id=?2",
+        )?;
         let old = existing
             .query_map(params![SCRIPT_PLUGIN, SCRIPT_RUN], |row| {
-                row.get::<_, String>(0)
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?),
+                ))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
         drop(existing);
-        for (id, name, parameters) in entries {
+        for (item, name, input) in entries {
+            let id = &item.script_id;
+            if let Some((prior_name, Some(prior))) = old.get(id) {
+                let prior: Value = serde_json::from_str(prior)?;
+                let revision = prior["revision"].as_u64().ok_or("SCRIPT_CATALOG_INVALID")?;
+                if revision > item.revision
+                    || (revision == item.revision && (prior != input || prior_name != name))
+                {
+                    return Err("SCRIPT_VERSION_CHANGED".into());
+                }
+            }
             let changed = tx.execute(
                 "INSERT INTO named_configs(id,plugin_id,action_id,name,parameters,contract_version)
                  VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET
                  name=excluded.name, parameters=excluded.parameters, sealed=NULL, contract_version=excluded.contract_version
                  WHERE named_configs.plugin_id=excluded.plugin_id AND named_configs.action_id=excluded.action_id",
-                params![id, SCRIPT_PLUGIN, SCRIPT_RUN, name, parameters, action.contract_version],
+                params![id, SCRIPT_PLUGIN, SCRIPT_RUN, name, input.to_string(), action.contract_version],
             )?;
             if changed != 1 {
                 return Err("SCRIPT_ID_CONFLICT".into());
             }
         }
-        for id in old.iter().filter(|id| !ids.contains(id.as_str())) {
+        for id in old.keys().filter(|id| !ids.contains(id.as_str())) {
             let owner = params![SCRIPT_PLUGIN, SCRIPT_RUN, id];
             tx.execute(
                 "DELETE FROM named_configs WHERE plugin_id=?1 AND action_id=?2 AND id=?3",

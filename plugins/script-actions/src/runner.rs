@@ -70,6 +70,12 @@ pub fn run(
     script
         .validate()
         .map_err(|m| RunError::message("INVALID_SCRIPT", m))?;
+    if script.source == crate::model::Source::Shortcut {
+        return Err(RunError::message(
+            "INVALID_SCRIPT",
+            "发送按键须由主程序处理。",
+        ));
+    }
     if cancel.load(Ordering::Acquire) {
         return Err(RunError::cancelled());
     }

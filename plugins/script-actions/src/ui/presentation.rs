@@ -19,6 +19,13 @@ use gpui_kit::{
 use lesportal_ui::{Input, SECONDARY_TEXT_SIZE, ScrollContainer};
 use std::rc::Rc;
 
+const SOURCES: [Source; 4] = [
+    Source::Inline,
+    Source::File,
+    Source::Program,
+    Source::Shortcut,
+];
+
 pub(super) fn column() -> Div {
     div().flex().flex_col().min_w_0().gap(px(8.))
 }
@@ -58,15 +65,59 @@ impl Editor {
         cx: &mut Context<Self>,
         choose: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
+        self.menu_trigger(self.button(id).outline(), current, items, index, cx, choose)
+    }
+
+    fn sources(&self) -> &'static [Source] {
+        if self
+            .embedded
+            .as_ref()
+            .is_some_and(|e| !e.hooks.supports_chords)
+        {
+            &SOURCES[..3]
+        } else {
+            &SOURCES
+        }
+    }
+
+    pub(super) fn new_action_menu(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sources = self.sources();
+        self.menu_trigger(
+            self.button(id).primary(),
+            "新建动作",
+            sources.iter().map(|s| s.label().to_owned()).collect(),
+            None,
+            cx,
+            move |view, i, w, cx| view.navigate(Navigation::New(sources[i]), w, cx),
+        )
+    }
+
+    fn menu_trigger(
+        &self,
+        button: Button,
+        current: impl Into<SharedString>,
+        items: Vec<String>,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+        choose: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
         let weak = cx.weak_entity();
         let choose = Rc::new(choose);
-        self.button(id)
-            .outline()
+        button
             .label(current)
             .dropdown_caret(true)
             .tab_stop(true)
-            .disabled(self.pending || self.transfer.busy())
+            .disabled(
+                self.pending || self.transfer.busy() || self.confirmation.is_some() || self.picking,
+            )
             .dropdown_menu(move |mut menu, _, _| {
+                if items.len() > 8 {
+                    menu = menu.scrollable(true);
+                }
                 for (i, label) in items.iter().enumerate() {
                     let weak = weak.clone();
                     let choose = choose.clone();
@@ -133,17 +184,9 @@ impl Editor {
                     .child(hint(self.entries.len().to_string(), cx)),
             )
             .child(
-                div().px(px(8.)).child(
-                    Button::new("new-action")
-                        .outline()
-                        .label("新建动作")
-                        .w_full()
-                        .tab_stop(true)
-                        .disabled(self.pending)
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.navigate(Navigation::New(Source::Inline), w, cx)
-                        })),
-                ),
+                div()
+                    .px(px(8.))
+                    .child(self.new_action_menu("new-action", cx)),
             )
             .child(
                 row()
@@ -553,7 +596,7 @@ impl Editor {
         if self.read_only_record() {
             return column().child(hint(super::TRUNCATED_DEFINITION, cx));
         }
-        let sources = [Source::Inline, Source::File, Source::Program];
+        let sources = self.sources();
         let mut form = column()
             .gap(px(16.))
             .when_some(
@@ -570,7 +613,7 @@ impl Editor {
             )
             .child(field("动作名称", input(&f.name, "动作名称", self.pending)))
             .child(field(
-                "内容来源",
+                "动作类型",
                 self.choose(
                     "source",
                     f.source.label(),
@@ -580,7 +623,7 @@ impl Editor {
                     move |v, i, _, cx| v.set_source(sources[i], cx),
                 ),
             ));
-        if f.source != Source::Program {
+        if matches!(f.source, Source::Inline | Source::File) {
             form = form.child(self.environment(cx));
         }
         form = match f.source {
@@ -605,6 +648,7 @@ impl Editor {
                 PathField::Content,
                 cx,
             )),
+            Source::Shortcut => return form.child(self.shortcut_form(cx)),
         };
         if self.selected.is_none()
             && f.source == Source::Inline
@@ -769,14 +813,16 @@ impl Editor {
                                 .disabled(self.pending || self.read_only_record())
                                 .on_click(cx.listener(|v, _, _, cx| v.save(false, cx))),
                         )
-                        .child(
-                            self.button("run")
-                                .outline()
-                                .label("保存并运行")
-                                .tab_stop(true)
-                                .disabled(self.pending || self.read_only_record())
-                                .on_click(cx.listener(|v, _, _, cx| v.save(true, cx))),
-                        ),
+                        .when(self.fields.source != Source::Shortcut, |row| {
+                            row.child(
+                                self.button("run")
+                                    .outline()
+                                    .label("保存并运行")
+                                    .tab_stop(true)
+                                    .disabled(self.pending || self.read_only_record())
+                                    .on_click(cx.listener(|v, _, _, cx| v.save(true, cx))),
+                            )
+                        }),
                 ),
         )
     }
@@ -811,28 +857,7 @@ impl Render for Editor {
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(hint("保存后即可从命令面板、轮盘或快捷键调用。", cx))
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .child(
-                                Button::new("write-first")
-                                    .primary()
-                                    .label("写一条命令")
-                                    .tab_stop(true)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.navigate(Navigation::New(Source::Inline), w, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("choose-first")
-                                    .outline()
-                                    .label("选择已有文件")
-                                    .tab_stop(true)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.navigate(Navigation::New(Source::File), w, cx)
-                                    })),
-                            ),
-                    )
+                    .child(self.new_action_menu("create-first-action", cx))
                     .child(self.import_button(cx))
                     .when(self.needs_sync, |slot| {
                         slot.child(self.retry_sync_button(cx))

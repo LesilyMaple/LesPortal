@@ -78,6 +78,7 @@ impl LibraryWindow {
                 p.manifest.plugin_id == prompt.plugin
                     && (p.manifest.foreground_window(&prompt.action).is_some()
                         || p.manifest.foreground_chord(&prompt.action).is_some()
+                        || prompt.windows.chord.is_some()
                         || p.manifest
                             .required_features
                             .iter()

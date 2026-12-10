@@ -20,7 +20,7 @@ macro_rules! choices {
     }
 }
 
-choices!(Source { Inline => "内联脚本", File => "脚本文件", Program => "可执行程序" });
+choices!(Source { Inline => "内联脚本", File => "脚本文件", Program => "可执行程序", Shortcut => "发送快捷键" });
 choices!(Interpreter {
     WindowsPowerShell => "Windows PowerShell 5.1",
     Cmd => "CMD",
@@ -66,6 +66,8 @@ impl Profile {
 pub struct Script {
     pub name: String,
     pub source: Source,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chord: Option<lesportal_protocol::AppChord>,
     pub body: String,
     pub path: String,
     pub interpreter: Interpreter,
@@ -106,6 +108,26 @@ impl Script {
             return Err("脚本名称须为 1 至 128 个字符，且不能包含换行。".into());
         }
         match self.source {
+            Source::Shortcut => {
+                if self.chord.is_none() {
+                    return Err("请选择要发送的按键。".into());
+                }
+                if !self.body.is_empty()
+                    || !self.path.is_empty()
+                    || !self.arguments.is_empty()
+                    || !self.working_directory.is_empty()
+                    || !self.distribution.is_empty()
+                    || self.elevated
+                    || self.profile.is_some()
+                    || self.interpreter_path.is_some()
+                    || self.mode != RunMode::Silent
+                    || self.interpreter != Interpreter::default()
+                {
+                    return Err("发送快捷键动作只能保存按键和名称。".into());
+                }
+                return Ok(());
+            }
+            _ if self.chord.is_some() => return Err("仅发送快捷键动作可以携带按键。".into()),
             Source::Inline if self.body.trim().is_empty() => return Err("请输入脚本内容。".into()),
             Source::File | Source::Program if self.path.trim().is_empty() => {
                 return Err("请选择脚本文件或可执行程序。".into());

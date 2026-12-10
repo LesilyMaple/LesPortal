@@ -1339,7 +1339,7 @@ impl Render for Palette {
                         .prompt
                         .as_ref()
                         .filter(|p| self.confirm.as_ref() == Some(&p.token))
-                        .and_then(|p| p.ai_notice.clone())
+                        .and_then(|p| p.action_notice.clone())
                         .map(Label::new),
                 )
                 .child(

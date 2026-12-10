@@ -35,6 +35,7 @@ struct CancelledKey {
 
 struct Session {
     owner: usize,
+    app_chord: bool,
     started: u64,
     reply: Sender<Outcome>,
     held: BTreeSet<u32>,
@@ -72,6 +73,19 @@ pub(crate) struct ShortcutCapture(Sender<Outcome>);
 
 impl ShortcutCapture {
     pub(crate) fn start(window: &gpui_kit::Window) -> Result<(Self, Receiver<Outcome>), String> {
+        Self::start_capture(window, false)
+    }
+
+    pub(crate) fn start_app_chord(
+        window: &gpui_kit::Window,
+    ) -> Result<(Self, Receiver<Outcome>), String> {
+        Self::start_capture(window, true)
+    }
+
+    fn start_capture(
+        window: &gpui_kit::Window,
+        app_chord: bool,
+    ) -> Result<(Self, Receiver<Outcome>), String> {
         let Ok(RawWindowHandle::Win32(native)) =
             HasWindowHandle::window_handle(window).map(|h| h.as_raw())
         else {
@@ -89,6 +103,7 @@ impl ShortcutCapture {
         let (reply, received) = async_channel::bounded(1);
         state.session = Some(Session {
             owner,
+            app_chord,
             started: unsafe { GetTickCount64() },
             reply: reply.clone(),
             held: BTreeSet::new(),
@@ -250,7 +265,10 @@ pub(super) fn key_event(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
         return true;
     }
     // Let Windows switch windows and handle its own shortcuts even mid-chord.
-    if vk == u32::from(VK_TAB) || pressed(VK_LWIN) || pressed(VK_RWIN) {
+    if (vk == u32::from(VK_TAB) && (!session.app_chord || pressed(VK_MENU)))
+        || pressed(VK_LWIN)
+        || pressed(VK_RWIN)
+    {
         state.finish(Ok(None));
         return false;
     }
@@ -269,6 +287,9 @@ pub(super) fn key_event(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
     let shift = pressed(VK_SHIFT);
     session.outcome = Some(if vk == u32::from(VK_ESCAPE) && !ctrl && !alt && !shift {
         Ok(None)
+    } else if session.app_chord {
+        lesportal_protocol::AppChord::new(vk as u16, ctrl, alt, shift)
+            .map(|chord| Some(chord.to_string()))
     } else {
         physical_chord(vk, ctrl, alt, shift)
     });

@@ -106,6 +106,9 @@ impl ImportPanel {
     fn flush(&mut self, cx: &App) {
         let row = &self.rows[self.index];
         let base = &row.proposed;
+        if base.source == Source::Shortcut {
+            return;
+        }
         let choice = &mut self.choices[self.index];
         let value = |input: &Line| input.read(cx).value().to_string();
         if row.attachment.is_none() && base.source != Source::Inline {
@@ -192,7 +195,16 @@ fn arguments(args: &[String]) -> String {
 fn describe(script: &Script) -> Vec<(&'static str, String)> {
     let mut result = vec![
         ("动作名称", script.name.clone()),
-        ("内容来源", script.source.label().to_owned()),
+        ("动作类型", script.source.label().to_owned()),
+    ];
+    if script.source == Source::Shortcut {
+        result.push((
+            "发送的按键",
+            script.chord.map(|c| c.to_string()).unwrap_or_default(),
+        ));
+        return result;
+    }
+    result.extend([
         (
             "运行环境",
             if script.source == Source::Program {
@@ -221,7 +233,7 @@ fn describe(script: &Script) -> Vec<(&'static str, String)> {
         ("固定参数", arguments(&script.arguments)),
         ("文件或程序路径", script.path.clone()),
         ("WSL 发行版", script.distribution.clone()),
-    ];
+    ]);
     let profile = script.profile.as_ref();
     result.extend([
         (
@@ -283,7 +295,23 @@ fn differences(old: &Script, updated: &Script, cx: &App) -> Div {
     let mut diff = column()
         .gap(px(8.))
         .child(Label::new("与本机的差异").font_weight(FontWeight::SEMIBOLD));
-    for ((key, before), (_, after)) in describe(old).into_iter().zip(describe(updated)) {
+    let before_fields = describe(old);
+    let after_fields = describe(updated);
+    let mut keys: Vec<_> = before_fields.iter().map(|(key, _)| *key).collect();
+    for (key, _) in &after_fields {
+        if !keys.contains(key) {
+            keys.push(*key);
+        }
+    }
+    for key in keys {
+        let value = |fields: &[(&str, String)]| {
+            fields
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let (before, after) = (value(&before_fields), value(&after_fields));
         if before == after {
             continue;
         }
@@ -374,25 +402,37 @@ impl Editor {
                     .font_weight(FontWeight::SEMIBOLD),
             )
             .child(hint(
-                format!(
-                    "{} · {}{} · {}{}",
-                    kind_label(item.kind),
-                    script.source.label(),
-                    if script.source == Source::Program {
-                        String::new()
-                    } else {
-                        format!(
-                            " · {}",
-                            choice.interpreter.unwrap_or(script.interpreter).label()
-                        )
-                    },
-                    script.mode.label(),
-                    if script.elevated {
-                        " · 以管理员身份运行"
-                    } else {
-                        ""
-                    }
-                ),
+                if script.source == Source::Shortcut {
+                    format!(
+                        "{} · {} · {}",
+                        kind_label(item.kind),
+                        script.source.label(),
+                        script
+                            .chord
+                            .map(|chord| chord.to_string())
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "{} · {}{} · {}{}",
+                        kind_label(item.kind),
+                        script.source.label(),
+                        if script.source == Source::Program {
+                            String::new()
+                        } else {
+                            format!(
+                                " · {}",
+                                choice.interpreter.unwrap_or(script.interpreter).label()
+                            )
+                        },
+                        script.mode.label(),
+                        if script.elevated {
+                            " · 以管理员身份运行"
+                        } else {
+                            ""
+                        }
+                    )
+                },
                 cx,
             ))
             .child(
@@ -432,7 +472,7 @@ impl Editor {
             } else if item.kind == ImportKind::Conflict {
                 detail = detail.child(hint("更新只切换动作引用，原脚本文件会保留。", cx));
             }
-        } else if script.source != Source::Inline {
+        } else if matches!(script.source, Source::File | Source::Program) {
             detail = detail.child(hint(format!("仅引用路径  {}", script.path), cx));
         }
         for issue in &item.issues {
@@ -444,7 +484,7 @@ impl Editor {
                 cx,
             ));
         }
-        if item.needs_shell_choice {
+        if script.source != Source::Shortcut && item.needs_shell_choice {
             let engines = [None, Some(Interpreter::GitBash), Some(Interpreter::Wsl)];
             let labels = ["稍后配置", "Git Bash", "WSL"];
             let selected = engines
@@ -474,7 +514,7 @@ impl Editor {
         if matches!(
             choice.interpreter.unwrap_or(script.interpreter),
             Interpreter::Wsl
-        ) && script.source != Source::Program
+        ) && matches!(script.source, Source::Inline | Source::File)
         {
             detail = detail.child(
                 column().gap_0().child(hint("WSL 发行版", cx)).child(
@@ -484,7 +524,7 @@ impl Editor {
                 ),
             );
         }
-        if !item.issues.is_empty() || p.details {
+        if script.source != Source::Shortcut && (!item.issues.is_empty() || p.details) {
             if script.source != Source::Inline && item.attachment.is_none() {
                 detail = detail.child(self.location(
                     p,
@@ -516,7 +556,15 @@ impl Editor {
                 self.button("preview-details")
                     .outline()
                     .small()
-                    .label(if p.details {
+                    .label(if script.source == Source::Shortcut {
+                        if p.details {
+                            "收起动作详情"
+                        } else if item.kind == ImportKind::Conflict {
+                            "展开按键与差异"
+                        } else {
+                            "展开动作详情"
+                        }
+                    } else if p.details {
                         "收起设置与正文"
                     } else if item.kind == ImportKind::Conflict {
                         "展开设置、正文与差异"

@@ -5,7 +5,7 @@ mod collection_tests;
 pub mod imports;
 mod references;
 
-use crate::model::{Profile, Script};
+use crate::model::{Profile, Script, Source};
 use crate::ui::Entry;
 use assets::ManagedFile;
 use lesportal_protocol::{MAX_SCRIPT_ITEMS, ScriptCatalogItem};
@@ -87,9 +87,12 @@ impl Store {
                 || !ids.insert(&entry.id)
                 || !valid_id(portable)
                 || !origins.insert(portable)
+                || (entry.script.source == Source::Shortcut
+                    && (!entry.pending.is_empty()
+                        || origin.is_some_and(|o| o.shell_unset || o.target_unset)))
                 || origin
                     .and_then(|o| o.managed.as_ref())
-                    .is_some_and(|m| !m.valid())
+                    .is_some_and(|m| !m.valid() || entry.script.source == Source::Shortcut)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -139,6 +142,7 @@ impl Store {
                 script_id: e.id.clone(),
                 revision: e.revision,
                 name: e.script.name.clone(),
+                chord: e.script.chord,
             })
             .collect()
     }
@@ -255,6 +259,11 @@ impl Store {
                 {
                     imports::choose_profile(profile, &mut next.profiles);
                 }
+                if script.source == Source::Shortcut {
+                    origin.approved_paths.clear();
+                    origin.path.clear();
+                    origin.working_directory.clear();
+                }
                 if entry.script.path != script.path || script.source != crate::model::Source::File {
                     origin.target_unset = false;
                 }
@@ -294,6 +303,7 @@ impl Store {
                 // Names, local paths, chosen executables and working folders are local bindings.
                 // A changed command, its arguments or its privilege level must still conflict.
                 if script.source != entry.script.source
+                    || script.chord != entry.script.chord
                     || script.body != entry.script.body
                     || script.arguments != entry.script.arguments
                     || script.elevated != entry.script.elevated

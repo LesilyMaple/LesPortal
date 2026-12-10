@@ -171,9 +171,10 @@ impl Store {
                     attachment_changed = managed.digest != incoming
                         || !exchange::read_attachment(&managed.path(&self.directory))
                             .is_ok_and(|a| a.bytes == file.bytes);
-                } else if file_location(&local.script)
-                    .as_ref()
-                    .is_some_and(|p| resolution::may_read_local(p))
+                } else if local.script.source == Source::File
+                    && file_location(&local.script)
+                        .as_ref()
+                        .is_some_and(|p| resolution::may_read_local(p))
                 {
                     let src = self.export_item(&local.id, local.revision, true).ok();
                     attachment_changed = !src
@@ -316,6 +317,7 @@ impl Store {
             };
             validate_definition(&script, true)?;
             let mut approved_paths = current
+                .filter(|_| script.source != Source::Shortcut)
                 .and_then(|e| self.library.origins.get(&e.id))
                 .map(|o| o.approved_paths.clone())
                 .unwrap_or_default();

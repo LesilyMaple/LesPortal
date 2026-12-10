@@ -66,6 +66,15 @@ impl Session<'_> {
         shell_confirmed: bool,
         assigned_id: Option<Uuid>,
     ) -> io::Result<()> {
+        if run && script.source == crate::model::Source::Shortcut {
+            if let Some(editor) = self.embedded.as_mut().filter(|e| e.owner == owner) {
+                editor.ticket = None;
+            }
+            return self.ui_to(
+                &owner,
+                Event::EditFailed("请保存动作，再从目标应用触发发送按键。".into()),
+            );
+        }
         self.start_work(owner, transfer::WorkKind::Save, move |mut store| {
             let saved =
                 store.save_configured(id, revision, script, shell_confirmed, assigned_id)?;

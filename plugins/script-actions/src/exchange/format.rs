@@ -14,7 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const FORMAT: &str = "lesportal.script-actions";
-const VERSION: u16 = 1;
+const SCRIPT_PACKAGE: u16 = 1;
+const SHORTCUT_PACKAGE: u16 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,15 +31,48 @@ struct Action {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shell_unset: bool,
     name: String,
-    mode: RunMode,
-    elevated: bool,
-    arguments: Vec<String>,
-    working_directory: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    mode: Option<RunMode>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    elevated: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    arguments: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    working_directory: Option<String>,
     source: Payload,
 }
+
+// Omission distinguishes shortcut and process fields. An explicit null is not a valid option.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum Payload {
+    Shortcut {
+        chord: lesportal_protocol::AppChord,
+    },
     Inline {
         body: String,
         environment: Environment,
@@ -143,6 +177,9 @@ impl Action {
             return Err(invalid("只有文件型动作可以附带主脚本。"));
         }
         let source = match s.source {
+            Source::Shortcut => Payload::Shortcut {
+                chord: s.chord.ok_or_else(|| invalid("发送按键动作缺少组合键。"))?,
+            },
             Source::Program => Payload::Program {
                 path: s.path.clone(),
             },
@@ -172,34 +209,57 @@ impl Action {
                 }
             }
         };
+        let process = s.source != Source::Shortcut;
         Ok(Self {
             source_id: item.source_id.clone(),
             shell_unset: item.shell_unset,
             name: s.name.clone(),
-            mode: s.mode,
-            elevated: s.elevated,
-            arguments: s.arguments.clone(),
-            working_directory: s.working_directory.clone(),
+            mode: process.then_some(s.mode),
+            elevated: process.then_some(s.elevated),
+            arguments: process.then(|| s.arguments.clone()),
+            working_directory: process.then(|| s.working_directory.clone()),
             source,
         })
     }
 
     fn candidate(
         self,
+        version: u16,
         archive: &mut archive::Archive,
         remaining: &mut usize,
         names: &mut HashSet<String>,
     ) -> io::Result<Candidate> {
         let mut script = Script {
             name: self.name,
-            mode: self.mode,
-            elevated: self.elevated,
-            arguments: self.arguments,
-            working_directory: self.working_directory,
             ..Default::default()
         };
+        let process = (
+            self.mode,
+            self.elevated,
+            self.arguments,
+            self.working_directory,
+        );
+        match (matches!(&self.source, Payload::Shortcut { .. }), process) {
+            (true, (None, None, None, None)) if version == SHORTCUT_PACKAGE => {}
+            (true, _) => {
+                return Err(invalid(
+                    "发送按键须使用 v2 动作包，且不能附带脚本运行选项。",
+                ));
+            }
+            (false, (Some(mode), Some(elevated), Some(arguments), Some(directory))) => {
+                script.mode = mode;
+                script.elevated = elevated;
+                script.arguments = arguments;
+                script.working_directory = directory;
+            }
+            (false, _) => return Err(invalid("脚本或程序的运行选项不完整。")),
+        }
         let mut file = None;
         match self.source {
+            Payload::Shortcut { chord } => {
+                script.source = Source::Shortcut;
+                script.chord = Some(chord);
+            }
             Payload::Program { path } => {
                 script.source = Source::Program;
                 script.path = path;
@@ -279,7 +339,9 @@ pub(super) fn read_limited(
     }
     let header: Version =
         serde_json::from_slice(json).map_err(|e| invalid(format!("动作包清单无效：{e}")))?;
-    if header.format != FORMAT || header.version != u64::from(VERSION) {
+    if header.format != FORMAT
+        || !(u64::from(SCRIPT_PACKAGE)..=u64::from(SHORTCUT_PACKAGE)).contains(&header.version)
+    {
         return Err(invalid(format!(
             "不支持该动作包格式或版本 {}。",
             header.version
@@ -297,7 +359,7 @@ pub(super) fn read_limited(
         if !valid_id(&a.source_id) || !ids.insert(a.source_id.clone()) {
             return Err(invalid("动作来源 ID 无效或重复。"));
         }
-        out.push(a.candidate(&mut zip, budget, &mut names)?);
+        out.push(a.candidate(manifest.version, &mut zip, budget, &mut names)?);
     }
     let mut directories = Vec::new();
     for name in zip.names() {
@@ -344,10 +406,18 @@ pub fn write_package(path: &Path, items: &[ExportItem]) -> io::Result<()> {
     let mut ids = HashSet::new();
     let mut total = 0usize;
     let mut members = Vec::new();
+    let version = if items
+        .iter()
+        .any(|item| item.script.source == Source::Shortcut)
+    {
+        SHORTCUT_PACKAGE
+    } else {
+        SCRIPT_PACKAGE
+    };
     let mut manifest = ManifestBytes(Vec::new());
     write!(
         manifest,
-        "{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"actions\":["
+        "{{\"format\":\"{FORMAT}\",\"version\":{version},\"actions\":["
     )?;
     for item in items {
         if !valid_id(&item.source_id) || !ids.insert(&item.source_id) {
@@ -378,4 +448,80 @@ pub fn write_package(path: &Path, items: &[ExportItem]) -> io::Result<()> {
             std::iter::once(("manifest.json".into(), manifest.0.as_slice())).chain(members),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(script: Script) -> ExportItem {
+        ExportItem {
+            source_id: Uuid::new_v4().to_string(),
+            shell_unset: false,
+            attachment: None,
+            script,
+        }
+    }
+
+    #[test]
+    fn script_only_package_stays_v1_and_mixed_package_round_trips_shortcut() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("actions.lescripts");
+        let text = item(Script {
+            name: "脚本".into(),
+            body: "echo example".into(),
+            ..Default::default()
+        });
+        let shortcut = item(Script {
+            name: "返回开头".into(),
+            source: Source::Shortcut,
+            chord: Some("Ctrl+Home".parse().unwrap()),
+            ..Default::default()
+        });
+        let manifest = |path: &Path| -> io::Result<serde_json::Value> {
+            let mut remaining = MAX_TOTAL_BYTES;
+            let mut archive = archive::Archive::open(path, remaining)?;
+            Ok(serde_json::from_slice(
+                &archive.bytes("manifest.json", &mut remaining)?,
+            )?)
+        };
+        write_package(&path, std::slice::from_ref(&text))?;
+        assert_eq!(manifest(&path)?["version"], 1);
+        assert_eq!(read_package(&path)?[0].script, text.script);
+        write_package(&path, &[text, shortcut.clone()])?;
+        let doc = manifest(&path)?;
+        assert_eq!(doc["version"], 2);
+        assert_eq!(
+            doc["actions"][1],
+            serde_json::json!({
+                "name": shortcut.script.name,
+                "sourceId": shortcut.source_id,
+                "source": {"type": "shortcut", "chord": "Ctrl+Home"}
+            })
+        );
+        let imported = read_package(&path)?;
+        assert_eq!(imported[1].script, shortcut.script);
+        assert!(imported[1].attachment.is_none());
+
+        for (version, field) in [
+            (1, None),
+            (2, Some("workingDirectory")),
+            (2, Some("elevated")),
+        ] {
+            let mut altered = doc.clone();
+            altered["version"] = version.into();
+            if let Some(field) = field {
+                altered["actions"][1][field] = serde_json::Value::Null;
+            }
+            let bytes = serde_json::to_vec(&altered)?;
+            atomic_write(&path, |f| {
+                archive::write(
+                    f,
+                    std::iter::once(("manifest.json".into(), bytes.as_slice())),
+                )
+            })?;
+            assert!(read_package(&path).is_err());
+        }
+        Ok(())
+    }
 }

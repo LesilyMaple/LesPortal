@@ -35,7 +35,7 @@ impl Editor {
             .entries
             .iter()
             // Pending imports already carry the exact repair instructions and can contain unapproved paths.
-            .filter(|e| e.pending.is_empty())
+            .filter(|e| e.pending.is_empty() && e.script.source != Source::Shortcut)
             .map(|Entry { id, script, .. }| {
                 (
                     id.clone(),
@@ -50,6 +50,11 @@ impl Editor {
                 )
             })
             .collect();
+        if rows.is_empty() {
+            embedded.health.checking = false;
+            embedded.health.issues.clear();
+            return;
+        }
         let task = cx.background_executor().spawn(async move {
             let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
             let remote_search_path =
