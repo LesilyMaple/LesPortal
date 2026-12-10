@@ -41,6 +41,7 @@
 | 评审主窗口分区、菜单切换和插件页面 | [主界面交互原型](04_交互与视觉/07_主界面交互原型.html)，可切换插件场景、窗口主题、材质和模拟桌面 |
 | 查看插件管理清单、单插件详情与侧栏插件设置 | [管理页改版与实机验收](04_交互与视觉/08_插件管理页改版评审.md)、[设置页导航与资料浮层](crates/host/src/library_ui/plugin_settings_header.rs)、[专属设置](crates/host/src/library_ui/plugin_settings_body.rs)、[动作清单与快捷键](crates/host/src/library_ui/plugin_actions.rs)、[命名配置快捷键](crates/host/src/library_ui/config_shortcuts.rs) |
 | 调整按钮内的快捷键录入、焦点与取消行为 | [按钮录入状态](crates/host/src/library_ui/shortcut_recording.rs)、[Windows 组合键处理](crates/host/src/desktop/shortcut_capture.rs) |
+| 限定动作的命令面板、轮盘或快捷键入口 | [清单字段](sdk/README.md#声明动作支持的触发入口)、[用户入口偏好](crates/host/src/library/entrypoints.rs)、[候选枚举与入口复核](crates/host/src/library/panel.rs)、[动作详情与实机验收](04_交互与视觉/08_插件管理页改版评审.md#动作触发入口待用户实机验收) |
 | 调整雾蓝主题 Token 并同步到离线原型 | [Kit 双主题 JSON](crates/ui/resources/lesportal-pane-theme.json)、[视觉规范与材质参数](04_交互与视觉/04_视觉设计与主题规范.md#lesportal-主题令牌)、[原型同步脚本](scripts/Sync-PrototypeTheme.py) |
 | 查看主窗口、命令面板和轮盘的早期布局意图 | [M1 主窗口与入口草图](04_交互与视觉/06_M1主窗口与入口草图.md) |
 | 修改 M0 开发模式窗口或进程生命周期 | [Host 入口](crates/host/src/main.rs)、[简体中文窗口](crates/host/src/ui.rs)、[进程主管](crates/host/src/plugin_process.rs)、[独立 Rust 示例](examples/process-plugin/src/main.rs) |

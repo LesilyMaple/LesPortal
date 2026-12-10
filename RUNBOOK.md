@@ -26,6 +26,18 @@ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInterac
 .\lesportal-host.exe --dev-plugin .\lesportal-example.exe
 ```
 
+## 动作触发入口（2026-12-10）
+
+桌面「LesPortal」已同步新版 Host 并按原普通模式重启。快捷方式实际目标与本次 Release 产物的 SHA-256 均为 `EB9CF0BE27B0485E8714CB708090A6796A4F353BAB0AD7AF722799F606971CBA`。在「插件管理 → 选择插件 → 提供的动作」可分别勾选命令面板、轮盘手势和快捷键。已有插件可直接设置。[实机验收步骤](04_交互与视觉/08_插件管理页改版评审.md#动作触发入口待用户实机验收)
+
+作者可用[离线 SDK](target/entrypoint-releases/20261210-win-x64/LesPortal-SDK-win-x64.zip)声明动作支持的入口。SDK 包的 SHA-256 为 `CDA815248CDA10994B56C8B7D515A19C19651DE1F2C6095B9885D6E8ECB65C93`，已逐项核对 SDK 可执行文件、打包脚本和指南。[清单示例与兼容范围](sdk/README.md#声明动作支持的触发入口)
+
+本次通过全工作区 Windows x64 Release 全目标类型检查。复建 Host 与 SDK 使用 MSVC x64 环境，构建完成后的桌面同步按本页顶部步骤执行。
+
+```bat
+cargo build --locked --offline --release --target x86_64-pc-windows-msvc --target-dir target\m4-build\cargo -p lesportal-host -p lesportal-sdk --bins -j 6
+```
+
 ## 独立窗口阅读底色（2026-12-10）
 
 桌面「LesPortal」已同步本次 Host，按原工作目录和普通模式重新启动。快捷方式目标与构建产物的 SHA-256 均为 `43D11EBEEFDBE5354817322116E8828B3819BA46BC4E9985A7CCF9BBB2BEBFC6`。从快捷键呼出独立命令面板可查看新的结果区。[面板实机验收](04_交互与视觉/04_视觉设计与主题规范.md#主窗口的卡片与控件)
