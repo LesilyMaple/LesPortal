@@ -7,6 +7,39 @@ const PLUGIN: &str = "org.lesportal.example";
 const APP: &str = "notepad.exe";
 
 #[test]
+fn wheel_save_conflict_publishes_committed_layout_for_discard() {
+    let root = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(root.path()).unwrap();
+    let mut library = Library::default();
+    library.refresh(&catalog).unwrap();
+    let mut draft = library.state.wheel.as_ref().clone();
+    let mut external = draft.clone();
+    external
+        .slots
+        .entry(APP.into())
+        .or_default()
+        .insert(1, None);
+    external.revision = catalog.save_wheel(&external).unwrap();
+    draft.slots.entry(APP.into()).or_default().insert(2, None);
+
+    let (reply, received) = async_channel::bounded(1);
+    assert!(
+        library
+            .apply(
+                Command::Wheel(WheelCommand::Save { draft, reply }),
+                &catalog
+            )
+            .is_err()
+    );
+    assert!(received.recv_blocking().unwrap().is_err());
+    assert_eq!(*library.state.wheel, external);
+    assert_eq!(catalog.wheel_layout().unwrap(), external);
+    let log = std::fs::read_to_string(catalog.platform_dir().join("wheel-config.log")).unwrap();
+    assert!(log.contains("stage=revision_conflict"));
+    assert!(!log.contains(APP));
+}
+
+#[test]
 fn m4_wheel_rejects_synthetic_high_risk_write_before_dispatch() {
     use crate::catalog::activity::{PolicyChange, RiskPolicy};
     let root = tempfile::tempdir().unwrap();

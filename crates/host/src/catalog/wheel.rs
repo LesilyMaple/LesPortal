@@ -16,6 +16,17 @@ pub(crate) struct WheelLayout {
     pub slots: BTreeMap<String, BTreeMap<u8, Option<WheelBinding>>>,
 }
 
+#[derive(Debug)]
+pub(crate) struct WheelRevisionConflict;
+
+impl std::fmt::Display for WheelRevisionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("生效轮盘已改变，请重新载入布局后再保存。")
+    }
+}
+
+impl std::error::Error for WheelRevisionConflict {}
+
 pub(crate) fn app_key(exe: &str) -> String {
     exe.trim()
         .rsplit(['/', '\\'])
@@ -111,7 +122,7 @@ impl Catalog {
             [layout.revision],
         )? != 1
         {
-            return Err("生效轮盘已改变，请重新载入布局后再保存。".into());
+            return Err(WheelRevisionConflict.into());
         }
         tx.execute("DELETE FROM wheel_slots", [])?;
         {

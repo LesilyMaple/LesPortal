@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::wheel::{WheelBinding, WheelLayout};
+use crate::catalog::wheel::{WheelBinding, WheelLayout, WheelRevisionConflict};
 use lesportal_protocol::ActionEntrypoint;
 
 #[derive(Clone)]
@@ -110,12 +110,35 @@ impl Library {
                         .and_then(Option::as_ref)
                         != Some(binding)
                 {
-                    self.state.wheel_entry(binding)?;
+                    self.state.wheel_entry(binding).inspect_err(|_| {
+                        log_save_failure(c, draft.revision, "resolve_binding", None);
+                    })?;
                 }
             }
         }
         draft.slots.retain(|_, slots| !slots.is_empty());
-        draft.revision = c.save_wheel(&draft).map_err(|e| e.to_string())?;
+        draft.revision = c.save_wheel(&draft).map_err(|error| {
+            if error.is::<WheelRevisionConflict>() {
+                log_save_failure(c, draft.revision, "revision_conflict", None);
+                // A different writer committed first. Publish the winning layout
+                // so discarding the stale draft also reloads its actual baseline.
+                match c.wheel_layout() {
+                    Ok(latest) => self.state.wheel = Arc::new(latest),
+                    Err(read_error) => {
+                        log_save_failure(
+                            c,
+                            draft.revision,
+                            "reload_layout",
+                            Some(read_error.as_ref()),
+                        );
+                        return format!("{error} · {read_error}");
+                    }
+                }
+            } else {
+                log_save_failure(c, draft.revision, "write_layout", Some(error.as_ref()));
+            }
+            error.to_string()
+        })?;
         let revision = draft.revision;
         self.state.wheel = Arc::new(draft);
         Ok(revision)
@@ -162,5 +185,42 @@ impl Library {
                 result.map(|r| r.notice())
             }
         }
+    }
+}
+
+fn log_save_failure(
+    catalog: &Catalog,
+    revision: i64,
+    stage: &'static str,
+    error: Option<&(dyn std::error::Error + 'static)>,
+) {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let mut line = format!("time_unix_ms={stamp} revision={revision} stage={stage}");
+    if let Some(rusqlite::Error::SqliteFailure(code, _)) =
+        error.and_then(|e| e.downcast_ref::<rusqlite::Error>())
+    {
+        line.push_str(&format!(" sqlite_code={}", code.extended_code));
+    }
+    if let Some(code) = error
+        .and_then(|e| e.downcast_ref::<io::Error>())
+        .and_then(io::Error::raw_os_error)
+    {
+        line.push_str(&format!(" win32={code}"));
+    }
+    line.push('\n');
+    if let Err(write_error) = crate::platform_log::append(
+        catalog.platform_dir(),
+        "wheel-config.log",
+        "wheel-config.log.1",
+        b"LesPortal wheel configuration diagnostics v1\n",
+        &line,
+    ) {
+        host_log(format_args!(
+            "event=wheel_config_diagnostic_write_failed stage={stage} code={:?}",
+            write_error.raw_os_error()
+        ));
     }
 }
