@@ -908,6 +908,73 @@ mod foreground_tests {
     }
 
     #[test]
+    fn legacy_registration_matches_manifest_without_an_entrypoint_declaration() {
+        use ActionEntrypoint::{Palette, Shortcut, Wheel};
+
+        let input = example();
+        let manifest = parse(&input).unwrap();
+        let registration = serde_json::json!({
+            "method": "registry.prepare", "version": "1.0.0",
+            "features": ["actions.invoke", "windows.open"], "actions": input["actions"]
+        });
+        let message: crate::Message = serde_json::from_value(registration).unwrap();
+        assert!(
+            serde_json::to_value(&message).unwrap()["actions"][0]
+                .get("supportedEntrypoints")
+                .is_none()
+        );
+        let crate::Message::Register { actions, .. } = message else {
+            panic!("expected registry.prepare")
+        };
+        assert_eq!(manifest.actions, actions);
+        for entry in [Palette, Wheel, Shortcut] {
+            assert!(actions[0].supports_entrypoint(entry));
+        }
+    }
+
+    #[test]
+    fn entrypoint_subsets_and_empty_lists_round_trip() {
+        use ActionEntrypoint::{Palette, Shortcut, Wheel};
+
+        let mut input = example();
+        for (declaration, supports) in [
+            (
+                serde_json::json!(["wheel", "shortcut"]),
+                [false, true, true],
+            ),
+            (serde_json::json!([]), [false, false, false]),
+        ] {
+            input["actions"][0]["supportedEntrypoints"] = declaration.clone();
+            let manifest = parse(&input).unwrap();
+            let action = &manifest.actions[0];
+            assert_eq!(
+                [Palette, Wheel, Shortcut].map(|entry| action.supports_entrypoint(entry)),
+                supports
+            );
+            let wire = serde_json::to_value(action).unwrap();
+            assert_eq!(wire["supportedEntrypoints"], declaration);
+            assert_eq!(
+                serde_json::from_value::<ActionDefinition>(wire).unwrap(),
+                *action
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_entrypoint_declarations_reject_the_manifest() {
+        let mut input = example();
+        for declaration in [
+            serde_json::json!(["hotkey"]),
+            serde_json::json!(["palette", "palette"]),
+            Value::Null,
+        ] {
+            input["actions"][0]["supportedEntrypoints"] = declaration;
+            let error = parse(&input).unwrap_err().to_string();
+            assert!(error.contains("/actions/0") && error.contains("supportedEntrypoints"));
+        }
+    }
+
+    #[test]
     fn release_metadata_is_optional_and_preserved() {
         let mut input = example();
         let legacy = parse(&input).unwrap();
