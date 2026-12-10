@@ -43,11 +43,17 @@ impl Library {
         if self.state.activity.closing {
             return Err(lesportal_ui::zh!("invoke.quitting").into());
         }
-        if !self.state.writable
-            || self.state.upgrade_blocks(&target.plugin)
-            || self.state.pending_uninstalls.contains_key(&target.plugin)
-        {
-            return Err("当前无法修改此插件的入口设置。".into());
+        if !self.state.writable {
+            return Err(lesportal_ui::zh!("host.shell.settingsReadOnly").into());
+        }
+        if self.state.pending_disables.contains(&target.plugin) {
+            return Err(lesportal_ui::zh!("host.shell.settingsDuringDisable").into());
+        }
+        if self.state.upgrade_blocks(&target.plugin) {
+            return Err(lesportal_ui::zh!("host.shell.settingsDuringUpgrade").into());
+        }
+        if self.state.pending_uninstalls.contains_key(&target.plugin) {
+            return Err(lesportal_ui::zh!("host.shell.settingsDuringUninstall").into());
         }
         let pkg = self
             .state
