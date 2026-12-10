@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use semver::Version;
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -80,6 +81,44 @@ pub struct Publisher {
     pub url: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActionEntrypoint {
+    Palette,
+    Wheel,
+    Shortcut,
+}
+
+impl ActionEntrypoint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Palette => "palette",
+            Self::Wheel => "wheel",
+            Self::Shortcut => "shortcut",
+        }
+    }
+}
+
+fn deserialize_entrypoints<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeSet<ActionEntrypoint>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items = Vec::<ActionEntrypoint>::deserialize(deserializer)
+        .map_err(|err| D::Error::custom(format!("supportedEntrypoints: {err}")))?;
+    let mut entries = BTreeSet::new();
+    for item in items {
+        if !entries.insert(item) {
+            return Err(D::Error::custom(format!(
+                "supportedEntrypoints 包含重复值 {}",
+                item.as_str()
+            )));
+        }
+    }
+    Ok(Some(entries))
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActionDefinition {
@@ -87,6 +126,12 @@ pub struct ActionDefinition {
     pub contract_version: String,
     pub title_key: String,
     pub visibility: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_entrypoints",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supported_entrypoints: Option<BTreeSet<ActionEntrypoint>>,
     pub input: Schema,
     pub output: Schema,
     #[serde(default = "empty_object")]
@@ -110,6 +155,12 @@ fn empty_object() -> Value {
 }
 
 impl ActionDefinition {
+    pub fn supports_entrypoint(&self, entry: ActionEntrypoint) -> bool {
+        self.supported_entrypoints
+            .as_ref()
+            .is_none_or(|entries| entries.contains(&entry))
+    }
+
     pub fn permits_concurrency(&self, policy: &str) -> bool {
         (self.concurrency == policy || self.allowed_concurrency.iter().any(|item| item == policy))
             && match policy {

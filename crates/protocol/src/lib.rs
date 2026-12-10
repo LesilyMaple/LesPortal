@@ -14,8 +14,8 @@ use serde_json::Value;
 
 pub use app_chord::AppChord;
 pub use manifest::{
-    ActionDefinition, Capability, Dependency, ForegroundChord, ForegroundMode, ForegroundWindow,
-    Manifest, PluginSetting, Publisher, WindowDefinition,
+    ActionDefinition, ActionEntrypoint, Capability, Dependency, ForegroundChord, ForegroundMode,
+    ForegroundWindow, Manifest, PluginSetting, Publisher, WindowDefinition,
 };
 pub use schema::Schema;
 

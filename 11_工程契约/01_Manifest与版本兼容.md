@@ -74,6 +74,7 @@ wire major 不匹配拒绝。minor 在双方声明的闭区间交集中选最高
 | contractVersion | SemVer | 是 | 输入输出契约版本；MVP 破坏变更须拒绝不兼容引用 |
 | titleKey/descriptionKey | 文案资源键 | 是/否 | 首版中文资源化，业务文案不写入协议控制字段 |
 | visibility | public/private | 是 | private 不供其他插件直接调用 |
+| supportedEntrypoints | 字符串数组 | 否 | 动作支持的用户入口，可选 `palette`、`wheel`、`shortcut`。省略时支持全部三项，空数组表示均不支持。各项须唯一 |
 | input/output | 参数/结果结构 | 是 | 对应下一节的受限类型表达；不含执行脚本 |
 | parameterPolicies | 参数路径到策略映射 | 否 | fillFromContext/fixed/requireInteraction；不能自定义全局合并语义 |
 | defaults | 与输入结构匹配的对象 | 否 | 仅有效默认值；敏感默认值不自动记录日志 |
