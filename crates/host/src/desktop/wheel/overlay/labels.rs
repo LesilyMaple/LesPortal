@@ -7,7 +7,30 @@ use windows_sys::{
 
 pub(super) fn paint(pixels: &mut [u32], mask: &mut LayeredBitmap, frame: &Frame) -> bool {
     let radius = frame.geometry.radius;
-    let height = (radius * 14 / 174).max(8);
+    let sector_height = frame.geometry.scaled_dip(14).max(8);
+    let center_height = frame.geometry.scaled_dip(11).max(1);
+    paint_captions(
+        pixels,
+        mask,
+        radius,
+        sector_height,
+        &mut sector_captions(frame, sector_height),
+    ) && paint_captions(
+        pixels,
+        mask,
+        radius,
+        center_height,
+        &mut center_captions(frame, center_height),
+    )
+}
+
+fn paint_captions(
+    pixels: &mut [u32],
+    mask: &mut LayeredBitmap,
+    radius: i32,
+    height: i32,
+    captions: &mut [Caption],
+) -> bool {
     let dc = mask.dc();
     unsafe {
         let font = CreateFontW(
@@ -37,7 +60,7 @@ pub(super) fn paint(pixels: &mut [u32], mask: &mut LayeredBitmap, frame: &Frame)
         let ok = SetBkMode(dc, TRANSPARENT as i32) != 0
             && SetBkColor(dc, 0) != CLR_INVALID
             && SetTextColor(dc, 0x00ff_ffff) != CLR_INVALID
-            && draw_batches(pixels, mask, radius, &mut captions(frame, height));
+            && draw_batches(pixels, mask, radius, captions);
         SelectObject(dc, previous);
         DeleteObject(font);
         ok
@@ -51,14 +74,10 @@ struct Caption {
     color: u32,
 }
 
-fn captions(frame: &Frame, height: i32) -> Vec<Caption> {
-    let g = frame.geometry;
-    let r = g.radius;
-    let c = frame.colors;
-    let mut captions = Vec::with_capacity(34);
-    let mut add = |text: &str, x, y, half_width, color| {
+impl Caption {
+    fn new(text: &str, x: i32, y: i32, half_width: i32, height: i32, color: u32) -> Self {
         let half_height = (height + 4) / 2;
-        captions.push(Caption {
+        Self {
             text: text.encode_utf16().collect(),
             dest: RECT {
                 left: x - half_width,
@@ -68,9 +87,18 @@ fn captions(frame: &Frame, height: i32) -> Vec<Caption> {
             },
             tile: RECT::default(),
             color,
-        });
-    };
+        }
+    }
+}
+
+fn sector_captions(frame: &Frame, height: i32) -> Vec<Caption> {
     const ARROWS: [&str; 8] = ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"];
+    let g = frame.geometry;
+    let r = g.radius;
+    let c = frame.colors;
+    let mut captions = Vec::with_capacity(32);
+    // Adjacent diagonal labels sit this far to either side of the vertical slots.
+    let inner_half = (r * 14 / 100).min(g.slot_offset(1, 0).0 / 2);
     for index in 0..16u8 {
         let outside = index >= 8;
         let offset = g.slot_offset(index, 0);
@@ -79,17 +107,18 @@ fn captions(frame: &Frame, height: i32) -> Vec<Caption> {
         let ext = outside && frame.selected == Some(index + 8);
         let slot = if ext { index + 8 } else { index };
         let active = frame.selected == Some(slot);
-        let half = if outside { r * 21 / 100 } else { r * 14 / 100 };
+        let half = if outside { r * 21 / 100 } else { inner_half };
         let arrow = if ext { ARROWS[(slot % 8) as usize] } else { "" };
-        add(
+        captions.push(Caption::new(
             &format!("{arrow}{}", slot % 8 + 1),
             x,
             y - height / 2,
             half,
+            height,
             if active { c.active_fg } else { c.muted },
-        );
+        ));
         let name = &frame.labels[usize::from(slot)];
-        add(
+        captions.push(Caption::new(
             if name.is_empty() {
                 lesportal_ui::zh!("wheel.empty")
             } else {
@@ -98,11 +127,21 @@ fn captions(frame: &Frame, height: i32) -> Vec<Caption> {
             x,
             y + height / 2,
             half,
+            height,
             if active { c.active_fg } else { c.fg },
-        );
+        ));
     }
-    let half = g.middle() - 2;
-    add(&frame.source, r, r - height / 2, half, c.fg);
+    captions
+}
+
+fn center_captions(frame: &Frame, height: i32) -> [Caption; 2] {
+    let g = frame.geometry;
+    let r = g.radius;
+    // Bound both lines by the chord at the far edge of the glyphs.
+    let offset = (height + 1) / 2;
+    let inside = (g.middle() as f32 - stroke_width(r)).max(1.);
+    let edge = (2 * offset) as f32;
+    let half = (inside * inside - edge * edge).max(1.).sqrt() as i32;
     let detail = match frame.selected {
         Some(slot) if slot >= 16 => {
             format!(lesportal_ui::zh!("wheel.runtime.extension"), slot % 8 + 1)
@@ -118,8 +157,10 @@ fn captions(frame: &Frame, height: i32) -> Vec<Caption> {
         ),
         None => lesportal_ui::zh!("wheel.runtime.releaseCancel").into(),
     };
-    add(&detail, r, r + height / 2, half, c.muted);
-    captions
+    [
+        Caption::new(&frame.source, r, r - offset, half, height, frame.colors.fg),
+        Caption::new(&detail, r, r + offset, half, height, frame.colors.muted),
+    ]
 }
 
 // Give each caption its own rectangle on the black mask. Neighboring labels

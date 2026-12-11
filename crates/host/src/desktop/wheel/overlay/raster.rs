@@ -1,10 +1,10 @@
 //! Coverage of the wheel in physical pixels, with premultiplied alpha for the layered window.
-use super::{Background, Frame};
+use super::{Background, Frame, Geometry};
 use lesportal_ui::wheel_backdrop_inset;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_8};
 
 pub(super) fn stroke_width(radius: i32) -> f32 {
-    (radius as f32 / 174.).max(1.)
+    (radius as f32 / Geometry::DEFAULT_RADIUS_DIP as f32).max(1.)
 }
 
 pub(super) fn paint(pixels: &mut [u32], frame: &Frame, background: Background) {

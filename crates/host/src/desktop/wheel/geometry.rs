@@ -13,11 +13,16 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
+    // Visible radii of LesTool's medium wheel, in logical pixels at 96 DPI.
+    pub(super) const DEFAULT_RADIUS_DIP: i32 = 225;
+    const CENTER_RADIUS_DIP: i32 = 27;
+    const INNER_RADIUS_DIP: i32 = 129;
+
     pub fn place(start: Point, work: [i32; 4], dpi: u32) -> Option<Self> {
         let [left, top, right, bottom] = work;
         // Even a cardinal outward drag needs reachable pixels beyond the drawn circle.
         let extension = dip(16, dpi);
-        let radius = dip(174, dpi)
+        let radius = dip(Self::DEFAULT_RADIUS_DIP, dpi)
             .min(right.checked_sub(left)?.checked_sub(1)? / 2 - extension)
             .min(bottom.checked_sub(top)?.checked_sub(1)? / 2 - extension);
         if radius < dip(48, dpi) {
@@ -39,10 +44,15 @@ impl Geometry {
     }
 
     pub fn middle(&self) -> i32 {
-        self.radius * 29 / 100
+        self.scaled_dip(Self::CENTER_RADIUS_DIP)
     }
     pub fn inner(&self) -> i32 {
-        self.radius * 63 / 100
+        self.scaled_dip(Self::INNER_RADIUS_DIP)
+    }
+
+    // Scale a nominal dimension to the drawn disk, including when the work area shrinks it.
+    pub(super) fn scaled_dip(&self, dip: i32) -> i32 {
+        (self.radius * dip + Self::DEFAULT_RADIUS_DIP / 2) / Self::DEFAULT_RADIUS_DIP
     }
 
     /// Center offset of a direction marker on the inner, outer or extension ring.
@@ -215,7 +225,7 @@ mod m4_tests {
     use super::*;
     #[test]
     fn odd_work_area_preserves_a_radius_that_fits_exactly() {
-        for (width, radius) in [(381, 174), (129, 48)] {
+        for (width, radius) in [(483, 225), (381, 174), (129, 48)] {
             let reach = radius + 16;
             let work = [-width, 0, 0, width];
             let g = Geometry::place(Point(-1, 0), work, 96).unwrap();
@@ -229,20 +239,20 @@ mod m4_tests {
     fn all_slots_and_monitor_geometry() {
         // Hard-coded physical bounds also check the DIP conversion and the last
         // reachable pixel on the right and bottom of each monitor's work area.
-        for (work, dpi, radius, min, max) in [
+        for (work, dpi, radii, min, max) in [
             (
                 [0, 0, 1920, 1040],
                 96,
-                174,
-                Point(190, 190),
-                Point(1729, 849),
+                (27, 129, 225),
+                Point(241, 241),
+                Point(1678, 798),
             ),
             (
                 [-2560, -360, 0, 1040],
                 144,
-                261,
-                Point(-2275, -75),
-                Point(-286, 754),
+                (41, 194, 338),
+                Point(-2198, 2),
+                Point(-363, 677),
             ),
         ] {
             let [left, top, right, bottom] = work;
@@ -266,7 +276,7 @@ mod m4_tests {
                     let g = Geometry::place(start, work, dpi).unwrap();
                     assert_eq!(g.center, expected, "start={start:?}");
                     assert_eq!(g.relocated, expected != start);
-                    assert_eq!(g.radius, radius);
+                    assert_eq!((g.middle(), g.inner(), g.radius), radii);
                     assert_eq!(g.hit(g.center), None);
                     if g.relocated {
                         let mut phase = Phase::Opening;
@@ -292,7 +302,7 @@ mod m4_tests {
                 }
             }
             println!(
-                "work={work:?} dpi={dpi} nearest_center_bounds={min:?}..={max:?} physical_radius={radius} placements={placements} slots_each=24"
+                "work={work:?} dpi={dpi} nearest_center_bounds={min:?}..={max:?} physical_radii={radii:?} placements={placements} slots_each=24"
             );
         }
     }

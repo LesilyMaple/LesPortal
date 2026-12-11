@@ -7,7 +7,6 @@ use gpui_kit::{
     App, ClickEvent, Div, FontWeight, Hsla, MouseButton, PathBuilder, Pixels, Point, Window,
     canvas, div, point, prelude::*, px,
 };
-use lesportal_ui::zh;
 pub(super) use slots::{
     DIRECTIONS, RINGS, SlotInfo, describe_slot, describe_slots, entry_title, position, scope_name,
     unavailable_title,
@@ -308,7 +307,10 @@ pub(super) fn render_board(
                 .rounded_full()
                 .border_1()
                 .border_color(line)
-                .when(border_radius == radius, |circle| circle.bg(surface)),
+                .when(border_radius == radius, |circle| circle.bg(surface))
+                .when(border_radius == geometry.middle(), |circle| {
+                    circle.bg(theme.foreground.opacity(0.08))
+                }),
         );
     }
     board = board.child(layer);
@@ -316,22 +318,8 @@ pub(super) fn render_board(
     let font = 14. * text_scale;
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
-    let center_width = (geometry.middle() as f32 * 2. - 8.).max(1.);
-    board = board.child(
-        at_center(half, half, center_width, center_width)
-            .child(
-                Label::new(scope_name(scope).to_owned())
-                    .truncate()
-                    .text_size(px(font))
-                    .text_color(fg),
-            )
-            .child(
-                Label::new(zh!("wheel.runtime.releaseCancel"))
-                    .truncate()
-                    .text_size(px(font))
-                    .text_color(muted),
-            ),
-    );
+    // Neighboring inner labels are separated by this diagonal component on at least one axis.
+    let inner_label_span = geometry.slot_offset(1, 0).0 as f32;
     for slot in slots {
         let offset = geometry.slot_offset(slot.slot, ARROW_OFFSET);
         let x = half + offset.0 as f32;
@@ -365,9 +353,14 @@ pub(super) fn render_board(
                     ),
             );
         } else if slot.binding.is_some() {
-            let width = radius as f32 * if slot.slot < 8 { 0.31 } else { 0.36 };
+            let height = (radius as f32 * 0.28).min(2.5 * font);
+            let (width, height) = if slot.slot < 8 {
+                (inner_label_span, height.min(inner_label_span))
+            } else {
+                (radius as f32 * 0.36, height)
+            };
             board = board.child(
-                at_center(x, y, width, (radius as f32 * 0.28).min(2.5 * font)).child(
+                at_center(x, y, width, height).child(
                     Label::new(slot.short_title.clone())
                         .w_full()
                         .text_size(px(font))
