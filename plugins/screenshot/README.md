@@ -114,3 +114,9 @@ python plugins\screenshot\package.py --output target\screenshot-packages\local-0
 | Microsoft ONNX Runtime 1.29.0 CPU x64 | 运行前身使用的 ONNX 模型，识别时按需创建进程。无需用户安装 Python、.NET、GPU 驱动组件或推理服务 | 微软官方包，MIT，另附上游第三方声明。NuGet 登记的本版本发布日期为 2026-08-12。[官方包](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.29.0) |
 | Microsoft Visual C++ Runtime 14.44.35112 | ONNX Runtime 在干净 Windows 系统上的动态链接依赖，随识别资源分发其所需的四个 x64 运行库 | 微软 VS 2022 VC143 可再发行组件，使用微软运行库许可证。脚本按该版本逐文件校验。[可再发行清单](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution) · [许可](https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/) |
 | FFmpeg 9.0.2，Gyan Windows x64 essentials 构建 | 区域采集、H.264 硬编与软件回退、分段合并和预览解码。锁定与 LesTool 相同的可执行文件，插件按绝对路径启动 | Gyan 将该构建标为 GPLv3，保留 9.0.2 归档及 SHA-256；站点于 2026-11-20 发布 9.1。随包上游 README 记录源码提交、构建选项及外部库版本。[Windows 构建与维护](https://www.gyan.dev/ffmpeg/builds/) · [对应 FFmpeg 源码](https://github.com/FFmpeg/FFmpeg/commit/946fcce07b) |
+
+### 录屏组件的对应源码
+
+截图 0.4.7 完整版使用 Gyan 的 `ffmpeg-9.0.2-essentials_build.zip`。原始 ZIP 的 SHA-256 为 `60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba`。插件中的 `assets/media/ffmpeg.exe` 为 105423872 字节，SHA-256 为 `3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec`。[上游发行档](https://github.com/GyanD/codexffmpeg/releases/tag/9.0.2)
+
+上游 README 指向 FFmpeg 主仓库修订 `946fcce07b6dcd0331c8cc609192aeff5e1924f8`。这份静态构建还包含 x264 等外部库。准备公开分发时，请将每个实际使用的源码版本、补丁和构建脚本与该可执行文件对应，并在 Release 附件中注明源码获取位置。上游维护者要求索取这份构建材料时使用项目正式邮箱，并附应用与项目组织链接。[FFmpeg 源码快照](https://github.com/FFmpeg/FFmpeg/tree/946fcce07b6dcd0331c8cc609192aeff5e1924f8) · [该构建的源码申请说明](https://github.com/GyanD/codexffmpeg/issues/260) · [FFmpeg 发行许可说明](https://ffmpeg.org/legal.html)
