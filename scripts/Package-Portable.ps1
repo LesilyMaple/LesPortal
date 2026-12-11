@@ -98,7 +98,7 @@ try {
     # generation and atomically switch the small pointer without touching earlier files.
     $published = $out
     if (-not (Test-Path -LiteralPath $out)) {
-        $metadata = @{format='lesportal.portable-release/1';milestone=$Milestone;directory='.'} | ConvertTo-Json
+        $metadata = @{format='lesportal.portable-release/1';milestone=$Milestone;directory='.';hostLicense='LICENSE'} | ConvertTo-Json
         [IO.File]::WriteAllText((Join-Path $stage $pointerName), $metadata)
         [IO.Directory]::Move($stage,$out)
     } else {
@@ -121,7 +121,7 @@ try {
         $version = ([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + [guid]::NewGuid().ToString('N'))
         $relative = "LesPortal-releases/$version"
         $published = Join-Path $versions $version
-        $metadata = @{format='lesportal.portable-release/1';milestone=$Milestone;directory=$relative} | ConvertTo-Json
+        $metadata = @{format='lesportal.portable-release/1';milestone=$Milestone;directory=$relative;hostLicense='LICENSE'} | ConvertTo-Json
         $pointerWork = [IO.Path]::Combine($out, ('.lesportal-pointer-' + [guid]::NewGuid().ToString('N')))
         [void][IO.Directory]::CreateDirectory($pointerWork)
         try {

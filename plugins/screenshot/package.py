@@ -101,6 +101,7 @@ def package_host(binary_dir, output):
         ready = Path(scratch) / archive.name
         with zipfile.ZipFile(ready, "x", zipfile.ZIP_DEFLATED, compresslevel=6) as out:
             out.write(binary_dir / "lesportal-host.exe", "lesportal-host.exe")
+            out.write(ROOT / "LICENSE", "LICENSE")
         os.rename(ready, archive)
     print(f"{digest(archive)}  {archive}")
 

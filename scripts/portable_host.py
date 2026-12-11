@@ -9,6 +9,9 @@ import tempfile
 import zipfile
 
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
 def package_inputs(selection, binary_dir, work):
     document = json.loads(selection.read_text(encoding="utf-8-sig"))
     if not isinstance(document, dict) or document.keys() != {"plugins"} or not isinstance(document["plugins"], list):
@@ -41,7 +44,7 @@ def package_inputs(selection, binary_dir, work):
 
 
 def workstation_paths(selection, binary_dir):
-    roots = {Path(__file__).resolve().parents[1], Path.home(), binary_dir, selection.parent}
+    roots = {ROOT, Path.home(), binary_dir, selection.parent}
     roots.update(Path(os.environ[k]).resolve() for k in ("CARGO_HOME", "RUSTUP_HOME", "TEMP") if os.environ.get(k))
     patterns = set()
     for root in roots:
@@ -66,12 +69,13 @@ def check_member(path, name, patterns):
 
 def build(host, selection, destination):
     patterns = workstation_paths(selection, host.parent)
-    check_member(host, host.name, patterns)
+    members = [(host, "lesportal-host.exe"), (ROOT / "LICENSE", "LICENSE")]
+    for file, name in members:
+        check_member(file, name, patterns)
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".portable-host-") as temporary:
         work = Path(temporary)
         inputs = package_inputs(selection, host.parent, work)
         payload = work / "payload"
-        members = [(host, "lesportal-host.exe")]
         if inputs:
             order = work / "install.json"
             order.write_text(json.dumps(inputs, ensure_ascii=False), encoding="utf-8")

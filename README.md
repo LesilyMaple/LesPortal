@@ -28,7 +28,7 @@ cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc
 }
 ```
 
-已有完整插件 ZIP 时，可将 `manifest` 替换为 `package` 并填写 ZIP 的相对路径。两种来源都经过 Host 插件包校验和安装登记。空清单 `{"plugins":[]}` 生成仅含 Host 的平台 ZIP。清单仅设置包的启用状态，后台服务仍由用户单独授权，系统通知默认关闭。
+已有完整插件 ZIP 时，可将 `manifest` 替换为 `package` 并填写 ZIP 的相对路径。两种来源都经过 Host 插件包校验和安装登记。下方命令会将项目的 `LICENSE` 放入便携 ZIP 根目录。空清单 `{"plugins":[]}` 生成空白平台，解压后只有 `lesportal-host.exe` 和 `LICENSE`。清单仅设置包的启用状态，后台服务仍由用户单独授权，系统通知默认关闭。
 
 在已加载 x64 MSVC 环境的仓库根目录执行下列命令。构建沿用项目固定的工具链并读取离线依赖缓存，打包脚本还使用 Python 3。
 
@@ -36,7 +36,7 @@ cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Portable.ps1 -Milestone M4 -Build
 ```
 
-脚本打印本次发行目录和 SHA-256。取该目录中的 `LesPortal-M4-win-x64.zip`，解压到新的可写目录。从托盘完全退出此前运行的 Host，再打开解压得到的 `lesportal-host.exe`。预装包使用全新生成的安装数据库。打包时只归档 Host、选中的受管插件和初始化所需内容。
+脚本打印本次发行目录和 SHA-256。取该目录中的 `LesPortal-M4-win-x64.zip`，解压到新的可写目录。从托盘完全退出此前运行的 Host，再打开解压得到的 `lesportal-host.exe`。有预装插件时，打包脚本会为选中的插件生成全新的安装数据库，并将受管插件及初始化所需内容加入 ZIP。
 
 ## Debug 便携版与插件热升级
 
