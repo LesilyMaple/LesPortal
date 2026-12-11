@@ -251,7 +251,7 @@ impl LibraryWindow {
                     .gap_2()
                     .child(Icon::default().path("icons/layout-dashboard.svg").size_5())
                     .when(!compact, |v| {
-                        v.child(Label::new("LesPortal").text_size(main_style::CARD_TITLE))
+                        v.child(Label::new(self.title).text_size(main_style::CARD_TITLE))
                     }),
             )
             .child(

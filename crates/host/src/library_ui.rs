@@ -49,6 +49,7 @@ use crate::session::{ExecutionState, ForceStopState, SessionPhase};
 const SCROLLBAR_GUTTER: gpui_kit::Pixels = gpui_kit::px(20.);
 
 pub(crate) struct LibraryWindow {
+    title: &'static str,
     surfaces: crate::main_style::Surfaces,
     palette: Option<(
         gpui_kit::AnyWindowHandle,
@@ -114,7 +115,12 @@ pub(crate) struct LibraryWindow {
 }
 
 impl LibraryWindow {
-    pub fn new(connection: Connection, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        connection: Connection,
+        title: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (tray_tx, tray_rx) = async_channel::unbounded();
         let (open_tx, open_rx) = async_channel::bounded(1);
         let (wheel_tx, wheel_rx) = async_channel::unbounded();
@@ -417,6 +423,7 @@ impl LibraryWindow {
         })
         .detach();
         Self {
+            title,
             palette: None,
             wheel_editor: None,
             desktop_settings,

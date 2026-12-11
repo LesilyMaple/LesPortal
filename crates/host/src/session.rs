@@ -1299,10 +1299,7 @@ fn spawn_plugin(
             "包入口不是绝对路径",
         ));
     }
-    let appearance = std::env::current_exe()?
-        .with_file_name("data")
-        .join("platform")
-        .join("appearance.json");
+    let appearance = crate::portable::Portable::appearance_file()?;
     let host_pid = process::id().to_string();
     let generation = identity.generation.to_string();
     let mut env = vec![

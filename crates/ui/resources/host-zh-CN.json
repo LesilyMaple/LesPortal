@@ -83,6 +83,7 @@
   "host.instance.startupError": "无法启动或唤起 LesPortal。\n\n{}",
   "host.instance.waitTimeout": "已有 LesPortal 正在启动或退出，主窗口尚未就绪。请稍后重试。",
   "host.instance.noReply": "已有 LesPortal 未确认唤起请求。请检查其响应状态和运行权限。",
+  "host.instance.switchPortable": "另一种模式的 LesPortal 已在运行。请从托盘完全退出当前 Host，再打开要使用的便携版。",
   "host.shell.trayManage": "显示插件管理\u0000",
   "host.shell.triggers": "触发源",
   "host.shell.plugins": "插件设置",

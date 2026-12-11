@@ -68,12 +68,22 @@ impl Drop for Primary {
     }
 }
 
-pub(crate) fn acquire_or_activate() -> io::Result<Option<Primary>> {
+pub(crate) fn acquire_or_activate(debug: bool) -> io::Result<Option<Primary>> {
     let name = instance_name()?;
-    let message = unsafe { RegisterWindowMessageW(name.as_ptr()) };
-    if message == 0 {
+    let mut debug_name = name[..name.len() - 1].to_vec();
+    debug_name.extend(".DebugPortable".encode_utf16().chain(Some(0)));
+    let regular_message = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+    let debug_message = unsafe { RegisterWindowMessageW(debug_name.as_ptr()) };
+    if regular_message == 0 || debug_message == 0 {
         return Err(io::Error::last_os_error());
     }
+    // Keep a single owner of the global shortcuts and wheel hook. A development
+    // launch must never silently send its user into the production plugin manager.
+    let (message, other_message) = if debug {
+        (debug_message, regular_message)
+    } else {
+        (regular_message, debug_message)
+    };
     let raw = unsafe {
         CreateMutexExW(
             null(),
@@ -101,9 +111,16 @@ pub(crate) fn acquire_or_activate() -> io::Result<Option<Primary>> {
         }
         let mut search = MainWindowSearch {
             message,
+            other_message,
+            other_running: false,
             hwnd: null_mut(),
         };
         unsafe { EnumWindows(Some(find_main_window), ptr::from_mut(&mut search) as LPARAM) };
+        if search.other_running {
+            return Err(io::Error::other(lesportal_ui::zh!(
+                "host.instance.switchPortable"
+            )));
+        }
         if !search.hwnd.is_null() {
             match activate(search.hwnd, message) {
                 Ok(()) => return Ok(None),
@@ -125,6 +142,8 @@ pub(crate) fn acquire_or_activate() -> io::Result<Option<Primary>> {
 
 struct MainWindowSearch {
     message: u32,
+    other_message: u32,
+    other_running: bool,
     hwnd: HWND,
 }
 
@@ -132,6 +151,10 @@ unsafe extern "system" fn find_main_window(hwnd: HWND, data: LPARAM) -> BOOL {
     let search = unsafe { &mut *(data as *mut MainWindowSearch) };
     if is_main_window(hwnd, search.message) {
         search.hwnd = hwnd;
+        return 0;
+    }
+    if is_main_window(hwnd, search.other_message) {
+        search.other_running = true;
         return 0;
     }
     1

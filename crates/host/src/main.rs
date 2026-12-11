@@ -7,6 +7,7 @@ mod library_ui;
 mod main_style;
 mod platform_log;
 mod plugin_process;
+mod portable;
 mod private_data;
 mod session;
 mod single_instance;
@@ -96,7 +97,9 @@ fn development_path() -> io::Result<Option<PathBuf>> {
 
 fn run() -> io::Result<()> {
     let development = development_path()?;
-    let Some(primary) = single_instance::acquire_or_activate().inspect_err(|error| {
+    let portable = portable::Portable::current()?;
+    let debug = development.is_none() && portable.debug;
+    let Some(primary) = single_instance::acquire_or_activate(debug).inspect_err(|error| {
         lesportal_ui::show_startup_error(&format!(
             lesportal_ui::zh!("host.instance.startupError"),
             error
@@ -116,16 +119,21 @@ fn run() -> io::Result<()> {
             (Some(supervisor), None, Launch::Development(example))
         }
         None => {
-            let exe = env::current_exe()?;
-            let root = exe
-                .parent()
-                .ok_or_else(|| io::Error::other("找不到便携目录"))?;
-            let (library, connection) = LibraryService::open(root.to_owned())?;
+            let (library, connection) = if debug {
+                LibraryService::open_debug(
+                    portable.profile(),
+                    portable.directory.join("plugin-updates"),
+                )?
+            } else {
+                LibraryService::open(portable.profile())?
+            };
             (None, Some(library), Launch::Platform(connection))
         }
     };
     let mode = if supervisor.is_some() {
         "development"
+    } else if debug {
+        "debug-portable"
     } else {
         "platform"
     };
@@ -152,8 +160,13 @@ fn run() -> io::Result<()> {
                 )
                 .map(|(handle, _)| handle),
                 Launch::Platform(connection) => {
-                    lesportal_ui::open_window("LesPortal", options, cx, |window, cx| {
-                        cx.new(|cx| LibraryWindow::new(connection, window, cx))
+                    let title = if debug {
+                        "LesPortal Debug"
+                    } else {
+                        "LesPortal"
+                    };
+                    lesportal_ui::open_window(title, options, cx, |window, cx| {
+                        cx.new(|cx| LibraryWindow::new(connection, title, window, cx))
                     })
                     .map(|(handle, _)| handle)
                 }

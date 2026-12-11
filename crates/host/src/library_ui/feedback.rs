@@ -13,10 +13,7 @@ use std::{
 };
 
 fn appearance_path() -> io::Result<PathBuf> {
-    Ok(std::env::current_exe()?
-        .with_file_name("data")
-        .join("platform")
-        .join("appearance.json"))
+    crate::portable::Portable::appearance_file()
 }
 
 type SaveRequest = (Appearance, async_channel::Sender<io::Result<()>>);
