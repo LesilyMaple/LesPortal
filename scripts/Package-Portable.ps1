@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('M1','M2','M3','M4')][string]$Milestone,
     [string]$OutputDirectory,
-    [string]$PreinstallManifest = (Join-Path $PSScriptRoot 'portable-plugins.json'),
+    [string]$PreinstallManifest,
     [switch]$Build,
     [switch]$IncludeUpgradeExample,
     [switch]$IncludeSdk,
@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $PreinstallManifest) { $PreinstallManifest = Join-Path $PSScriptRoot 'portable-plugins.json' }
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root 'target'
 $cargoTarget = if ($Milestone -eq 'M1') { $target } else { Join-Path $target ($Milestone.ToLowerInvariant() + '-build\cargo') }

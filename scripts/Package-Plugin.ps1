@@ -3,10 +3,11 @@ param(
     [Parameter(Mandatory)][string]$Manifest,
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$OutputZip,
-    [string]$Sdk = (Join-Path $PSScriptRoot 'lesportal-sdk.exe'),
+    [string]$Sdk,
     [string]$DevVersion
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Sdk) { $Sdk = Join-Path $PSScriptRoot 'lesportal-sdk.exe' }
 $destination = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputZip))
 $parent = [IO.Path]::GetDirectoryName($destination)
 if ([IO.Path]::GetExtension($destination) -ine '.zip' -or -not $parent) { throw 'Specify a new .zip output file.' }
