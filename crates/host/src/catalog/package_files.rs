@@ -503,7 +503,7 @@ fn package_directory(packages: &Path, hash: &str) -> CatalogResult<PathBuf> {
 }
 
 // 稳定 ID 与版本/包散列无关，映射后的目录名不会成为 Windows 保留设备名。
-fn data_directory(plugin_data: &Path, id: &str) -> PathBuf {
+pub(super) fn data_directory(plugin_data: &Path, id: &str) -> PathBuf {
     plugin_data.join(format!("{:x}", Sha256::digest(id.as_bytes())))
 }
 

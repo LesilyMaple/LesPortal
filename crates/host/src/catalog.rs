@@ -14,6 +14,7 @@ mod wheel_tests;
 pub(crate) use panel::{NamedConfig, TargetId, script_chord};
 mod governance;
 mod package_files;
+pub(crate) mod portable;
 pub(crate) use governance::InstallPreview;
 mod process_identity;
 mod snapshot;
@@ -129,6 +130,12 @@ impl RuntimePackage {
 }
 
 impl Catalog {
+    pub(crate) fn open_debug(root: &Path) -> Result<Self, String> {
+        let _directory = package_files::ensure_directory(root)
+            .map_err(|e| format!("打开开发便携目录失败：{e}"))?;
+        Self::open(root)
+    }
+
     pub(crate) fn open(root: &Path) -> Result<Self, String> {
         Self::open_inner(root).map_err(|e| format!("打开便携插件数据失败：{e}"))
     }
