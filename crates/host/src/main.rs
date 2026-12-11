@@ -195,6 +195,9 @@ fn run() -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    if let Some(result) = catalog::portable::prepare_command(env::args_os().skip(1)) {
+        return result;
+    }
     match run() {
         Ok(()) => {
             host_log(format_args!("event=host_exited exit_code=0"));
