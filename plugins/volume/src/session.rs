@@ -62,7 +62,7 @@ impl Drop for Session<'_> {
 
 impl<'a> Session<'a> {
     fn connect(events: &'a Sender<Event>) -> io::Result<Self> {
-        let manifest = Manifest::parse(include_bytes!("../package/manifest.json"))?;
+        let manifest = Manifest::parse_embedded(include_bytes!("../package/manifest.json"))?;
         let host_pid = env_value("LESPORTAL_HOST_PID")?
             .parse()
             .map_err(io::Error::other)?;

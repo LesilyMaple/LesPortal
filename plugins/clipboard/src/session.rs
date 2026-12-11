@@ -25,7 +25,7 @@ fn var(key: &str) -> io::Result<String> {
 }
 
 pub fn run(events: &Sender<UiEvent>, actions: mpsc::Receiver<UiAction>) -> io::Result<()> {
-    let manifest = Manifest::parse(include_bytes!("../package/manifest.json"))?;
+    let manifest = Manifest::parse_embedded(include_bytes!("../package/manifest.json"))?;
     let host_pid: u32 = var("LESPORTAL_HOST_PID")?
         .parse()
         .map_err(io::Error::other)?;

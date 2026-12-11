@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -109,10 +110,15 @@ def main():
     parser.add_argument("--with-host", action="store_true", help="同时归档本次兼容 Host")
     parser.add_argument("--stage", choices=DESCRIPTIONS, type=int, action="append",
                         help="选择累计发行阶段，可多次指定；默认生成全部四期")
+    parser.add_argument("--dev-version", help="与本次开发编译对应的版本，用于第四期完整包")
     parser.add_argument("--bin", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--media", type=Path, default=DEFAULT_MEDIA)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if args.dev_version is not None and (
+        args.stage != [max(DESCRIPTIONS)] or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\+dev", args.dev_version)
+    ):
+        parser.error("--dev-version 需要 --stage 4，版本格式为 x.y.z+dev")
     template = json.loads((PLUGIN / "package/manifest.json").read_text(encoding="utf-8"))
     with (PLUGIN / "Cargo.toml").open("rb") as source:
         latest = tomllib.load(source)["package"]["version"]
@@ -121,7 +127,7 @@ def main():
         raise ValueError("第一期清单与完整版 Cargo 版本必须使用相同的发行补丁号")
     args.output.mkdir(parents=True, exist_ok=True)
     for stage in dict.fromkeys(args.stage or DESCRIPTIONS):
-        manifest = dict(template, version=f"0.{stage}.{patch}", description=DESCRIPTIONS[stage])
+        manifest = dict(template, version=args.dev_version or f"0.{stage}.{patch}", description=DESCRIPTIONS[stage])
         build_package(stage, manifest, args.bin.resolve(), args.media.resolve(), args.output.resolve())
     if args.with_host:
         package_host(args.bin.resolve(), args.output.resolve())

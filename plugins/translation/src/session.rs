@@ -118,7 +118,7 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     fn connect(events: &'a Sender<UiEvent>, actions: mpsc::Receiver<UiAction>) -> io::Result<Self> {
-        let manifest = Manifest::parse(include_bytes!("../package/manifest.json"))?;
+        let manifest = Manifest::parse_embedded(include_bytes!("../package/manifest.json"))?;
         let host = setting("LESPORTAL_HOST_PID")?
             .parse()
             .map_err(io::Error::other)?;

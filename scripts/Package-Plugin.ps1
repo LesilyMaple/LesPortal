@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Manifest,
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$OutputZip,
-    [string]$Sdk = (Join-Path $PSScriptRoot 'lesportal-sdk.exe')
+    [string]$Sdk = (Join-Path $PSScriptRoot 'lesportal-sdk.exe'),
+    [string]$DevVersion
 )
 $ErrorActionPreference = 'Stop'
 $destination = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputZip))
@@ -15,7 +16,9 @@ $temp = Join-Path $parent ('.lesportal-plugin-' + [guid]::NewGuid().ToString('N'
 [void][IO.Directory]::CreateDirectory($temp)
 try {
     $payload = Join-Path $temp 'package'
-    & $Sdk package $Manifest $Executable $payload
+    $versionOption = @()
+    if ($DevVersion) { $versionOption = @('--dev-version', $DevVersion) }
+    & $Sdk package $Manifest $Executable $payload @versionOption
     if ($LASTEXITCODE -ne 0) { throw 'SDK contract gate rejected the plugin.' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $temp 'plugin.zip'

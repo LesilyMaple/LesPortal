@@ -155,8 +155,15 @@ fn write(root: &Path, name: &Path, data: &[u8]) -> io::Result<()> {
     }
     fs::write(p, data)
 }
-fn package(manifest: &Path, exe: &Path, out: &Path) -> io::Result<()> {
-    let (m, bytes) = checked(manifest)?;
+fn package(manifest: &Path, exe: &Path, out: &Path, dev_version: Option<&str>) -> io::Result<()> {
+    let (mut m, mut bytes) = checked(manifest)?;
+    if let Some(version) = dev_version {
+        // Preserve optional fields, extensions and the resource root of the original manifest.
+        let mut document = lesportal_protocol::parse_json(&bytes)?;
+        document["version"] = version.into();
+        bytes = serde_json::to_vec_pretty(&document).map_err(io::Error::other)?;
+        m = Manifest::parse(&bytes)?;
+    }
     let entry = entry_path(&m.entrypoint)?;
     let mut program = executable(exe)?;
     new_directory(out, |stage| {
@@ -207,7 +214,15 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         [cmd, manifest, exe, out] if cmd == "package" => {
-            package(Path::new(manifest), Path::new(exe), Path::new(out))
+            package(Path::new(manifest), Path::new(exe), Path::new(out), None)
+        }
+        [cmd, manifest, exe, out, flag, version] if cmd == "package" && flag == "--dev-version" => {
+            package(
+                Path::new(manifest),
+                Path::new(exe),
+                Path::new(out),
+                Some(string(version)?),
+            )
         }
         [cmd, pkg, action, input, logs, rest @ ..]
             if cmd == "simulate"

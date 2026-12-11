@@ -206,8 +206,14 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
     let supported_patch = env!("CARGO_PKG_VERSION_PATCH")
         .parse::<u64>()
         .map_err(Error::other)?;
-    let (series, _) = manifest
-        .version
+    // The development packager builds the complete edition and stamps its exact
+    // version into the binary. Production editions retain their phase/patch check.
+    let edition = if option_env!("LESPORTAL_DEV_PLUGIN_VERSION") == Some(manifest.version.as_str()) {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        &manifest.version
+    };
+    let (series, _) = edition
         .rsplit_once('.')
         .filter(|(_, patch)| patch.parse::<u64>().is_ok_and(|p| p <= supported_patch))
         .ok_or_else(|| Error::other("截图包补丁版本不匹配"))?;

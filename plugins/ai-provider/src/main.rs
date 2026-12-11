@@ -277,7 +277,7 @@ impl Session {
 }
 
 fn main() -> io::Result<()> {
-    let manifest = Manifest::parse(include_bytes!("../package/manifest.json"))?;
+    let manifest = Manifest::parse_embedded(include_bytes!("../package/manifest.json"))?;
     let var = |name| env::var(name).map_err(Error::other);
     let pipe = connect_client(
         &var("LESPORTAL_PIPE_NAME")?,

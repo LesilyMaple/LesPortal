@@ -566,6 +566,17 @@ impl Manifest {
             .contains(&semver_at(version, "/hostApi")?, "/hostApi")
     }
 
+    /// The plugin registers its compiled contract during the handshake. Development
+    /// builds stamp the same version into this contract and the package manifest.
+    pub fn parse_embedded(bytes: &[u8]) -> io::Result<Self> {
+        let mut manifest = Self::parse(bytes)?;
+        if let Some(version) = option_env!("LESPORTAL_DEV_PLUGIN_VERSION") {
+            semver_at(version, "/version")?;
+            manifest.version = version.to_owned();
+        }
+        Ok(manifest)
+    }
+
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(at("/", "清单超过 256 KiB"));

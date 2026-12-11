@@ -318,7 +318,7 @@ impl<'a> ActionContext<'a> {
 }
 
 pub fn serve(bytes: &[u8], mut plugin: impl Plugin) -> io::Result<()> {
-    let manifest = Manifest::parse(bytes)?;
+    let manifest = Manifest::parse_embedded(bytes)?;
     let host = env_value("LESPORTAL_HOST_PID")?
         .parse()
         .map_err(|_| invalid("Host PID 无效"))?;
