@@ -6,7 +6,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $portable = Join-Path $root 'target\debug-portable'
 $entry = Join-Path $portable 'lesportal-debug.exe'
 if ($Build -or -not [IO.File]::Exists($entry)) {
-    $target = Join-Path $root 'target\m4-build\cargo'
+    $target = Join-Path $root 'target\dev-plugin-build\cargo'
     & cargo build --manifest-path (Join-Path $root 'Cargo.toml') --release --locked --target x86_64-pc-windows-msvc --target-dir $target -p lesportal-host --bin lesportal-host
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the development Host.' }
     $binary = Join-Path $target 'x86_64-pc-windows-msvc\release\lesportal-host.exe'
