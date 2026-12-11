@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-const LIMIT: u64 = MAX_EXECUTABLE_BYTES + MAX_TOTAL_RESOURCE_BYTES + 8 * 1024 * 1024;
+pub(super) const LIMIT: u64 = MAX_EXECUTABLE_BYTES + MAX_TOTAL_RESOURCE_BYTES + 8 * 1024 * 1024;
 fn u16at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
 }

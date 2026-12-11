@@ -41,6 +41,25 @@ pub(crate) struct UpgradeView {
     pub phase: UpgradePhase,
     pub detail: String,
     force_attempt: u64,
+    pub(super) debug_archive: Option<String>,
+}
+
+impl UpgradeView {
+    pub(super) fn debug_preview(
+        preview: UpgradePreview,
+        digest: String,
+        token: String,
+        detail: String,
+    ) -> Self {
+        Self {
+            token,
+            preview: Some(preview),
+            phase: UpgradePhase::Preview,
+            detail,
+            force_attempt: 0,
+            debug_archive: Some(digest),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,6 +276,7 @@ impl Library {
                 phase: UpgradePhase::Inspecting,
                 detail: "正在读取本地候选包；旧版仍可使用。".into(),
                 force_attempt: 0,
+                debug_archive: None,
             },
         );
         self.state.imported = Some((self.state.completed, id.clone()));
@@ -301,7 +321,12 @@ impl Library {
             was_cold: !self.live.contains_key(&id) && !self.start_on_enable(&id),
             ..Default::default()
         };
-        flow.submit(move || store.begin_upgrade(&preview, old).map(JobOutput::Begun));
+        let digest = self.state.upgrades[&id].debug_archive.clone();
+        flow.submit(move || {
+            store
+                .begin_upgrade(&preview, old, digest.as_deref())
+                .map(JobOutput::Begun)
+        });
         self.upgrades.insert(id.clone(), flow);
         self.phase(
             &id,
@@ -311,8 +336,16 @@ impl Library {
         Ok("正在保存此次候选包授权，已暂停该插件的新调用。".into())
     }
 
-    pub(super) fn cancel_upgrade(&mut self, id: &str, token: &str) -> Result<String, String> {
-        if self.upgrade_view(id, token, UpgradePhase::Preview).is_ok() {
+    pub(super) fn cancel_upgrade(
+        &mut self,
+        catalog: &Catalog,
+        id: &str,
+        token: &str,
+    ) -> Result<String, String> {
+        if let Ok(view) = self.upgrade_view(id, token, UpgradePhase::Preview) {
+            if let Some(digest) = &view.debug_archive {
+                catalog.finish_debug_archive(digest, Some(id), "cancelled", token)?;
+            }
             self.state.upgrades.remove(id);
             self.upgrades.remove(id);
             return Ok("已取消候选预览，原安装继续使用。".into());
@@ -431,6 +464,7 @@ impl Library {
                     phase: UpgradePhase::RollingBack,
                     detail: "发现未完成的升级，正在核对已提交版本和恢复点。".into(),
                     force_attempt: 0,
+                    debug_archive: None,
                 },
             );
             self.upgrades.insert(
@@ -947,6 +981,16 @@ impl Library {
             },
             detail,
         );
+        if let Some(digest) = &self.state.upgrades[id].debug_archive {
+            let status = if committed {
+                "completed"
+            } else {
+                "rolled_back"
+            };
+            if let Err(error) = catalog.log_debug_update(digest, Some(id), status, &flow.op) {
+                self.state.notice = Some(Err(format!("已完成版本处理，写入开发诊断失败：{error}")));
+            }
+        }
         self.state.issues.remove(id);
         flow.observing = false;
         Ok(true)
@@ -964,6 +1008,18 @@ impl Library {
             "event=plugin_upgrade_error plugin_id={id:?} operation={} phase={phase:?} error={reason:?}",
             flow.op
         ));
+        if let Some(digest) = &self.state.upgrades[id].debug_archive {
+            let detail = crate::catalog::debug_updates::diagnostic(&reason);
+            let result = catalog.finish_debug_archive(
+                digest,
+                Some(id),
+                "upgrade_failed",
+                &format!("{phase:?} operation={} {detail}", flow.op),
+            );
+            if let Err(error) = result {
+                reason.push_str(&format!("；写入开发升级诊断失败：{error}"));
+            }
+        }
         match phase {
             UpgradePhase::Inspecting => {
                 self.phase(
@@ -988,10 +1044,15 @@ impl Library {
                     if let Some(original) = self.live.get(id) {
                         original.allow_new_executions();
                     }
+                    let phase = if self.state.upgrades[id].debug_archive.is_some() {
+                        UpgradePhase::RolledBack
+                    } else {
+                        UpgradePhase::Preview
+                    };
                     self.phase(
                         id,
-                        UpgradePhase::Preview,
-                        format!("候选授权未完成。{reason}"),
+                        phase,
+                        format!("候选授权未完成，原版可继续使用。{reason}"),
                     );
                     flow.observing = false;
                 }

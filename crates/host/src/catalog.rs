@@ -2,6 +2,7 @@
 pub(crate) mod activity;
 pub(crate) mod ai;
 mod archive;
+pub(crate) mod debug_updates;
 mod entrypoints;
 pub(crate) use entrypoints::EntrypointPreferences;
 mod panel;

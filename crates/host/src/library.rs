@@ -16,6 +16,7 @@ mod governance;
 mod upgrade;
 pub(crate) use governance::GovernanceCommand;
 mod activity;
+mod debug_updates;
 mod diagnostics;
 mod exit;
 pub(crate) use activity::{ActivityCommand, SelectionTrigger};
@@ -251,6 +252,14 @@ pub(crate) struct LibraryService {
 
 impl LibraryService {
     pub fn open(root: PathBuf) -> io::Result<(Self, Connection)> {
+        Self::open_platform(root, None)
+    }
+
+    pub fn open_debug(profile: PathBuf, inbox: PathBuf) -> io::Result<(Self, Connection)> {
+        Self::open_platform(profile, Some(inbox))
+    }
+
+    fn open_platform(root: PathBuf, inbox: Option<PathBuf>) -> io::Result<(Self, Connection)> {
         let platform_dir = root.join("data").join("platform");
         let (commands, requests) = mpsc::channel();
         let (updates, stream) = async_channel::bounded(1);
@@ -258,7 +267,13 @@ impl LibraryService {
             .name("plugin-library".into())
             .spawn(move || {
                 let mut library = Library::default();
-                match Catalog::open(&root).and_then(|catalog| {
+                let catalog = if let Some(inbox) = inbox {
+                    library.debug_updates = Some(debug_updates::Inbox::new(inbox));
+                    Catalog::open_debug(&root)
+                } else {
+                    Catalog::open(&root)
+                };
+                match catalog.and_then(|catalog| {
                     catalog.reopen_tasks().map_err(|e| e.to_string())?;
                     library.activity_store = Some(catalog.clone());
                     library.refresh(&catalog)?;
@@ -266,7 +281,7 @@ impl LibraryService {
                     Ok(catalog)
                 }) {
                     Ok(catalog) => {
-                        // 恢复的是用户保存的逐包授权；全新便携目录没有默认插件。
+                        // 仅启动已登记、已启用且满足后台授权的插件。
                         library.state.writable = true;
                         for package in library
                             .state
@@ -332,6 +347,7 @@ struct Library {
     // pinned by awaiting_feedback until the write succeeds or shutdown hands them off.
     history_retries: BTreeMap<String, std::time::Instant>,
     diagnostics: diagnostics::Diagnostics,
+    debug_updates: Option<debug_updates::Inbox>,
     lifecycle_retries: BTreeMap<String, std::time::Instant>,
     cleared_history: BTreeSet<String>,
     next_detail_expiry: Option<SystemTime>,
@@ -482,6 +498,7 @@ impl Library {
                 changed |= self.advance_stops(catalog);
                 changed |= self.advance_dependencies(catalog);
                 changed |= self.advance_upgrades(catalog);
+                changed |= self.poll_debug_updates(catalog);
             }
             changed |= self.advance_runtime(catalog);
             match self.diagnostics.flush(catalog, std::time::Instant::now()) {
@@ -522,6 +539,11 @@ impl Library {
             } else {
                 Duration::from_secs(15)
             };
+            let poll = self
+                .debug_updates
+                .as_ref()
+                .filter(|_| self.exit_started.is_none())
+                .map_or(poll, |inbox| poll.min(inbox.wakeup_in()));
             let wait = self
                 .history_wakeup_in()
                 .filter(|_| !updates.is_closed())
@@ -1121,7 +1143,9 @@ impl Library {
             Command::ApproveUpgrade { plugin, token } => {
                 self.approve_upgrade(catalog, plugin, &token)
             }
-            Command::CancelUpgrade { plugin, token } => self.cancel_upgrade(&plugin, &token),
+            Command::CancelUpgrade { plugin, token } => {
+                self.cancel_upgrade(catalog, &plugin, &token)
+            }
             Command::RetryUpgrade { plugin, token } => self.retry_upgrade(catalog, &plugin, &token),
             Command::ForceUpgrade(target) => self.force_upgrade(catalog, target),
             Command::Enable(id) => {

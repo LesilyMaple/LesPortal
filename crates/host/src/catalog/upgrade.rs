@@ -281,6 +281,7 @@ impl Catalog {
         &self,
         confirm: &UpgradePreview,
         old_process: Option<ProcessIdentity>,
+        debug_archive: Option<&str>,
     ) -> Result<String, String> {
         let run = || -> CatalogResult<_> {
             let staged = self.staged_upgrade(Path::new(&confirm.new_source))?;
@@ -292,6 +293,9 @@ impl Catalog {
                 return Err("插件安装、启用选择或候选内容已改变，请重新预览并确认".into());
             }
             let op = Uuid::new_v4().to_string();
+            if let Some(digest) = debug_archive {
+                super::debug_updates::record(&tx, digest, Some(id), "submitted", &op)?;
+            }
             let changed=tx.execute("INSERT INTO upgrade_operations(operation,plugin_id,phase,old_manifest,old_hash,old_source,old_generation,
                 was_enabled,new_manifest,new_hash,new_source,old_pid,old_created)
                 SELECT ?2,plugin_id,'draining',manifest,content_hash,source,data_generation,enabled,?3,?4,?5,?6,?7
