@@ -569,6 +569,7 @@ impl LibraryWindow {
                                 view.local_error = None;
                             }
                             prefs.apply(cx);
+                            let _ = view.commands.send(Command::AppearanceSaved);
                             window.refresh();
                         }
                         failure => {

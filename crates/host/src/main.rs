@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod catalog;
+mod cloud;
 mod desktop;
 mod host_update;
 mod installation;

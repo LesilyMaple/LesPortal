@@ -17,6 +17,7 @@ pub(super) enum ShellPage {
     Settings,
     AppBlacklist,
     Storage,
+    Cloud,
     About,
     Ai,
     Catalog,
@@ -29,7 +30,7 @@ impl ShellPage {
     fn settings_subpage(&self) -> bool {
         matches!(
             self,
-            Self::AppBlacklist | Self::Tasks | Self::Ai | Self::Storage | Self::About
+            Self::AppBlacklist | Self::Tasks | Self::Ai | Self::Storage | Self::Cloud | Self::About
         )
     }
 
@@ -47,6 +48,7 @@ impl ShellPage {
             Self::Settings => zh!("host.shell.preferences"),
             Self::AppBlacklist => zh!("host.blacklist.title"),
             Self::Storage => zh!("storage.title"),
+            Self::Cloud => "云同步",
             Self::About => zh!("update.title"),
             Self::Ai => lesportal_ui::zh!("host.ai.title"),
             Self::Catalog => zh!("host.shell.catalog"),
@@ -90,6 +92,8 @@ impl LibraryWindow {
     fn leave_notice(&self, cx: &gpui_kit::App) -> Option<&'static str> {
         if self.saving_form() || self.recording_edit.saving() {
             Some(zh!("platform.busy"))
+        } else if let Some(message) = self.cloud_leave_notice(cx) {
+            Some(message)
         } else if self.ai_draft_dirty(cx)
             || self.search_draft(cx).is_some()
             || self.recording_edit.dirty()
@@ -129,6 +133,7 @@ impl LibraryWindow {
             self.recording_edit = Default::default();
             self.clipboard_page = None;
             self.ai_editor = None;
+            self.cloud_page = None;
             self.uninstall_delete_data = None;
             self.force_confirmation = None;
             self.upgrade_force_confirmation = None;
@@ -455,6 +460,7 @@ impl LibraryWindow {
             ShellPage::Settings => self.platform_settings(window, cx),
             ShellPage::AppBlacklist => self.blacklist_page(window, cx),
             ShellPage::Storage => self.profile_card(cx),
+            ShellPage::Cloud => self.cloud_settings(window, cx),
             ShellPage::About => self.about_page(cx),
             ShellPage::Ai => self.ai_settings(window, cx),
             ShellPage::Tasks => self.task_center(window, cx),
@@ -556,6 +562,16 @@ impl Render for LibraryWindow {
         let viewport = if confirmation {
             content = content.child(self.activity_header(cx));
             "shell-confirmation".to_owned()
+        } else if setup && self.page == ShellPage::Cloud {
+            content =
+                content
+                    .child(design::actions().child(
+                        main_style::back_button("cloud-back-setup", "返回首次设置").on_click(
+                            cx.listener(|v, _, _, cx| v.navigate(ShellPage::Catalog, cx)),
+                        ),
+                    ))
+                    .child(self.cloud_settings(window, cx));
+            "official-cloud".to_owned()
         } else if setup {
             content = content.child(self.official_setup(cx));
             "official-setup".to_owned()
@@ -644,9 +660,10 @@ impl Render for LibraryWindow {
                         )
                     })
                     .child(scroll)
-                    .when(setup && !confirmation, |pane| {
-                        pane.child(self.setup_footer(cx))
-                    }),
+                    .when(
+                        setup && !confirmation && self.page != ShellPage::Cloud,
+                        |pane| pane.child(self.setup_footer(cx)),
+                    ),
             )
     }
 }

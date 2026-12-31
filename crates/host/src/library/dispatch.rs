@@ -1,8 +1,13 @@
 //! Synchronous command handling on the library thread. The loop owns the
 //! receiver, selection permits, timers, and the next publication boundary.
 use super::{
-    ActivityCommand, Catalog, Command, Library, LibraryState, PageFeedback, PanelCommand,
-    RuntimeCommand, Stage, WheelCommand, host_log, public_error,
+    ActivityCommand, Catalog, Command, GovernanceCommand, Library, LibraryState, PageFeedback,
+    PanelCommand, RuntimeCommand, Stage, TargetId, TranslationReadingChange, WheelCommand,
+    host_log, public_error,
+};
+use crate::{
+    catalog::wheel::{WheelBinding, WheelLayout},
+    desktop::Change,
 };
 use lesportal_protocol::clipboard::ClipboardRequest;
 use std::{sync::Arc, time::Instant};
@@ -71,7 +76,84 @@ impl Reply {
     }
 }
 
+impl LibraryState {
+    fn cloud_target(&self, target: &TargetId) -> bool {
+        target.config.is_none()
+            && target.plugin != lesportal_protocol::SCRIPT_PLUGIN
+            && self.official.installed.contains(&target.plugin)
+            && self
+                .packages
+                .iter()
+                .any(|p| p.enabled && p.manifest.plugin_id == target.plugin)
+    }
+
+    fn cloud_slot<'a>(
+        &self,
+        wheel: &'a WheelLayout,
+        scene: &str,
+        slot: u8,
+    ) -> Option<&'a WheelBinding> {
+        let binding = wheel.slots.get(scene)?.get(&slot)?.as_ref()?;
+        self.cloud_target(&binding.target).then_some(binding)
+    }
+}
+
 impl Command {
+    fn changes_cloud_preference(&self, state: &LibraryState) -> bool {
+        match self {
+            Self::Activity(ActivityCommand::Desktop(change)) => {
+                let current = &state.activity.desktop;
+                match change {
+                    Change::PanelKey(key) => *key != current.panel_key,
+                    Change::Blur(close) => *close != current.close_on_blur,
+                    Change::HomeOrder(order) => *order != current.home_order,
+                    Change::CloseMode(mode) => *mode != current.close_mode,
+                    _ => false,
+                }
+            }
+            Self::Governance(GovernanceCommand::SaveTranslationReading { change, .. }) => {
+                if !state
+                    .official
+                    .installed
+                    .contains(lesportal_protocol::TRANSLATION_PLUGIN)
+                    || !state
+                        .packages
+                        .iter()
+                        .any(|p| p.enabled && p.supports_translation_reading())
+                {
+                    return false;
+                }
+                let current = state
+                    .translation_reading
+                    .as_ref()
+                    .and_then(|v| v.as_ref().ok());
+                current.is_none_or(|prefs| match change {
+                    TranslationReadingChange::Focus(focus) => prefs.focus != *focus,
+                    TranslationReadingChange::Palette(palette) => prefs.palette != *palette,
+                })
+            }
+            Self::Governance(GovernanceCommand::SaveSetting {
+                plugin, key, value, ..
+            }) => {
+                let supported = match plugin.as_str() {
+                    "org.lesportal.quick-preview" => {
+                        !matches!(key.as_str(), "desktop" | "explorer")
+                    }
+                    "org.lesportal.smart-search" => key == "engine",
+                    _ => false,
+                };
+                supported
+                    && state.official.installed.contains(plugin)
+                    && state.packages.iter().any(|p| {
+                        p.enabled
+                            && p.manifest.plugin_id == *plugin
+                            && p.settings.get(key) != Some(value)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn record_entry_queue(&self, at: Instant) {
         match self {
             Command::Wheel(WheelCommand::Submit { .. }) => Stage::WheelQueue.record(at),
@@ -112,6 +194,57 @@ impl Command {
 }
 
 impl Library {
+    fn cloud_edited(&mut self) {
+        self.cloud.edited();
+        self.state.cloud = Arc::new(self.cloud.view.clone());
+    }
+
+    // An import or update request may just open a preview. Detect durable transitions,
+    // including background upgrades and pending uninstalls, before polling the worker.
+    pub(super) fn check_cloud_installations(&mut self) -> bool {
+        let active = self.state.packages.iter().filter(|p| {
+            p.pending_uninstall.is_none()
+                && self
+                    .state
+                    .official
+                    .installed
+                    .contains(&p.manifest.plugin_id)
+        });
+        if let Some(previous) = &self.cloud_installations
+            && active.clone().count() == previous.len()
+            && active.clone().all(|p| {
+                previous
+                    .get(&p.manifest.plugin_id)
+                    .is_some_and(|(hash, enabled)| *hash == p.content_hash && *enabled == p.enabled)
+            })
+        {
+            return false;
+        }
+        let current = active
+            .map(|p| {
+                (
+                    p.manifest.plugin_id.clone(),
+                    (p.content_hash.clone(), p.enabled),
+                )
+            })
+            .collect();
+        let Some(previous) = self.cloud_installations.replace(current) else {
+            return false;
+        };
+        for (id, (hash, _)) in previous {
+            if self
+                .cloud_installations
+                .as_ref()
+                .and_then(|map| map.get(&id))
+                .is_none_or(|(new_hash, _)| *new_hash != hash)
+            {
+                self.cloud.revoke(&id);
+            }
+        }
+        self.cloud_edited();
+        true
+    }
+
     pub(super) fn dispatch_command(
         &mut self,
         catalog: &Catalog,
@@ -162,6 +295,10 @@ impl Library {
 
         // Control messages bypass the ordinary command count and exit gate.
         match command {
+            Command::AppearanceSaved => {
+                self.cloud_edited();
+                return CommandOutcome::Publish;
+            }
             Command::SystemEnding => return CommandOutcome::SystemEnding,
             Command::Close => {
                 self.begin_exit(false);
@@ -236,6 +373,26 @@ impl Library {
     ) -> CommandOutcome {
         let page_request = reply.page_id();
         let step = command.operation();
+        // Panel controls can receive an error through their own reply while the dispatcher
+        // returns Ok. Compare committed state, never treat a submission as an edit.
+        let panel = matches!(&command, Command::Panel(
+            PanelCommand::Bind { target, .. } | PanelCommand::SetEntrypoint { target, .. }
+            | PanelCommand::Favorite { target, .. } | PanelCommand::SetIcon { target, .. }
+        ) if self.state.cloud_target(target))
+        .then(|| {
+            (
+                self.state.activity.bindings.clone(),
+                self.state.entrypoint_preferences.clone(),
+                self.state.favorites.clone(),
+                self.state.icons.clone(),
+            )
+        });
+        let wheel = matches!(
+            &command,
+            Command::Wheel(WheelCommand::Save { .. } | WheelCommand::SaveSlots { .. })
+        )
+        .then(|| self.state.wheel.clone());
+        let preference = command.changes_cloud_preference(&self.state);
         // Clipboard preferences use an existing session and reply directly
         // to its page. Only a read can start a session and change the library.
         let clipboard_preference = page_request.is_none()
@@ -269,6 +426,23 @@ impl Library {
         };
         if let Err(reason) = &result {
             crate::platform_log::record_failure(step, reason);
+        } else if preference
+            || panel.is_some_and(|(bindings, entrypoints, favorites, icons)| {
+                bindings != self.state.activity.bindings
+                    || entrypoints != self.state.entrypoint_preferences
+                    || favorites != self.state.favorites
+                    || icons != self.state.icons
+            })
+            || wheel.is_some_and(|previous| {
+                previous.scenes.iter().filter(|s| s.is_builtin()).any(|s| {
+                    (0..24).any(|slot| {
+                        self.state.cloud_slot(&previous, &s.id, slot)
+                            != self.state.cloud_slot(&self.state.wheel, &s.id, slot)
+                    })
+                })
+            })
+        {
+            self.cloud_edited();
         }
         let reply_step = if step == "plugin_import"
             && self

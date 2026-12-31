@@ -2,6 +2,7 @@
 pub(crate) mod activity;
 pub(crate) mod ai;
 mod archive;
+pub(crate) mod cloud;
 pub(crate) use archive::extract_host;
 pub(crate) mod debug_updates;
 mod entrypoints;

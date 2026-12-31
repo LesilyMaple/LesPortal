@@ -491,7 +491,9 @@ flowchart TD
 | 扩展插件通信 | [消息定义](crates/protocol/src/lib.rs) · [清单](crates/protocol/src/manifest.rs) | [会话](crates/host/src/session.rs)、[SDK](sdk/runtime/src/lib.rs)、[模拟器](crates/sdk/src/simulate.rs) | 可选能力协商、旧包、独立模板、[随包说明](sdk/skills/lesportal-plugin-dev/SKILL.md) |
 | 改插件安装、卸载或升级 | [导入](crates/host/src/library/governance.rs) · [停用与卸载](crates/host/src/library/stops.rs) | [目录同步](crates/host/src/library/catalog_sync.rs)、[升级流程](crates/host/src/library/upgrade.rs)、[持久化](crates/host/src/catalog/upgrade.rs) | 同版停用不变、导入和卸载后补读、候选数据迁移、授权与断电恢复 |
 | 改插件更新源 | [更新源表单](crates/host/src/library_ui/manager/update_source.rs) · [来源选择](crates/host/src/library/official.rs) | [清单](crates/protocol/src/manifest.rs)、[用户偏好](crates/host/src/catalog/governance.rs)、[Release 附件](crates/host/src/official/github.rs) | 清空覆盖恢复默认、切换来源后旧检查结果失效、下载后复核原安装 |
+| 改个人云同步 | [设置](crates/host/src/library_ui/cloud_page.rs) · [协调](crates/host/src/cloud/manager.rs) | [模块索引](#host-cloud) · [设计和验收条件](docs/07_后续规划/云同步技术设计.md) | 检查凭据隔离、预览与撤销、恢复和离线冲突 |
 | 改数据库结构 | [catalog.rs](crates/host/src/catalog.rs) | 对应子模块、[快照](crates/host/src/catalog/snapshot.rs)、[目录切换](crates/host/src/installation/switch.rs) | 新旧库、只读探测、升级回退和卸载留存 |
+| 设计个人云同步（规划） | [云同步技术设计](docs/07_后续规划/云同步技术设计.md) | [范围与隐私](docs/07_后续规划/云同步技术设计.md#policy)、[插件协议草案](docs/07_后续规划/云同步技术设计.md#plugins) | 本机选择、禁传、跨机身份、离线冲突、删除与恢复 |
 | 改 AI 服务 | [设置命令](crates/host/src/library/ai_settings.rs) | [连接存储](crates/host/src/catalog/ai.rs)、[调度](crates/host/src/library/runtime/ai.rs)、[SDK 调用](sdk/runtime/src/ai.rs) | 前后台准入、密钥、取消、流式响应与脱敏 |
 | 修改智能搜索设置 | [主窗设置表单](crates/host/src/library_ui/smart_search.rs) · [离开确认](crates/host/src/library_ui/ai_settings/confirm.rs) | [插件识别与网址生成](plugins/smart-search/src/route.rs) | 对齐引擎别名、占位符、来源和编码。主窗仅本地预览，插件启动时读取保存值 |
 | 修改脚本或翻译设置 | [脚本嵌入](crates/host/src/library_ui/script_settings.rs) · [插件设置](crates/host/src/library_ui/plugin_settings_body.rs) | [脚本编辑器](crates/script-editor/src/lib.rs)、[翻译偏好库](crates/translation-preferences/src/lib.rs) | 双端代码、公开特性与库版本，不能仅检查插件 EXE |
@@ -588,6 +590,36 @@ flowchart TD
 | [src/installation/profile.rs](crates/host/src/installation/profile.rs) | `Location`、`pin`、`validate` 校验并锁定路径，`persist` 保存位置 | 独立库目录检查，默认位置无须指针，自定义位置按绝对路径保存 |
 | [src/installation/recovery.rs](crates/host/src/installation/recovery.rs) | `ask`、`choose` 提供原生恢复提示和目录选择 | 位置不可用时交由用户选择，空库须经 `confirm_empty` |
 | [src/installation/switch.rs](crates/host/src/installation/switch.rs) | `ProfileChange` 表示切换或复制，`finish_switch` 落实变更 | 由存储设置排队，检查目标位置和可移动性后再复制或发布 |
+
+<a id="host-cloud"></a>
+
+#### 个人云同步与加密备份
+
+| 文件 | 职责与关键实现 | 调用关系与修改注意 |
+| --- | --- | --- |
+| [src/cloud.rs](crates/host/src/cloud.rs) | 范围、界面投影与命令 | 设置投影不传服务密码或访问令牌 |
+| [src/cloud/manager.rs](crates/host/src/cloud/manager.rs) | 主空间、连接与暂停状态 | 只持久化已确认的凭据策略 |
+| [src/cloud/manager/import.rs](crates/host/src/cloud/manager/import.rs) | 验证选项和恢复本机数据 | 导入前保留受保护的配置快照 |
+| [src/cloud/worker.rs](crates/host/src/cloud/worker.rs) | 隔离后台网络与口令计算 | 关闭或撤销后停止后续请求 |
+| [src/cloud/policy.rs](crates/host/src/cloud/policy.rs) | 设备、插件、分类和条目范围 | 界面和传输复用方向计算 |
+| [src/cloud/schedule.rs](crates/host/src/cloud/schedule.rs) | 合批、间隔与失败退避 | 自动检查网络费率和全屏状态 |
+| [src/cloud/local.rs](crates/host/src/cloud/local.rs) | 按用户和资料库隔离状态及离线备份 | 用 DPAPI 保护本机状态，独立备份不覆盖同名文件 |
+| [src/cloud/crypto.rs](crates/host/src/cloud/crypto.rs) | 封装数据密钥并认证密文记录 | 区分同步、备份和恢复密钥用途 |
+| [src/cloud/exchange.rs](crates/host/src/cloud/exchange.rs) | 不可变提交、版本关系和历史读取 | 正文回读后才发布提交 |
+| [src/cloud/exchange/plan.rs](crates/host/src/cloud/exchange/plan.rs) | 合并、方向和冲突判断 | 本机缺项不触发跨设备删除 |
+| [src/cloud/transport.rs](crates/host/src/cloud/transport.rs) | 统一读取、列举、新建和回读接口 | 只接收受限对象名 |
+| [src/cloud/transport/http.rs](crates/host/src/cloud/transport/http.rs) | HTTPS、取消与退避响应 | 限制响应大小和超时 |
+| [src/cloud/transport/webdav.rs](crates/host/src/cloud/transport/webdav.rs) | 坚果云及通用 WebDAV | 分段列举，建库要求不覆盖的移动操作 |
+| [src/cloud/transport/s3.rs](crates/host/src/cloud/transport/s3.rs) | R2 和 S3 兼容接口 | 签署请求并检查分页 |
+| [src/cloud/transport/onedrive.rs](crates/host/src/cloud/transport/onedrive.rs) | 个人账户授权与应用文件夹 | 授权凭据不进入同步对象 |
+| [src/cloud/transport/xml.rs](crates/host/src/cloud/transport/xml.rs) | 受限解析目录响应 | 供 WebDAV 和 S3 使用 |
+| [src/catalog/cloud.rs](crates/host/src/catalog/cloud.rs) | 构建可移植条目并复核官方内容 | 不打包数据库、插件目录和启动授权 |
+| [src/catalog/cloud/actions.rs](crates/host/src/catalog/cloud/actions.rs) | 收藏、图标、快捷键和轮盘引用 | 依赖不兼容时保留本机选择 |
+| [src/catalog/cloud/platform.rs](crates/host/src/catalog/cloud/platform.rs) | 外观与面板字段 | 复用既有设置校验 |
+| [src/catalog/cloud/preferences.rs](crates/host/src/catalog/cloud/preferences.rs) | 三个官方插件的偏好投影 | 按允许字段校验并回写 |
+| [src/library_ui/cloud_page.rs](crates/host/src/library_ui/cloud_page.rs) | 平台云同步设置 | 展示进度与恢复密钥 |
+| [src/library_ui/cloud_page/connection.rs](crates/host/src/library_ui/cloud_page/connection.rs) | 授权、连接和独立备份 | 已有资料库与首次使用共用 |
+| [src/library_ui/cloud_page/scope.rs](crates/host/src/library_ui/cloud_page/scope.rs) | 按项确认、冲突和恢复预览 | 改动范围后重新预览 |
 
 <a id="host-3"></a>
 
@@ -1648,6 +1680,7 @@ Host 将 `script-actions.manage` 导航到[内嵌编辑器](#libs-script-editor)
 | [docs/05_安全与隐私/安全与数据.md](docs/05_安全与隐私/安全与数据.md) | 确认信任边界、敏感数据与恢复范围，核对许可材料 |
 | [docs/06_测试与验收/验收指南.md](docs/06_测试与验收/验收指南.md) | 按改动类型选择验收步骤、预期和证据 |
 | [docs/07_后续规划/演进与范围.md](docs/07_后续规划/演进与范围.md) | 区分历史分期、当前范围和仍待核验的事项 |
+| [docs/07_后续规划/云同步技术设计.md](docs/07_后续规划/云同步技术设计.md) | 区分首批个人云同步能力、后续插件协议和分阶段验收条件 |
 | [archive/README.md](archive/README.md) | 归档边界和新旧专题对应关系，复现指定版本时查阅 |
 
 以下材料仅在完整工作区可用。文件名均相对仓库根目录。
