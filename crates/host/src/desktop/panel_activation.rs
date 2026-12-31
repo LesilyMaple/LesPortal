@@ -1,5 +1,5 @@
 use super::{PanelRequest, foreground::Previous, hotkey};
-use crate::library::Command;
+use crate::library::{Command, CommandSender};
 use std::{
     io,
     ptr::null_mut,
@@ -124,6 +124,10 @@ impl PanelActivation {
         self.0.previous
     }
 
+    pub(crate) fn allowed_by_blacklist(&self) -> bool {
+        self.entry() != "hotkey" || super::blacklist::allows_hotkey(self.previous(), true)
+    }
+
     pub(crate) fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Release);
     }
@@ -222,7 +226,7 @@ impl PanelActivation {
     pub(super) fn deliver(
         &self,
         open: &async_channel::Sender<PanelRequest>,
-        commands: &mpsc::Sender<Command>,
+        commands: &CommandSender,
         request: PanelRequest,
     ) -> bool {
         let latest = LATEST.lock().unwrap();
@@ -257,7 +261,7 @@ impl PanelActivation {
     }
 }
 
-fn last_input_time() -> Option<u32> {
+pub(super) fn last_input_time() -> Option<u32> {
     let mut last = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
@@ -294,7 +298,7 @@ impl PanelHotkey {
         modifiers: u32,
         vk: u32,
         open: async_channel::Sender<PanelRequest>,
-        commands: mpsc::Sender<Command>,
+        commands: CommandSender,
     ) -> io::Result<Self> {
         let (ready, result) = mpsc::sync_channel(1);
         let (done, stopped) = mpsc::channel();
@@ -317,7 +321,10 @@ impl PanelHotkey {
                         && unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0
                     {
                         if active_hotkey(&message, id, since) {
-                            let (target, chord, previous) = hotkey::take_panel(id, message.time);
+                            let (target, chord, previous) = hotkey::take(id, message.time);
+                            if !super::blacklist::allows_hotkey(previous, true) {
+                                continue;
+                            }
                             let (send, window) = mpsc::channel();
                             let activation =
                                 PanelActivation::new("hotkey", previous, 0, Some(send));

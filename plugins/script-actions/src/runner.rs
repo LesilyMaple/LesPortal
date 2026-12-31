@@ -8,7 +8,7 @@ use crate::model::{RunMode, Script};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
-    path::Path,
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -62,27 +62,19 @@ fn io_error(step: &'static str) -> impl FnOnce(io::Error) -> RunError {
 }
 
 pub fn run(
-    script: &Script,
-    temp_dir: &Path,
+    script: Script,
+    temp_dir: PathBuf,
     cancel: &AtomicBool,
     leases: AssetLeases,
 ) -> Result<RunResult> {
-    script
-        .validate()
-        .map_err(|m| RunError::message("INVALID_SCRIPT", m))?;
-    if script.source == crate::model::Source::Shortcut {
-        return Err(RunError::message(
-            "INVALID_SCRIPT",
-            "发送按键须由主程序处理。",
-        ));
-    }
+    let checked = prepare::validate_process(&script)?;
     if cancel.load(Ordering::Acquire) {
         return Err(RunError::cancelled());
     }
     if script.elevated || script.mode != RunMode::Silent {
         helper::dispatch(script, temp_dir, cancel, &leases)
     } else {
-        let spec = prepare::prepare(script, temp_dir, &prepare::home()?)?;
-        capture::run(&spec, cancel, &leases)
+        let spec = prepare::prepare(checked, &temp_dir, &prepare::home()?)?;
+        capture::run(&spec, || cancel.load(Ordering::Acquire), &leases)
     }
 }

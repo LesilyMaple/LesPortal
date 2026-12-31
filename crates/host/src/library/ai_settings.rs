@@ -1,29 +1,27 @@
 use super::Library;
 use crate::catalog::{
     Catalog,
-    ai::{AiEdit, AiProviderIdentity},
+    ai::{AiEdit, AiPluginIdentity},
 };
 use crate::plugin_process::host_log;
 
 pub(crate) enum AiSettingsCommand {
     Save(AiEdit),
     Default(String, i64),
-    Bind(String, i64, AiProviderIdentity),
+    Enabled(bool),
+    Confirm(bool),
     Delete(String, i64),
-    Background(String, AiProviderIdentity, bool),
+    Background(String, AiPluginIdentity, bool),
     Probe(String, i64, bool),
 }
 
 pub(crate) fn ai_error_hint(code: &str) -> &'static str {
     match code {
         "AI_KEY_REQUIRED" | "AI_KEY_UNAVAILABLE" | "AI_AUTH" => lesportal_ui::zh!("host.ai.fixKey"),
-        "AI_PROVIDER_UNBOUND" => lesportal_ui::zh!("host.ai.fixBinding"),
-        "AI_PROVIDER_UNAVAILABLE" | "AI_PROVIDER_INCOMPATIBLE" => {
-            lesportal_ui::zh!("host.ai.fixProvider")
-        }
+        "AI_DISABLED" => lesportal_ui::zh!("host.ai.disabled"),
         "AI_MODEL_REQUIRED" | "AI_MODEL_UNAVAILABLE" => lesportal_ui::zh!("host.ai.fixModel"),
         "AI_PERMISSION_DENIED" => lesportal_ui::zh!("host.ai.fixPermission"),
-        "AI_CONFIRMATION_BUSY" => lesportal_ui::zh!("host.ai.busy"),
+        "AI_CONFIRMATION_BUSY" | "QUEUE_FULL" => lesportal_ui::zh!("host.ai.busy"),
         "AI_BALANCE" => lesportal_ui::zh!("host.ai.balance"),
         "AI_RATE_LIMIT" => lesportal_ui::zh!("host.ai.limited"),
         "AI_NETWORK" | "AI_TIMEOUT" => lesportal_ui::zh!("host.ai.network"),
@@ -55,13 +53,13 @@ impl Library {
                     .split_whitespace()
                     .next()
                     .filter(|s| {
-                        s.starts_with("AI_")
+                        (s.starts_with("AI_") || *s == "QUEUE_FULL" || *s == "STORAGE_BUSY")
                             && s.len() <= 64
                             && s.bytes()
                                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
                     })
                     .unwrap_or("AI_ACTION_UNAVAILABLE");
-                let request = self.ai_setup_error(
+                self.ai_setup_error(
                     catalog,
                     if list {
                         "models.admission"
@@ -71,12 +69,7 @@ impl Library {
                     code,
                     None,
                 );
-                format!(
-                    lesportal_ui::zh!("host.ai.probeFailure"),
-                    ai_error_hint(code),
-                    code = code,
-                    request = request
-                )
+                ai_error_hint(code).to_owned()
             })?;
             self.state.ai_probe.insert(id, (execution, list, None));
             return Ok(if list {
@@ -102,11 +95,17 @@ impl Library {
                 lesportal_ui::zh!("host.ai.selected"),
                 None,
             ),
-            AiSettingsCommand::Bind(id, rev, provider) => (
-                catalog.bind_ai_key(&id, rev, &provider),
-                "bind",
-                lesportal_ui::zh!("host.ai.rebound"),
-                Some(id),
+            AiSettingsCommand::Enabled(enabled) => (
+                catalog.set_ai_service(Some(enabled), None),
+                "enabled",
+                lesportal_ui::zh!("host.ai.enabledChanged"),
+                None,
+            ),
+            AiSettingsCommand::Confirm(confirm) => (
+                catalog.set_ai_service(None, Some(confirm)),
+                "confirm",
+                lesportal_ui::zh!("host.ai.confirmChanged"),
+                None,
             ),
             AiSettingsCommand::Delete(id, rev) => (
                 catalog.delete_ai_connection(&id, rev),
@@ -130,17 +129,8 @@ impl Library {
                     Some(rusqlite::Error::SqliteFailure(err, _)) => Some(err.extended_code),
                     _ => None,
                 });
-            let description = if step == "bind" && error.is::<std::io::Error>() {
-                format!(lesportal_ui::zh!("host.ai.decryptFailed"), error)
-            } else {
-                error.to_string()
-            };
-            let request = self.ai_setup_error(catalog, step, "AI_SETTINGS_FAILED", system);
-            format!(
-                lesportal_ui::zh!("host.ai.settingFailure"),
-                error = description,
-                request = request
-            )
+            self.ai_setup_error(catalog, step, "AI_SETTINGS_FAILED", system);
+            error.to_string()
         })?;
         if let Some(id) = clear_probe {
             self.state.ai_probe.remove(&id);
@@ -150,12 +140,11 @@ impl Library {
             Err(error) => {
                 // An already committed revocation must also take effect when the readback fails.
                 self.state.ai = Default::default();
-                let request = self.ai_setup_error(catalog, "readback", "AI_SETTINGS_FAILED", None);
-                return Err(format!(
-                    lesportal_ui::zh!("host.ai.settingFailure"),
-                    error = error,
-                    request = request
-                ));
+                let system = error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error);
+                self.ai_setup_error(catalog, "readback", "AI_SETTINGS_FAILED", system);
+                return Err("设置已保存，无法重新读取连接。请重新打开设置。".into());
             }
         };
         Ok(message.into())
@@ -172,6 +161,9 @@ impl Library {
         let stored = catalog
             .ai_setup_failure(&request, step, code, system)
             .is_ok();
+        if !stored {
+            crate::platform_log::record("ai_setup_failure", Some(&request), system);
+        }
         host_log(format_args!(
             "event=ai_settings_failure request_id={request} step={step} code={code} system={system:?} persisted={stored}"
         ));

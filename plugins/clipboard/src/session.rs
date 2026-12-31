@@ -6,6 +6,7 @@ use crate::{
 use async_channel::Sender;
 use lesportal_protocol::{
     FOREGROUND_HANDOFF, Frame, Manifest, Message,
+    clipboard::{ClipboardRequest, SELECTION_GUARD},
     pipe::{client_has_data, connect_client},
     read_frame, write_frame,
 };
@@ -25,7 +26,7 @@ fn var(key: &str) -> io::Result<String> {
 }
 
 pub fn run(events: &Sender<UiEvent>, actions: mpsc::Receiver<UiAction>) -> io::Result<()> {
-    let manifest = Manifest::parse(include_bytes!("../package/manifest.json"))?;
+    let manifest = Manifest::parse_embedded(include_bytes!("../package/manifest.json"))?;
     let host_pid: u32 = var("LESPORTAL_HOST_PID")?
         .parse()
         .map_err(io::Error::other)?;
@@ -40,10 +41,12 @@ pub fn run(events: &Sender<UiEvent>, actions: mpsc::Receiver<UiAction>) -> io::R
         actions,
         diagnostics: false,
         foreground: false,
+        selection_guard: false,
         live: None,
         completed: VecDeque::new(),
         worker: None,
         startup: None,
+        pending_settings: None,
         authorized: false,
     };
     let Message::Hello { host_api, features } = session.receive()? else {
@@ -59,12 +62,17 @@ pub fn run(events: &Sender<UiEvent>, actions: mpsc::Receiver<UiAction>) -> io::R
     }
     session.diagnostics = features.iter().any(|f| f == "diagnostics.events");
     session.foreground = features.iter().any(|f| f == FOREGROUND_HANDOFF);
+    session.selection_guard =
+        lesportal_protocol::clipboard::selection_negotiated(&manifest, &features);
     let mut supported = manifest.required_features;
     if session.diagnostics {
         supported.push("diagnostics.events".into());
     }
     if session.foreground {
         supported.push(FOREGROUND_HANDOFF.into());
+    }
+    if session.selection_guard {
+        supported.push(SELECTION_GUARD.into());
     }
     session.send(Message::Register {
         version: manifest.version,
@@ -84,11 +92,13 @@ struct Session<'a> {
     actions: mpsc::Receiver<UiAction>,
     diagnostics: bool,
     foreground: bool,
+    selection_guard: bool,
     live: Option<Ticket>,
     completed: VecDeque<String>,
     authorized: bool,
     worker: Option<Worker>,
     startup: Option<mpsc::Receiver<Res<Worker>>>,
+    pending_settings: Option<(u64, ClipboardRequest)>,
 }
 impl Drop for Session<'_> {
     fn drop(&mut self) {
@@ -153,9 +163,9 @@ impl Session<'_> {
             Err(error) => {
                 error.log(self.live.as_ref().map(|t| t.id.as_str()));
                 if let Some(t) = &self.live {
-                    let _ = self.events.send_blocking(UiEvent::Notice {
+                    let _ = self.events.send_blocking(UiEvent::RecordingNotice {
                         execution: t.id.clone(),
-                        text: error.to_string(),
+                        text: format!("更新记录状态失败：{error}"),
                     });
                 }
                 false
@@ -178,6 +188,9 @@ impl Session<'_> {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.grant()?;
+                if let Some((id, request)) = self.pending_settings.take() {
+                    self.command(Work::Settings(id, request))?;
+                }
                 if let Some(t) = &self.live {
                     self.command(Work::Open(t.clone()))?;
                 }
@@ -185,6 +198,12 @@ impl Session<'_> {
             Err(error) => {
                 error.log(self.live.as_ref().map(|t| t.id.as_str()));
                 self.send(Message::BackgroundState { enabled: false })?;
+                if let Some((request_id, _)) = self.pending_settings.take() {
+                    self.send(Message::ClipboardSettingsResult {
+                        request_id,
+                        result: Err(error.to_string()),
+                    })?;
+                }
                 if let Some(t) = self.live.take() {
                     self.error(t.id.clone(), "HISTORY_UNAVAILABLE", error.to_string())?;
                     self.remember(t.id);
@@ -411,6 +430,50 @@ impl Session<'_> {
                         self.finish_foreground(execution_id, &status, system_code)?;
                     }
                     Message::Cancel { execution_id } => self.cancel(execution_id)?,
+                    Message::ClipboardSelectionBegin {
+                        request_id,
+                        source_pid,
+                        baseline,
+                    } if activated && self.selection_guard => {
+                        if crate::native::selection::begin(
+                            request_id,
+                            source_pid,
+                            self.host_pid,
+                            baseline,
+                        ) {
+                            self.send(Message::ClipboardSelectionReady { request_id })?;
+                        }
+                    }
+                    Message::ClipboardSelectionEnd {
+                        request_id,
+                        temporary,
+                        restored,
+                    } if activated && self.selection_guard => {
+                        crate::native::selection::end(request_id, temporary, restored);
+                    }
+                    Message::ClipboardSettingsRequest {
+                        request_id,
+                        request,
+                    } if activated => {
+                        if let Err(reason) = request.validate(false) {
+                            self.send(Message::ClipboardSettingsResult {
+                                request_id,
+                                result: Err(reason.into()),
+                            })?;
+                            continue;
+                        }
+                        self.ensure_worker()?;
+                        if self.worker.is_some() {
+                            self.command(Work::Settings(request_id, request))?;
+                        } else if self.pending_settings.is_none() {
+                            self.pending_settings = Some((request_id, request));
+                        } else {
+                            self.send(Message::ClipboardSettingsResult {
+                                request_id,
+                                result: Err("正在打开剪贴板历史，请稍后重试".into()),
+                            })?;
+                        }
+                    }
                     Message::ClipboardPasteResult {
                         execution_id,
                         status,
@@ -450,6 +513,15 @@ impl Session<'_> {
             self.poll_start()?;
             self.flush_ui()?;
             self.flush_worker()?;
+            if activated && self.diagnostics {
+                while let Some(code) = lesportal_ui::design::take_ui_diagnostic() {
+                    self.send(Message::Diagnostic {
+                        level: "warn".into(),
+                        code,
+                        execution_id: None,
+                    })?;
+                }
+            }
             thread::sleep(Duration::from_millis(10));
         }
     }

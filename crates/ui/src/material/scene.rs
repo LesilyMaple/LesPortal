@@ -1,4 +1,5 @@
 //! Compositor-owned visuals for the auxiliary material HWND. Geometry is in DIPs.
+use crate::design::{HAIRLINE, window_tokens::material as paint};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     time::Instant,
@@ -19,8 +20,6 @@ use windows::{
 use windows_future::{AsyncStatus, IAsyncAction};
 use windows_numerics::{Vector2, Vector3};
 
-const HIGHLIGHT: f32 = 0.7;
-
 fn xy(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
@@ -29,32 +28,15 @@ fn xyz(x: f32, y: f32, z: f32) -> Vector3 {
     Vector3 { X: x, Y: y, Z: z }
 }
 
-fn rgba(r: u8, g: u8, b: u8, opacity: f32) -> Color {
-    Color {
-        R: r,
-        G: g,
-        B: b,
-        A: (opacity * 255.0).round() as u8,
-    }
-}
-
-fn material_colors(dark: bool) -> (Color, Color) {
-    if dark {
-        (rgba(28, 28, 32, 0.42), rgba(10, 10, 12, 0.38))
-    } else {
-        (rgba(246, 246, 248, 0.42), rgba(255, 255, 255, 0.38))
-    }
-}
-
 pub(crate) fn edge_tint(dark: bool) -> gpui_kit::Rgba {
-    let (tint, luminosity) = material_colors(dark);
-    let rgba = |c: Color| gpui_kit::Rgba {
+    let (tint, luminosity) = paint::layers(dark);
+    let normalize = |c: Color| gpui_kit::Rgba {
         r: f32::from(c.R) / 255.0,
         g: f32::from(c.G) / 255.0,
         b: f32::from(c.B) / 255.0,
         a: f32::from(c.A) / 255.0,
     };
-    super::over(rgba(tint), rgba(luminosity))
+    super::over(normalize(tint), normalize(luminosity))
 }
 
 pub(super) struct Scene {
@@ -87,8 +69,7 @@ struct BlurCommit {
 
 impl Scene {
     /// The caller owns a live material HWND on this thread and has enabled its host backdrop.
-    pub(super) fn new(hwnd: HWND, dark: bool) -> Result<Self> {
-        let compositor = Compositor::new()?;
+    pub(super) fn new(hwnd: HWND, dark: bool, compositor: Compositor) -> Result<Self> {
         let root = compositor.CreateContainerVisual()?;
         let geometry = compositor.CreateRoundedRectangleGeometry()?;
 
@@ -111,28 +92,29 @@ impl Scene {
         }
 
         let edges = compositor.CreateShapeVisual()?;
+        let (outer, inner) = paint::edge_insets();
         let outer_edge = compositor.CreateRoundedRectangleGeometry()?;
-        outer_edge.SetOffset(xy(0.5, 0.5))?;
+        outer_edge.SetOffset(xy(outer, outer))?;
         let outline = compositor.CreateColorBrush()?;
         let outer_stroke = compositor.CreateSpriteShapeWithGeometry(&outer_edge)?;
-        outer_stroke.SetStrokeThickness(1.0)?;
+        outer_stroke.SetStrokeThickness(HAIRLINE.pixels().as_f32())?;
         outer_stroke.SetStrokeBrush(&outline)?;
         edges.Shapes()?.Append(&outer_stroke)?;
 
         let inner_edge = compositor.CreateRoundedRectangleGeometry()?;
-        inner_edge.SetOffset(xy(1.5, 1.5))?;
+        inner_edge.SetOffset(xy(inner, inner))?;
         let gradient = compositor.CreateLinearGradientBrush()?;
         gradient.SetStartPoint(xy(0.0, 0.0))?;
         gradient.SetEndPoint(xy(0.0, 1.0))?;
-        let mut highlights = Vec::with_capacity(4);
-        for position in [0.0, 0.3, 0.7, 1.0] {
+        let mut highlights = Vec::with_capacity(paint::STOPS.len());
+        for position in paint::STOPS {
             let stop = compositor.CreateColorGradientStop()?;
             stop.SetOffset(position)?;
             gradient.ColorStops()?.Append(&stop)?;
             highlights.push(stop);
         }
         let inner_stroke = compositor.CreateSpriteShapeWithGeometry(&inner_edge)?;
-        inner_stroke.SetStrokeThickness(1.0)?;
+        inner_stroke.SetStrokeThickness(HAIRLINE.pixels().as_f32())?;
         inner_stroke.SetStrokeBrush(&gradient)?;
         edges.Shapes()?.Append(&inner_stroke)?;
         root.Children()?.InsertAtTop(&edges)?;
@@ -236,18 +218,13 @@ impl Scene {
     }
 
     pub(super) fn set_dark(&self, dark: bool) -> Result<()> {
-        let (tint, luminosity) = material_colors(dark);
-        let (rim, stops) = if dark {
-            (0.22, [1.0, 0.6, 0.45, 0.65])
-        } else {
-            (0.75, [1.0, 0.3, 0.1, 0.45])
-        };
+        let (tint, luminosity) = paint::layers(dark);
+        let (outline, highlights) = paint::edges(dark);
         self.tint.SetColor(tint)?;
         self.luminosity.SetColor(luminosity)?;
-        self.outline
-            .SetColor(rgba(0, 0, 0, if dark { 0.0 } else { 0.1 * HIGHLIGHT }))?;
-        for (stop, strength) in self.highlights.iter().zip(stops) {
-            stop.SetColor(rgba(255, 255, 255, rim * HIGHLIGHT * strength))?;
+        self.outline.SetColor(outline)?;
+        for (stop, color) in self.highlights.iter().zip(highlights) {
+            stop.SetColor(color)?;
         }
         Ok(())
     }
@@ -267,7 +244,8 @@ impl Scene {
         self.geometry.SetCornerRadius(xy(radius, radius))?;
         self.panel.SetSize(size)?;
         self.edges.SetSize(size)?;
-        for (edge, inset) in [(&self.outer_edge, 0.5), (&self.inner_edge, 1.5)] {
+        let (outer, inner) = paint::edge_insets();
+        for (edge, inset) in [(&self.outer_edge, outer), (&self.inner_edge, inner)] {
             let r = (radius - inset).max(0.0);
             edge.SetCornerRadius(xy(r, r))?;
             edge.SetSize(xy(

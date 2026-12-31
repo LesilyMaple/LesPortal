@@ -33,6 +33,14 @@
     "ai.chat.stream"
   ],
   "optionalFeatures": [],
+  "extensions": {
+    "lesportal.actionIcons": {
+      "complete": "sparkles",
+      "stream": "text-cursor-input",
+      "schedule-once": "calendar-clock",
+      "status": "activity"
+    }
+  },
   "roles": [
     "actions",
     "backgroundServices"
@@ -184,7 +192,7 @@
   ],
   "dependencies": [
     {
-      "dependencyId": "ai-provider",
+      "dependencyId": "platform-ai",
       "kind": "capability",
       "targetId": "ai.chat",
       "versionRange": {

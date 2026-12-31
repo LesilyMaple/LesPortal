@@ -1,0 +1,63 @@
+name: UI standards
+
+on:
+  push:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ui-lint:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the reviewed policy before building
+        run: ./crates/ui-lint/driver/Trust.ps1 -Root .
+      - name: Prepare the pinned semantic checker
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./crates/ui-lint/driver/Prepare.ps1
+      - name: Check workspace dependency boundaries
+        run: python -X utf8 scripts/check_architecture.py
+      - name: Check all sources including inactive cfg branches
+        run: cargo run --locked --release -p lesportal-ui-lint -- workspace .
+      # The workspace wrapper checks resolved calls after macro expansion.
+      # Include the shared implementation and all future workspace members.
+      - name: Check all workspace targets
+        run: cargo check --locked --release --all-targets -j 2 --workspace
+      - name: Check public Host and translation features
+        run: >-
+          cargo check --locked --release --all-targets -j 2
+          -p lesportal-host -p lesportal-translation --features public-release
+      - name: Build the standalone generator
+        run: cargo build --locked --release -p lesportal-sdk
+      - name: Check the five standalone workspaces
+        run: |
+          $sdk = (Resolve-Path target/release/lesportal-sdk.exe).Path
+          ./crates/ui-lint/driver/Trust.ps1 -Root . -Tool ./target/release/lesportal-ui-lint.exe
+          & ./target/release/lesportal-ui-lint.exe verify-artifact . $sdk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./target/release/lesportal-ui-lint.exe runtime
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $sdk ui-check .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:CARGO_TARGET_DIR = (Resolve-Path target).Path
+          foreach ($kind in 'minimal','action','ai','background','window') {
+            $dir = Join-Path $env:RUNNER_TEMP "lesportal-$kind"
+            & $sdk new $kind "example.lesportal.$kind" $dir
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            & $sdk ui-check $dir
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Push-Location $dir
+            try {
+              ./crates/ui-lint/driver/Prepare.ps1
+              cargo check --release --workspace --all-targets -j 2
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            } finally { Pop-Location }
+          }

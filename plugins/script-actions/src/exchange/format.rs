@@ -4,6 +4,7 @@ use super::{
 };
 use crate::model::{Interpreter, Passing, Profile, RunMode, Script, Source};
 use lesportal_protocol::MAX_SCRIPT_ITEMS;
+use lesportal_ui::{IconCatalog, IconChoice, IconStyle, ScriptIcon};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,6 +17,8 @@ use uuid::Uuid;
 const FORMAT: &str = "lesportal.script-actions";
 const SCRIPT_PACKAGE: u16 = 1;
 const SHORTCUT_PACKAGE: u16 = 2;
+const ICON_PACKAGE: u16 = 3;
+const STYLE_PACKAGE: u16 = 4;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +31,18 @@ struct Manifest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Action {
     source_id: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    icon: Option<IconRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    icon_style: Option<IconStyle>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shell_unset: bool,
     name: String,
@@ -113,6 +128,68 @@ struct FileRef {
     bytes: usize,
     sha256: String,
     encoding: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IconRef {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    builtin: Option<String>,
+    #[serde(
+        rename = "isAutomatic",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    automatic: bool,
+    member: String,
+    bytes: usize,
+    sha256: String,
+}
+
+fn icon_member(id: &str) -> String {
+    format!("icons/{id}.png")
+}
+
+impl IconRef {
+    fn read(
+        self,
+        id: &str,
+        version: u16,
+        archive: &mut archive::Archive,
+        remaining: &mut usize,
+        names: &mut HashSet<String>,
+    ) -> io::Result<ScriptIcon> {
+        if version < ICON_PACKAGE
+            || self.member != icon_member(id)
+            || !names.insert(self.member.clone())
+            || self.bytes > super::MAX_ICON_BYTES
+            || (self.automatic && self.builtin.is_some())
+        {
+            return Err(invalid("动作图标的版本、名称或成员路径无效。"));
+        }
+        let bytes = archive.bytes(&self.member, remaining)?;
+        if bytes.len() != self.bytes || !self.sha256.eq_ignore_ascii_case(&sha(&bytes)) {
+            return Err(invalid("动作图标的大小或 SHA-256 不匹配。"));
+        }
+        IconChoice::validate_png(&bytes).map_err(invalid)?;
+        let mut icon = ScriptIcon::default();
+        if let Some(name) = self.builtin {
+            if !IconCatalog::contains(&name) {
+                icon.fallback = Some(bytes.into());
+            }
+            icon.choice = IconChoice::Builtin(name);
+        } else if self.automatic {
+            icon.automatic = Some(bytes.into());
+        } else {
+            icon.choice = IconChoice::Png(bytes.into());
+        }
+        icon.validate().map_err(invalid)?;
+        Ok(icon)
+    }
 }
 
 pub(super) fn valid_id(s: &str) -> bool {
@@ -212,6 +289,12 @@ impl Action {
         let process = s.source != Source::Shortcut;
         Ok(Self {
             source_id: item.source_id.clone(),
+            icon: None,
+            icon_style: item
+                .icon
+                .as_ref()
+                .map(|icon| icon.style)
+                .filter(|style| !style.is_default()),
             shell_unset: item.shell_unset,
             name: s.name.clone(),
             mode: process.then_some(s.mode),
@@ -240,10 +323,10 @@ impl Action {
             self.working_directory,
         );
         match (matches!(&self.source, Payload::Shortcut { .. }), process) {
-            (true, (None, None, None, None)) if version == SHORTCUT_PACKAGE => {}
+            (true, (None, None, None, None)) if version >= SHORTCUT_PACKAGE => {}
             (true, _) => {
                 return Err(invalid(
-                    "发送按键须使用 v2 动作包，且不能附带脚本运行选项。",
+                    "发送按键须使用 v2 或更高版本动作包，且不能附带脚本运行选项。",
                 ));
             }
             (false, (Some(mode), Some(elevated), Some(arguments), Some(directory))) => {
@@ -310,7 +393,26 @@ impl Action {
         {
             return Err(invalid("动作包的待选择 Shell 标记与动作类型不匹配。"));
         }
+        if self
+            .icon
+            .as_ref()
+            .is_some_and(|icon| icon.automatic && script.source != Source::Program)
+        {
+            return Err(invalid("只有程序动作可携带自动提取的图标。"));
+        }
+        let mut icon = self
+            .icon
+            .map(|icon| icon.read(&self.source_id, version, archive, remaining, names))
+            .transpose()?;
+        if let Some(style) = self.icon_style {
+            if version < STYLE_PACKAGE || style.is_default() {
+                return Err(invalid("动作图标配色须在第 4 版动作包中明确指定。"));
+            }
+            style.validate().map_err(invalid)?;
+            icon.get_or_insert_with(ScriptIcon::default).style = style;
+        }
         Ok(Candidate {
+            icon,
             source_id: Some(self.source_id),
             shell_unset: self.shell_unset,
             script,
@@ -340,7 +442,7 @@ pub(super) fn read_limited(
     let header: Version =
         serde_json::from_slice(json).map_err(|e| invalid(format!("动作包清单无效：{e}")))?;
     if header.format != FORMAT
-        || !(u64::from(SCRIPT_PACKAGE)..=u64::from(SHORTCUT_PACKAGE)).contains(&header.version)
+        || !(u64::from(SCRIPT_PACKAGE)..=u64::from(STYLE_PACKAGE)).contains(&header.version)
     {
         return Err(invalid(format!(
             "不支持该动作包格式或版本 {}。",
@@ -406,7 +508,20 @@ pub fn write_package(path: &Path, items: &[ExportItem]) -> io::Result<()> {
     let mut ids = HashSet::new();
     let mut total = 0usize;
     let mut members = Vec::new();
-    let version = if items
+    let mut icons = Vec::new();
+    let version = if items.iter().any(|item| {
+        item.icon
+            .as_ref()
+            .is_some_and(|icon| !icon.style.is_default())
+    }) {
+        STYLE_PACKAGE
+    } else if items.iter().any(|item| {
+        item.icon
+            .as_ref()
+            .is_some_and(|icon| icon.effective() != IconChoice::Default)
+    }) {
+        ICON_PACKAGE
+    } else if items
         .iter()
         .any(|item| item.script.source == Source::Shortcut)
     {
@@ -436,7 +551,35 @@ pub fn write_package(path: &Path, items: &[ExportItem]) -> io::Result<()> {
         if ids.len() > 1 {
             manifest.write_all(b",")?;
         }
-        serde_json::to_writer(&mut manifest, &Action::build(item)?)?;
+        let mut action = Action::build(item)?;
+        if let Some(style) = action.icon_style {
+            style.validate().map_err(invalid)?;
+        }
+        // Keep the original artwork portable. A style alone needs no PNG.
+        if let Some(icon) = &item.icon
+            && icon.effective() != IconChoice::Default
+        {
+            let png = icon.effective().png().map_err(invalid)?;
+            IconChoice::validate_png(&png).map_err(invalid)?;
+            total = total
+                .checked_add(png.len())
+                .filter(|n| *n <= MAX_TOTAL_BYTES)
+                .ok_or_else(|| invalid("动作包总量超过 64 MiB。"))?;
+            let member = icon_member(&item.source_id);
+            action.icon = Some(IconRef {
+                builtin: match &icon.choice {
+                    IconChoice::Builtin(id) => Some(id.clone()),
+                    _ => None,
+                },
+                automatic: icon.choice == IconChoice::Default
+                    && item.script.source == Source::Program,
+                member: member.clone(),
+                bytes: png.len(),
+                sha256: sha(&png),
+            });
+            icons.push((member, png));
+        }
+        serde_json::to_writer(&mut manifest, &action)?;
     }
     manifest.write_all(b"]}")?;
     if manifest.0.len() > MAX_TOTAL_BYTES - total {
@@ -445,7 +588,9 @@ pub fn write_package(path: &Path, items: &[ExportItem]) -> io::Result<()> {
     atomic_write(path, |f| {
         archive::write(
             f,
-            std::iter::once(("manifest.json".into(), manifest.0.as_slice())).chain(members),
+            std::iter::once(("manifest.json".into(), manifest.0.as_slice()))
+                .chain(members)
+                .chain(icons.iter().map(|(name, png)| (name.clone(), png.as_ref()))),
         )
     })
 }
@@ -457,6 +602,7 @@ mod tests {
     fn item(script: Script) -> ExportItem {
         ExportItem {
             source_id: Uuid::new_v4().to_string(),
+            icon: None,
             shell_unset: false,
             attachment: None,
             script,

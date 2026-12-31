@@ -1,0 +1,41 @@
+{
+  "manifestVersion": {"major": 1, "minor": 0},
+  "pluginId": "org.lesportal.window-topmost",
+  "name": "窗口置顶",
+  "version": "1.0.2",
+  "publisher": {"name": "LesPortal"},
+  "description": "切换触发时所在窗口的置顶状态，再次执行即可恢复普通层级。",
+  "license": "MIT",
+  "entrypoint": "lesportal-window-topmost.exe",
+  "target": {"os": "windows", "arch": "x86_64"},
+  "hostApi": {"minInclusive": "0.1.0", "maxExclusive": "0.2.0"},
+  "wireProtocol": {"major": 1, "minMinor": 0, "maxMinor": 0},
+  "requiredFeatures": ["actions.invoke", "actions.cancel", "runtime.control", "diagnostics.events", "windows.foregroundTopmost"],
+  "optionalFeatures": [],
+  "extensions": {"lesportal.updateSource": "https://github.com/LesilyMaple/LesPortal", "windows.foregroundTopmost": ["window.topmost.toggle"]},
+  "roles": ["actions"],
+  "runtime": {"mode": "onDemand"},
+  "actions": [{
+    "actionId": "window.topmost.toggle",
+    "contractVersion": "1.0.0",
+    "titleKey": "action.toggle",
+    "visibility": "public",
+    "supportedEntrypoints": ["palette", "wheel", "shortcut"],
+    "input": {"type": "object"},
+    "defaults": {},
+    "output": {"type": "object", "properties": {
+      "topmost": {"type": "boolean", "required": true},
+      "text": {"type": "string", "required": true}
+    }},
+    "risk": "privileged",
+    "concurrency": "rejectDuplicate",
+    "cancellation": "cooperative",
+    "retrySafety": "notDeclared",
+    "feedback": "task"
+  }],
+  "windows": [],
+  "resources": {"zh-CN": {"action.toggle": "切换窗口置顶"}},
+  "requestedPermissions": ["windows.foregroundTopmost"],
+  "dependencies": [],
+  "dataSchemaVersion": 0
+}

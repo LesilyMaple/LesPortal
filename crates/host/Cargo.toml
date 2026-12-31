@@ -1,17 +1,36 @@
 [package]
+build = "../../crates/ui-lint/build/check.rs"
 name = "lesportal-host"
-version.workspace = true
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+public-release = ["lesportal-translation-preferences/public-release"]
+
+[build-dependencies]
+lesportal-ui-lint = { path = "../../crates/ui-lint" }
+
 [dependencies]
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["client", "http1"] }
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "tls12", "native-tokio", "ring"] }
+ring = "=0.17.14"
+semver = "=1.0.28"
+serde = { version = "=1.0.229", features = ["derive"] }
+tokio = { version = "=1.54.1", features = ["net", "rt-multi-thread", "sync", "time"] }
+tower-service = "=0.3.3"
 lesportal-ui = { path = "../ui" }
-lesportal-script-actions = { path = "../../plugins/script-actions" }
-gpui-kit = "=0.10.0"
-sum-tree = { package = "gpui-pre-sum-tree", version = "=0.3.12" }
+lesportal-recording-tool = { path = "../recording-tool" }
+lesportal-script-editor = { path = "../script-editor" }
+lesportal-translation-preferences = { path = "../translation-preferences" }
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+resvg = { version = "=0.46.0", default-features = false }
+sum-tree = { package = "gpui_sum_tree", version = "=0.3.0" }
 lesportal-protocol = { path = "../protocol" }
-rusqlite = { version = "=0.43.0", features = ["bundled"] }
+rusqlite = { version = "=0.43.0", features = ["bundled", "backup"] }
 serde_json = "=1.0.154"
 sha2 = "=0.10.9"
 tempfile = "=3.27.0"
@@ -23,5 +42,5 @@ url = "=2.5.8"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "=0.6.2"
-windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "=0.62.2", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Accessibility", "Win32_UI_Shell"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }

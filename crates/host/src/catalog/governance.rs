@@ -1,15 +1,8 @@
-use super::{Catalog, CatalogResult, InstalledPackage, RuntimePackage, package_files, upgrade};
+use super::{Catalog, CatalogResult, RuntimePackage, package_files, upgrade};
 use lesportal_protocol::{Manifest, PluginSetting};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
-
-#[derive(Clone)]
-pub(crate) struct InstallPreview {
-    pub manifest: Manifest,
-    pub content_hash: String,
-    pub source: String,
-}
 
 pub(super) fn migrate(db: &Connection) -> CatalogResult<()> {
     db.execute_batch("CREATE TABLE plugin_settings(
@@ -145,10 +138,11 @@ fn protect_action_inputs(db: &Connection, m: &Manifest, operation: &str) -> Cata
     Ok(())
 }
 
-pub(super) fn settings(
-    db: &Connection,
-    m: &Manifest,
-) -> CatalogResult<(BTreeMap<String, Value>, Vec<String>, Vec<String>)> {
+// Only the public projection may reach LibraryState. Sealed values contribute
+// their field names and availability, never the submitted plaintext.
+type Settings = (BTreeMap<String, Value>, Vec<String>, Vec<String>);
+
+pub(super) fn settings(db: &Connection, m: &Manifest) -> CatalogResult<Settings> {
     let mut values: BTreeMap<_, _> = m
         .settings
         .iter()
@@ -156,7 +150,7 @@ pub(super) fn settings(
         .collect();
     let mut unavailable = Vec::new();
     let mut saved_secrets = Vec::new();
-    let mut query=db.prepare("SELECT setting_key,plain_json,sealed IS NOT NULL,(trusted_hash=i.content_hash AND trusted_source=i.source)
+    let mut query=db.prepare("SELECT setting_key,plain_json,sealed,(trusted_hash=i.content_hash AND trusted_source=i.source)
         FROM plugin_settings s JOIN installations i ON i.plugin_id=s.plugin_id WHERE s.plugin_id=?1 ORDER BY setting_key")?;
     let mut rows = query.query([&m.plugin_id])?;
     while let Some(row) = rows.next()? {
@@ -165,13 +159,15 @@ pub(super) fn settings(
             unavailable.push(format!("{key} · 当前版本未声明"));
             continue;
         };
-        if row.get::<_, bool>(2)? {
+        let sealed = row.get_ref(2)?;
+        if !matches!(sealed, rusqlite::types::ValueRef::Null) {
             if field.schema.has_sensitive_fields()
                 && row.get::<_, Option<bool>>(3)?.unwrap_or(false)
+                && super::portable_account::readable(sealed)
             {
                 saved_secrets.push(key);
             } else {
-                unavailable.push(format!("{key} · 已保留加密值；当前包须重新输入授权"));
+                unavailable.push(format!("{key} · 原加密值已保留，请在当前账户下重新填写"));
             }
         } else if !field.schema.has_sensitive_fields() {
             let raw: String = row.get(1)?;
@@ -189,38 +185,15 @@ pub(super) fn settings(
 }
 
 impl Catalog {
-    pub(crate) fn preview_install(&self, path: &Path) -> Result<InstallPreview, String> {
-        let staged = package_files::stage(
+    pub(crate) fn stage_install(&self, path: &Path) -> Result<package_files::StagedPackage, String> {
+        package_files::stage(
             path,
             &self.packages,
             self.plugin_data.parent().ok_or("缺少数据根")?,
         )
-        .map_err(|e| format!("导入预览失败：{e}"))?;
-        Ok(InstallPreview {
-            manifest: staged.manifest,
-            content_hash: staged.hash,
-            source: staged.source,
-        })
+        .map_err(|e| format!("检查插件包失败：{e}"))
     }
-    pub(crate) fn import_confirmed(
-        &self,
-        preview: &InstallPreview,
-    ) -> Result<InstalledPackage, String> {
-        let staged = package_files::stage(
-            Path::new(&preview.source),
-            &self.packages,
-            self.plugin_data.parent().ok_or("缺少数据根")?,
-        )
-        .map_err(|e| format!("重新核验导入来源失败：{e}"))?;
-        if staged.hash != preview.content_hash
-            || staged.source != preview.source
-            || staged.manifest.plugin_id != preview.manifest.plugin_id
-        {
-            return Err("确认期间源包内容或身份发生变化，请重新预览".into());
-        }
-        self.install_staged(staged)
-            .map_err(|e| format!("安装失败：{e}"))
-    }
+
     pub(crate) fn save_setting(
         &self,
         id: &str,
@@ -228,13 +201,16 @@ impl Catalog {
         source: &str,
         key: &str,
         value: &Value,
-    ) -> Result<(), String> {
-        let run = || -> CatalogResult<()> {
+    ) -> Result<Settings, String> {
+        let run = || -> CatalogResult<Settings> {
             let mut db = self.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             upgrade::require_idle(&tx, id)?;
             let bytes:Vec<u8>=tx.query_row("SELECT manifest FROM installations WHERE plugin_id=?1 AND content_hash=?2 AND source=?3 AND state='installed'",params![id,hash,source],|r|r.get(0))?;
             let m = Manifest::parse(&bytes)?;
+            if m.plugin_id != id {
+                return Err("插件登记身份与 Manifest 不一致".into());
+            }
             let field = m
                 .settings
                 .iter()
@@ -244,20 +220,65 @@ impl Catalog {
             tx.execute("INSERT INTO plugin_settings(plugin_id,setting_key,plain_json,sealed,trusted_hash,trusted_source) VALUES (?1,?2,?3,?4,?5,?6)
                 ON CONFLICT(plugin_id,setting_key) DO UPDATE SET plain_json=excluded.plain_json,sealed=excluded.sealed,trusted_hash=excluded.trusted_hash,trusted_source=excluded.trusted_source",
                 params![id,key,raw,cipher,hash,source])?;
+            let current = settings(&tx, &m)?;
             tx.commit()?;
-            Ok(())
+            Ok(current)
         };
         run().map_err(|e| format!("保存插件设置失败：{e}"))
     }
     pub(crate) fn runtime_choices(&self) -> Result<Vec<(String, String, String)>, String> {
         let run = || -> CatalogResult<_> {
             let db = self.connection()?;
-            let mut q=db.prepare("SELECT r.plugin_id,choice_key,choice_value FROM runtime_choices r JOIN installations i USING(plugin_id) WHERE r.trusted_hash=i.content_hash AND i.state='installed'")?;
+            // 后台开关和用户指定的更新仓库跨版本保留，卸载时随运行偏好清除。
+            let mut q = db.prepare(
+                "SELECT r.plugin_id,choice_key,choice_value FROM runtime_choices r
+                 JOIN installations i USING(plugin_id) WHERE i.state='installed'
+                 AND (r.choice_key IN ('background','updateSource') OR r.trusted_hash=i.content_hash)",
+            )?;
             Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<Vec<_>, _>>()?)
         };
         run().map_err(|e| e.to_string())
     }
+
+    pub(crate) fn set_update_override(
+        &self,
+        id: &str,
+        hash: &str,
+        source: &str,
+        url: &str,
+    ) -> CatalogResult<()> {
+        if !url.is_empty() && lesportal_protocol::github_repository(url).is_none() {
+            return Err("请填写有效的 GitHub 仓库地址。".into());
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upgrade::require_idle(&tx, id)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM installations
+              WHERE plugin_id=?1 AND content_hash=?2 AND source=?3 AND state='installed')",
+            params![id, hash, source],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err("插件已变更，请重新打开更新源设置。".into());
+        }
+        if url.is_empty() {
+            tx.execute(
+                "DELETE FROM runtime_choices WHERE plugin_id=?1 AND choice_key='updateSource'",
+                [id],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO runtime_choices(plugin_id,choice_key,choice_value,trusted_hash)
+                 VALUES(?1,'updateSource',?2,?3) ON CONFLICT(plugin_id,choice_key) DO UPDATE SET
+                 choice_value=excluded.choice_value,trusted_hash=excluded.trusted_hash",
+                params![id, url, hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn set_runtime_choice(
         &self,
         id: &str,
@@ -328,8 +349,9 @@ pub(super) fn attach_settings(
             if m.settings
                 .iter()
                 .any(|f| f.key == key && f.schema.has_sensitive_fields())
+                && let Ok(blob) = row.get_ref(1)?.as_blob()
             {
-                runtime.sealed_settings.insert(key, row.get(1)?);
+                runtime.sealed_settings.insert(key, blob.to_vec());
             }
         }
     }

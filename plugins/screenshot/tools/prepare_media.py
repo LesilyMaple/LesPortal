@@ -28,8 +28,6 @@ ORT_URL = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.29.
 ORT_SHA = "4557021fec4da3924e2e12ff44b1cc50b176de0d2c5c7daa89ab11c208b3a454"
 MODEL_URL = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/"
 MODEL_NOTICE = "https://raw.githubusercontent.com/BobLd/RapidOcrNet/9d1f9f1f6c3ec6f0da123a420842390de9b97268/"
-FF_URL = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip"
-FF_SHA = "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba"
 VC_VERSION = "14.44.35112"
 VC_URL = "https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution"
 VC_LICENSE = "https://visualstudio.microsoft.com/wp-content/uploads/2021/09/Visual-C-Runtime-2015-2022-License-1.docx"
@@ -176,14 +174,6 @@ def main():
     paragraphs = ["".join(t.text or "" for t in p.findall(".//w:t", ns)) for p in doc_xml.findall(".//w:p", ns)]
     text = (VC_LICENSE + "\n\n" + "\n".join(paragraphs) + "\n").encode("utf-8")
     install("licenses/msvc-runtime.txt", text, "recognition", VC_VERSION, VC_LICENSE, "Microsoft Visual C++ Runtime license")
-    archive = obtain("ffmpeg-9.0.2.zip", FF_URL, FF_SHA)
-    with ZipFile(archive) as vendor:
-        for member, name in [("bin/ffmpeg.exe", "ffmpeg.exe"), ("LICENSE", "licenses/ffmpeg-gplv3.txt"),
-                             ("README.txt", "licenses/ffmpeg-build-and-source.txt")]:
-            data = vendor.read("ffmpeg-9.0.2-essentials_build/" + member)
-            if name == "ffmpeg.exe" and hashlib.sha256(data).hexdigest() != "3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec":
-                raise ValueError("Wrong FFmpeg binary")
-            install(name, data, "recording", "9.0.2 essentials", FF_URL, "GPL-3.0-or-later")
     rows.sort(key=lambda row: row["path"])
     index = PACKAGE / "media-index.json"
     index.write_text(json.dumps({"files": rows}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

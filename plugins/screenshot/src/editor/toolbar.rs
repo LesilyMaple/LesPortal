@@ -1,68 +1,23 @@
 use super::*;
 use crate::toolbar_icons::ToolbarIcon;
-use gpui_kit::component::{Disableable, Selectable, button::ButtonCustomVariant};
+use gpui_kit::{
+    assets::IconName,
+    component::{Icon, Selectable},
+};
+use lesportal_ui::design::{
+    self, Disableable,
+    media::{divider, swatch},
+};
 
-fn button(id: &'static str, tip: &'static str, cx: &App) -> Button {
-    let (ink, hover, active) = if cx.theme().mode.is_dark() {
-        (rgb(0xffffff), rgba(0xffffff1f), rgba(0xffffff33))
-    } else {
-        (rgb(0x303345), rgba(0x18192914), rgba(0x1819291f))
-    };
-    Button::new(id)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .foreground(ink.into())
-                .hover(hover.into())
-                .active(active.into()),
-        )
-        .small()
-        .w(px(38.))
-        .h(px(28.))
-        .px_0()
-        .rounded(px(4.))
-        .tooltip(tip)
-        .accessibility_label(tip)
+fn button(id: &'static str, tip: &'static str) -> Button {
+    design::media::toolbar_button(id, design::ANNOTATION_BUTTON_WIDTH, tip).tooltip(tip)
 }
 
 fn panel(cx: &App) -> Div {
-    let (fill, ink) = if cx.theme().mode.is_dark() {
-        (rgba(0x181929e6), rgb(0xffffff))
-    } else {
-        (rgba(0xe1eaefe6), rgb(0x303345))
-    };
-    div()
-        .occlude()
-        .flex()
+    design::floating_toolbar(div().occlude(), cx)
         .flex_wrap()
-        .items_center()
-        .gap(px(2.))
+        .gap(design::space::XXS)
         .max_w_full()
-        .px(px(6.))
-        .py(px(4.))
-        .rounded(px(6.))
-        .bg(fill)
-        .text_color(ink)
-}
-
-fn divider(margin: f32, cx: &App) -> Div {
-    div()
-        .w(px(1.))
-        .h(px(20.))
-        .mx(px(margin))
-        .bg(if cx.theme().mode.is_dark() {
-            rgba(if margin >= 6. { 0xffffff4d } else { 0xffffff33 })
-        } else {
-            rgba(if margin >= 6. { 0x1819294d } else { 0x18192933 })
-        })
-}
-
-fn swatch(color: u32, cx: &App) -> Div {
-    div()
-        .size(px(16.))
-        .rounded(px(3.))
-        .bg(rgb(color))
-        .border_1()
-        .border_color(cx.theme().foreground.opacity(0.32))
 }
 
 impl Overlay {
@@ -74,7 +29,7 @@ impl Overlay {
         active: bool,
         cx: &mut Context<Self>,
     ) -> Button {
-        button(id, hint, cx)
+        button(id, hint)
             .child(icon.icon())
             .selected(active)
             .toggled(active)
@@ -99,23 +54,18 @@ impl Overlay {
     fn command_button(
         command: &'static str,
         hint: &'static str,
-        icon: Option<ToolbarIcon>,
+        icon: Icon,
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> Button {
-        let mut b = button(command, hint, cx);
-        if let Some(icon) = icon {
-            let glyph = match command {
-                "取消" => icon.icon().text_color(cx.theme().danger),
-                "确认" => icon.icon().text_color(cx.theme().success),
-                _ => icon.icon(),
-            };
-            b = b.child(glyph);
-        } else {
-            // The .NET toolbar intentionally uses the written QR label.
-            b = b.w(px(52.)).label(command);
-        }
-        b.disabled(disabled)
+        let glyph = match command {
+            "取消" => icon.text_color(cx.theme().danger),
+            "确认" => icon.text_color(cx.theme().success),
+            _ => icon,
+        };
+        button(command, hint)
+            .child(glyph)
+            .disabled(disabled)
             .on_click(cx.listener(move |v, _, w, cx| v.cmd(command, w, cx)))
     }
 
@@ -125,7 +75,7 @@ impl Overlay {
         selection: Bounds<Pixels>,
         available: Pixels,
         cx: &mut Context<Self>,
-    ) -> Canvas<AnyElement> {
+    ) -> impl IntoElement + use<> {
         use ToolbarIcon as I;
         let shape = matches!(m.tool, Tool::Rect | Tool::Ellipse);
         let mut tools = panel(cx).child(
@@ -153,28 +103,32 @@ impl Overlay {
         }
 
         tools = tools
-            .child(divider(4., cx))
+            .child(divider(design::COMPACT_INSET, cx))
             .child(Self::command_button(
                 "撤销",
                 "撤销（Ctrl+Z）",
-                Some(I::Undo),
+                I::Undo.icon(),
                 m.busy || m.marks.is_empty(),
                 cx,
             ))
             .child(Self::command_button(
                 "重做",
                 "重做（Ctrl+Shift+Z）",
-                Some(I::Redo),
+                I::Redo.icon(),
                 m.busy || m.redo.is_empty(),
                 cx,
             ));
         if m.run.ticket.phase >= 2 {
-            tools = tools.child(divider(6., cx));
+            tools = tools.child(divider(design::FIELD_GAP, cx));
+            let qr = design::sized_icon(
+                lesportal_ui::kit_icon(IconName::QrCode),
+                design::TOOL_ICON_SIZE,
+            );
             for (command, hint, icon, phase) in [
-                ("录屏", "录屏", Some(I::Record), 4),
-                ("长截图", "长截图（滚动拼接）", Some(I::Long), 3),
-                ("文字识别", "文字识别", Some(I::Ocr), 2),
-                ("二维码", "识别二维码", None, 2),
+                ("录屏", "录屏", I::Record.icon(), 4),
+                ("长截图", "长截图（滚动拼接）", I::Long.icon(), 3),
+                ("文字识别", "文字识别", I::Ocr.icon(), 2),
+                ("二维码", "识别二维码", qr, 2),
             ] {
                 if m.run.ticket.phase >= phase {
                     tools = tools.child(Self::command_button(
@@ -190,7 +144,7 @@ impl Overlay {
             }
         }
 
-        tools = tools.child(divider(6., cx));
+        tools = tools.child(divider(design::FIELD_GAP, cx));
         for (command, hint, icon) in [
             ("钉图", "钉图", I::Pin),
             ("另存", "保存到文件", I::Save),
@@ -200,17 +154,14 @@ impl Overlay {
             tools = tools.child(Self::command_button(
                 command,
                 hint,
-                Some(icon),
+                icon.icon(),
                 m.busy && command != "取消",
                 cx,
             ));
         }
 
-        let mut stack = div()
-            .flex()
-            .flex_col()
+        let mut stack = design::compact_field()
             .items_start()
-            .gap(px(3.))
             .max_w(available)
             .capture_any_mouse_down(cx.listener(|v, _: &MouseDownEvent, w, cx| {
                 if v.model.borrow().typing.is_some() {
@@ -233,26 +184,29 @@ impl Overlay {
                         cx,
                     ));
                 }
-                settings = settings.child(divider(3., cx));
+                settings = settings.child(divider(design::COMPACT_INSET, cx));
             }
             settings = settings
-                .child(div().text_xs().mx(px(4.)).child("粗细"))
-                .child(
-                    div().w(px(96.)).child(
-                        Slider::new(&self.weight)
-                            .disabled(m.busy)
-                            .accessibility_label("标注粗细"),
-                    ),
-                )
                 .child(
                     div()
-                        .text_xs()
-                        .mx(px(4.))
-                        .font_family("Consolas")
+                        .map(design::toolbar_text)
+                        .mx(design::COMPACT_INSET)
+                        .child("粗细"),
+                )
+                .child(div().w(px(96.)).child(design::slider_with_disabled(
+                    &self.weight,
+                    "标注粗细",
+                    m.busy,
+                )))
+                .child(
+                    div()
+                        .map(design::toolbar_text)
+                        .mx(design::COMPACT_INSET)
+                        .map(design::monospaced)
                         .child(format!("{}", self.weight.read(cx).value().end().round())),
                 );
-            settings = settings.child(divider(3., cx)).child(
-                button("palette", "选择标注颜色", cx)
+            settings = settings.child(divider(design::COMPACT_INSET, cx)).child(
+                button("palette", "选择标注颜色")
                     .disabled(m.busy)
                     .child(swatch(COLORS[m.color], cx))
                     .selected(m.palette_open)
@@ -276,7 +230,7 @@ impl Overlay {
                     (5, "白色"),
                 ] {
                     palette = palette.child(
-                        button(name, name, cx)
+                        button(name, name)
                             .disabled(m.busy)
                             .child(swatch(COLORS[i], cx))
                             .selected(i == m.color)
@@ -291,13 +245,17 @@ impl Overlay {
                 stack = stack.child(palette);
             }
         }
+        if let Some(active) = &m.recognizing {
+            stack = stack.child(design::auxiliary(panel(cx), 1.).child(active.progress));
+        }
         if !m.notice.is_empty() {
-            stack = stack.child(panel(cx).text_sm().child(m.notice.clone()));
+            stack = stack.child(design::auxiliary(panel(cx), 1.).child(m.notice.clone()));
         }
 
-        super::overlay::placed(stack.into_any_element(), move |bar, viewport| {
-            let margin = px(4.);
-            let gap = px(8.);
+        design::placed_overlay(stack.into_any_element(), move |bar, viewport| {
+            let margin = design::COMPACT_INSET.pixels();
+            // The 7 DIP resize handles extend 3.5 DIP past the selection edge.
+            let gap = design::COMPACT_INSET.pixels();
             let left = (selection.right() - bar.width)
                 .clamp(margin, (viewport.width - bar.width - margin).max(margin));
             let below = selection.bottom() + gap;

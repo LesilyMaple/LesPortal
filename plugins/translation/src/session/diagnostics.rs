@@ -9,7 +9,7 @@ use std::{
 pub(super) fn record(
     execution: Option<&str>,
     child: Option<&str>,
-    step: &'static str,
+    step: &str,
     code: &str,
     system_code: Option<u32>,
 ) {
@@ -42,6 +42,7 @@ pub(super) fn record(
 
 pub(super) fn ai_message(code: &str) -> &'static str {
     match code {
+        "AI_DISABLED" => "服务未开启，可在「平台设置 → AI 服务」中开启。",
         "AI_CONNECTION_REQUIRED"
         | "AI_NOT_CONFIGURED"
         | "AI_MODEL_REQUIRED"
@@ -50,9 +51,7 @@ pub(super) fn ai_message(code: &str) -> &'static str {
         | "AI_PROVIDER_UNBOUND"
         | "AI_PROVIDER_INCOMPATIBLE"
         | "AI_CAPABILITY_UNAVAILABLE"
-        | "AI_DEPENDENCY_UNAVAILABLE" => {
-            "请启用 AI 文本服务提供者，并在「平台设置 → AI 服务」核对连接绑定。"
-        }
+        | "AI_DEPENDENCY_UNAVAILABLE" => "请在「平台设置 → AI 服务」检查服务开关和默认连接。",
         "AI_PERMISSION_DENIED" | "AI_CONFIRMATION_REQUIRED" | "AI_BACKGROUND_DENIED" => {
             "本次 AI 调用未获授权，请检查插件权限。"
         }
@@ -64,6 +63,6 @@ pub(super) fn ai_message(code: &str) -> &'static str {
             "AI 服务请求未完成，请检查网络后重试。"
         }
         "AI_CANCELLED" => "翻译已取消。",
-        _ => "翻译请求失败，可按执行 ID 查看任务中心和本地诊断。",
+        _ => "翻译失败，请重试。",
     }
 }

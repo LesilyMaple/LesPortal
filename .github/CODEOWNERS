@@ -1,0 +1,26 @@
+# Review policy changes separately from ordinary UI work.
+/.github/ @LesilyMaple
+/.cargo/ @LesilyMaple
+/.githooks/ @LesilyMaple
+/crates/ui-lint/ @LesilyMaple
+/crates/ui/ @LesilyMaple
+/crates/sdk/ @LesilyMaple
+/crates/catalog-signer/ @LesilyMaple
+/crates/host/src/private_data.rs @LesilyMaple
+/plugins/screenshot/assets/toolbar/ @LesilyMaple
+/plugins/screenshot/src/toolbar_icons.rs @LesilyMaple
+/scripts/ @LesilyMaple
+/crates/host/src/desktop/wheel/overlay/ @LesilyMaple
+/crates/host/src/desktop/wheel/overlay.rs @LesilyMaple
+/crates/host/src/desktop/wheel/renderer.rs @LesilyMaple
+/crates/host/src/desktop/wheel.rs @LesilyMaple
+/plugins/clipboard/src/native.rs @LesilyMaple
+/plugins/screenshot/src/native.rs @LesilyMaple
+/plugins/screenshot/src/annotation.rs @LesilyMaple
+/plugins/screenshot/src/live.rs @LesilyMaple
+/plugins/screenshot/src/live/frame.rs @LesilyMaple
+/plugins/screenshot/src/live/record/countdown.rs @LesilyMaple
+/plugins/screenshot/src/live/record/toolbar/hints.rs @LesilyMaple
+/plugins/screenshot/package.py @LesilyMaple
+/rust-toolchain.toml @LesilyMaple
+/Cargo.toml @LesilyMaple

@@ -1,0 +1,42 @@
+{
+  "manifestVersion": {"major": 1, "minor": 0},
+  "pluginId": "org.lesportal.file-unlocker",
+  "name": "文件解锁器",
+  "version": "0.1.6",
+  "publisher": {"name": "LesPortal"},
+  "description": "查看哪些程序在使用本地文件或文件夹。按文件和进程追踪占用关系，复查并处理目标。",
+  "license": "MIT",
+  "entrypoint": "lesportal-file-unlocker.exe",
+  "target": {"os": "windows", "arch": "x86_64"},
+  "hostApi": {"minInclusive": "0.1.0", "maxExclusive": "0.2.0"},
+  "wireProtocol": {"major": 1, "minMinor": 0, "maxMinor": 0},
+  "requiredFeatures": ["actions.invoke", "windows.open", "actions.cancel", "runtime.control"],
+  "optionalFeatures": ["windows.foregroundHandoff", "diagnostics.events", "upgrade.prepare"],
+  "extensions": {"lesportal.updateSource": "https://github.com/LesilyMaple/LesPortal", "windows.foregroundHandoff": {"unlock.inspect": {"windowId": "inspector", "mode": "normal"}}},
+  "roles": ["actions", "windows"],
+  "runtime": {"mode": "onDemand"},
+  "actions": [{
+    "actionId": "unlock.inspect",
+    "contractVersion": "1.0.0",
+    "titleKey": "action.inspector",
+    "visibility": "public",
+    "input": {"type": "object", "properties": {
+      "files": {"type": "array", "sensitive": true, "items": {"type": "string"}},
+      "confirmFiles": {"type": "boolean", "sensitive": true},
+      "riskPolicy": {"type": "string", "sensitive": true},
+      "policyExecution": {"type": "string", "sensitive": true}
+    }},
+    "defaults": {},
+    "output": {"type": "object", "properties": {"outcome": {"type": "string", "required": true}}},
+    "risk": "readOnly",
+    "concurrency": "rejectDuplicate",
+    "cancellation": "cooperative",
+    "retrySafety": "notDeclared",
+    "feedback": "task"
+  }],
+  "windows": [{"windowId": "inspector", "titleKey": "window.inspector"}],
+  "resources": {"zh-CN": {"action.inspector": "查看文件占用", "window.inspector": "文件解锁器"}},
+  "requestedPermissions": [],
+  "dependencies": [],
+  "dataSchemaVersion": 0
+}

@@ -1,4 +1,4 @@
-use super::{image_tiles, live, native};
+use super::{Tiles, check_cancelled, image_tiles, live, native, result_bar};
 use crate::{
     geometry::{Area, Pt},
     ipc::Ticket,
@@ -6,47 +6,73 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        ActiveTheme, Sizable,
-        button::Button,
-        input::{Copy as CopySelection, Input, InputState, Textarea, TextareaState},
-        scroll::{ScrollableElement, ScrollbarAxis},
+        ActiveTheme,
+        button::ButtonVariants,
+        input::{Copy as CopySelection, InputState, TextareaState},
     },
     prelude::FluentBuilder,
     *,
 };
 use image::RgbaImage;
-use lesportal_ui::ScrollContainer;
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use lesportal_ui::design::Disableable;
+use lesportal_ui::{ScrollContainer, design};
+use std::sync::{Arc, atomic::AtomicBool};
+
+pub struct RecognizedText {
+    width: u32,
+    height: u32,
+    tiles: Tiles,
+    rows: Vec<media::OcrLine>,
+    all: String,
+}
 
 pub enum Recognition {
-    Lines(Vec<media::OcrLine>),
+    Lines(RecognizedText),
     Code(String),
 }
 
 pub fn recognize(
-    raw: &RgbaImage,
+    raw: Arc<RgbaImage>,
     mode: &str,
     cancel: &AtomicBool,
 ) -> Result<Option<Recognition>, String> {
     if mode == "二维码" {
-        Ok(media::decode_qr(raw, cancel)?.map(Recognition::Code))
+        Ok(media::decode_qr(&raw, cancel)?.map(Recognition::Code))
     } else {
-        Ok(Some(Recognition::Lines(media::ocr(raw, cancel)?)))
+        let rows = media::ocr(&raw, cancel)?;
+        let (width, height) = raw.dimensions();
+        let tiles = image_tiles(raw, None, cancel)?;
+        let all = rows
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        check_cancelled(cancel)?;
+        Ok(Some(Recognition::Lines(RecognizedText {
+            width,
+            height,
+            tiles,
+            rows,
+            all,
+        })))
     }
 }
 
 fn close_on_escape(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
-    if event.keystroke.key == "escape" {
+    if event.keystroke.key == "escape" && !event.is_held {
         cx.stop_propagation();
         window.remove_window();
     }
 }
 
 fn report_error(ticket: &Ticket, code: &'static str, result: Result<(), String>) -> Option<String> {
-    result.err().inspect(|reason| ticket.error(code, reason))
+    result.err().map(|reason| {
+        ticket.error(code, &reason);
+        match code {
+            "QR_OPEN_FAILED" => "无法打开链接，请检查默认浏览器".into(),
+            _ => "复制失败，请重试".into(),
+        }
+    })
 }
 
 struct ResultScreen {
@@ -102,41 +128,15 @@ impl ResultScreen {
     }
 }
 
-fn text_run(text: &str, cx: &App) -> TextRun {
-    TextRun {
-        len: text.len(),
-        font: font(cx.theme().font_family.clone()),
-        ..Default::default()
-    }
-}
-
-fn two_axis_view(
-    id: &'static str,
-    scroll: &Entity<ScrollHandle>,
-    body: impl IntoElement,
-    cx: &App,
-) -> Div {
-    let handle = scroll.read(cx);
-    let viewport = div()
-        .id((id, 0usize))
-        .size_full()
-        .overflow_scroll()
-        .track_scroll(handle)
-        .child(body);
-    let vertical = ScrollContainer::tracked((id, 1usize), Axis::Vertical, scroll, viewport);
-    let horizontal = ScrollContainer::tracked((id, 2usize), Axis::Horizontal, scroll, vertical);
-    div()
-        .relative()
-        .size_full()
-        .overflow_hidden()
-        .child(horizontal)
-        .scrollbar(handle, ScrollbarAxis::Both)
-}
-
 struct TextRow {
     bounds: Option<Area>,
     field: Entity<InputState>,
 }
+
+fn ocr_column_width() -> f32 {
+    480. + f32::from(design::SCROLL_GUTTER.pixels())
+}
+
 struct OcrView {
     ticket: Ticket,
     tiles: Vec<(Area, Arc<RenderImage>)>,
@@ -163,13 +163,16 @@ impl Render for OcrView {
             .w(image_w)
             .h(image_h)
             .children(self.tiles.iter().map(|(tile, texture)| {
-                img(texture.clone())
+                div()
                     .absolute()
                     .left(px(tile.x as f32 / scale))
                     .top(px(tile.y as f32 / scale))
                     .w(px(tile.w as f32 / scale))
                     .h(px(tile.h as f32 / scale))
-                    .object_fit(ObjectFit::Fill)
+                    .child(design::capture_image(
+                        texture.clone(),
+                        design::CapturePlacement::Tile,
+                    ))
             }))
             .children(self.rows.iter().enumerate().filter_map(|(i, row)| {
                 let b = row.bounds?;
@@ -180,11 +183,7 @@ impl Render for OcrView {
                         .top(px(b.y as f32 / scale))
                         .w(px((b.w as f32 / scale).max(2.)))
                         .h(px((b.h as f32 / scale).max(2.)))
-                        .bg(if self.hover == Some(i) {
-                            rgba(0x32CD3299)
-                        } else {
-                            rgba(0x32CD3240)
-                        }),
+                        .bg(design::media::recognition_mask(self.hover == Some(i))),
                 )
             }));
         let image_panel = div()
@@ -201,93 +200,71 @@ impl Render for OcrView {
             .min_w_full()
             .flex()
             .flex_col()
-            .px(px(6.))
-            .pt(px(6.))
-            .pb(px(2.));
+            .p(design::LIST_INSET);
         for (i, row) in self.rows.iter().enumerate() {
             lines = lines.child(
-                div()
-                    .id(("ocr-line", i))
-                    .w_full()
-                    .min_h(px(24.))
-                    .flex_shrink_0()
-                    .cursor_text()
-                    .capture_action(cx.listener(move |v, _: &CopySelection, w, cx| {
-                        let selection = v.rows[i].field.read(cx).selected_value();
-                        if !selection.is_empty() {
-                            cx.stop_propagation();
-                            v.error = report_error(
-                                &v.ticket,
-                                "OCR_COPY_FAILED",
-                                native::copy_text(w, &selection),
-                            );
-                            cx.notify();
-                        }
-                    }))
-                    .when(self.hover == Some(i), |v| v.bg(cx.theme().list_hover))
-                    .on_hover(cx.listener(move |v, inside: &bool, _, cx| {
-                        if *inside {
-                            v.hover = Some(i);
-                        } else if v.hover == Some(i) {
-                            v.hover = None;
-                        }
+                design::readonly_line_row(
+                    ("ocr-line", i),
+                    &row.field,
+                    "识别文字",
+                    self.hover == Some(i),
+                    w,
+                    cx,
+                )
+                .capture_action(cx.listener(move |v, _: &CopySelection, w, cx| {
+                    let selection = v.rows[i].field.read(cx).selected_value();
+                    if !selection.is_empty() {
+                        cx.stop_propagation();
+                        v.error = report_error(
+                            &v.ticket,
+                            "OCR_COPY_FAILED",
+                            native::copy_text(w, &selection),
+                        );
                         cx.notify();
-                    }))
-                    .child(
-                        Input::new(&row.field)
-                            .readonly(true)
-                            .appearance(false)
-                            .bordered(false)
-                            .focus_bordered(false)
-                            .min_h(px(24.))
-                            .max_h(px(24.))
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .w_full()
-                            .px(px(6.))
-                            .py(px(3.))
-                            .aria_label("识别文字"),
-                    ),
+                    }
+                }))
+                .on_hover(cx.listener(move |v, inside: &bool, _, cx| {
+                    if *inside {
+                        v.hover = Some(i);
+                    } else if v.hover == Some(i) {
+                        v.hover = None;
+                    }
+                    cx.notify();
+                })),
             );
         }
-        let stat = format!("{} 行 · {}×{}", self.rows.len(), self.width, self.height);
-        let footer = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .py(px(6.))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(stat),
-            )
-            .child(
-                Button::new("ocr-copy-all")
-                    .small()
-                    .label("复制全部")
-                    .h(px(32.))
-                    .px(px(14.))
-                    .rounded(px(6.))
-                    .bg(rgb(0x2E9E5B))
-                    .text_color(white())
-                    .cursor_pointer()
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        if !v.all.is_empty() {
-                            v.error = report_error(
-                                &v.ticket,
-                                "OCR_COPY_FAILED",
-                                native::copy_text(w, &v.all),
-                            );
-                            cx.notify();
-                        }
-                    })),
-            );
-        let column_width = 480f32.min(f32::from(w.viewport_size().width) * 0.75);
+        if self.rows.is_empty() {
+            lines =
+                lines.child(
+                    design::empty("未识别到文字").content(design::empty_content().child(
+                        design::muted("可查看左侧原图，或重新框选更清晰的文字区域。", 1., cx),
+                    )),
+                );
+        }
+        let mut info = format!("文字识别 · {} 行", self.rows.len());
+        if !self.all.is_empty() {
+            info.push_str(" · 选中文字后按 Ctrl+C 复制");
+        }
+        let actions = design::actions().child(
+            design::tool_button("ocr-copy-all")
+                .primary()
+                .label("复制全部")
+                .accessibility_label(format!("复制全部 {} 行识别文字", self.rows.len()))
+                .tab_stop(!self.all.is_empty())
+                .disabled(self.all.is_empty())
+                .px(design::ROW_PADDING_X)
+                .on_click(cx.listener(|v, _, w, cx| {
+                    if !v.all.is_empty() {
+                        v.error = report_error(
+                            &v.ticket,
+                            "OCR_COPY_FAILED",
+                            native::copy_text(w, &v.all),
+                        );
+                        cx.notify();
+                    }
+                })),
+        );
+        let column_width = ocr_column_width().min(f32::from(w.viewport_size().width) * 0.75);
         let right = div()
             .w(px(column_width))
             .max_w_full()
@@ -296,69 +273,97 @@ impl Render for OcrView {
             .flex()
             .flex_col()
             .bg(cx.theme().background)
-            .child(div().flex_1().min_h_0().child(two_axis_view(
+            .child(div().flex_1().min_h_0().child(ScrollContainer::two_axis(
                 "ocr-text",
                 &self.text_scroll,
                 lines,
                 cx,
             )))
-            .when_some(self.error.clone(), |d, e| d.child(div().px_2().child(e)))
-            .child(footer);
-        div()
-            .size_full()
+            .when_some(self.error.clone(), |d, e| {
+                d.child(design::error(e, 1., cx).px(design::LIST_INSET))
+            });
+        let panels = div()
             .flex()
-            .track_focus(&self.focus)
-            .capture_key_down(close_on_escape)
-            .text_color(cx.theme().foreground)
-            .child(div().h_full().flex_1().min_w_0().child(two_axis_view(
-                "ocr-image",
-                &self.image_scroll,
-                image_panel,
-                cx,
-            )))
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .h_full()
-                    .w(px(1.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(ScrollContainer::two_axis(
+                        "ocr-image",
+                        &self.image_scroll,
+                        image_panel,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .w(lesportal_ui::design::HAIRLINE)
                     .flex_shrink_0()
                     .bg(cx.theme().border),
             )
-            .child(right)
+            .child(right);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .capture_key_down(close_on_escape)
+            .text_color(cx.theme().foreground)
+            .child(result_bar(
+                info,
+                actions,
+                "关闭文字识别",
+                |_, w, _| w.remove_window(),
+                w,
+                cx,
+            ))
+            .child(panels)
     }
 }
 
-fn open_ocr(
-    raw: RgbaImage,
-    rows: Vec<media::OcrLine>,
+async fn open_ocr(
+    result: RecognizedText,
     screen: ResultScreen,
     ticket: Ticket,
-    cx: &mut App,
+    cx: &mut AsyncApp,
 ) -> Result<AnyWindowHandle, String> {
-    let (width, height) = raw.dimensions();
-    let default_w =
-        (width as f32 / screen.scale + 497.).min(screen.work.w as f32 / screen.scale * 0.95);
-    let default_h =
-        (height as f32 / screen.scale + 56.).min(screen.work.h as f32 / screen.scale * 0.92);
+    let RecognizedText {
+        width,
+        height,
+        tiles,
+        rows,
+        all,
+    } = result;
+    // Each pane has its own tracks. Keep the image and its OCR masks at 1:1.
+    let gutter = f32::from(design::SCROLL_GUTTER.pixels());
+    let frame = f32::from(design::LIST_INSET * 2. + design::HAIRLINE.pixels());
+    let default_w = (width as f32 / screen.scale + gutter + frame + ocr_column_width())
+        .min(screen.work.w as f32 / screen.scale * 0.95);
+    let default_h = (height as f32 / screen.scale + gutter + 56.)
+        .min(screen.work.h as f32 / screen.scale * 0.92);
     let opts = screen.window(default_w, default_h, 640., 320.);
-    let tiles = image_tiles(&raw);
-    drop(raw);
-    let all = rows
-        .iter()
-        .map(|r| r.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\r\n");
-    let (window, _) = lesportal_ui::open_window("文字识别", opts, cx, |w, cx| {
+    let build = move |w: &mut Window, cx: &mut App| {
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
         let mut list_width = px(0.);
         let rows = rows
             .into_iter()
             .map(|row| {
-                let width_text = w
-                    .text_system()
-                    .layout_line(&row.text, px(14.), &[text_run(&row.text, cx)], None)
-                    .width;
-                list_width = list_width.max(width_text + px(30.));
+                let width_text = design::window_text_width(
+                    &row.text,
+                    design::TYPE_AUXILIARY,
+                    w.text_system(),
+                    cx,
+                );
+                list_width = list_width.max(
+                    width_text
+                        + (design::LIST_INSET.pixels() + design::ROW_PADDING_X.pixels()) * 2.
+                        + px(6.),
+                );
                 let right = row.left.saturating_add(row.width).min(width);
                 let bottom = row.top.saturating_add(row.height).min(height);
                 let bounds = (right > row.left && bottom > row.top).then(|| {
@@ -389,8 +394,11 @@ fn open_ocr(
             focus,
             error: None,
         })
-    })
-    .map_err(|e| e.to_string())?;
+    };
+    let (window, _) = cx
+        .update(|cx| lesportal_ui::open_floating_window("文字识别", opts, cx, build))
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(window)
 }
 
@@ -408,19 +416,25 @@ fn web_link(text: &str) -> Option<url::Url> {
     Some(url)
 }
 
-fn wrapped_height(text: &SharedString, width: f32, metrics: &WindowTextSystem, cx: &App) -> f32 {
-    let runs = [text_run(text, cx)];
-    metrics
-        .shape_text(text.clone(), px(14.), &runs, Some(px(width.max(1.))), None)
-        .map(|lines| {
-            lines
-                .iter()
-                .map(|line| 1 + line.wrap_boundaries().len())
-                .sum::<usize>()
-                .max(1) as f32
-                * 21.
-        })
-        .unwrap_or(21.)
+fn wrapped_height(
+    text: &SharedString,
+    window_width: f32,
+    metrics: &WindowTextSystem,
+    cx: &App,
+) -> f32 {
+    let width = window_width
+        - f32::from(
+            design::CARD_PADDING * 2.
+                + design::SCROLL_GUTTER.pixels()
+                + design::COMPACT_INSET.pixels(),
+        );
+    f32::from(design::wrapped_text_height(
+        text,
+        px(width.max(1.)),
+        design::TYPE_AUXILIARY,
+        metrics,
+        cx,
+    ))
 }
 
 struct QrView {
@@ -428,67 +442,48 @@ struct QrView {
     text: SharedString,
     field: Entity<TextareaState>,
     url: Option<url::Url>,
-    stat: String,
-    copied: bool,
-    copy_generation: u64,
-    error: Option<String>,
+    opening: bool,
+    open_error: Option<String>,
+    copy_error: Option<String>,
     focus: FocusHandle,
-    scroll: Entity<ScrollHandle>,
 }
 
 impl Render for QrView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let text_height = wrapped_height(
             &self.text,
-            f32::from(w.viewport_size().width) - 36.,
+            f32::from(w.viewport_size().width),
             w.text_system(),
             cx,
-        ) + 4.;
-        let content = div()
-            .id("qr-content")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(self.scroll.read(cx))
-            .child(
-                Textarea::new(&self.field)
-                    .readonly(true)
-                    .appearance(false)
-                    .bordered(false)
-                    .w_full()
-                    .h(px(text_height))
-                    .p_0()
-                    .text_size(px(14.))
-                    .line_height(px(21.))
-                    .aria_label("二维码内容"),
-            );
-        let viewport = ScrollContainer::tracked("qr-scroll", Axis::Vertical, &self.scroll, content);
-        let mut footer = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.))
-            .pt(px(10.))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.stat.clone()),
-            );
+        ) + f32::from(design::COMPACT_INSET.pixels());
+        let content = div().id("qr-content").size_full().child(
+            design::readonly_textarea(&self.field)
+                .h(px(text_height))
+                .aria_label("二维码内容"),
+        );
+        let viewport = ScrollContainer::vertical(content);
+        // Only show the actual destination in the drag area. Full decoded text,
+        // including parameters, stays selectable in the read-only viewport.
+        let target = self.url.as_ref().map_or_else(
+            || format!("二维码 · {} 字符", self.text.chars().count()),
+            |url| url.origin().ascii_serialization(),
+        );
+        let mut actions = design::actions();
         if let Some(url) = self.url.clone() {
-            footer = footer.child(
-                Button::new("qr-open")
-                    .small()
+            actions = actions.child(
+                design::tool_button("qr-open")
+                    .primary()
                     .label("打开链接")
-                    .h(px(32.))
-                    .px(px(14.))
-                    .rounded(px(6.))
-                    .bg(rgb(0x2E9E5B))
-                    .text_color(white())
-                    .cursor_pointer()
+                    .tab_stop(true)
+                    .disabled(self.opening)
+                    .px(design::ROW_PADDING_X)
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        if v.opening {
+                            return;
+                        }
+                        v.opening = true;
+                        v.open_error = None;
+                        cx.notify();
                         let url = url.clone();
                         let ticket = v.ticket.clone();
                         let task = cx.background_executor().spawn(async move {
@@ -497,7 +492,8 @@ impl Render for QrView {
                         cx.spawn(async move |view, cx| {
                             let error = task.await;
                             let _ = view.update(cx, |v, cx| {
-                                v.error = error;
+                                v.opening = false;
+                                v.open_error = error;
                                 cx.notify();
                             });
                         })
@@ -505,34 +501,15 @@ impl Render for QrView {
                     })),
             );
         }
-        footer = footer.child(
-            Button::new("qr-copy")
-                .small()
-                .outline()
-                .label(if self.copied { "已复制" } else { "复制" })
-                .h(px(32.))
-                .px(px(14.))
-                .rounded(px(6.))
-                .cursor_pointer()
+        actions = actions.child(
+            design::tool_button("qr-copy")
+                .when_else(self.url.is_some(), |b| b.outline(), |b| b.primary())
+                .label("复制")
+                .tab_stop(true)
+                .px(design::ROW_PADDING_X)
                 .on_click(cx.listener(|v, _, w, cx| {
-                    v.error =
+                    v.copy_error =
                         report_error(&v.ticket, "QR_COPY_FAILED", native::copy_text(w, &v.text));
-                    v.copied = v.error.is_none();
-                    v.copy_generation = v.copy_generation.wrapping_add(1);
-                    if v.copied {
-                        let generation = v.copy_generation;
-                        let delay = cx.background_executor().timer(Duration::from_millis(1200));
-                        cx.spawn(async move |view, cx| {
-                            delay.await;
-                            let _ = view.update(cx, |v, cx| {
-                                if v.copy_generation == generation {
-                                    v.copied = false;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                    }
                     cx.notify();
                 })),
         );
@@ -547,7 +524,7 @@ impl Render for QrView {
                     let selection = v.field.read(cx).selected_value();
                     if !selection.is_empty() {
                         cx.stop_propagation();
-                        v.error = report_error(
+                        v.copy_error = report_error(
                             &v.ticket,
                             "QR_COPY_FAILED",
                             native::copy_text(w, &selection),
@@ -558,42 +535,48 @@ impl Render for QrView {
             }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .px(px(16.))
-            .pt(px(10.))
-            .pb(px(14.))
+            .child(result_bar(
+                target,
+                actions,
+                "关闭二维码结果",
+                |_, w, _| w.remove_window(),
+                w,
+                cx,
+            ))
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(viewport)
-                    .vertical_scrollbar(self.scroll.read(cx)),
+                    .px(design::CARD_PADDING)
+                    .py(design::COMPACT_PADDING)
+                    .child(viewport.with_scrollbar()),
             )
-            .when_some(self.error.clone(), |d, e| d.child(e))
-            .child(footer)
+            .when_some(self.open_error.clone(), |d, e| {
+                d.child(design::error(e, 1., cx).px(design::CARD_PADDING))
+            })
+            .when_some(self.copy_error.clone(), |d, e| {
+                d.child(design::error(e, 1., cx).px(design::CARD_PADDING))
+            })
     }
 }
 
-fn open_qr(
+async fn open_qr(
     text: String,
     screen: ResultScreen,
     ticket: Ticket,
-    cx: &mut App,
+    cx: &mut AsyncApp,
 ) -> Result<AnyWindowHandle, String> {
     let url = web_link(&text);
-    let stat = format!(
-        "{} · {} 字符",
-        if url.is_some() { "链接" } else { "文本" },
-        text.encode_utf16().count()
-    );
     let text = SharedString::from(text);
     let width = 480f32.min(screen.work.w as f32 / screen.scale);
-    let metrics = WindowTextSystem::new(cx.text_system().clone());
-    let height = (wrapped_height(&text, width - 36., &metrics, cx) + 112.).clamp(160., 480.);
+    let height = cx.update(|cx| {
+        let metrics = WindowTextSystem::new(cx.text_system().clone());
+        (wrapped_height(&text, width, &metrics, cx) + 80.).clamp(160., 480.)
+    });
     let opts = screen.window(width, height, 380., 160.);
-    let (window, _) = lesportal_ui::open_window("二维码", opts, cx, |w, cx| {
+    let build = move |w: &mut Window, cx: &mut App| {
         let focus = cx.focus_handle();
-        let scroll = cx.new(|_| ScrollHandle::new());
         let field = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .soft_wrap(true)
@@ -609,15 +592,16 @@ fn open_qr(
             text,
             field,
             url,
-            stat,
-            copied: false,
-            copy_generation: 0,
-            error: None,
+            opening: false,
+            open_error: None,
+            copy_error: None,
             focus,
-            scroll,
         })
-    })
-    .map_err(|e| e.to_string())?;
+    };
+    let (window, _) = cx
+        .update(|cx| lesportal_ui::open_floating_window("二维码", opts, cx, build))
+        .await
+        .map_err(|e| e.to_string())?;
     window
         .update(cx, |_, w, _| {
             let result = native::limit_window_height(w, 480);
@@ -630,16 +614,16 @@ fn open_qr(
     Ok(window)
 }
 
-pub fn recognition(
-    raw: RgbaImage,
+pub async fn recognition(
     result: Recognition,
     selection: Area,
     ticket: Ticket,
-    cx: &mut App,
+    cx: &mut AsyncApp,
 ) -> Result<AnyWindowHandle, String> {
+    check_cancelled(&ticket.cancelled)?;
     let screen = ResultScreen::for_selection(selection)?;
     match result {
-        Recognition::Lines(lines) => open_ocr(raw, lines, screen, ticket, cx),
-        Recognition::Code(text) => open_qr(text, screen, ticket, cx),
+        Recognition::Lines(lines) => open_ocr(lines, screen, ticket, cx).await,
+        Recognition::Code(text) => open_qr(text, screen, ticket, cx).await,
     }
 }

@@ -1,13 +1,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::component::{
-    ActiveTheme,
-    button::ButtonVariants,
-    empty::{Empty, EmptyHeader, EmptyTitle},
-    label::Label,
-};
+use gpui_kit::component::{ActiveTheme, button::ButtonVariants, label::Label};
 use gpui_kit::{Context, FocusHandle, KeyDownEvent, Window, div, prelude::*};
+use lesportal_ui::{ScrollContainer, design, system_text_scale};
 
 use crate::{
     main_style,
@@ -84,30 +80,31 @@ impl MainWindow {
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        main_style::prepare(window);
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = system_text_scale();
         let heading = match self.state {
             PluginState::Starting => lesportal_ui::zh!("host.development.starting"),
             PluginState::Running(_) => lesportal_ui::zh!("host.development.running"),
             _ => lesportal_ui::zh!("library.empty"),
         };
-        let mut panel = div()
+        let heading = design::page_title(Label::new(heading), scale)
+            .max_w_full()
+            .whitespace_normal();
+        let mut panel = design::group()
             .id("main-window")
             .track_focus(&self.focus)
-            .size_full()
-            .flex()
-            .flex_col()
+            .w_full()
+            .min_h_full()
             .justify_center()
-            .text_size(main_style::BODY)
             .text_color(cx.theme().foreground)
-            .font_family("Microsoft YaHei UI");
+            .map(|root| design::window_font(root, cx));
 
         if let Some(example) = &self.example {
             panel = panel
                 .items_start()
                 .p(main_style::PAGE_PADDING)
-                .gap_3()
-                .child(Label::new(heading).text_size(main_style::PAGE_TITLE));
+                .pr(design::COMPACT_INSET)
+                .child(heading);
             let detail = match &self.state {
                 PluginState::Idle | PluginState::Starting => {
                     let name = example.path.file_name().unwrap_or(example.path.as_os_str());
@@ -131,11 +128,12 @@ impl Render for MainWindow {
                     format!(lesportal_ui::zh!("host.development.failed"), error = error)
                 }
             };
-            panel = panel.child(
-                Label::new(detail)
-                    .text_size(main_style::AUXILIARY)
-                    .text_color(cx.theme().muted_foreground),
-            );
+            let detail = if matches!(self.state, PluginState::Failed(_)) {
+                design::error(detail, scale, cx)
+            } else {
+                design::muted(detail, scale, cx)
+            };
+            panel = panel.child(detail.w_full());
             if self.can_start() {
                 panel = panel
                     .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
@@ -158,16 +156,9 @@ impl Render for MainWindow {
                     );
             }
         } else {
-            panel = panel.child(
-                Empty::new().header(
-                    EmptyHeader::new().title(
-                        EmptyTitle::new()
-                            .text_size(main_style::PAGE_TITLE)
-                            .child(Label::new(heading)),
-                    ),
-                ),
-            );
+            panel = panel.child(design::empty(heading));
         }
-        panel
+        ScrollContainer::vertical(div().id("main-window-scroll").size_full().child(panel))
+            .with_scrollbar()
     }
 }

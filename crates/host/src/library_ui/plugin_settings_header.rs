@@ -1,302 +1,279 @@
+use super::page_edits::{Field, PluginAction};
 use super::*;
-use crate::main_style;
-use gpui_kit::{
-    App, Axis, Div, FocusHandle, FontWeight, Role, ScrollHandle, Subscription, Task,
-    base::Popup,
-    component::{Icon, ThemeStyled},
-    px, relative,
-};
-use lesportal_ui::{CompactControlSize, zh};
-use std::time::Duration;
+use crate::{library::GovernanceCommand, main_style};
+use gpui_kit::{App, Div, component::switch::Switch};
+use lesportal_ui::{CompactControlSize, design, zh};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Disclosure {
-    Closed,
-    Hover,
-    Pinned,
+// A menu may still be open when a new revision of the same plugin is installed.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Installation {
+    pub(super) id: String,
+    hash: String,
+    source: String,
 }
 
-// Kit's Popup supplies the anchor and deferred surface. Hover can reveal the
-// information without taking focus from a setting the user is editing.
-struct InfoState {
-    mode: Disclosure,
-    over_button: bool,
-    over_card: bool,
-    delay: Option<Task<()>>,
-    button_focus: FocusHandle,
-    scroll: Entity<ScrollHandle>,
-    _keys: Subscription,
-    _blur: Subscription,
-    _activation: Subscription,
-}
-
-impl InfoState {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let button_focus = cx.focus_handle();
-        let blur = cx.on_blur(&button_focus, window, |state, _, cx| {
-            if state.mode == Disclosure::Pinned {
-                state.close(cx);
-            }
-        });
-        let activation = cx.observe_window_activation(window, |state, window, cx| {
-            if !window.is_window_active() {
-                state.close(cx);
-            }
-        });
-        let own_window = window.window_handle();
-        let weak = cx.weak_entity();
-        let keys = cx.intercept_keystrokes(move |event, window, app| {
-            if window.window_handle() != own_window || event.keystroke.modifiers.modified() {
-                return;
-            }
-            let _ = weak.update(app, |state, cx| {
-                if state.mode == Disclosure::Closed {
-                    return;
-                }
-                let key = event.keystroke.key.as_str();
-                if key == "escape" {
-                    state.close(cx);
-                } else if state.mode == Disclosure::Pinned && state.button_focus.is_focused(window)
-                {
-                    let scroll = state.scroll.read(cx);
-                    let mut pos = scroll.offset();
-                    let limit = scroll.max_offset().y;
-                    let page = scroll.bounds().size.height;
-                    pos.y = match key {
-                        "down" => pos.y - main_style::BODY,
-                        "up" => pos.y + main_style::BODY,
-                        "pagedown" => pos.y - page,
-                        "pageup" => pos.y + page,
-                        "home" => px(0.),
-                        "end" => -limit,
-                        _ => return,
-                    }
-                    .clamp(-limit, px(0.));
-                    scroll.set_offset(pos);
-                    cx.notify();
-                } else {
-                    return;
-                }
-                window.prevent_default();
-                cx.stop_propagation();
-            });
-        });
+impl Installation {
+    pub(super) fn new(package: &InstalledPackage) -> Self {
         Self {
-            mode: Disclosure::Closed,
-            over_button: false,
-            over_card: false,
-            delay: None,
-            button_focus,
-            scroll: cx.new(|_| ScrollHandle::new()),
-            _keys: keys,
-            _blur: blur,
-            _activation: activation,
+            id: package.manifest.plugin_id.clone(),
+            hash: package.content_hash.clone(),
+            source: package.source.clone(),
         }
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
-        self.delay = None;
-        self.over_card = false;
-        if self.mode != Disclosure::Closed {
-            self.mode = Disclosure::Closed;
-            self.scroll.read(cx).set_offset(Default::default());
-            cx.notify();
+    pub(super) fn current<'a>(&self, view: &'a LibraryWindow) -> Option<&'a InstalledPackage> {
+        match &view.page {
+            ShellPage::Plugin(id) if id == &self.id && view.selected == *id => {}
+            ShellPage::Manage => {}
+            _ => return None,
         }
+        view.state.packages.iter().find(|p| self.represents(p))
     }
 
-    fn hover_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.delay = None;
-        if self.mode == Disclosure::Pinned || !window.is_window_active() {
-            return;
-        }
-        let (next, millis) = match (self.over_button || self.over_card, self.mode) {
-            (true, Disclosure::Closed) => (Disclosure::Hover, 450),
-            (false, Disclosure::Hover) => (Disclosure::Closed, 250),
-            _ => return,
-        };
-        self.delay = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(millis))
-                .await;
-            let _ = weak.update(cx, |state, cx| {
-                if next == Disclosure::Closed {
-                    state.close(cx);
-                } else {
-                    state.mode = next;
-                    cx.notify();
-                }
-            });
-        }));
+    pub(super) fn represents(&self, p: &InstalledPackage) -> bool {
+        p.manifest.plugin_id == self.id && p.content_hash == self.hash && p.source == self.source
+    }
+
+    pub(super) fn matches(&self, view: &LibraryWindow) -> bool {
+        self.current(view).is_some()
+    }
+
+    pub(super) fn can_change(&self, view: &LibraryWindow, cx: &App) -> bool {
+        !view.state.activity.closing
+            && !view.picking
+            && view.pending.is_none()
+            && view.uninstall_delete_data.is_none()
+            && !view.state.upgrade_pending(&self.id)
+            && !view.plugin_has_draft(cx)
+            && self
+                .current(view)
+                .is_some_and(|p| view.settings_blocked_reason(p).is_none())
+    }
+
+    fn can_toggle(&self, view: &LibraryWindow, cx: &App) -> bool {
+        self.can_change(view, cx)
+            && !view
+                .page_edits
+                .saving(&Field::Plugin(self.clone(), PluginAction::Toggle))
+            && !matches!(
+                view.state.sessions.get(&self.id).map(|s| &s.phase),
+                Some(SessionPhase::Starting | SessionPhase::Handshaking { .. })
+            )
     }
 }
 
 impl LibraryWindow {
+    pub(super) fn toggle_feedback(&self, package: &InstalledPackage, cx: &App) -> Option<Div> {
+        self.edit_feedback(
+            &Field::Plugin(Installation::new(package), PluginAction::Toggle),
+            cx,
+        )
+    }
+
+    pub(super) fn plugin_has_draft(&self, cx: &App) -> bool {
+        self.setting_editor.is_some()
+            || self.has_script_draft(cx)
+            || self.search_draft(cx).is_some()
+    }
+
+    pub(super) fn managed_toggle(&self, index: usize, cx: &mut Context<Self>) -> Switch {
+        let package = &self.state.packages[index];
+        let target = Installation::new(package);
+        design::switch(format!("plugin-enabled-{}", target.id))
+            .tab_stop(true)
+            .accessibility_label(format!(
+                "{} · {}",
+                package.manifest.name,
+                zh!("detail.enabledState")
+            ))
+            .tooltip(self.plugin_settings_status(index))
+            .checked(package.enabled)
+            .disabled(!target.can_toggle(self, cx))
+            .on_change(cx.listener(move |view, enabled: &bool, _, cx| {
+                if !target.can_toggle(view, cx)
+                    || target.current(view).is_none_or(|p| p.enabled == *enabled)
+                {
+                    return;
+                }
+                let command = if *enabled {
+                    Command::Governance(GovernanceCommand::Enable {
+                        plugin: target.id.clone(),
+                        hash: target.hash.clone(),
+                        source: target.source.clone(),
+                    })
+                } else {
+                    Command::Disable(target.id.clone())
+                };
+                view.save_edit(
+                    Field::Plugin(target.clone(), PluginAction::Toggle),
+                    command,
+                    cx,
+                );
+            }))
+    }
+
     pub(super) fn plugin_settings_header(
         &self,
-        package: &InstalledPackage,
+        index: usize,
         usage: Option<String>,
-        window: &mut Window,
+        show_identity: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let package = &self.state.packages[index];
         let manifest = &package.manifest;
-        let plugin_id = manifest.plugin_id.clone();
+        let target = Installation::new(package);
         let scale = self.manager.text_scale;
         let size = CompactControlSize::new(scale);
-        let info = window.use_keyed_state(
-            format!("plugin-info-{}-{}", plugin_id, package.content_hash),
-            cx,
-            InfoState::new,
-        );
-        let state = info.read(cx);
-        let opened = state.mode != Disclosure::Closed;
-        let button = main_style::button("plugin-info-button")
-            .ghost()
-            .size(size.target_height())
-            .icon(Icon::default().path("icons/info.svg"))
-            .accessibility_label(zh!("host.shell.pluginInfo"))
-            .toggled(opened)
-            .track_focus(&state.button_focus)
-            .on_hover(window.listener_for(&info, |s, over, window, cx| {
-                s.over_button = *over;
-                s.hover_changed(window, cx);
-            }))
-            .on_click(window.listener_for(&info, |s, _, window, cx| {
-                if s.mode == Disclosure::Pinned {
-                    s.close(cx);
-                } else {
-                    s.delay = None;
-                    s.mode = Disclosure::Pinned;
-                    s.button_focus.focus(window, cx);
-                    cx.notify();
+        let manage = target.clone();
+        let link = main_style::button("plugin-manage")
+            .outline()
+            .label(zh!("host.shell.manage"))
+            .disabled(self.setting_editor.is_some() || self.saving_form())
+            .on_click(cx.listener(move |view, event, window, cx| {
+                if manage.matches(view) && view.search_draft(cx).is_some() {
+                    view.navigate_from_control(ShellPage::Manage, modal::origin(event), window, cx);
+                } else if manage.matches(view) {
+                    view.manage_plugin(&manage.id, window, cx);
                 }
             }));
-        let mut popup = Popup::new("plugin-info-anchor", button)
-            .offset(px(4.))
-            .flex_shrink_0();
-        if opened {
-            let scroll = state.scroll.clone();
-            let panel = plugin_info_content(package, usage, scale, window, cx, &scroll)
-                .id("plugin-info-card")
-                .role(Role::Tooltip)
-                .on_hover(window.listener_for(&info, |s, over, window, cx| {
-                    s.over_card = *over;
-                    s.hover_changed(window, cx);
-                }))
-                .on_mouse_down_out(window.listener_for(&info, |s, _, _, cx| {
-                    if !s.over_button {
-                        s.close(cx);
-                    }
-                }));
-            popup = popup.content(panel);
-        }
-        let manage = main_style::button("plugin-header-manage")
-            .text()
-            .h(size.target_height())
-            .flex_shrink_0()
-            .accessibility_label(zh!("host.shell.manage"))
-            .child(
-                Label::new(zh!("host.shell.manage"))
-                    .text_color(cx.theme().link)
-                    .text_size(size.text_size()),
-            )
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.open_manager_detail(plugin_id.clone(), window, cx);
+        let info = main_style::button("plugin-info-button")
+            .ghost()
+            .when(show_identity, |button| button.size(size.target_height()))
+            .when(!show_identity, |button| {
+                button.label(zh!("host.shell.pluginInfo"))
+            })
+            .icon(lesportal_ui::kit_icon(gpui_kit::assets::IconName::Info))
+            .accessibility_label(zh!("host.shell.pluginInfo"))
+            .tooltip(zh!("host.shell.pluginInfo"))
+            .track_focus(&self.manager_back)
+            .on_click(cx.listener(move |view, event, window, cx| {
+                if target.matches(view) {
+                    view.show_plugin_info(
+                        super::detail::InfoTab::Overview,
+                        usage.clone(),
+                        Some(modal::origin(event)),
+                        window,
+                        cx,
+                    );
+                }
             }));
-        div()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_2()
+        let identity = design::inline_row()
+            .max_w_full()
+            .when(show_identity, |row| {
+                row.child(
+                    super::palette::plugin_icon(&manifest.plugin_id)
+                        .size(design::HEADER_ICON_SIZE * scale)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    design::page_title(Label::new(manifest.name.clone()), scale)
+                        .min_w_0()
+                        .truncate(),
+                )
+            })
+            .child(info);
+        let controls = design::actions()
+            .max_w_full()
+            .child(self.managed_toggle(index, cx))
+            .child(link);
+        design::field()
             .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Label::new(manifest.name.clone())
-                            .min_w_0()
-                            .truncate()
-                            .text_size(main_style::CARD_TITLE * scale)
-                            .line_height(px(24.) * scale)
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(popup)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(relative(0.5))
-                            .rounded(main_style::STATUS_RADIUS)
-                            .bg(self.surfaces.badge)
-                            .px_2()
-                            .py_0p5()
-                            .child(
-                                Label::new(self.plugin_settings_status(package))
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .text_size(size.text_size())
-                                    .line_height(size.line_height()),
-                            ),
-                    ),
+                design::form_row()
+                    .flex_wrap()
+                    .child(identity)
+                    .child(controls),
             )
-            .child(manage)
+            .children(self.toggle_feedback(package, cx))
+            .when(
+                self.setting_editor.is_some() || self.has_script_draft(cx),
+                |column| column.child(design::muted(zh!("plugin.info.saveFirst"), scale, cx)),
+            )
     }
-}
 
-fn plugin_info_content(
-    package: &InstalledPackage,
-    usage: Option<String>,
-    scale: f32,
-    window: &Window,
-    cx: &App,
-    scroll: &Entity<ScrollHandle>,
-) -> Div {
-    let m = &package.manifest;
-    let size = CompactControlSize::new(scale);
-    let line = |text: String| {
-        Label::new(text)
-            .w_full()
-            .min_w_0()
-            .whitespace_normal()
-            .text_size(size.text_size())
-            .line_height(size.line_height())
-    };
-    let field = |name: &str, value: &str| line(format!("{name}  {value}"));
-    let viewport = window.viewport_size();
-    let contents = div()
-        .id("plugin-info-fields")
-        .overflow_y_scroll()
-        .restrict_scroll_to_axis()
-        .track_scroll(scroll.read(cx))
-        .max_h((viewport.height - px(32.)).max(px(44.)))
-        .p_3()
-        .pr_5()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .min_w_0()
-        .w_full()
-        .child(line(m.name.clone()).font_weight(FontWeight::SEMIBOLD))
-        .when(!m.description.trim().is_empty(), |d| {
-            d.child(line(m.description.trim().to_owned()))
-        })
-        .child(field(zh!("detail.version"), &m.version))
-        .child(match m.author() {
-            Some(author) => field(zh!("host.shell.pluginAuthor"), author),
-            None => field(zh!("host.shell.pluginPublisher"), &m.publisher.name),
-        })
-        .when_some(m.published_at(), |d, date| {
-            d.child(field(zh!("host.shell.pluginPublishedAt"), date))
-        })
-        .when_some(usage, |d, hint| {
-            d.child(line(hint).text_color(cx.theme().muted_foreground))
-        });
-    div()
-        .popover_style(cx)
-        .w((px(340.) * scale).min((viewport.width - px(16.)).max(px(1.))))
-        .child(
-            ScrollContainer::tracked("plugin-info-scroll", Axis::Vertical, scroll, contents)
-                .with_scrollbar(),
-        )
+    // Keep recovery and confirmations in the scrolling body, so a long list of
+    // affected calls never pushes the confirm/cancel controls outside the window.
+    pub(super) fn plugin_operation(
+        &self,
+        package: &InstalledPackage,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let id = &package.manifest.plugin_id;
+        let waiting = self.state.pending_uninstalls.contains_key(id);
+        let disabling = self.state.pending_disables.contains(id);
+        let blocking = self.state.upgrade_pending(id);
+        let confirmation = package
+            .pending_uninstall
+            .or(self.uninstall_delete_data.filter(|_| !blocking));
+        let progress = self
+            .state
+            .upgrades
+            .get(id)
+            .filter(|p| p.phase != UpgradePhase::Completed);
+        if !waiting && !disabling && confirmation.is_none() && progress.is_none() {
+            return None;
+        }
+        let mut panel = self.surfaces.card(cx);
+        if waiting {
+            panel = panel.child(
+                design::body(
+                    Label::new(self.package_status(package)),
+                    self.manager.text_scale,
+                )
+                .whitespace_normal(),
+            );
+            if let Some(target) = self.state.force_uninstall_target(id) {
+                panel = panel.child(self.force_uninstall(package, target, cx));
+            }
+        } else if let Some(delete_data) = confirmation {
+            return Some(self.uninstall_confirmation(package, delete_data, cx));
+        } else if disabling {
+            panel = panel.child(
+                design::body(
+                    Label::new(self.package_status(package)),
+                    self.manager.text_scale,
+                )
+                .whitespace_normal(),
+            );
+            if !blocking && self.state.can_retry_disable(id) {
+                let target = Installation::new(package);
+                let field = Field::Plugin(target.clone(), PluginAction::RetryDisable);
+                panel = panel
+                    .child(
+                        div().flex().child(
+                            main_style::button("retry-disable")
+                                .outline()
+                                .label(zh!("host.library.retryDisable"))
+                                .disabled(
+                                    self.pending.is_some()
+                                        || !self.state.writable
+                                        || self.state.activity.closing
+                                        || self.page_edits.saving(&field),
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if target.matches(v)
+                                        && v.selected == target.id
+                                        && v.state.can_retry_disable(&target.id)
+                                    {
+                                        v.save_edit(
+                                            Field::Plugin(
+                                                target.clone(),
+                                                PluginAction::RetryDisable,
+                                            ),
+                                            Command::Disable(target.id.clone()),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        ),
+                    )
+                    .children(self.edit_feedback(&field, cx));
+            }
+        } else if let Some(progress) = progress {
+            panel = panel.child(self.upgrade_panel(id, progress, cx));
+        }
+        for reason in self.package_issues(package) {
+            panel = panel.child(design::error(reason, self.manager.text_scale, cx));
+        }
+        Some(panel)
+    }
 }

@@ -62,6 +62,12 @@ impl Catalog {
             "DELETE FROM disabled_action_entrypoints
              WHERE plugin_id=?1 AND action_id=?2 AND config_id=?3 AND entrypoint=?4"
         } else {
+            super::script_catalog::require_script_target(
+                &tx,
+                &target.plugin,
+                &target.action,
+                target.config.as_deref(),
+            )?;
             "INSERT INTO disabled_action_entrypoints(plugin_id,action_id,config_id,entrypoint)
              VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING"
         };

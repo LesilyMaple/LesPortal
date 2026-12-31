@@ -14,6 +14,9 @@ use tempfile::TempDir;
 
 use super::{CatalogResult, RuntimePackage};
 
+mod retirement;
+pub(super) use retirement::{discard_upgraded_program, dispose, open_for_discard};
+
 const MANIFEST_LIMIT: usize = 256 * 1024;
 const REPARSE_POINT: u32 = 0x400;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -32,12 +35,12 @@ pub(super) fn lock_library(path: &Path) -> CatalogResult<File> {
         .custom_flags(OPEN_REPARSE_POINT)
         .open(path)
         .map_err(|error| match error.raw_os_error() {
-            Some(32 | 33) => "此便携目录正在由另一个 Host 使用".to_owned(),
-            _ => format!("无法锁定便携目录 {}：{error}", path.display()),
+            Some(32 | 33) => "此数据目录正在由另一个 Host 使用".to_owned(),
+            _ => format!("无法锁定数据目录 {}：{error}", path.display()),
         })?;
     let metadata = handle.metadata()?;
     if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
-        return Err("便携目录锁不是普通文件".into());
+        return Err("数据目录锁不是普通文件".into());
     }
     Ok(handle)
 }
@@ -102,9 +105,7 @@ fn package_paths(manifest: &Manifest) -> CatalogResult<Vec<PathBuf>> {
     Ok(files)
 }
 
-// Keep every parent pinned while verifying names or opening files. A replaced
-// directory must never redirect the importer or a running plugin's resources.
-fn pin_layout(directory: &Path, manifest: &Manifest) -> CatalogResult<Vec<File>> {
+fn package_layout(manifest: &Manifest) -> CatalogResult<BTreeMap<PathBuf, BTreeSet<OsString>>> {
     let mut layout = BTreeMap::<PathBuf, BTreeSet<OsString>>::new();
     for file in package_paths(manifest)? {
         let mut parent = PathBuf::new();
@@ -117,8 +118,14 @@ fn pin_layout(directory: &Path, manifest: &Manifest) -> CatalogResult<Vec<File>>
             parent.push(name);
         }
     }
+    Ok(layout)
+}
+
+// Keep every parent pinned while verifying names or opening files. A replaced
+// directory must never redirect the importer or a running plugin's resources.
+fn pin_layout(directory: &Path, manifest: &Manifest) -> CatalogResult<Vec<File>> {
     let mut guards = Vec::new();
-    for (parent, expected) in layout {
+    for (parent, expected) in package_layout(manifest)? {
         let path = directory.join(parent);
         guards.push(directory_handle(&path)?);
         let actual = fs::read_dir(&path)?
@@ -169,10 +176,10 @@ fn package_hash(manifest: &[u8], executable: &mut File) -> CatalogResult<String>
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub(super) struct StagedPackage {
-    pub(super) manifest: Manifest,
+pub(crate) struct StagedPackage {
+    pub(crate) manifest: Manifest,
     pub(super) bytes: Vec<u8>,
-    pub(super) hash: String,
+    pub(crate) hash: String,
     pub(super) source: String,
     pub(super) dir: TempDir,
 }
@@ -210,9 +217,12 @@ fn staged_file(dir: &Path, relative: &Path) -> CatalogResult<File> {
 }
 
 pub(super) fn stage(source: &Path, packages: &Path, data: &Path) -> CatalogResult<StagedPackage> {
+    use crate::platform_log::import_step;
+    import_step("staging");
     // Check the original path before canonicalization, which would follow a reparse point.
     let (mut input, bytes, manifest, origin, _guards) = if fs::symlink_metadata(source)?.is_file() {
         let mut zip = super::archive::PackageZip::open(source)?;
+        import_step("zip_open");
         let origin = local_directory(source)?;
         let (bytes, manifest) = zip.manifest()?;
         zip.check_files(&manifest)?;
@@ -225,7 +235,7 @@ pub(super) fn stage(source: &Path, packages: &Path, data: &Path) -> CatalogResul
         for relative in package_paths(&manifest)? {
             let path = origin.join(relative);
             if inside(&path, packages) || inside(&path, data) {
-                return Err("导入源的文件不能位于便携受管目录".into());
+                return Err("导入源的文件不能位于平台受管目录".into());
             }
         }
         let mut guards = pin_layout(&origin, &manifest)?;
@@ -238,24 +248,36 @@ pub(super) fn stage(source: &Path, packages: &Path, data: &Path) -> CatalogResul
             guards,
         )
     };
+    if let Some(reason) = super::retired_plugin(&manifest.plugin_id) {
+        return Err(reason.into());
+    }
+    if manifest.plugin_id == super::ai::AI_SERVICE {
+        return Err("该插件 ID 已由平台 AI 服务保留。".into());
+    }
     if inside(&origin, packages) || inside(&origin, data) {
-        return Err("请选择便携受管目录之外的原始插件包".into());
+        return Err("请选择平台受管目录之外的原始插件包".into());
     }
     let dir = tempfile::Builder::new()
         .prefix(".import-")
         .tempdir_in(packages)?;
+    import_step("staging_directory_created");
     let mut saved_manifest = File::create_new(dir.path().join("manifest.json"))?;
     saved_manifest.write_all(&bytes)?;
     saved_manifest.sync_all()?;
+    import_step("manifest_synced");
     let entry = entry_path(&manifest.entrypoint)?;
     let mut exe = staged_file(dir.path(), &entry)?;
+    import_step("exe_created");
     input.copy(&entry, MAX_EXECUTABLE_BYTES, &mut exe)?;
+    import_step("exe_written");
     exe.sync_all()?;
+    import_step("exe_synced");
     exe.rewind()?;
     validate_pe(&mut exe)?;
     // The original identity format remains valid. Its manifest bytes commit to
     // the size, path and SHA-256 of every resource, verified on import and launch.
     let hash = package_hash(&bytes, &mut exe)?;
+    import_step("exe_verified");
     for resource in &manifest.package_files {
         let path = package_path(&resource.path)?;
         let mut stored = staged_file(dir.path(), &path)?;
@@ -264,6 +286,7 @@ pub(super) fn stage(source: &Path, packages: &Path, data: &Path) -> CatalogResul
         stored.rewind()?;
         resource.verify_copy(stored, io::sink())?;
     }
+    import_step("resources_verified");
     Ok(StagedPackage {
         manifest,
         bytes,
@@ -274,8 +297,13 @@ pub(super) fn stage(source: &Path, packages: &Path, data: &Path) -> CatalogResul
 }
 
 pub(super) fn inspect_plugin(source: &Path) -> CatalogResult<(String, String)> {
+    crate::platform_log::import_step("inspect_source");
     if fs::symlink_metadata(source)?.is_file() {
-        let (_, m) = super::archive::PackageZip::open(source)?.manifest()?;
+        crate::platform_log::import_step("source_metadata");
+        let mut zip = super::archive::PackageZip::open(source)?;
+        crate::platform_log::import_step("source_open");
+        let (_, m) = zip.manifest()?;
+        drop(zip);
         return Ok((m.plugin_id, m.version));
     }
     let _directory = directory_handle(source)?;
@@ -447,7 +475,7 @@ pub(super) fn prepare(
     })
 }
 
-fn generation_directory(
+pub(super) fn generation_directory(
     root: &Path,
     id: &str,
     generation: &str,
@@ -495,7 +523,7 @@ pub(super) fn create_generation(
     Ok(guards)
 }
 
-fn package_directory(packages: &Path, hash: &str) -> CatalogResult<PathBuf> {
+pub(super) fn package_directory(packages: &Path, hash: &str) -> CatalogResult<PathBuf> {
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("受管包记录中的 SHA-256 无效".into());
     }
@@ -503,7 +531,7 @@ fn package_directory(packages: &Path, hash: &str) -> CatalogResult<PathBuf> {
 }
 
 // 稳定 ID 与版本/包散列无关，映射后的目录名不会成为 Windows 保留设备名。
-fn data_directory(plugin_data: &Path, id: &str) -> PathBuf {
+pub(super) fn data_directory(plugin_data: &Path, id: &str) -> PathBuf {
     plugin_data.join(format!("{:x}", Sha256::digest(id.as_bytes())))
 }
 
@@ -585,7 +613,7 @@ fn remove_owned_tree(path: &Path) -> CatalogResult<()> {
     fs::remove_dir_all(path).map_err(|e| format!("无法清理 {}：{e}", path.display()).into())
 }
 
-fn existing_directory(path: &Path) -> CatalogResult<Option<File>> {
+pub(super) fn existing_directory(path: &Path) -> CatalogResult<Option<File>> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),

@@ -54,6 +54,7 @@ impl Session<'_> {
             },
         )?;
         self.show_results()?;
+        self.notify_icons()?;
         self.sync_catalog(Pending::Refresh)
     }
 
@@ -80,7 +81,7 @@ impl Session<'_> {
             | Action::ApplyImport { owner: id, .. }
             | Action::DiscardPreview { owner: id, .. }
             | Action::Export { owner: id, .. }
-            | Action::RetrySync { owner: id } => id == &owner,
+            | Action::RetrySync { owner: id, .. } => id == &owner,
             Action::Stop(_) => true,
             _ => false,
         };
@@ -102,6 +103,22 @@ impl Session<'_> {
                 Event::EditFailed(lesportal_protocol::script_editor::OVERSIZED.into()),
             );
         }
+        let history_edit = if let Action::Save {
+            history: Some(target),
+            ..
+        } = &action
+        {
+            let Some(edit) = self
+                .embedded
+                .as_ref()
+                .and_then(|e| e.output.borrow().history_edit(target))
+            else {
+                return self.history_unavailable(&owner);
+            };
+            Some(edit)
+        } else {
+            None
+        };
         if matches!(&action, Action::Save { run: true, .. }) {
             if self.editing() {
                 return self.ui_to(&owner, Event::EditFailed("上一项操作尚未完成。".into()));
@@ -113,9 +130,11 @@ impl Session<'_> {
             owner,
             id,
             revision,
+            icon,
             script,
             run,
             shell_confirmed,
+            ..
         } = action
         {
             if id.is_some() == new_id.is_some() {
@@ -124,7 +143,17 @@ impl Session<'_> {
                     Event::EditFailed("保存目标已失效，请重新选择动作。".into()),
                 );
             }
-            return self.save(owner, id, revision, script, run, shell_confirmed, new_id);
+            return self.save(
+                owner,
+                id,
+                revision,
+                script,
+                run,
+                shell_confirmed,
+                new_id,
+                icon,
+                history_edit,
+            );
         }
         self.user_action(action)
     }
@@ -197,7 +226,7 @@ impl Session<'_> {
                 entries: store.entries(),
                 profiles: store.profiles(),
                 selected: None,
-                notice: "脚本库已更新。".into(),
+                notice: String::new(),
             },
         )
     }

@@ -1,76 +1,65 @@
 use super::*;
 use crate::catalog::activity::{Binding, PolicyChange, Preferences, TaskRow};
 use lesportal_protocol::ActionEntrypoint;
-use std::time::Instant;
-
-#[derive(Default)]
-pub(super) enum HistoryRead<K> {
-    #[default]
-    Empty,
-    Loaded {
-        filter: K,
-        revision: u64,
-    },
-    Failed {
-        filter: K,
-        retry_at: Instant,
-        error: String,
-    },
-}
-
-impl<K: PartialEq> HistoryRead<K> {
-    fn should_read(&self, filter: &K, revision: u64, expired: bool) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::Loaded {
-                filter: old,
-                revision: seen,
-            } => old != filter || *seen != revision || expired,
-            Self::Failed {
-                filter: old,
-                retry_at,
-                ..
-            } => old != filter || Instant::now() >= *retry_at,
-        }
-    }
-
-    fn failed(filter: K, error: String) -> Self {
-        Self::Failed {
-            filter,
-            retry_at: Instant::now() + Duration::from_secs(15),
-            error,
-        }
-    }
-
-    fn error(&self) -> Option<&str> {
-        match self {
-            Self::Failed { error, .. } => Some(error),
-            _ => None,
-        }
-    }
-
-    fn retry_in(&self) -> Option<Duration> {
-        match self {
-            Self::Failed { retry_at, .. } => {
-                Some(retry_at.saturating_duration_since(Instant::now()))
-            }
-            _ => None,
-        }
-    }
-}
 
 pub(super) const RISK_DENIED: &str = "按此插件的高风险策略拒绝执行";
+
+/// Stable reasons for direct entry points. The library still returns the
+/// original diagnostic to its caller, never to the passive desktop surface.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubmissionFailure {
+    BindingChanged,
+    Unavailable,
+    Denied,
+    Running,
+    QueueFull,
+    NoTarget,
+    Other,
+}
+
+impl SubmissionFailure {
+    pub(crate) fn from_receipt(reason: &str) -> Self {
+        let code = reason.split_once(" · ").map_or(reason, |(code, _)| code);
+        match code {
+            RISK_DENIED | "RISK_DENIED" => Self::Denied,
+            "SCRIPT_ALREADY_RUNNING" | "ALREADY_RUNNING" => Self::Running,
+            "QUEUE_FULL" => Self::QueueFull,
+            "NO_TRIGGER_TARGET" => Self::NoTarget,
+            "SCRIPT_VERSION_CHANGED" | "WHEEL_TARGET_CHANGED" => Self::BindingChanged,
+            "ACTION_UNAVAILABLE" | "ACTION_ENTRYPOINT_DISABLED" => Self::Unavailable,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum SelectionTrigger {
     Panel,
     Wheel(WheelTrigger),
     Hotkey(Binding, String),
+    Copy { origin: Box<Self>, files: bool },
 }
 
 impl SelectionTrigger {
     pub(super) fn selection_needed(&self, state: &LibraryState) -> Result<bool, String> {
+        if let Self::Copy { origin, files } = self {
+            if !state.activity.desktop.selection_copy {
+                return Ok(false);
+            }
+            let fields = origin.fields(state)?;
+            return Ok(if *files {
+                fields.files
+            } else {
+                fields.selection
+            });
+        }
+        Ok(self.fields(state)?.selection)
+    }
+
+    fn fields(&self, state: &LibraryState) -> Result<ContextFields, String> {
         let (pkg, action, input, explicit) = match self {
-            Self::Panel => return Ok(state.panel_context_fields().selection),
+            Self::Copy { .. } => return Ok(ContextFields::default()),
+            Self::Panel => return Ok(state.panel_context_fields()),
             Self::Wheel(trigger) => {
                 let (pkg, action, input) = trigger.resolve(state)?;
                 (pkg, action, input, trigger.binding.target.config.is_some())
@@ -97,18 +86,52 @@ impl SelectionTrigger {
         if TargetId::is_script_settings(&pkg.manifest.plugin_id, &action.action_id, explicit)
             && input.as_object().is_some_and(|v| v.is_empty())
         {
-            return Ok(false);
+            return Ok(ContextFields::default());
         }
         if state.activity.risk_policy(pkg, action) == "deny" {
             return Err(RISK_DENIED.into());
         }
-        Ok(ContextFields::for_action(pkg, action, input, explicit).selection)
+        Ok(state.action_context_fields(pkg, action, input, explicit))
     }
+}
+
+pub(crate) struct TaskFileOutput {
+    pub path: PathBuf,
+    pub possibly_incomplete: bool,
+}
+
+pub(crate) enum TaskFileRequest {
+    Export {
+        filter: Option<String>,
+        directory: PathBuf,
+    },
+    Deliver {
+        execution: String,
+        directory: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskFileError {
+    ReadReport,
+    Write,
+    Expired,
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HistoryClearTarget {
+    pub(crate) id: String,
+    installation: Option<(bool, String, String)>,
+    failed_page: Option<u32>,
 }
 
 pub(crate) enum ActivityCommand {
     Filter(Option<String>),
-    FailedFeedbackPage(Option<u32>),
+    FailedFeedbackPage {
+        source: Option<String>,
+        page: u32,
+    },
     TaskDetail(Option<String>),
     PrepareFeedback {
         plugin: String,
@@ -119,6 +142,9 @@ pub(crate) enum ActivityCommand {
         >,
     },
     Desktop(crate::desktop::Change),
+    // None refreshes the system state on entering Settings.
+    LoginStart(Option<bool>),
+    Blacklist(crate::desktop::BlacklistChange),
     FeedbackMode {
         plugin: String,
         hash: String,
@@ -138,12 +164,12 @@ pub(crate) enum ActivityCommand {
     Confirm(String),
     Dismiss(String),
     HotkeyWithContext(Binding, String, PanelContext),
-    Export(Option<String>, PathBuf),
-    Clear(String),
-    Deliver {
-        execution: String,
-        directory: Option<PathBuf>,
+    QuickPreview(crate::desktop::file_preview::Request),
+    WriteFile {
+        request: TaskFileRequest,
+        reply: async_channel::Sender<Result<TaskFileOutput, TaskFileError>>,
     },
+    Clear(HistoryClearTarget),
     RequestExit,
     ForceExit(ExitTarget),
     RetryExitHistory,
@@ -161,6 +187,7 @@ pub(crate) struct RiskPrompt {
     pub action: String,
     hash: String,
     source: String,
+    ai_request: bool,
     ai_connection: Option<(String, i64)>,
     pub action_notice: Option<String>,
     input: Value,
@@ -170,6 +197,7 @@ pub(crate) struct RiskPrompt {
 }
 #[derive(Clone)]
 pub(crate) struct FeedbackPlan {
+    pub attention: bool,
     pub permit: crate::catalog::activity::FeedbackPermit,
     pub package_scope: Option<(String, String)>,
     pub mode: &'static str,
@@ -190,8 +218,14 @@ pub(crate) struct ActivityState {
     pub detail_id: Option<String>,
     pub failed_feedback_page: Option<u32>,
     pub more_failed_feedback: bool,
+    /// (Total tasks, tasks outside the status filter) in the report window,
+    /// available separately when the list is a page of feedback failures.
+    pub feedback_report_counts: Option<(usize, usize)>,
     pub history_read_error: Option<String>,
+    pub tasks_loaded: bool,
+    pub events_loaded: bool,
     pub desktop: crate::desktop::Preferences,
+    pub login_start: Option<crate::installation::login::Status>,
     pub tasks: Arc<Vec<TaskRow>>,
     pub feedback: Arc<Vec<FeedbackItem>>,
     pub events: Arc<Vec<crate::catalog::activity::Diagnostic>>,
@@ -246,6 +280,8 @@ impl ActivityState {
     }
 
     pub(super) fn set_bindings(&mut self, bindings: Vec<Binding>) {
+        // A fresh Preferences snapshot may arrive even when bindings did not change.
+        self.desktop.resolve_navigation(&bindings);
         if *self.bindings != bindings {
             self.bindings = Arc::new(bindings);
         }
@@ -283,12 +319,17 @@ impl ActivityState {
 }
 
 impl RiskPrompt {
+    pub(crate) fn is_ai_request(&self) -> bool {
+        self.ai_request
+    }
+
     pub(super) fn ai(token: String, plugin: String, description: String, source: String) -> Self {
         Self {
             token,
             plugin,
             action: description,
             source,
+            ai_request: true,
             ai_connection: None,
             action_notice: None,
             windows: Default::default(),
@@ -321,13 +362,45 @@ impl RiskPrompt {
     }
 }
 impl LibraryState {
+    pub(crate) fn history_clear_target(&self) -> Option<HistoryClearTarget> {
+        let activity = &self.activity;
+        if !self.writable
+            || activity.closing
+            || activity.prompt.is_some()
+            || activity.history_read_error.is_some()
+        {
+            return None;
+        }
+        let id = activity.filter.as_deref()?;
+        let installation = if id == crate::catalog::ai::AI_SERVICE {
+            None
+        } else {
+            let (retained, package) = self
+                .packages
+                .iter()
+                .map(|p| (false, p))
+                .chain(self.retained.iter().map(|p| (true, p)))
+                .find(|(_, p)| p.manifest.plugin_id == id)?;
+            Some((
+                retained,
+                package.source.clone(),
+                package.content_hash.clone(),
+            ))
+        };
+        Some(HistoryClearTarget {
+            id: id.to_owned(),
+            installation,
+            failed_page: activity.failed_feedback_page,
+        })
+    }
+
     pub(crate) fn binding_input(&self, b: &Binding) -> Option<&Value> {
         self.resolve_binding(b).map(|(_, _, input, _)| input)
     }
 
     pub(crate) fn binding_context(&self, b: &Binding) -> Option<(String, ContextFields)> {
         let (pkg, action, input, explicit) = self.resolve_binding(b)?;
-        let mut fields = ContextFields::for_action(pkg, action, input, explicit);
+        let mut fields = self.action_context_fields(pkg, action, input, explicit);
         fields.handoff = TargetId::is_script_settings(&b.plugin, &b.action, b.config.is_some())
             || (fields.handoff && self.activity.risk_policy(pkg, action) == "allow");
         Some((
@@ -345,9 +418,6 @@ impl LibraryState {
         &Value,
         bool,
     )> {
-        if b.plugin == lesportal_protocol::AI_PROVIDER {
-            return None;
-        }
         let p = self.packages.iter().find(|p| {
             p.manifest.plugin_id == b.plugin && p.enabled && p.pending_uninstall.is_none()
         })?;
@@ -408,190 +478,12 @@ impl LibraryState {
     }
 }
 impl Library {
-    pub(super) fn freeze_feedback(
-        awaiting: &BTreeSet<String>,
-        frozen: &mut BTreeMap<String, Option<FeedbackPlan>>,
-        activity: &ActivityState,
-        packages: &[InstalledPackage],
-        plugin: &str,
-        executions: &[Execution],
-    ) {
-        for execution in executions {
-            if execution.state.active()
-                || execution.state == ExecutionState::OutcomeUnknown
-                || !awaiting.contains(&execution.id)
-                || frozen.contains_key(&execution.id)
-            {
-                continue;
-            }
-            if execution.state == ExecutionState::InteractionDismissed
-                || plugin == lesportal_protocol::AI_PROVIDER
-            {
-                // Closing the interactive surface is feedback enough. Keep the history handoff.
-                frozen.insert(execution.id.clone(), None);
-                continue;
-            }
-            let package = packages.iter().find(|p| p.manifest.plugin_id == plugin);
-            let action = package.and_then(|p| {
-                p.manifest
-                    .actions
-                    .iter()
-                    .find(|a| a.action_id == execution.action_id)
-            });
-            let mode = activity.feedback_mode(plugin, action);
-            let pref = activity.prefs.get(plugin);
-            let notify = activity.notifications_enabled(plugin);
-            let plan = (mode != "task" || notify).then(|| FeedbackPlan {
-                permit: pref.map(|p| p.permit.clone()).unwrap_or_default(),
-                package_scope: package.map(|p| (p.content_hash.clone(), p.source.clone())),
-                mode,
-                notify,
-            });
-            // Remember a task-only decision too: later settings cannot grant a new channel.
-            frozen.insert(execution.id.clone(), plan);
-        }
-    }
-
-    pub(super) fn publish_feedback(
-        awaiting: &mut BTreeSet<String>,
-        frozen: &mut BTreeMap<String, Option<FeedbackPlan>>,
-        next: &mut u64,
-        activity: &mut ActivityState,
-        plugin: &str,
-        executions: &[Execution],
-    ) {
-        for execution in executions {
-            let Some(plan) = frozen.remove(&execution.id) else {
-                continue;
-            };
-            awaiting.remove(&execution.id);
-            if let Some(plan) = plan {
-                *next += 1;
-                Arc::make_mut(&mut activity.feedback).push(FeedbackItem {
-                    sequence: *next,
-                    plugin: plugin.to_owned(),
-                    plan,
-                    execution: execution.clone(),
-                });
-            }
-        }
-    }
-
     pub(super) fn read_activity(&mut self, c: &Catalog) -> Result<(), String> {
         self.state
             .activity
             .load_preferences(c, &self.state.packages)
     }
-    pub(super) fn history_wakeup_in(&self) -> Option<Duration> {
-        [
-            self.next_detail_expiry
-                .map(|at| at.duration_since(SystemTime::now()).unwrap_or_default()),
-            self.loaded_tasks.retry_in(),
-            self.loaded_events.retry_in(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
 
-    fn next_visible_result_expiry(&self) -> Option<SystemTime> {
-        let now = SystemTime::now();
-        self.state
-            .sessions
-            .values()
-            .flat_map(|session| &session.executions)
-            .chain(self.state.previous.values().flatten())
-            .filter_map(|record| record.result.as_ref()?.expires_at())
-            .filter(|at| *at > now)
-            .min()
-    }
-
-    pub(super) fn read_tasks(&mut self, c: &Catalog) -> Option<String> {
-        let (tasks_rev, events_rev) = c.activity_revisions();
-        let task_filter = (
-            self.state.activity.filter.clone(),
-            self.state.activity.failed_feedback_page,
-        );
-        let expired = self
-            .next_detail_expiry
-            .is_some_and(|at| at <= SystemTime::now());
-        if self
-            .loaded_tasks
-            .should_read(&task_filter, tasks_rev, expired)
-        {
-            self.loaded_tasks = match self.read_task_rows(c) {
-                Ok(revision) => HistoryRead::Loaded {
-                    filter: task_filter,
-                    revision,
-                },
-                Err(error) => {
-                    self.state.activity.tasks = Arc::default();
-                    self.state.activity.more_failed_feedback = false;
-                    // The manager can still display a session result while history storage is offline.
-                    self.next_detail_expiry = self.next_visible_result_expiry();
-                    HistoryRead::failed(task_filter, error)
-                }
-            };
-        } else if expired {
-            // A session result expired during read backoff. Publish its removal and
-            // arm the next visible result without issuing another database query.
-            self.next_detail_expiry = self.next_visible_result_expiry();
-        }
-        let a = &mut self.state.activity;
-        if self.loaded_events.should_read(&a.filter, events_rev, false) {
-            let events = c
-                .connection_with_timeout(Duration::ZERO)
-                .and_then(|db| Catalog::events(&db, a.filter.as_deref()));
-            self.loaded_events = match events {
-                Ok(rows) => {
-                    a.events = Arc::new(rows);
-                    HistoryRead::Loaded {
-                        filter: a.filter.clone(),
-                        revision: events_rev,
-                    }
-                }
-                Err(error) => {
-                    a.events = Arc::default();
-                    HistoryRead::failed(a.filter.clone(), error.to_string())
-                }
-            };
-        }
-        self.loaded_tasks
-            .error()
-            .or_else(|| self.loaded_events.error())
-            .map(str::to_owned)
-    }
-
-    fn read_task_rows(&mut self, c: &Catalog) -> Result<u64, String> {
-        let a = &mut self.state.activity;
-        // Schedule before reading detail so a deadline crossed during the query wakes the manager.
-        let db = c
-            .connection_with_timeout(Duration::ZERO)
-            .map_err(|e| e.to_string())?;
-        let next = c
-            .maintain_detail_expiry(&db)
-            .map_err(|e| e.to_string())?
-            .and_then(|stamp| u64::try_from(stamp).ok())
-            .and_then(|stamp| UNIX_EPOCH.checked_add(Duration::from_secs(stamp)));
-        let revision = c.activity_revisions().0;
-        let (mut tasks, more) = c
-            .task_page(&db, a.filter.as_deref(), a.failed_feedback_page)
-            .map_err(|e| e.to_string())?;
-        if let Some(id) = &a.detail_id {
-            if let Some(task) = tasks
-                .iter_mut()
-                .find(|task| task.id == *id && task.detail_current())
-            {
-                Catalog::load_task_detail(&db, task).map_err(|e| e.to_string())?;
-            } else {
-                a.detail_id = None;
-            }
-        }
-        self.next_detail_expiry = next;
-        a.tasks = Arc::new(tasks);
-        a.more_failed_feedback = more;
-        Ok(revision)
-    }
     pub(crate) fn request_action(
         &mut self,
         c: &Catalog,
@@ -674,11 +566,13 @@ impl Library {
             .paste
             .filter(|_| pkg.manifest.permits_clipboard_paste(a));
         let saved_chord = crate::catalog::script_chord(&pkg.manifest, &action, &input)?;
-        windows.chord = windows.chord.filter(|_| {
-            saved_chord.is_some() || pkg.manifest.foreground_chord(&a.action_id).is_some()
+        windows.foreground = windows.foreground.filter(|_| {
+            saved_chord.is_some()
+                || pkg.manifest.foreground_chord(&a.action_id).is_some()
+                || pkg.manifest.foreground_topmost(&a.action_id)
         });
         if saved_chord.is_some()
-            && windows.chord.is_none()
+            && windows.foreground.is_none()
             && self.state.activity.risk_policy(pkg, a) != "deny"
         {
             self.diagnostics.host(&plugin, "CHORD_NO_TRIGGER_TARGET");
@@ -698,7 +592,8 @@ impl Library {
                 }
                 let token = uuid::Uuid::new_v4().to_string();
                 let ai = self.state.ai.default_connection().filter(|c| {
-                    c.key_ready
+                    self.state.ai.enabled
+                        && c.key_ready
                         && !c.model.is_empty()
                         && self.state.action_uses_ai(&plugin, &action)
                 });
@@ -725,14 +620,19 @@ impl Library {
                     input,
                     hash: pkg.content_hash.clone(),
                     source: pkg.source.clone(),
+                    ai_request: false,
                     ai_connection: ai.map(|c| (c.id.clone(), c.revision)),
                     action_notice,
                 });
                 return Ok(PanelReceipt::Confirmation(token));
             }
         }
-        self.invoke_runtime(c, &plugin, &action, input, config.as_deref(), windows)
-            .map(PanelReceipt::Submitted)
+        let id = self.invoke_runtime(c, &plugin, &action, input, config.as_deref(), windows)?;
+        // The palette closes on submission, just like the wheel.
+        if entrypoint.is_some() {
+            self.completion.mark_direct(&id);
+        }
+        Ok(PanelReceipt::Submitted(id))
     }
 
     fn check_prompt(&self, token: &str) -> Result<(), String> {
@@ -806,24 +706,37 @@ impl Library {
         if let Some(profile) = p.ai_connection {
             self.remember_ai_consent(execution.clone(), profile);
         }
+        if p.entrypoint.is_some() {
+            self.completion.mark_direct(&execution);
+        }
         Ok(PanelReceipt::Submitted(execution))
     }
 
     fn trigger_binding(
         &mut self,
         c: &Catalog,
-        key: Binding,
+        key: &Binding,
         contract: &str,
         context: PanelContext,
-    ) -> Result<PanelReceipt, String> {
-        if !self.state.activity.bindings.contains(&key) {
-            return Err("快捷键绑定已改变。".into());
+    ) -> Result<PanelReceipt, (SubmissionFailure, String)> {
+        if !self.state.activity.bindings.contains(key) {
+            return Err((
+                SubmissionFailure::BindingChanged,
+                "快捷键绑定已改变。".into(),
+            ));
         }
-        let (_, _, input, explicit) = self.state.resolve_binding(&key).ok_or_else(|| {
+        let (pkg, action, input, explicit) = self.state.resolve_binding(key).ok_or_else(|| {
             self.diagnostics
                 .host(&key.plugin, "SHORTCUT_TARGET_UNAVAILABLE");
-            "快捷键对应的动作或配置不可用。"
+            (
+                SubmissionFailure::Unavailable,
+                "快捷键对应的动作或配置不可用。".into(),
+            )
         })?;
+        // Let prepare_target perform the actual rejection and diagnostics.
+        // Preserve the classification independently of the localized reply.
+        let replaced =
+            super::panel::invocation_contract(pkg, action, key.config.is_some(), input) != contract;
         let input = explicit.then(|| input.clone());
         // 从 v5 迁移的绑定继续跟随旧保存槽。新绑定到原动作时使用定义的默认参数。
         let legacy = key.use_saved && key.config.is_none() && explicit;
@@ -836,14 +749,23 @@ impl Library {
                 key.config.clone()
             },
         };
-        let receipt = self.prepare_target(
-            c,
-            target,
-            Some(contract),
-            input,
-            context,
-            ActionEntrypoint::Shortcut,
-        )?;
+        let receipt = self
+            .prepare_target(
+                c,
+                target,
+                Some(contract),
+                input,
+                context,
+                ActionEntrypoint::Shortcut,
+            )
+            .map_err(|reason| {
+                let kind = if replaced {
+                    SubmissionFailure::BindingChanged
+                } else {
+                    SubmissionFailure::from_receipt(&reason)
+                };
+                (kind, reason)
+            })?;
         if let PanelReceipt::Confirmation(token) = &receipt
             && let Some(prompt) = self
                 .state
@@ -853,9 +775,76 @@ impl Library {
                 .filter(|p| &p.token == token)
         {
             // A migrated binding may target the original action while using the saved config.
-            prompt.shortcut = Some(key);
+            prompt.shortcut = Some(key.clone());
         }
         Ok(receipt)
+    }
+
+    fn write_task_file(
+        &self,
+        catalog: &Catalog,
+        request: TaskFileRequest,
+    ) -> Result<PathBuf, (TaskFileError, String)> {
+        match request {
+            TaskFileRequest::Export { filter, directory } => {
+                let performance = filter.is_none().then(|| {
+                    let processes = self
+                        .state
+                        .sessions
+                        .values()
+                        .filter(|s| !matches!(s.phase, SessionPhase::Exited { .. }))
+                        .filter_map(|s| s.process);
+                    crate::performance::snapshot(processes)
+                });
+                catalog
+                    .export_report(filter.as_deref(), &directory, performance)
+                    .map_err(|e| {
+                        let kind = if e.is::<rusqlite::Error>() {
+                            TaskFileError::ReadReport
+                        } else {
+                            TaskFileError::Write
+                        };
+                        (kind, e.to_string())
+                    })
+            }
+            TaskFileRequest::Deliver {
+                execution,
+                directory,
+            } => {
+                let expired = || (TaskFileError::Expired, "本次运行的结果内容已释放".into());
+                if self.history.is_cleared(&execution) {
+                    return Err(expired());
+                }
+                let new = if let Some(dir) = directory.as_deref() {
+                    let value = self
+                        .state
+                        .sessions
+                        .values()
+                        .flat_map(|s| &s.executions)
+                        .chain(self.state.previous.values().flatten())
+                        .find(|e| e.id == execution && e.result_current())
+                        .and_then(|e| match &e.state {
+                            ExecutionState::Succeeded(v) => Some(v.as_ref()),
+                            _ => None,
+                        })
+                        .ok_or_else(expired)?;
+                    Some((dir, value))
+                } else {
+                    // Only the original outbox entry may be retried.
+                    None
+                };
+                catalog.deliver(&execution, new).map_err(|e| {
+                    let kind = if e.is::<crate::catalog::activity::DeliveryExpired>() {
+                        TaskFileError::Expired
+                    } else if e.is::<rusqlite::Error>() {
+                        TaskFileError::Unknown
+                    } else {
+                        TaskFileError::Write
+                    };
+                    (kind, e.to_string())
+                })
+            }
+        }
     }
 
     pub(super) fn activity_command(
@@ -866,20 +855,21 @@ impl Library {
         match cmd {
             ActivityCommand::Filter(plugin) => {
                 self.state.activity.detail_id = None;
-                self.loaded_tasks = HistoryRead::Empty;
+                self.history.invalidate_tasks();
                 self.state.activity.filter = plugin;
                 self.state.activity.failed_feedback_page = None;
                 return Ok(Some("已更新。".into()));
             }
-            ActivityCommand::FailedFeedbackPage(page) => {
+            ActivityCommand::FailedFeedbackPage { source, page } => {
                 self.state.activity.detail_id = None;
-                self.loaded_tasks = HistoryRead::Empty;
-                self.state.activity.failed_feedback_page = page;
+                self.history.invalidate_tasks();
+                self.state.activity.filter = source;
+                self.state.activity.failed_feedback_page = Some(page);
                 return Ok(Some("已更新。".into()));
             }
             ActivityCommand::TaskDetail(id) => {
                 self.state.activity.detail_id = id;
-                self.loaded_tasks = HistoryRead::Empty;
+                self.history.invalidate_tasks();
                 return Ok(Some("已更新。".into()));
             }
             ActivityCommand::PrepareFeedback {
@@ -889,24 +879,94 @@ impl Library {
                 reply,
             } => {
                 use crate::catalog::activity::FeedbackStatus;
-                let result = match self.pending_feedback.get(&(id.clone(), channel)) {
+                let result = match self.feedback_receipts.status(&id, channel) {
                     Some(FeedbackStatus::NoFailure) => {
                         Err("此渠道已完成投递，回执正在保存。".into())
                     }
                     Some(FeedbackStatus::UnsupportedText) => {
                         Err(lesportal_ui::zh!("feedback.copyUnsupported").into())
                     }
-                    _ => c
-                        .feedback_task(&plugin, &id, channel)
-                        .map_err(|e| e.to_string()),
+                    _ => c.feedback_task(&plugin, &id, channel).map_err(|error| {
+                        let code = error
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(std::io::Error::raw_os_error);
+                        crate::platform_log::record("prepare_feedback", Some(&id), code);
+                        if error.is::<rusqlite::Error>() || error.is::<std::io::Error>() {
+                            lesportal_ui::zh!("hint.feedbackRetry").to_owned()
+                        } else {
+                            super::public_error("prepare_feedback", &error.to_string())
+                        }
+                    }),
                 };
                 let _ = reply.try_send(result);
                 return Ok(Some("已读取当前投递状态。".into()));
             }
+            ActivityCommand::Blacklist(change) => {
+                // The UI can submit several edits before receiving the next snapshot.
+                let current = &self.state.activity.desktop.app_blacklist;
+                let mut rules = current.clone();
+                change.apply(&mut rules);
+                if &rules == current {
+                    return Ok(None);
+                }
+                return self.activity_command(
+                    c,
+                    ActivityCommand::Desktop(crate::desktop::Change::AppBlacklist(rules)),
+                );
+            }
+            ActivityCommand::LoginStart(request) => {
+                use crate::installation::login::{self, Status};
+                if self.state.activity.login_start.is_none() {
+                    return Ok(None);
+                }
+                let mut status = login::update(request);
+                if request.is_some() && status == Status::Failed {
+                    // Reconcile partial writes before acknowledging the page edit.
+                    status = login::update(None);
+                }
+                self.state.activity.login_start = Some(status);
+                if let Some(enabled) = request
+                    && !matches!(
+                        (status, enabled),
+                        (Status::Enabled, true) | (Status::Disabled, false)
+                    )
+                {
+                    return Err(match status {
+                        Status::Blocked => lesportal_ui::zh!("desktop.loginStartBlocked"),
+                        Status::Conflict => lesportal_ui::zh!("desktop.loginStartConflict"),
+                        _ => lesportal_ui::zh!("desktop.loginStartFailure"),
+                    }
+                    .into());
+                }
+                return Ok(None);
+            }
             ActivityCommand::Desktop(change) => {
                 let mut db = c.connection().map_err(|e| e.to_string())?;
-                crate::desktop::save_change(&mut db, change, &self.state.activity.bindings)
-                    .map_err(|e| e.to_string())?;
+                crate::desktop::save_change(
+                    &mut db,
+                    change.clone(),
+                    &self.state.activity.bindings,
+                )?;
+                // Publish only after commit, independent of unrelated plugin preference reads.
+                match change {
+                    crate::desktop::Change::AppBlacklist(rules) => {
+                        self.state.activity.desktop.app_blacklist = rules;
+                        return Ok(None);
+                    }
+                    crate::desktop::Change::ElevatedWheel(enabled) => {
+                        self.state.activity.desktop.elevated_wheel = enabled;
+                        return Ok(None);
+                    }
+                    crate::desktop::Change::WheelSkipInjected(skip) => {
+                        self.state.activity.desktop.wheel_skip_injected = skip;
+                        return Ok(None);
+                    }
+                    crate::desktop::Change::SelectionCopy(enabled) => {
+                        self.state.activity.desktop.selection_copy = enabled;
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
             }
             ActivityCommand::FeedbackMode {
                 plugin,
@@ -931,7 +991,16 @@ impl Library {
                     if let (PolicyChange::Risk(risk), Some(session)) =
                         (&change, self.live.get(&plugin))
                     {
-                        session.commit_risk_change(risk.as_str(), || tx.commit())
+                        let revoke = plugin == super::file_unlocker::PLUGIN
+                            && self.state.official.installed.contains(&plugin)
+                            && super::file_unlocker::policy(&self.state) != *risk;
+                        session.commit_risk_change(risk.as_str(), || {
+                            tx.commit()?;
+                            if revoke {
+                                session.revoke_action(super::file_unlocker::ACTION);
+                            }
+                            Ok(())
+                        })
                     } else {
                         tx.commit()
                     }
@@ -962,18 +1031,48 @@ impl Library {
             ActivityCommand::Confirm(token) => {
                 return self.confirm_request(c, &token).map(|r| r.notice());
             }
+            ActivityCommand::QuickPreview(request) => {
+                return self.quick_preview(c, request).map(|()| None);
+            }
             ActivityCommand::HotkeyWithContext(key, contract, context) => {
                 return self
-                    .trigger_binding(c, key, &contract, context)
+                    .trigger_binding(c, &key, &contract, context)
+                    .map_err(|(kind, reason)| {
+                        if !self.entry_foreground.as_ref().is_some_and(|s| s.enrolled()) {
+                            crate::library_ui::submission_failure(&key, kind);
+                        }
+                        reason
+                    })
                     .map(|r| r.notice());
             }
-            ActivityCommand::Export(id, path) => {
-                return c
-                    .export_report(id.as_deref(), &path)
-                    .map(|p| Some(format!("已导出诊断报告到 {}", p.display())))
-                    .map_err(|e| e.to_string());
+            ActivityCommand::WriteFile { request, reply } => {
+                // Only the requesting page holds the file path. The common page receipt
+                // carries completion, never a path rendered as a string.
+                // Keep the report's write-time status even if retries succeed before publication.
+                let possibly_incomplete = matches!(request, TaskFileRequest::Export { .. })
+                    && (self.report_records_pending()
+                        || self.state.storage_warning.diagnostics_lost);
+                let result = self.write_task_file(c, request);
+                let status = result
+                    .as_ref()
+                    .map(|_| None)
+                    .map_err(|(_, reason)| reason.clone());
+                let _ = reply.try_send(
+                    result
+                        .map(|path| TaskFileOutput {
+                            path,
+                            possibly_incomplete,
+                        })
+                        .map_err(|(kind, _)| kind),
+                );
+                return status;
             }
-            ActivityCommand::Clear(id) => {
+            ActivityCommand::Clear(target) => {
+                // An installation or filter change may have preceded this command in the queue.
+                if self.state.history_clear_target().as_ref() != Some(&target) {
+                    return Err(lesportal_ui::zh!("host.task.clearChanged").into());
+                }
+                let id = target.id;
                 let cached = self
                     .state
                     .sessions
@@ -982,7 +1081,7 @@ impl Library {
                     .flat_map(|s| &s.executions)
                     .chain(self.state.previous.get(&id).into_iter().flatten())
                     .map(|e| e.id.clone())
-                    .chain(self.awaiting_feedback.iter().cloned())
+                    .chain(self.completion.pinned().iter().cloned())
                     .chain(
                         self.state
                             .activity
@@ -993,48 +1092,17 @@ impl Library {
                     )
                     .collect();
                 let deleted = c.clear_history(&id, cached).map_err(|e| e.to_string())?;
+                if id == crate::catalog::ai::AI_SERVICE {
+                    self.state.ai.recent_failure = None;
+                }
                 self.diagnostics.discard(&id);
                 if let Some(session) = self.live.get(&id) {
                     session.take_diagnostics(usize::MAX);
                 }
-                self.awaiting_feedback
-                    .retain(|execution| !deleted.contains(execution));
-                self.frozen_feedback.retain(|id, _| !deleted.contains(id));
-                Arc::make_mut(&mut self.state.activity.feedback)
-                    .retain(|f| !deleted.contains(&f.execution.id));
-                self.cleared_history.extend(deleted);
+                self.completion
+                    .discard_deleted(&mut self.state.activity, &deleted);
+                self.history.mark_cleared(deleted);
                 self.state.usage = Arc::new(c.usage().map_err(|e| e.to_string())?);
-            }
-            ActivityCommand::Deliver {
-                execution,
-                directory,
-            } => {
-                if self.cleared_history.contains(&execution) {
-                    return Err("本次运行的结果内容已释放".into());
-                }
-                let result = self
-                    .state
-                    .sessions
-                    .values()
-                    .flat_map(|s| &s.executions)
-                    .chain(self.state.previous.values().flatten())
-                    .find(|e| e.id == execution);
-                let request = if let Some(dir) = directory.as_deref() {
-                    let Some(Execution {
-                        state: crate::session::ExecutionState::Succeeded(v),
-                        ..
-                    }) = result
-                    else {
-                        return Err("本次运行的结果内容已释放".into());
-                    };
-                    Some((dir, v.as_ref()))
-                } else {
-                    None
-                };
-                let result = c.deliver(&execution, request);
-                return result
-                    .map(|p| Some(format!("结果已投递到 {}", p.display())))
-                    .map_err(|e| format!("结果投递失败：{e}"));
             }
             ActivityCommand::RetryExitHistory => {
                 return self.resolve_exit_history(c, None).map(Some);
@@ -1044,18 +1112,11 @@ impl Library {
             }
             ActivityCommand::ForceExit(target) => return self.force_exit_process(target).map(Some),
             ActivityCommand::RequestExit => {
-                if !self.state.activity.closing {
-                    self.state.activity.closing = true;
-                    self.state.activity.choosing_exit = true;
-                    self.state.activity.prompt = None;
-                }
+                self.exit.request(&mut self.state.activity);
                 return Ok(Some("已收到退出请求。".into()));
             }
             ActivityCommand::KeepRunning => {
-                if self.state.activity.choosing_exit {
-                    self.state.activity.choosing_exit = false;
-                    self.state.activity.closing = false;
-                }
+                self.exit.keep_running(&mut self.state.activity);
                 return Ok(Some("已取消退出。".into()));
             }
             ActivityCommand::BeginExit { cancel_tasks } => {
@@ -1065,27 +1126,5 @@ impl Library {
         }
         self.read_activity(c)?;
         Ok(Some("已更新。".into()))
-    }
-
-    pub(super) fn begin_exit(&mut self, cancel_tasks: bool) {
-        self.exit_started
-            .get_or_insert_with(std::time::Instant::now);
-        self.state.activity.closing = true;
-        self.state.activity.choosing_exit = false;
-        self.state.activity.prompt = None;
-        for session in self.live.values() {
-            session.drain_for_app_exit();
-            if cancel_tasks {
-                for task in session
-                    .snapshot()
-                    .executions
-                    .into_iter()
-                    .filter(|e| e.state.active())
-                {
-                    // 不支持安全取消的任务仍按等待策略收尾。
-                    let _ = session.cancel(&task.id);
-                }
-            }
-        }
     }
 }

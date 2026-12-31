@@ -1,0 +1,3 @@
+crates/host/catalog-key.bin binary
+.githooks/pre-commit text eol=lf
+crates/ui-lint/driver/reviewer.pub text eol=lf

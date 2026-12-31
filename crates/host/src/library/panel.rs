@@ -12,11 +12,11 @@ pub(crate) struct PanelEntry {
     pub contract: String,
     pub palette_text_field: Option<String>,
     ranking: PanelRanking,
-    selection: ContextInput,
-    app: ContextInput,
-    paste: bool,
-    chord: bool,
-    handoff: bool,
+    context: ContextFields,
+    requires_selection: bool,
+    requires_app: bool,
+    pub(crate) normal_window: bool,
+    pub(crate) native_release: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -36,33 +36,34 @@ impl std::ops::Deref for PanelEntry {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ContextInput {
-    Unused,
-    Optional,
-    Required,
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ContextFields {
     pub app: bool,
     pub selection: bool,
+    pub files: bool,
     pub paste: bool,
-    pub chord: bool,
+    pub foreground_target: bool,
     pub handoff: bool,
+}
+
+impl ContextFields {
+    pub(crate) fn needs_selection(self) -> bool {
+        self.selection || self.files
+    }
 }
 
 fn accepts_context(input: &Value, field: &str, explicit: bool) -> bool {
     !explicit || input.get(field).is_none()
 }
 
-impl ContextFields {
-    pub(super) fn for_action(
+impl LibraryState {
+    pub(super) fn action_context_fields(
+        &self,
         pkg: &InstalledPackage,
         a: &ActionDefinition,
         input: &Value,
         explicit: bool,
-    ) -> Self {
+    ) -> ContextFields {
         let needs = |source: &str, permission: &str| {
             a.context_inputs
                 .get(source)
@@ -73,11 +74,13 @@ impl ContextFields {
                     .iter()
                     .any(|p| p == permission)
         };
-        Self {
+        ContextFields {
             app: needs("app", "context.app"),
             selection: needs("selection", "context.selection"),
+            files: file_unlocker::accepts_files(self, &pkg.manifest.plugin_id, a),
             paste: pkg.manifest.permits_clipboard_paste(a),
-            chord: pkg.manifest.foreground_chord(&a.action_id).is_some()
+            foreground_target: pkg.manifest.foreground_topmost(&a.action_id)
+                || pkg.manifest.foreground_chord(&a.action_id).is_some()
                 || (explicit
                     && a.action_id == lesportal_protocol::SCRIPT_RUN
                     && input.get("chord").is_some()
@@ -89,13 +92,7 @@ impl ContextFields {
 
 impl PanelEntry {
     pub(crate) fn context_fields(&self) -> ContextFields {
-        ContextFields {
-            app: self.app != ContextInput::Unused,
-            selection: self.selection != ContextInput::Unused,
-            paste: self.paste,
-            chord: self.chord,
-            handoff: self.handoff,
-        }
+        self.context
     }
 
     /// None means required context is missing. Otherwise, the flag indicates
@@ -106,14 +103,13 @@ impl PanelEntry {
             .selection
             .as_deref()
             .is_some_and(|text| !text.is_empty());
-        if (self.app == ContextInput::Required && !app)
-            || (self.selection == ContextInput::Required && !selection)
-        {
+        if (self.requires_app && !app) || (self.requires_selection && !selection) {
             return None;
         }
         Some(
-            (self.app != ContextInput::Unused && app)
-                || (self.selection != ContextInput::Unused && selection),
+            (self.context.app && app)
+                || (self.context.files && !context.windows.panel_files().is_empty())
+                || (self.context.selection && selection),
         )
     }
 }
@@ -211,6 +207,48 @@ impl PanelReceipt {
 type WriteReply = Option<async_channel::Sender<Result<(), String>>>;
 type SubmitReply = async_channel::Sender<Result<PanelReceipt, String>>;
 
+// Pin the confirmation to the installation and saved data the user saw. In
+// particular the legacy "saved" id can be reused after a delete and re-save.
+#[derive(Clone)]
+pub(crate) struct ConfigDeletion {
+    pub target: TargetId,
+    pub name: String,
+    hash: String,
+    source: String,
+    snapshot: Arc<Vec<crate::catalog::NamedConfig>>,
+}
+
+impl ConfigDeletion {
+    pub(crate) fn new(package: &InstalledPackage, target: &TargetId) -> Option<Self> {
+        let id = target.config.as_deref()?;
+        if id.is_empty() || target.is_script() || package.manifest.plugin_id != target.plugin {
+            return None;
+        }
+        let saved = package
+            .named_configs
+            .iter()
+            .find(|c| c.id == id && c.action == target.action)?;
+        Some(Self {
+            target: target.clone(),
+            name: saved.name.clone(),
+            hash: package.content_hash.clone(),
+            source: package.source.clone(),
+            snapshot: package.named_configs.clone(),
+        })
+    }
+
+    pub(crate) fn matches(&self, package: &InstalledPackage) -> bool {
+        self.target.plugin == package.manifest.plugin_id
+            && self.hash == package.content_hash
+            && self.source == package.source
+            && Arc::ptr_eq(&self.snapshot, &package.named_configs)
+    }
+
+    pub(crate) fn removes_binding(&self, binding: &crate::catalog::activity::Binding) -> bool {
+        self.target.owns_config_binding(binding)
+    }
+}
+
 pub(crate) enum PanelCommand {
     Save {
         target: TargetId,
@@ -224,9 +262,26 @@ pub(crate) enum PanelCommand {
         name: String,
         reply: WriteReply,
     },
+    DeleteConfig {
+        deletion: ConfigDeletion,
+        wheel_revision: i64,
+        keys: Vec<String>,
+        reply: WriteReply,
+    },
     Favorite {
         target: TargetId,
         enabled: bool,
+        reply: WriteReply,
+    },
+    SetIcon {
+        target: TargetId,
+        expected_contract: String,
+        previous: lesportal_ui::ScriptIcon,
+        icon: lesportal_ui::IconAppearance,
+        reply: WriteReply,
+    },
+    IconFavorite {
+        edit: super::IconFavorite,
         reply: WriteReply,
     },
     Bind {
@@ -258,6 +313,29 @@ pub(crate) enum PanelCommand {
     },
 }
 
+// Keep the name from the same configuration lookup that validated its input.
+// Preview callers need the labels, but not an owned executable PanelEntry.
+pub(crate) struct ResolvedTarget<'a> {
+    pub(super) package: &'a InstalledPackage,
+    pub(super) action: &'a ActionDefinition,
+    pub(super) input: &'a Value,
+    pub config_name: Option<&'a str>,
+}
+
+impl ResolvedTarget<'_> {
+    pub(crate) fn plugin_name(&self) -> &str {
+        &self.package.manifest.name
+    }
+
+    pub(crate) fn action_title(&self) -> &str {
+        self.package.manifest.action_title(self.action)
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        self.config_name.unwrap_or_else(|| self.action_title())
+    }
+}
+
 impl LibraryState {
     pub(super) fn require_entrypoint(
         &self,
@@ -277,6 +355,7 @@ impl LibraryState {
 
     pub(crate) fn panel_index_changed(&self, prev: &Self) -> bool {
         self.activity.closing != prev.activity.closing
+            || self.official.installed != prev.official.installed
             || !Arc::ptr_eq(&self.entrypoint_preferences, &prev.entrypoint_preferences)
             || self.ai_ready() != prev.ai_ready()
             || self.packages.len() != prev.packages.len()
@@ -314,13 +393,19 @@ impl LibraryState {
             |target, pkg, action, _, input| {
                 if self.activity.risk_policy(pkg, action) != "deny" {
                     let needed =
-                        ContextFields::for_action(pkg, action, input, target.config.is_some());
+                        self.action_context_fields(pkg, action, input, target.config.is_some());
                     fields.app |= needed.app;
                     fields.selection |= needed.selection;
+                    fields.files |= needed.files;
                     fields.paste |= needed.paste;
-                    fields.chord |= needed.chord;
+                    fields.foreground_target |= needed.foreground_target;
                 }
-                if fields.app && fields.selection && fields.paste && fields.chord {
+                if fields.app
+                    && fields.selection
+                    && fields.files
+                    && fields.paste
+                    && fields.foreground_target
+                {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -369,10 +454,7 @@ impl LibraryState {
         let published = self.published_actions();
         for pkg in &self.packages {
             let plugin = &pkg.manifest.plugin_id;
-            if plugin == lesportal_protocol::AI_PROVIDER
-                || !self.package_discoverable(pkg)
-                || self.pending_uninstalls.contains_key(plugin)
-            {
+            if !self.package_discoverable(pkg) || self.pending_uninstalls.contains_key(plugin) {
                 continue;
             }
             let mut available = BTreeMap::new();
@@ -421,22 +503,13 @@ impl LibraryState {
         title: &str,
         input: &Value,
     ) -> PanelEntry {
-        let fields = ContextFields::for_action(pkg, a, input, target.config.is_some());
-        let context_input = |source: &str, needed: bool| {
-            let Some(field) = a.context_inputs.get(source) else {
-                return ContextInput::Unused;
-            };
-            let has_value = input.get(field).is_some();
-            if !needed {
-                ContextInput::Unused
-            } else if !has_value && a.input.properties().get(field).is_some_and(|f| f.required) {
-                ContextInput::Required
-            } else {
-                ContextInput::Optional
-            }
+        let fields = self.action_context_fields(pkg, a, input, target.config.is_some());
+        let requires = |source: &str| {
+            a.context_inputs.get(source).is_some_and(|field| {
+                input.get(field).is_none()
+                    && a.input.properties().get(field).is_some_and(|f| f.required)
+            })
         };
-        let selection = context_input("selection", fields.selection);
-        let app = context_input("app", fields.app);
         let palette_text_field = pkg
             .manifest
             .palette_text_field(&a.action_id)
@@ -446,7 +519,25 @@ impl LibraryState {
             TargetId::is_script_settings(&target.plugin, &target.action, target.config.is_some())
                 || (fields.handoff && self.activity.risk_policy(pkg, a) == "allow");
         let contract = invocation_contract(pkg, a, target.config.is_some(), input);
+        let normal_window = pkg
+            .manifest
+            .foreground_window(&a.action_id)
+            .is_some_and(|window| window.mode == lesportal_protocol::ForegroundMode::Normal);
         PanelEntry {
+            native_release: normal_window
+                && handoff
+                && fields.handoff
+                && !fields.paste
+                && !fields.foreground_target
+                && pkg.manifest.plugin_id != lesportal_protocol::SCRIPT_PLUGIN
+                && if fields.selection {
+                    // Only pair the real release here. Selection-dependent
+                    // windows cannot request foreground until after capture.
+                    self.official.installed.contains(&pkg.manifest.plugin_id)
+                        && matches!(a.risk.as_str(), "readOnly" | "write" | "privileged")
+                } else {
+                    matches!(a.risk.as_str(), "readOnly" | "write")
+                },
             ranking: self.panel_ranking(&target),
             target,
             title: title.into(),
@@ -454,11 +545,10 @@ impl LibraryState {
             action_title: pkg.manifest.action_title(a).into(),
             contract,
             palette_text_field,
-            selection,
-            app,
-            paste: fields.paste,
-            chord: fields.chord,
-            handoff,
+            context: ContextFields { handoff, ..fields },
+            requires_selection: fields.selection && requires("selection"),
+            requires_app: fields.app && requires("app"),
+            normal_window,
         }
     }
 
@@ -466,9 +556,14 @@ impl LibraryState {
         &self,
         target: &TargetId,
     ) -> Result<(&InstalledPackage, &ActionDefinition, &Value), String> {
-        if target.plugin == lesportal_protocol::AI_PROVIDER {
-            return Err(lesportal_ui::zh!("host.ai.internalAction").into());
-        }
+        let resolved = self.resolve_target_details(target)?;
+        Ok((resolved.package, resolved.action, resolved.input))
+    }
+
+    pub(super) fn resolve_target_details(
+        &self,
+        target: &TargetId,
+    ) -> Result<ResolvedTarget<'_>, String> {
         if self.activity.closing {
             return Err(lesportal_ui::zh!("invoke.quitting").into());
         }
@@ -492,17 +587,25 @@ impl LibraryState {
             .iter()
             .find(|a| a.action_id == target.action)
             .ok_or(lesportal_ui::zh!("invoke.actionRemoved"))?;
-        let input = if let Some(id) = &target.config {
+        let (input, config_name) = if let Some(id) = &target.config {
             let config = pkg
                 .named_configs
                 .iter()
                 .find(|c| c.id == *id && c.action == target.action)
                 .ok_or(lesportal_ui::zh!("invoke.configRemoved"))?;
-            config.parameters.as_ref().map_err(Clone::clone)?
+            (
+                config.parameters.as_ref().map_err(Clone::clone)?,
+                Some(config.name.as_str()),
+            )
         } else {
-            &a.defaults
+            (&a.defaults, None)
         };
-        Ok((pkg, a, input))
+        Ok(ResolvedTarget {
+            package: pkg,
+            action: a,
+            input,
+            config_name,
+        })
     }
 }
 
@@ -565,6 +668,9 @@ impl Library {
             return Err(super::activity::RISK_DENIED.into());
         }
         let explicit = edited.is_some() || target.config.is_some();
+        if !file_unlocker::accepts_files(&self.state, &target.plugin, action) {
+            context.windows.clear_files();
+        }
         let input = edited.unwrap_or_else(|| saved.clone());
         let input = context.action_input(
             &pkg.manifest,
@@ -642,6 +748,22 @@ impl Library {
                 }
                 (reply, result)
             }
+            PanelCommand::SetIcon {
+                target,
+                expected_contract,
+                previous,
+                icon,
+                reply,
+            } => {
+                let result = self.set_icon(c, &target, &expected_contract, previous, icon);
+                if let Err(reason) = &result {
+                    crate::platform_log::record_failure("action_icon", reason);
+                    self.diagnostics
+                        .host(&target.plugin, "ACTION_ICON_SAVE_FAILED");
+                }
+                (reply, result)
+            }
+            PanelCommand::IconFavorite { edit, reply } => (reply, self.set_icon_favorite(c, edit)),
             PanelCommand::Favorite {
                 target,
                 enabled,
@@ -649,9 +771,18 @@ impl Library {
             } => (
                 reply,
                 (|| {
-                    self.state.resolve_target(&target)?;
-                    c.favorite(&target, enabled).map_err(|e| e.to_string())?;
-                    self.state.favorites = Arc::new(c.favorites().map_err(|e| e.to_string())?);
+                    self.state.resolve_target(&target).inspect_err(|_| {
+                        crate::platform_log::record("favorite_target", None, None);
+                    })?;
+                    let favorites = c
+                        .favorite(&target, enabled)
+                        .inspect_err(|e| {
+                            crate::platform_log::catalog_failure("favorite_save", e.as_ref())
+                        })
+                        .map_err(|e| e.to_string())?;
+                    if favorites != *self.state.favorites {
+                        self.state.favorites = Arc::new(favorites);
+                    }
                     Ok(())
                 })(),
             ),
@@ -665,6 +796,9 @@ impl Library {
                 reply,
                 (|| {
                     self.state.resolve_target(&target)?;
+                    let package =
+                        self.state
+                            .action_destination(&target.plugin, &target.action, &contract)?;
                     c.store_config(
                         &target.plugin,
                         &target.action,
@@ -672,11 +806,24 @@ impl Library {
                         &input,
                         Some(&name),
                     )
-                    .map_err(|e| e.to_string())?;
-                    self.state.packages = c.list()?;
+                    .map_err(|e| e.to_string())?
+                    .apply_to(package);
                     Ok(())
                 })(),
             ),
+            PanelCommand::DeleteConfig {
+                deletion,
+                wheel_revision,
+                keys,
+                reply,
+            } => {
+                let result = self.delete_config(c, &deletion, wheel_revision, &keys);
+                if result.is_err() {
+                    self.diagnostics
+                        .host(&deletion.target.plugin, "ACTION_CONFIG_DELETE_FAILED");
+                }
+                (reply, result)
+            }
             PanelCommand::Rename {
                 target,
                 name,
@@ -685,8 +832,10 @@ impl Library {
                 reply,
                 (|| {
                     self.state.resolve_target(&target)?;
-                    c.rename_config(&target, &name).map_err(|e| e.to_string())?;
-                    self.state.packages = c.list()?;
+                    let package = self.state.package_mut(&target.plugin)?;
+                    c.rename_config(package, &target, &name)
+                        .map_err(|e| e.to_string())?
+                        .apply_to(package);
                     Ok(())
                 })(),
             ),
@@ -701,6 +850,40 @@ impl Library {
         result.map(|()| None)
     }
 
+    fn delete_config(
+        &mut self,
+        catalog: &Catalog,
+        deletion: &ConfigDeletion,
+        wheel_revision: i64,
+        keys: &[String],
+    ) -> Result<(), String> {
+        let target = &deletion.target;
+        self.require_target_write(target)?;
+        let package = self.state.package_mut(&target.plugin)?;
+        if !deletion.matches(package) {
+            return Err(lesportal_ui::zh!("palette.selectAgain").into());
+        }
+        let commit = catalog
+            .delete_config(package, target, &deletion.name, wheel_revision, keys)
+            .inspect_err(|e| crate::platform_log::catalog_failure("config_delete", e.as_ref()))
+            .map_err(|e| e.to_string())?;
+        commit.configs.apply_to(package);
+        self.state.activity.set_bindings(commit.bindings);
+        if let Some(wheel) = commit.wheel {
+            self.state.wheel = Arc::new(wheel);
+        }
+        if self.state.favorites.contains(target) {
+            Arc::make_mut(&mut self.state.favorites).remove(target);
+        }
+        if self.state.entrypoint_preferences.contains_key(target) {
+            Arc::make_mut(&mut self.state.entrypoint_preferences).remove(target);
+        }
+        if self.state.icons.contains_key(target) {
+            Arc::make_mut(&mut self.state.icons).remove(target);
+        }
+        Ok(())
+    }
+
     fn bind_target(
         &mut self,
         c: &Catalog,
@@ -711,10 +894,7 @@ impl Library {
         if self.state.activity.closing {
             return Err(lesportal_ui::zh!("invoke.quitting").into());
         }
-        if let Some(key) = key {
-            if target.plugin == lesportal_protocol::AI_PROVIDER {
-                return Err(lesportal_ui::zh!("host.ai.internalAction").into());
-            }
+        let bindings = if let Some(key) = key {
             let (package, action, input) = self.state.resolve_target(target)?;
             self.state
                 .require_entrypoint(target, ActionEntrypoint::Shortcut)?;
@@ -743,7 +923,8 @@ impl Library {
                     ));
                 }
             } else {
-                let (_, mods, key) = crate::desktop::parse_chord(&chord)?;
+                let (_, mods, key) =
+                    crate::desktop::parse_key(&chord, crate::desktop::KeyUse::Action)?;
                 crate::desktop::probe_system_chord(mods, key)?;
             }
             let use_saved = self
@@ -765,7 +946,6 @@ impl Library {
                 use_saved,
                 Some(&chord),
             )
-            .map_err(|e| e.to_string())?;
         } else {
             c.bind_action(
                 &target.plugin,
@@ -775,11 +955,9 @@ impl Library {
                 false,
                 None,
             )
-            .map_err(|e| e.to_string())?;
         }
-        self.state
-            .activity
-            .set_bindings(c.bindings().map_err(|e| e.to_string())?);
+        .map_err(|e| e.to_string())?;
+        self.state.activity.set_bindings(bindings);
         Ok(())
     }
 }

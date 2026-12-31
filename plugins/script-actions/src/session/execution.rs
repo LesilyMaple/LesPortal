@@ -170,7 +170,7 @@ impl Session<'_> {
         let worker = std::thread::Builder::new()
             .name("script-action".into())
             .spawn(move || {
-                let outcome = runner::run(&script, &temp, &worker_cancel, leases);
+                let outcome = runner::run(script, temp, &worker_cancel, leases);
                 let _ = done.send(Completed {
                     id: worker_id,
                     outcome,
@@ -236,23 +236,22 @@ impl Session<'_> {
             }
             Err(err) => {
                 let reason = match err.step.as_str() {
-                    "TARGET_FILE" => "无法访问动作引用的文件，请检查文件是否移动。",
+                    "TARGET_FILE" | "SCRIPT_READ" => "无法读取脚本文件，请检查位置和权限。",
                     "WORKING_DIRECTORY" | "HOME_DIRECTORY" => "无法使用工作目录，请检查目录设置。",
                     "INTERPRETER_MISSING" => "找不到解释器，请检查运行环境或重新定位程序。",
                     "REQUEST_ELEVATION" => "Windows 未能授予本次运行所需的权限。",
                     "START_PROCESS" => "Windows 未能启动目标程序，请检查文件和权限。",
                     "CMD_ENCODING" => "当前批处理代码页无法表示脚本中的部分字符。",
                     "INVALID_SCRIPT" => "动作设置无效，请重新编辑此次动作。",
-                    _ => "执行失败，请在脚本管理窗口查看本次结果。",
+                    "COMMAND_LENGTH" => "命令过长，请缩短参数或改用脚本文件。",
+                    "CMD_EXTENSION" => "CMD 脚本须使用 .cmd 或 .bat 文件。",
+                    "PROGRAM_FORMAT" => "请选择 .exe 或 .com 程序。批处理文件请用「脚本文件」。",
+                    "SCRIPT_ENCODING" => "请将脚本文件另存为 UTF-8 后重试。",
+                    "WSL_DISTRIBUTIONS" | "WSL_DISTRIBUTION_MISSING" => "请检查 WSL 发行版设置。",
+                    _ => "脚本运行失败，请检查运行设置。",
                 };
-                // Raw OS detail belongs to the transient preview. Host history may retain
-                // error descriptions, so send only the operation and the numeric OS code.
-                preview.summary = format!("{reason} {}", err.message);
-                let host_message = match err.system_code {
-                    Some(code) => format!("{reason}（系统错误 {code}）"),
-                    None => reason.to_owned(),
-                };
-                self.fail(id, &err.step, err.system_code, &host_message)?;
+                preview.summary = reason.to_owned();
+                self.fail(id, &err.step, err.system_code, reason)?;
             }
             Ok(result) => {
                 preview.stdout = result.stdout;
@@ -268,10 +267,7 @@ impl Session<'_> {
                         RunMode::Terminal => "已打开终端",
                         RunMode::Silent => "脚本执行完成",
                     };
-                    preview.summary = match code {
-                        Some(value) => format!("{summary} · 退出码 {value} · {elapsed} 毫秒"),
-                        None => summary.into(),
-                    };
+                    preview.summary = summary.into();
                     let mut output = json!({"outcome":summary});
                     if let Some(code) = code {
                         output["exitCode"] = code.into();
@@ -336,13 +332,10 @@ impl Session<'_> {
             ("cancelled", "WAIT_FOR_KEY_RELEASE") => "已取消。请松开触发键和修饰键后重试。",
             ("cancelled", "EXECUTION_STOPPED" | "EXECUTION_INACTIVE") => "本次发送已取消。",
             ("cancelled", _) => "已取消。请确认目标窗口仍在前台后重试。",
-            ("inputRejected", _) => "Windows 未确认完整发送按键，请检查目标应用和本地诊断。",
-            _ => "主程序返回了无效的按键回执，请查看本地诊断。",
+            ("inputRejected", _) => "按键未完整发送，请检查目标应用。",
+            _ => "无法确认按键是否送达，请检查目标应用。",
         };
-        let summary = match system {
-            Some(value) => format!("{message}（系统错误 {value}）"),
-            None => message.to_owned(),
-        };
+        let summary = message.to_owned();
         match status {
             "sent" => {
                 diagnostics::record(Some(&id), &code, system, None, Some(elapsed));

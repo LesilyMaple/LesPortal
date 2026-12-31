@@ -1,5 +1,6 @@
 use super::*;
 use crate::library::UpgradeView;
+use lesportal_ui::design;
 
 impl LibraryWindow {
     fn can_cancel_upgrade(&self, id: &str, phase: &UpgradePhase) -> bool {
@@ -8,7 +9,7 @@ impl LibraryWindow {
             .sessions
             .get(id)
             .and_then(|s| s.force_stop.as_ref());
-        *phase == UpgradePhase::Preview
+        *phase == UpgradePhase::Queued
             || (*phase == UpgradePhase::Draining
                 && !matches!(
                     stop,
@@ -22,9 +23,12 @@ impl LibraryWindow {
 
     pub(super) fn upgrade_phase_title(&self, id: &str, phase: UpgradePhase) -> &'static str {
         match phase {
-            UpgradePhase::Inspecting => lesportal_ui::zh!("host.upgrade.inspecting"),
-            UpgradePhase::Preview => lesportal_ui::zh!("host.upgrade.preview"),
-            UpgradePhase::Authorizing => lesportal_ui::zh!("host.upgrade.authorizing"),
+            UpgradePhase::Inspecting
+            | UpgradePhase::Registering
+            | UpgradePhase::Preparing
+            | UpgradePhase::Checking
+            | UpgradePhase::Committing => lesportal_ui::zh!("host.upgrade.progress"),
+            UpgradePhase::Queued => lesportal_ui::zh!("host.upgrade.queued"),
             UpgradePhase::Draining
                 if self
                     .state
@@ -35,9 +39,6 @@ impl LibraryWindow {
                 lesportal_ui::zh!("host.upgrade.drainingCalls")
             }
             UpgradePhase::Draining => lesportal_ui::zh!("host.upgrade.drainingProcess"),
-            UpgradePhase::Preparing => lesportal_ui::zh!("host.upgrade.preparing"),
-            UpgradePhase::Checking => lesportal_ui::zh!("host.upgrade.validating"),
-            UpgradePhase::Committing => lesportal_ui::zh!("host.upgrade.committing"),
             UpgradePhase::RollingBack => lesportal_ui::zh!("host.upgrade.rollingBack"),
             UpgradePhase::Restoring => lesportal_ui::zh!("host.upgrade.restoring"),
             UpgradePhase::Completed => lesportal_ui::zh!("host.upgrade.complete"),
@@ -60,157 +61,25 @@ impl LibraryWindow {
             .and_then(|s| s.force_stop.as_ref());
         let can_cancel = self.can_cancel_upgrade(id, phase);
         let title = self.upgrade_phase_title(id, *phase);
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(Label::new(title).text_size(crate::main_style::CARD_TITLE));
+        // Both installed and orphaned upgrades already sit in a recovery card.
+        let mut panel = design::field().child(
+            design::card_title(Label::new(title), self.manager.text_scale).whitespace_normal(),
+        );
         if let Some(preview) = &progress.preview {
-            panel = panel.child(
+            panel = panel.child(design::auxiliary(
                 Label::new(format!(
-                    "{}  ·  v{} → v{}",
-                    preview.plugin_id, preview.old_version, preview.new_version
-                ))
-                .text_size(crate::main_style::AUXILIARY),
-            );
-            if *phase == UpgradePhase::Preview {
-                let section = |group_id: &'static str,
-                               heading: &str,
-                               source: &str,
-                               publisher: &str,
-                               fingerprint: &str,
-                               permissions: &[String],
-                               schema: u32| {
-                    div()
-                        .id(group_id)
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .py_1()
-                        .child(Label::new(heading.to_owned()))
-                        .child(
-                            Label::new(format!(
-                                lesportal_ui::zh!("host.upgrade.source"),
-                                source = source
-                            ))
-                            .text_size(crate::main_style::AUXILIARY),
-                        )
-                        .child(
-                            Label::new(format!(
-                                lesportal_ui::zh!("host.upgrade.publisher"),
-                                publisher = publisher
-                            ))
-                            .text_size(crate::main_style::AUXILIARY),
-                        )
-                        .child(
-                            Label::new(format!(
-                                lesportal_ui::zh!("host.upgrade.fingerprint"),
-                                fingerprint = fingerprint
-                            ))
-                            .text_size(crate::main_style::AUXILIARY),
-                        )
-                        .child(
-                            Label::new(format!(
-                                lesportal_ui::zh!("library.permissionList"),
-                                list(permissions)
-                            ))
-                            .text_size(crate::main_style::AUXILIARY),
-                        )
-                        .child(
-                            Label::new(format!(
-                                lesportal_ui::zh!("host.upgrade.dataVersion"),
-                                schema = schema
-                            ))
-                            .text_size(crate::main_style::AUXILIARY),
-                        )
-                };
-                panel = panel
-                    .child(section(
-                        "upgrade-current-details",
-                        lesportal_ui::zh!("host.upgrade.current"),
-                        &preview.old_source,
-                        &preview.old_publisher,
-                        &preview.old_hash,
-                        &preview.old_permissions,
-                        preview.old_schema,
-                    ))
-                    .child(section(
-                        "upgrade-candidate-details",
-                        lesportal_ui::zh!("host.upgrade.candidate"),
-                        &preview.new_source,
-                        &preview.new_publisher,
-                        &preview.new_hash,
-                        &preview.new_permissions,
-                        preview.new_schema,
-                    ));
-                let added = difference(&preview.new_permissions, &preview.old_permissions);
-                let removed = difference(&preview.old_permissions, &preview.new_permissions);
-                if !added.is_empty() {
-                    panel = panel.child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("host.upgrade.grantedPermissions"),
-                            added.join("、")
-                        ))
-                        .text_size(crate::main_style::AUXILIARY)
-                        .text_color(cx.theme().danger),
-                    );
-                }
-                if !removed.is_empty() {
-                    panel = panel.child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("host.upgrade.removedPermissions"),
-                            removed.join("、")
-                        ))
-                        .text_size(crate::main_style::AUXILIARY),
-                    );
-                }
-                if preview.old_schema != preview.new_schema {
-                    panel = panel.child(
-                        Label::new(lesportal_ui::zh!("host.upgrade.migrationWarning"))
-                            .text_size(crate::main_style::AUXILIARY)
-                            .text_color(cx.theme().danger),
-                    );
-                }
-                let after = if preview.was_enabled {
-                    lesportal_ui::zh!("host.upgrade.keepEnabled")
-                } else {
-                    lesportal_ui::zh!("host.upgrade.stayDisabled")
-                };
-                panel = panel
-                    .child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("host.upgrade.trustNotice"),
-                            after = after
-                        ))
-                        .text_size(crate::main_style::AUXILIARY),
-                    )
-                    .child(
-                        Label::new(lesportal_ui::zh!("host.upgrade.rollbackNotice"))
-                            .text_size(crate::main_style::AUXILIARY)
-                            .text_color(cx.theme().muted_foreground),
-                    );
-            }
-        } else {
-            panel = panel.child(
-                Label::new(format!(lesportal_ui::zh!("host.library.pluginId"), id = id))
-                    .text_size(crate::main_style::AUXILIARY),
-            );
+                    "v{} → v{}",
+                    preview.old_version, preview.new_version
+                )),
+                self.manager.text_scale,
+            ));
         }
-        if !progress.detail.is_empty() {
-            let color = if *phase == UpgradePhase::RecoveryFailed {
-                cx.theme().danger
-            } else {
-                cx.theme().muted_foreground
-            };
-            panel = panel.child(
-                Label::new(progress.detail.clone())
-                    .text_size(crate::main_style::AUXILIARY)
-                    .text_color(color),
-            );
+        if *phase == UpgradePhase::RecoveryFailed {
+            panel = panel.child(design::error(
+                lesportal_ui::zh!("host.upgrade.recoveryHelp"),
+                self.manager.text_scale,
+                cx,
+            ));
         }
         if *phase == UpgradePhase::Draining {
             if let Some(stop) = stop {
@@ -222,10 +91,13 @@ impl LibraryWindow {
                     ForceStopState::Exited => lesportal_ui::zh!("host.upgrade.exited").to_owned(),
                     ForceStopState::Failed(reason) => format!(
                         lesportal_ui::zh!("host.upgrade.stopFailed"),
-                        reason = reason
+                        reason = crate::library::public_error("plugin_runtime", reason)
                     ),
                 };
-                panel = panel.child(Label::new(message).text_size(crate::main_style::AUXILIARY));
+                panel = panel.child(design::auxiliary(
+                    Label::new(message),
+                    self.manager.text_scale,
+                ));
             }
             if let Some(target) = self.state.upgrade_force_target(id)
                 && let Some(package) = self.package()
@@ -234,7 +106,7 @@ impl LibraryWindow {
                 panel = panel.child(self.force_upgrade(package, target, cx));
             }
         }
-        let mut buttons = div().flex().flex_wrap().gap_2();
+        let mut buttons = design::actions();
         if can_cancel {
             let plugin = id.to_owned();
             let token = progress.token.clone();
@@ -251,31 +123,6 @@ impl LibraryWindow {
                         {
                             view.send(
                                 Command::CancelUpgrade {
-                                    plugin: plugin.clone(),
-                                    token: token.clone(),
-                                },
-                                cx,
-                            );
-                        }
-                    })),
-            );
-        }
-        if *phase == UpgradePhase::Preview && progress.preview.is_some() {
-            let plugin = id.to_owned();
-            let token = progress.token.clone();
-            buttons = buttons.child(
-                crate::main_style::button("approve-upgrade")
-                    .primary()
-                    .label(lesportal_ui::zh!("host.upgrade.confirm"))
-                    .disabled(self.pending.is_some())
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if view.selected == plugin
-                            && view.state.upgrades.get(&plugin).is_some_and(|u| {
-                                u.token == token && u.phase == UpgradePhase::Preview
-                            })
-                        {
-                            view.send(
-                                Command::ApproveUpgrade {
                                     plugin: plugin.clone(),
                                     token: token.clone(),
                                 },
@@ -316,7 +163,7 @@ impl LibraryWindow {
                     })),
             );
         }
-        if can_cancel || *phase == UpgradePhase::RecoveryFailed || *phase == UpgradePhase::Preview {
+        if can_cancel || *phase == UpgradePhase::RecoveryFailed {
             panel = panel.child(buttons);
         }
         panel
@@ -350,46 +197,24 @@ impl LibraryWindow {
                     })),
             );
         };
-        let panel = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(
-                Label::new(format!(
+        let panel = design::divided_group(cx).child(
+            design::section_title(
+                format!(
                     lesportal_ui::zh!("host.upgrade.forceTitle"),
                     package.manifest.name
-                ))
-                .text_size(crate::main_style::CARD_TITLE),
+                ),
+                self.manager.text_scale,
             )
-            .child(
-                Label::new(format!(
-                    lesportal_ui::zh!("host.library.pluginProcess"),
-                    target.plugin, target.pid
-                ))
-                .text_size(crate::main_style::AUXILIARY),
-            )
-            .child(
-                Label::new(format!(
-                    lesportal_ui::zh!("host.library.instanceGeneration"),
-                    target.runtime_id, target.generation
-                ))
-                .text_size(crate::main_style::AUXILIARY),
-            );
+            .whitespace_normal(),
+        );
         let cancel = shown.clone();
-        Self::stop_risks(panel, package, &target.active_executions, cx)
+        self.stop_risks(panel, package, &target.active_executions, cx)
+            .child(design::auxiliary(
+                Label::new(lesportal_ui::zh!("host.upgrade.forceWarning")),
+                self.manager.text_scale,
+            ))
             .child(
-                Label::new(lesportal_ui::zh!("host.upgrade.forceWarning"))
-                    .text_size(crate::main_style::AUXILIARY),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
+                design::actions()
                     .child(
                         crate::main_style::button("continue-upgrade-wait")
                             .outline()
@@ -427,19 +252,4 @@ impl LibraryWindow {
                     ),
             )
     }
-}
-
-fn list(items: &[String]) -> String {
-    if items.is_empty() {
-        lesportal_ui::zh!("host.library.none").into()
-    } else {
-        items.join("、")
-    }
-}
-
-fn difference<'a>(from: &'a [String], other: &[String]) -> Vec<&'a str> {
-    from.iter()
-        .filter(|p| !other.contains(p))
-        .map(String::as_str)
-        .collect()
 }

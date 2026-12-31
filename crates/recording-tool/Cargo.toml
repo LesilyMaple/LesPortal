@@ -1,0 +1,22 @@
+[package]
+name = "lesportal-recording-tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "../ui-lint/build/check.rs"
+
+[build-dependencies]
+lesportal-ui-lint = { path = "../ui-lint" }
+
+[dependencies]
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+tempfile = "=3.27.0"
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

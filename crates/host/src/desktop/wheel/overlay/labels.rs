@@ -1,47 +1,22 @@
-use super::{Frame, raster::stroke_width};
-use lesportal_ui::LayeredBitmap;
-use windows_sys::{
-    Win32::{Foundation::RECT, Graphics::Gdi::*},
-    w,
+use super::{
+    Frame,
+    raster::{marker_clearance, stroke_width},
 };
+use crate::wheel_icons::{NativeIcon, SLOT_ICON_DIP};
+use lesportal_ui::design;
+use lesportal_ui::{IconSurface, LayeredBitmap};
+use windows_sys::Win32::Foundation::RECT;
 
 pub(super) fn paint(pixels: &mut [u32], mask: &mut LayeredBitmap, frame: &Frame) -> bool {
-    let radius = frame.geometry.radius;
-    let height = (radius * 14 / 174).max(8);
-    let dc = mask.dc();
-    unsafe {
-        let font = CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            FW_MEDIUM as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.into(),
-            0,
-            0,
-            ANTIALIASED_QUALITY.into(),
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        if font.is_null() {
-            return false;
-        }
-        let previous = SelectObject(dc, font);
-        if previous.is_null() || previous as isize == -1 {
-            DeleteObject(font);
-            return false;
-        }
-        let ok = SetBkMode(dc, TRANSPARENT as i32) != 0
-            && SetBkColor(dc, 0) != CLR_INVALID
-            && SetTextColor(dc, 0x00ff_ffff) != CLR_INVALID
-            && draw_batches(pixels, mask, radius, &mut captions(frame, height));
-        SelectObject(dc, previous);
-        DeleteObject(font);
-        ok
+    let height = frame
+        .geometry
+        .scaled_dip(design::media::WHEEL_CAPTION_DIP)
+        .max(design::media::WHEEL_CAPTION_MIN);
+    let mut captions = paint_sectors(pixels, frame, height);
+    if captions.is_empty() {
+        return true;
     }
+    draw_batches(pixels, mask, frame.geometry.radius, height, &mut captions)
 }
 
 struct Caption {
@@ -51,14 +26,10 @@ struct Caption {
     color: u32,
 }
 
-fn captions(frame: &Frame, height: i32) -> Vec<Caption> {
-    let g = frame.geometry;
-    let r = g.radius;
-    let c = frame.colors;
-    let mut captions = Vec::with_capacity(34);
-    let mut add = |text: &str, x, y, half_width, color| {
+impl Caption {
+    fn new(text: &str, x: i32, y: i32, half_width: i32, height: i32, color: u32) -> Self {
         let half_height = (height + 4) / 2;
-        captions.push(Caption {
+        Self {
             text: text.encode_utf16().collect(),
             dest: RECT {
                 left: x - half_width,
@@ -68,58 +39,115 @@ fn captions(frame: &Frame, height: i32) -> Vec<Caption> {
             },
             tile: RECT::default(),
             color,
-        });
-    };
-    const ARROWS: [&str; 8] = ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"];
-    for index in 0..16u8 {
-        let outside = index >= 8;
-        let offset = g.slot_offset(index, 0);
+        }
+    }
+}
+
+fn paint_sectors(pixels: &mut [u32], frame: &Frame, height: i32) -> Vec<Caption> {
+    let g = frame.geometry;
+    let r = g.radius;
+    let color = frame.colors.fg;
+    let mut captions = Vec::new();
+    // Adjacent diagonal labels sit this far to either side of the vertical slots.
+    let inner_half = (r * 14 / 100).min(g.label_offset(1).0 / 2);
+    // Keep both visible rings fixed. Only the current extension has a preview.
+    let preview = frame.hover.slot.filter(|&slot| slot >= 16);
+    for slot in (0..16u8).chain(preview) {
+        let Some(face) = &frame.faces[usize::from(slot)] else {
+            continue;
+        };
+        let offset = g.label_offset(slot);
         let x = r + offset.0;
         let y = r + offset.1;
-        let ext = outside && frame.selected == Some(index + 8);
-        let slot = if ext { index + 8 } else { index };
-        let active = frame.selected == Some(slot);
-        let half = if outside { r * 21 / 100 } else { r * 14 / 100 };
-        let arrow = if ext { ARROWS[(slot % 8) as usize] } else { "" };
-        add(
-            &format!("{arrow}{}", slot % 8 + 1),
-            x,
-            y - height / 2,
-            half,
-            if active { c.active_fg } else { c.muted },
-        );
-        let name = &frame.labels[usize::from(slot)];
-        add(
-            if name.is_empty() {
-                lesportal_ui::zh!("wheel.empty")
-            } else {
-                name
-            },
-            x,
-            y + height / 2,
-            half,
-            if active { c.active_fg } else { c.fg },
-        );
-    }
-    let half = g.middle() - 2;
-    add(&frame.source, r, r - height / 2, half, c.fg);
-    let detail = match frame.selected {
-        Some(slot) if slot >= 16 => {
-            format!(lesportal_ui::zh!("wheel.runtime.extension"), slot % 8 + 1)
+        if let Some(icon) = &face.icon {
+            let colors = icon
+                .appearance
+                .colors(frame.colors.dark, frame.colors.bg & 0xffffff);
+            if let Some(background) = colors.background {
+                let diameter = g.scaled_dip(SLOT_ICON_DIP).max(1);
+                paint_disc(pixels, 2 * r + 1, x, y, diameter, background);
+            }
+            let glyph = IconSurface::Wheel.glyph_size(&icon.appearance, &colors);
+            let icon_side = g.scaled_dip(glyph as i32).max(1);
+            paint_icon(
+                pixels,
+                2 * r + 1,
+                &icon.image,
+                x - icon_side / 2,
+                y - icon_side / 2,
+                icon_side,
+                0xff00_0000 | colors.foreground,
+            );
+        } else {
+            // Reserve the same room at rest so a long title won't move on hover.
+            let half = match slot / 8 {
+                0 => inner_half,
+                1 => (r * 21 / 100)
+                    .min(r - offset.0.abs() - marker_clearance(r))
+                    .max(1),
+                _ => g.scaled_dip(SLOT_ICON_DIP / 2).max(1),
+            };
+            captions.push(Caption::new(&face.title, x, y, half, height, color));
         }
-        Some(slot) => format!(
-            "{} {}",
-            if slot < 8 {
-                lesportal_ui::zh!("wheel.inner")
-            } else {
-                lesportal_ui::zh!("wheel.outer")
-            },
-            slot % 8 + 1
-        ),
-        None => lesportal_ui::zh!("wheel.runtime.releaseCancel").into(),
-    };
-    add(&detail, r, r + height / 2, half, c.muted);
+    }
     captions
+}
+
+/// Composite the circle over the sector, including its hover tint. Keep this
+/// with the glyph in the board cache rather than in the shared sector patches.
+fn paint_disc(pixels: &mut [u32], stride: i32, x: i32, y: i32, diameter: i32, rgb: u32) {
+    let radius = diameter as f32 * 0.5;
+    let left = x - diameter / 2;
+    let top = y - diameter / 2;
+    let color = 0xff00_0000 | rgb;
+    let inside = (radius - 0.5).powi(2);
+    let outside = (radius + 0.5).powi(2);
+    for row in 0..diameter {
+        let dy = row as f32 + 0.5 - radius;
+        for column in 0..diameter {
+            let dx = column as f32 + 0.5 - radius;
+            let d2 = dx * dx + dy * dy;
+            let dest = &mut pixels[((top + row) * stride + left + column) as usize];
+            if d2 <= inside {
+                *dest = color;
+            } else if d2 < outside {
+                let coverage = (radius + 0.5 - d2.sqrt()) * 255.;
+                *dest = text_over(*dest, color, coverage.round() as u32);
+            }
+        }
+    }
+}
+
+fn paint_icon(
+    pixels: &mut [u32],
+    stride: i32,
+    icon: &NativeIcon,
+    left: i32,
+    top: i32,
+    side: i32,
+    tint: u32,
+) {
+    for y in 0..side {
+        for x in 0..side {
+            let u = (x as f32 + 0.5) / side as f32;
+            let v = (y as f32 + 0.5) / side as f32;
+            let Some(image::Rgba([r, g, b, alpha])) =
+                image::imageops::sample_bilinear(&icon.pixels, u, v)
+            else {
+                continue;
+            };
+            if alpha == 0 {
+                continue;
+            }
+            let color = if icon.template {
+                tint
+            } else {
+                u32::from_be_bytes([255, r, g, b])
+            };
+            let dest = &mut pixels[((top + y) * stride + left + x) as usize];
+            *dest = text_over(*dest, color, alpha.into());
+        }
+    }
 }
 
 // Give each caption its own rectangle on the black mask. Neighboring labels
@@ -128,14 +156,11 @@ fn draw_batches(
     pixels: &mut [u32],
     mask: &mut LayeredBitmap,
     radius: i32,
+    font_height: i32,
     mut remaining: &mut [Caption],
 ) -> bool {
     let side = radius * 2 + 1;
-    let dc = mask.dc();
     while !remaining.is_empty() {
-        if unsafe { PatBlt(dc, 0, 0, side, side, BLACKNESS) } == 0 {
-            return false;
-        }
         let mut x = 0;
         let mut y = 0;
         let mut count = 0;
@@ -155,28 +180,20 @@ fn draw_batches(
                 right: x + width,
                 bottom: y + height,
             };
-            let mut rect = label.tile;
-            if !label.text.is_empty()
-                && unsafe {
-                    DrawTextW(
-                        dc,
-                        label.text.as_ptr(),
-                        label.text.len() as i32,
-                        &mut rect,
-                        DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | DT_SINGLELINE,
-                    )
-                } == 0
-            {
-                return false;
-            }
             x += width;
             count += 1;
         }
-        // Finish all GDI writes before borrowing the DIB's pixel memory.
-        if count == 0 || unsafe { GdiFlush() } == 0 {
+        if count == 0 {
             return false;
         }
         let (batch, rest) = remaining.split_at_mut(count);
+        if !design::wheel_caption_mask(
+            mask,
+            font_height,
+            batch.iter().map(|l| (l.text.as_slice(), l.tile)),
+        ) {
+            return false;
+        }
         let coverage = mask.pixels_mut();
         let inside = radius as f32 - stroke_width(radius) - std::f32::consts::FRAC_1_SQRT_2;
         for label in batch {

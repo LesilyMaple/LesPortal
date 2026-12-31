@@ -64,6 +64,27 @@ impl Schema {
         self.nullable
     }
 
+    pub fn allows_additional_properties(&self) -> bool {
+        self.additional_properties == AdditionalProperties::Allow
+    }
+
+    /// Whether a value can avoid all sensitive fields. A particular draft still
+    /// needs validation and a sensitivity check before being persisted.
+    pub fn accepts_public_value(&self) -> bool {
+        if self.sensitive {
+            return false;
+        }
+        if let Some(choices) = &self.choices {
+            return choices.iter().any(|v| !self.contains_sensitive_value(v));
+        }
+        // Optional fields can be omitted and arrays can be empty.
+        self.nullable
+            || self
+                .properties
+                .values()
+                .all(|field| !field.required || field.accepts_public_value())
+    }
+
     /// Return the persistable portion of a value. A sensitive field is omitted as a whole.
     pub fn public_value(&self, value: &Value) -> Option<Value> {
         if self.sensitive {

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <title>LesPortal B2.1</title>
+  <g stroke-width="26">
+    <path stroke="#A891E6" d="M19 128 A109 109 0 0 1 156.211 22.714"/>
+    <path stroke="#F8B47F" d="M190.52 38.712 A109 109 0 0 1 237 128"/>
+    <path stroke="#F188B5" d="M230.426 165.28 A109 109 0 0 1 25.574 165.28"/>
+  </g>
+  <path stroke="#7147AC" stroke-width="20" d="M84 78 132 120 84 162 M140 162H178"/>
+</svg>

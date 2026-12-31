@@ -1,22 +1,20 @@
+mod tasks;
+use super::activity::{failure_text, task_names};
 use super::*;
 use crate::catalog::activity::{FeedbackChannel, FeedbackStatus, PermitError, SessionResult};
 use crate::main_style;
 use crate::{library::ActivityCommand, session::Execution};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::{App, WindowBounds, WindowOptions, px, size};
-use lesportal_ui::{
-    Appearance, MaterialPreference, Mode, ScrollContainer, window_material_status, zh,
-};
+use gpui_kit::{App, KeyDownEvent, WindowBounds, WindowOptions, assets::IconName, px, size};
+use lesportal_ui::{Appearance, MaterialPreference, ScrollContainer, design, zh};
 use std::{
     io,
     path::{Component as PathComponent, Path, PathBuf, Prefix},
 };
+pub(super) use tasks::TaskFeedback;
 
 fn appearance_path() -> io::Result<PathBuf> {
-    Ok(std::env::current_exe()?
-        .with_file_name("data")
-        .join("platform")
-        .join("appearance.json"))
+    crate::installation::appearance_file()
 }
 
 type SaveRequest = (Appearance, async_channel::Sender<io::Result<()>>);
@@ -143,12 +141,12 @@ impl MaterialStrengthControls {
         }
     }
 
-    fn row(
+    pub(super) fn control(
         &self,
         prefs: Appearance,
         window: &mut Window,
         cx: &mut Context<LibraryWindow>,
-    ) -> Option<gpui_kit::Div> {
+    ) -> Option<(&'static str, Slider, String)> {
         let (slider, label, saved) = match prefs.material {
             MaterialPreference::Solid => return None,
             MaterialPreference::Gaussian => (
@@ -172,33 +170,7 @@ impl MaterialStrengthControls {
         } else {
             format!(zh!("host.theme.frostedValue"), value)
         };
-        let mut row = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Label::new(label))
-                    .child(Label::new(display)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(320.))
-                    .px_2()
-                    .child(Slider::new(slider).accessibility_label(label)),
-            );
-        if prefs.material == MaterialPreference::Frosted {
-            row = row.child(
-                Label::new(zh!("host.theme.frostedOpacityHint"))
-                    .text_size(main_style::AUXILIARY)
-                    .text_color(cx.theme().muted_foreground),
-            );
-        }
-        Some(row)
+        Some((label, design::slider(slider, label), display))
     }
 }
 
@@ -235,40 +207,107 @@ fn result_file(output: &Value) -> Option<PathBuf> {
     }
 }
 
+fn output_summary(output: &Value) -> String {
+    if let Some(text) = result_text(output) {
+        return text.to_owned();
+    }
+    if let Some(path) = result_file(output)
+        && let Some(name) = path.file_name()
+    {
+        return name.to_string_lossy().into_owned();
+    }
+    match output.get("outcome").and_then(Value::as_str) {
+        Some("saved") => zh!("result.saved"),
+        Some("copied") => zh!("result.copied"),
+        Some("pinned") => zh!("result.pinned"),
+        Some("pasteSent") => zh!("result.pasted"),
+        Some("clipboardChanged") => zh!("hint.clipboardChanged"),
+        Some("copiedForManualPaste") => zh!("hint.paste"),
+        _ => zh!("result.done"),
+    }
+    .into()
+}
+
 fn result_body(execution: &Execution) -> String {
     match &execution.state {
-        ExecutionState::Succeeded(output) => result_text(output)
-            .map(String::from)
-            .or_else(|| result_file(output).map(|p| p.display().to_string()))
-            .unwrap_or_else(|| output.to_string()),
+        ExecutionState::Succeeded(output) => output_summary(output),
+        ExecutionState::Failed { code, .. } => failure_text(code).into(),
         other => other.label(),
     }
 }
 
-fn reveal_result_file<V: 'static>(
-    path: PathBuf,
-    visibility: SessionResult,
-    cx: &mut Context<V>,
-    failed: impl FnOnce(&mut V, &'static str) + 'static,
-) {
-    // Metadata can wait on a removable drive or a mapped path. Keep it off the UI thread.
-    let lookup = cx.background_executor().spawn(async move {
-        let usable = visibility.current() && path.is_file();
-        (path, usable, visibility)
-    });
-    cx.spawn(async move |view, cx| {
-        let (path, usable, visibility) = lookup.await;
-        let _ = view.update(cx, |view, cx| {
-            if let Err(reason) = reveal_checked_file(&visibility, usable, || cx.reveal_path(&path))
-            {
-                failed(view, reason);
-                cx.notify();
-            }
-        });
-    })
-    .detach();
+#[derive(Default)]
+struct Reveal {
+    pending: Option<Arc<()>>,
+    unavailable: bool,
 }
 
+impl Reveal {
+    fn label(&self) -> &'static str {
+        if self.unavailable {
+            zh!("host.task.retryReveal")
+        } else {
+            zh!("feedback.file")
+        }
+    }
+
+    fn message(&self, scale: f32, cx: &App) -> Option<gpui_kit::Div> {
+        self.unavailable.then(|| {
+            design::feedback_row(
+                design::FeedbackTone::Error,
+                zh!("host.task.revealUnavailable"),
+                scale,
+                cx,
+            )
+        })
+    }
+
+    fn start<V: 'static>(
+        &mut self,
+        id: String,
+        path: PathBuf,
+        visibility: SessionResult,
+        cx: &mut Context<V>,
+        owner: impl Fn(&mut V) -> Option<&mut Reveal> + 'static,
+    ) {
+        if self.pending.is_some() || !visibility.current() {
+            return;
+        }
+        // A fresh token also invalidates a slow lookup if the same result is
+        // collapsed, reopened, or displayed again after leaving this page.
+        let request = Arc::new(());
+        self.pending = Some(request.clone());
+        cx.notify();
+        let lookup = cx.background_executor().spawn(async move {
+            let usable = visibility.current() && path.is_file();
+            (path, usable, visibility)
+        });
+        cx.spawn(async move |view, cx| {
+            let (path, usable, visibility) = lookup.await;
+            let _ = view.update(cx, |view, cx| {
+                let Some(state) = owner(view) else {
+                    cx.notify();
+                    return;
+                };
+                if !state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &request))
+                {
+                    return;
+                }
+                state.pending = None;
+                state.unavailable =
+                    reveal_checked_file(&visibility, usable, || cx.reveal_path(&path)).is_err();
+                if state.unavailable {
+                    crate::platform_log::record("reveal_result_file", Some(&id), None);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
 fn reveal_checked_file(
     visibility: &SessionResult,
     usable: bool,
@@ -284,38 +323,68 @@ fn reveal_checked_file(
     Ok(())
 }
 
-pub(super) fn task_result(execution: &Execution, cx: &mut Context<LibraryWindow>) -> gpui_kit::Div {
-    let mut row = div().flex().flex_col();
-    if matches!(
-        execution.state,
-        ExecutionState::Succeeded(_) | ExecutionState::Failed { .. }
-    ) {
-        row = row.child(Label::new(result_body(execution)).text_size(main_style::AUXILIARY));
+impl LibraryWindow {
+    fn owns_result(&self, id: &str) -> bool {
+        self.page == ShellPage::Tasks
+            && !self.exit_requested
+            && !self.state.activity.closing
+            && self.task_feedback.expanded(id)
+            && self
+                .state
+                .activity
+                .tasks
+                .iter()
+                .any(|task| task.id == id && task.session_feedback_current())
     }
-    if let ExecutionState::Succeeded(value) = &execution.state
-        && let Some(path) = result_file(value)
-        && let Some(visibility) = execution.result.clone()
-    {
-        row = row.child(
-            main_style::button("reveal-result")
-                .outline()
-                .label(zh!("feedback.file"))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    reveal_result_file(path.clone(), visibility.clone(), cx, |view, reason| {
-                        view.local_error = Some(reason.into())
-                    });
-                })),
-        );
-    }
-    row
-}
 
+    pub(super) fn task_result(
+        &self,
+        execution: &Execution,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let mut row = design::field().child(
+            design::auxiliary(Label::new(result_body(execution)), scale).whitespace_normal(),
+        );
+        if let ExecutionState::Succeeded(value) = &execution.state
+            && let Some(path) = result_file(value)
+            && let Some(visibility) = execution.result.clone()
+        {
+            let id = execution.id.clone();
+            let reveal = &self.task_feedback.reveal;
+            row = row.children(reveal.message(scale, cx)).child(
+                main_style::button("reveal-result")
+                    .outline()
+                    .disabled(reveal.pending.is_some())
+                    .label(reveal.label())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !view.owns_result(&id) {
+                            return;
+                        }
+                        let execution = id.clone();
+                        view.task_feedback.reveal.start(
+                            id.clone(),
+                            path.clone(),
+                            visibility.clone(),
+                            cx,
+                            move |v| {
+                                v.owns_result(&execution)
+                                    .then_some(&mut v.task_feedback.reveal)
+                            },
+                        );
+                    })),
+            );
+        }
+        row
+    }
+}
 struct ResultWindow {
     title: String,
     id: String,
     body: String,
     file: Option<PathBuf>,
     visibility: Option<SessionResult>,
+    reveal: Reveal,
     expiry_wakeup: Option<(std::time::SystemTime, gpui_kit::Task<()>)>,
 }
 
@@ -327,6 +396,7 @@ impl ResultWindow {
             .is_some_and(|result| !result.current())
         {
             self.body = zh!("feedback.historyExpired").into();
+            self.reveal = Reveal::default();
             self.file = None;
             self.visibility = None;
             self.expiry_wakeup = None;
@@ -367,149 +437,104 @@ impl ResultWindow {
 }
 
 impl Render for ResultWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.discard_expired();
-        let mut content = div()
-            .id("result-scroll")
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
-            .text_color(cx.theme().foreground)
-            .child(Label::new(self.title.clone()).text_lg())
-            .child(Label::new(self.body.clone()))
-            .child(
-                Label::new(format!(zh!("feedback.id"), self.id))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                    .text_color(cx.theme().muted_foreground),
-            );
-        if self.file.is_some() {
-            content = content.child(
-                Button::new("result-file")
-                    .outline()
-                    .label(zh!("feedback.file"))
+        let scale = lesportal_ui::system_text_scale();
+        // This window is prepared hidden. Give Esc a local target without
+        // activating the native window before the result permit is rechecked.
+        let focus = window.use_keyed_state("result-focus", cx, |w, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(w, cx);
+            focus
+        });
+        let title = self.title.clone();
+        let label = design::emphasized_auxiliary(div().w_full().min_w_0(), scale)
+            .id("result-title")
+            .truncate()
+            .text_ellipsis_middle()
+            .child(title.clone())
+            .tooltip(move |w, cx| design::tooltip(title.clone(), w, cx));
+        let mut header = design::inline_row().flex_none().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(lesportal_ui::floating_header(label, window, cx)),
+        );
+        if self.file.is_some() && self.visibility.is_some() {
+            let label = self.reveal.label();
+            let locate = if window.viewport_size().width < px(360.) * scale {
+                design::icon_button("result-file")
+                    .icon(lesportal_ui::kit_icon(IconName::FolderSearch))
+                    .accessibility_label(label)
+                    .tooltip(label)
+            } else {
+                design::tool_button("result-file").ghost().label(label)
+            };
+            header = header.child(
+                locate
+                    .tab_stop(true)
+                    .disabled(self.reveal.pending.is_some())
                     .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.discard_expired() {
+                            cx.notify();
+                            return;
+                        }
                         if let (Some(path), Some(visibility)) = (&view.file, &view.visibility) {
-                            reveal_result_file(
+                            view.reveal.start(
+                                view.id.clone(),
                                 path.clone(),
                                 visibility.clone(),
                                 cx,
-                                |view, reason| {
-                                    view.body = reason.into();
-                                    view.file = None;
-                                },
+                                |v| (!v.discard_expired()).then_some(&mut v.reveal),
                             );
                         }
                     })),
             );
         }
-        ScrollContainer::vertical(content)
+        let close = design::icon_button("result-close")
+            .icon(lesportal_ui::kit_icon(IconName::Close))
+            .accessibility_label("关闭结果窗口")
+            .tooltip("关闭结果窗口  Esc")
+            .tab_stop(true)
+            .on_click(|_, window, _| window.remove_window());
+        let page = design::compact_field()
+            .id("result-view")
+            .track_focus(focus.read(cx))
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if !event.is_held {
+                        window.remove_window();
+                    }
+                }
+            })
+            .size_full()
+            .min_h_0()
+            .p(design::COMPACT_PADDING)
+            .child(header.child(close))
+            .text_color(cx.theme().foreground);
+        let content = design::group()
+            .id("result-scroll")
+            .flex_1()
+            .min_h_0()
+            .mr(-design::COMPACT_PADDING)
+            .children(self.reveal.message(scale, cx));
+        let body = design::body(Label::new(self.body.clone()), scale)
+            .whitespace_normal()
+            .flex_none();
+        page.child(ScrollContainer::vertical(content.child(body)).with_subtle_scrollbar())
     }
 }
 
 impl LibraryWindow {
-    fn requested_appearance(&self) -> Appearance {
+    pub(super) fn requested_appearance(&self) -> Appearance {
         self.material_strength
             .pending
             .unwrap_or_else(Appearance::current)
     }
 
-    pub(super) fn presentation_settings(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::Div {
-        let prefs = self.requested_appearance();
-        let mut themes = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(Label::new(zh!("host.theme.mode")));
-        for (i, (mode, label)) in [
-            (Mode::System, zh!("theme.system")),
-            (Mode::Light, zh!("theme.light")),
-            (Mode::Dark, zh!("theme.dark")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            themes = themes.child(
-                main_style::button(("theme", i))
-                    .outline()
-                    .selected(prefs.mode == mode)
-                    .toggled(prefs.mode == mode)
-                    .label(label)
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.change_appearance(
-                            Appearance {
-                                mode,
-                                ..v.requested_appearance()
-                            },
-                            window,
-                            cx,
-                        )
-                    })),
-            );
-        }
-        let mut materials = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(Label::new(zh!("host.theme.material")));
-        for (i, (material, label)) in [
-            (MaterialPreference::Solid, zh!("host.theme.solid")),
-            (MaterialPreference::Frosted, zh!("host.theme.frosted")),
-            (MaterialPreference::Gaussian, zh!("host.theme.gaussian")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            materials = materials.child(
-                main_style::button(("window-material", i))
-                    .outline()
-                    .selected(prefs.material == material)
-                    .toggled(prefs.material == material)
-                    .label(label)
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.material_strength.editing = None;
-                        v.change_appearance(
-                            Appearance {
-                                material,
-                                ..v.requested_appearance()
-                            },
-                            window,
-                            cx,
-                        );
-                    })),
-            );
-        }
-        let status = window_material_status(window);
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(Label::new(zh!("theme.title")).text_size(main_style::CARD_TITLE))
-            .child(themes)
-            .child(materials)
-            .children(self.material_strength.row(prefs, window, cx))
-            .child(Label::new(format!(
-                zh!("host.theme.currentEffect"),
-                status.label()
-            )));
-        if let Some(reason) = status.reason() {
-            content = content.child(
-                Label::new(reason)
-                    .text_size(main_style::AUXILIARY)
-                    .text_color(cx.theme().muted_foreground),
-            );
-        }
-        content
-    }
-
-    fn change_appearance(
+    pub(super) fn change_appearance(
         &mut self,
         prefs: Appearance,
         window: &mut Window,
@@ -523,6 +548,7 @@ impl LibraryWindow {
             .try_send((prefs, reply))
             .is_err()
         {
+            crate::platform_log::record("appearance_queue", None, None);
             self.local_error = Some(zh!("theme.saveFailed").into());
             cx.notify();
             return;
@@ -539,13 +565,28 @@ impl LibraryWindow {
                     view.material_strength.pending = None;
                     match result {
                         Ok(Ok(())) => {
+                            if view.local_error.as_deref() == Some(zh!("theme.saveFailed")) {
+                                view.local_error = None;
+                            }
                             prefs.apply(cx);
                             window.refresh();
                         }
-                        Ok(Err(e)) => {
-                            view.local_error = Some(format!("{} · {e}", zh!("theme.saveFailed")))
+                        failure => {
+                            let code = failure
+                                .ok()
+                                .and_then(Result::err)
+                                .and_then(|e| e.raw_os_error());
+                            crate::platform_log::record("appearance_save", None, code);
+                            if view.page == ShellPage::Settings {
+                                view.local_error = Some(zh!("theme.saveFailed").into());
+                            } else {
+                                topmost_hint::attention(
+                                    topmost_hint::HintKey::Appearance,
+                                    zh!("theme.saveFailed"),
+                                    None,
+                                );
+                            }
                         }
-                        Err(_) => view.local_error = Some(zh!("theme.saveFailed").into()),
                     }
                     cx.notify();
                 })
@@ -564,7 +605,7 @@ impl LibraryWindow {
         let pref = self.state.activity.prefs.get(plugin);
         let mode = pref.map_or("auto", |p| p.feedback.as_str());
         let notify = self.state.activity.notifications_enabled(plugin);
-        let mut row = div().flex().flex_wrap().items_center().gap_2();
+        let mut row = design::filters();
         for (i, (value, title)) in [
             ("auto", zh!("feedback.auto")),
             ("task", zh!("feedback.task")),
@@ -578,11 +619,9 @@ impl LibraryWindow {
             let hash = package.content_hash.clone();
             let source = package.source.clone();
             row = row.child(
-                main_style::button(("feedback-mode", i))
-                    .outline()
-                    .selected(mode == value)
-                    .toggled(mode == value)
+                design::filter_button(("feedback-mode", i), mode == value, cx)
                     .label(title)
+                    .disabled(self.pending.is_some())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.send(
                             Command::Activity(ActivityCommand::FeedbackMode {
@@ -597,19 +636,24 @@ impl LibraryWindow {
             );
         }
         let plugin = plugin.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(Label::new(zh!("feedback.title")))
+        design::field()
+            .child(design::section_title(
+                zh!("feedback.title"),
+                self.manager.text_scale,
+            ))
             .child(row)
-            .child(Label::new(zh!("feedback.copyScope")).text_size(main_style::AUXILIARY))
+            .child(design::muted(
+                zh!("feedback.copyScope"),
+                self.manager.text_scale,
+                cx,
+            ))
             .child(
                 main_style::button("feedback-notify")
                     .outline()
                     .selected(notify)
                     .toggled(notify)
                     .label(zh!("feedback.notify"))
+                    .disabled(self.pending.is_some())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.send(
                             Command::Activity(ActivityCommand::FeedbackNotify {
@@ -622,6 +666,26 @@ impl LibraryWindow {
             )
     }
 
+    fn retry_error(
+        &mut self,
+        scope: &Arc<()>,
+        id: &str,
+        channel: FeedbackChannel,
+        reason: impl Into<String>,
+    ) {
+        if self.page == ShellPage::Tasks
+            && Arc::ptr_eq(scope, &self.task_feedback.scope)
+            && self.state.activity.tasks.iter().any(|task| task.id == id)
+        {
+            self.task_feedback.retry_failed(id, channel, reason.into());
+        } else {
+            topmost_hint::attention(
+                topmost_hint::HintKey::Retry(id.into(), channel),
+                zh!("hint.feedbackRetry"),
+                Some(id),
+            );
+        }
+    }
     pub(super) fn retry_feedback(
         &mut self,
         plugin: &str,
@@ -634,6 +698,7 @@ impl LibraryWindow {
         if self.feedback_retried.contains(&key) || !self.feedback_loading.insert(key.clone()) {
             return;
         }
+        let scope = self.task_feedback.scope.clone();
         let (reply, receiver) = async_channel::bounded(1);
         if self
             .commands
@@ -646,13 +711,14 @@ impl LibraryWindow {
             .is_err()
         {
             self.feedback_loading.remove(&key);
-            self.local_error = Some(zh!("palette.disconnected").into());
+            crate::platform_log::record("feedback_request", Some(id), None);
+            self.retry_error(&scope, id, channel, zh!("palette.disconnected"));
         } else {
             cx.spawn_in(window, async move |view, cx| {
-                let task = receiver
-                    .recv()
-                    .await
-                    .unwrap_or_else(|_| Err(zh!("palette.disconnected").into()));
+                let task = receiver.recv().await.unwrap_or_else(|_| {
+                    crate::platform_log::record("feedback_reply", Some(&key.0), None);
+                    Err(zh!("palette.disconnected").into())
+                });
                 let _ = cx.update(|window, app| {
                     view.update(app, |view, cx| {
                         view.feedback_loading.remove(&key);
@@ -660,13 +726,29 @@ impl LibraryWindow {
                             match task {
                                 Ok((task, permit)) => {
                                     if !permit.try_retry(channel, || {
-                                        view.send_feedback_retry(task, channel, window, cx)
+                                        view.send_feedback_retry(
+                                            task,
+                                            channel,
+                                            permit.clone(),
+                                            scope.clone(),
+                                            window,
+                                            cx,
+                                        )
                                     }) {
-                                        view.local_error =
-                                            Some(zh!("feedback.retryChanged").into());
+                                        crate::platform_log::record(
+                                            "feedback_changed",
+                                            Some(&key.0),
+                                            None,
+                                        );
+                                        view.retry_error(
+                                            &scope,
+                                            &key.0,
+                                            channel,
+                                            zh!("feedback.retryChanged"),
+                                        );
                                     }
                                 }
-                                Err(reason) => view.local_error = Some(reason),
+                                Err(reason) => view.retry_error(&scope, &key.0, channel, reason),
                             }
                         }
                         cx.notify();
@@ -682,12 +764,13 @@ impl LibraryWindow {
         &mut self,
         task: crate::catalog::activity::TaskRow,
         channel: FeedbackChannel,
+        permit: crate::catalog::activity::FeedbackPermit,
+        scope: Arc<()>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let id = task.id.as_str();
-        let key = (id.to_owned(), channel);
-        let title = format!("{} / {}", task.plugin, task.action);
+        let title = task_names(&self.state, &task.plugin, &task.action);
         let live = || {
             self.state
                 .sessions
@@ -717,65 +800,107 @@ impl LibraryWindow {
                     retained.as_ref()
                 };
                 let Some(text) = output.and_then(result_text) else {
-                    self.local_error = Some(zh!("feedback.copyExpired").into());
+                    crate::platform_log::record("feedback_copy_expired", Some(id), None);
+                    self.retry_error(&scope, id, channel, zh!("feedback.copyExpired"));
                     return;
                 };
                 copy_feedback(window, text)
             }
-            FeedbackChannel::Window if task.window_failed => if let Some(output) = live() {
-                show_feedback_window(&title, output, cx)
-            } else if let Some(saved) = saved() {
-                let result = ResultWindow {
-                    title: title.clone(),
-                    id: id.to_owned(),
-                    body: result_text(&saved)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| saved.to_string()),
-                    file: result_file(&saved),
-                    visibility: task.visibility.clone(),
-                    expiry_wakeup: None,
-                };
-                open_feedback_window(result, cx)
-            } else if task.code.is_some() {
-                open_feedback_window(
+            FeedbackChannel::Window if task.window_failed => {
+                let result = if let Some(output) = live() {
+                    feedback_result(&title, output)
+                } else if let Some(saved) = saved() {
                     ResultWindow {
-                        title: title.clone(),
+                        title,
                         id: id.to_owned(),
-                        body: format!(
-                            "{} · {}",
-                            task.status,
-                            task.code.as_deref().unwrap_or_default()
-                        ),
+                        body: output_summary(&saved),
+                        file: result_file(&saved),
+                        visibility: task.visibility.clone(),
+                        reveal: Reveal::default(),
+                        expiry_wakeup: None,
+                    }
+                } else if let Some(code) = &task.code {
+                    ResultWindow {
+                        title,
+                        id: id.to_owned(),
+                        body: failure_text(code).into(),
                         file: None,
                         visibility: None,
+                        reveal: Reveal::default(),
                         expiry_wakeup: None,
-                    },
-                    cx,
-                )
-            } else {
-                self.local_error = Some(zh!("feedback.expiredResult").into());
-                cx.notify();
+                    }
+                } else {
+                    crate::platform_log::record("feedback_window_expired", Some(id), None);
+                    self.retry_error(&scope, id, channel, zh!("feedback.expiredResult"));
+                    cx.notify();
+                    return;
+                };
+                let id = id.to_owned();
+                self.feedback_loading.insert((id.clone(), channel));
+                let opening = open_feedback_window(result, cx);
+                cx.spawn(async move |view, cx| {
+                    let mut ready = opening.await.ok().map(|(handle, _)| handle);
+                    let _ = view.update(cx, |view, cx| {
+                        view.feedback_loading.remove(&(id.clone(), channel));
+                        if !view.state.activity.closing
+                            && !permit.try_retry(channel, || {
+                                let result = reveal_feedback(&mut ready, cx).then_some(()).ok_or((
+                                    FeedbackStatus::Retryable,
+                                    zh!("feedback.windowFailed"),
+                                ));
+                                view.finish_feedback_retry(&scope, &task, channel, result, cx);
+                            })
+                        {
+                            view.retry_error(&scope, &id, channel, zh!("feedback.retryChanged"));
+                        }
+                        cx.notify();
+                    });
+                    if let Some(handle) = ready {
+                        let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    }
+                })
+                .detach();
                 return;
             }
-            .then_some(())
-            .ok_or((FeedbackStatus::Retryable, zh!("feedback.windowFailed"))),
             FeedbackChannel::Notification if task.notification_failed => self
                 .desktop
                 .as_ref()
                 .is_some_and(|desktop| {
                     desktop.show_notification(
                         &title,
-                        &format!("{} · {}", task.status, format_args!(zh!("feedback.id"), id)),
+                        task.code
+                            .as_deref()
+                            .map(failure_text)
+                            .unwrap_or(&task.status),
                     )
                 })
                 .then_some(())
                 .ok_or((FeedbackStatus::Retryable, zh!("feedback.unavailable"))),
             _ => return,
         };
+        self.finish_feedback_retry(&scope, &task, channel, result, cx);
+    }
+
+    fn finish_feedback_retry(
+        &mut self,
+        scope: &Arc<()>,
+        task: &crate::catalog::activity::TaskRow,
+        channel: FeedbackChannel,
+        result: Result<(), (FeedbackStatus, &'static str)>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = task.id.as_str();
+        let key = (id.to_owned(), channel);
         let status = match result {
-            Ok(()) => FeedbackStatus::NoFailure,
+            Ok(()) => {
+                if Arc::ptr_eq(scope, &self.task_feedback.scope) {
+                    self.task_feedback.retry_succeeded(id, channel);
+                }
+                FeedbackStatus::NoFailure
+            }
             Err((status, reason)) => {
-                self.local_error = Some(reason.into());
+                crate::platform_log::record("feedback_retry", Some(id), None);
+                self.retry_error(scope, id, channel, reason);
                 status
             }
         };
@@ -792,12 +917,28 @@ impl LibraryWindow {
                 })
                 .is_err()
         {
-            self.local_error = Some(zh!("palette.disconnected").into());
+            crate::platform_log::record("feedback_outcome", Some(id), None);
+            self.retry_error(scope, id, channel, zh!("palette.disconnected"));
         }
         cx.notify();
     }
 
     pub(super) fn present_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.task_feedback.retain_visible(&self.state);
+        if !self.opening_feedback {
+            self.present_ready_results(None, window, cx);
+        }
+    }
+
+    // A result window is created hidden. Recheck the current package, permit and
+    // result immediately before showing it, without holding the permit across await.
+    fn present_ready_results(
+        &mut self,
+        mut ready: Option<(u64, Option<gpui_kit::AnyWindowHandle>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut opening = None;
         let before = self.feedback_through;
         for item in self
             .state
@@ -829,23 +970,19 @@ impl LibraryWindow {
                     .iter()
                     .find(|a| a.action_id == e.action_id)
             });
-            let title = pkg
-                .zip(action)
-                .map(|(p, a)| {
-                    format!(
-                        zh!("feedback.plugin"),
-                        p.manifest.name,
-                        p.manifest.action_title(a)
-                    )
-                })
-                .unwrap_or_else(|| format!(zh!("feedback.plugin"), plugin, e.action_id));
+            let title = task_names(&self.state, plugin, &e.action_id);
             let mode = self.state.activity.feedback_mode(plugin, action);
             if !same_package {
-                self.local_error = Some(zh!("feedback.sourceChanged").into());
+                crate::platform_log::record("feedback_source_changed", Some(&e.id), None);
                 self.feedback_through = item.sequence;
                 continue;
             }
+            // An inline failure can still be waiting for its first frame. Its owner
+            // will either confirm presentation or arrange a fallback on drop.
+            let claimed = self.announcement_claimed(&e.id) || self.pending_panel_failure(&e.id, cx);
             let presented = item.plan.permit.present(|access| {
+                let mut handled = claimed;
+                let mut delivery_issue = None;
                 if let ExecutionState::Succeeded(value) = &e.state
                     && e.result_current()
                     && access.copy
@@ -854,7 +991,8 @@ impl LibraryWindow {
                     && let Some(text) = result_text(value)
                     && let Err((status, reason)) = copy_feedback(window, text)
                 {
-                    self.local_error = Some(reason.into());
+                    crate::platform_log::record("copy_feedback", Some(&e.id), None);
+                    delivery_issue = Some((FeedbackChannel::Copy, reason));
                     let _ = self.commands.send(Command::FeedbackOutcome {
                         execution: e.id.clone(),
                         channel: FeedbackChannel::Copy,
@@ -867,36 +1005,67 @@ impl LibraryWindow {
                     } else {
                         access.window
                     };
-                if mode == "window"
+                if !handled
+                    && mode == "window"
                     && item.plan.mode == "window"
                     && window_permitted
                     && e.result_current()
                 {
-                    if (self.state.activity.closing && !self.state.activity.choosing_exit)
-                        || !show_feedback_window(&title, e, cx)
+                    let shown = if self.state.activity.closing && !self.state.activity.choosing_exit
                     {
-                        self.local_error = Some(zh!("feedback.windowFailed").into());
+                        false
+                    } else if let Some((sequence, handle)) = &mut ready
+                        && *sequence == item.sequence
+                    {
+                        reveal_feedback(handle, cx)
+                    } else {
+                        let task = open_feedback_window(feedback_result(&title, e), cx);
+                        opening = Some((item.sequence, task));
+                        return;
+                    };
+                    if !shown {
+                        crate::platform_log::record("open_result_window", Some(&e.id), None);
+                        delivery_issue =
+                            Some((FeedbackChannel::Window, zh!("feedback.windowFailed")));
                         let _ = self.commands.send(Command::FeedbackOutcome {
                             execution: e.id.clone(),
                             channel: FeedbackChannel::Window,
                             status: FeedbackStatus::Retryable,
                         });
+                    } else if item.plan.attention {
+                        handled = topmost_hint::remember(&mut self.announced, &e.id);
                     }
                 }
-                if item.plan.notify && access.notification && notify {
-                    let status = match &e.state {
-                        ExecutionState::Failed { code, .. } => {
-                            format!(lesportal_ui::zh!("feedback.errorCode"), code = code)
-                        }
-                        state => state.label(),
-                    };
-                    if !self.desktop.as_ref().is_some_and(|desktop| {
-                        desktop.show_notification(
-                            &title,
-                            &format!("{status} · {}", format_args!(zh!("feedback.id"), e.id)),
-                        )
-                    }) {
-                        self.local_error = Some(zh!("feedback.unavailable").into());
+                let attention = delivery_issue.map(|(_, reason)| reason).or_else(|| {
+                    if !item.plan.attention {
+                        return None;
+                    }
+                    Some(match &e.state {
+                        ExecutionState::Failed { code, .. } => failure_text(code),
+                        _ => zh!("hint.interrupted"),
+                    })
+                });
+                if !handled && item.plan.notify && access.notification && notify {
+                    // System notifications never include the plugin's raw result or error string.
+                    let status = attention
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| match &e.state {
+                            ExecutionState::Failed { code, .. } => failure_text(code).into(),
+                            state => state.label(),
+                        });
+                    if self
+                        .desktop
+                        .as_ref()
+                        .is_some_and(|desktop| desktop.show_notification(&title, &status))
+                    {
+                        handled = true;
+                        topmost_hint::remember(&mut self.announced, &e.id);
+                    } else {
+                        crate::platform_log::record(
+                            "notify_result",
+                            Some(&e.id),
+                            io::Error::last_os_error().raw_os_error(),
+                        );
                         let _ = self.commands.send(Command::FeedbackOutcome {
                             execution: e.id.clone(),
                             channel: FeedbackChannel::Notification,
@@ -904,18 +1073,78 @@ impl LibraryWindow {
                         });
                     }
                 }
+                if !handled
+                    && !self.state.activity.closing
+                    && let Some(text) = attention
+                {
+                    if self.page == ShellPage::Tasks
+                        && window.is_window_active()
+                        && self.state.activity.tasks.iter().any(|task| task.id == e.id)
+                    {
+                        self.task_feedback.failure(
+                            &e.id,
+                            delivery_issue.map(|(channel, _)| channel),
+                            text,
+                        );
+                        topmost_hint::remember(&mut self.announced, &e.id);
+                    } else {
+                        let cause = match (delivery_issue, &e.state) {
+                            (Some((channel, _)), _) => topmost_hint::Cause::Delivery(channel),
+                            (_, ExecutionState::Failed { code, .. }) => {
+                                topmost_hint::Cause::Failed(code.clone())
+                            }
+                            _ => topmost_hint::Cause::Interrupted,
+                        };
+                        topmost_hint::automatic(
+                            &mut self.pending_announcements,
+                            topmost_hint::HintKey::Task(plugin.clone(), e.action_id.clone(), cause),
+                            text,
+                            &e.id,
+                        );
+                    }
+                }
             });
-            if presented == Err(PermitError::Updating) {
+            if opening.is_some() || presented == Err(PermitError::Updating) {
                 // A settings/upgrade commit is in progress. Its next published snapshot
                 // will revisit this untouched item, preserving the exit feedback barrier.
                 break;
             }
             self.feedback_through = item.sequence;
         }
+        if let Some((_, Some(handle))) = ready {
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        }
+        if let Some((sequence, task)) = opening {
+            self.opening_feedback = true;
+            cx.spawn_in(window, async move |view, cx| {
+                let mut ready = task.await.ok().map(|(handle, _)| handle);
+                let _ = cx.update(|window, app| {
+                    view.update(app, |view, cx| {
+                        view.opening_feedback = false;
+                        view.present_ready_results(Some((sequence, ready.take())), window, cx);
+                        cx.notify();
+                    })
+                });
+                if let Some(handle) = ready {
+                    let _ = handle.update(cx, |_, w, _| w.remove_window());
+                }
+            })
+            .detach();
+        }
         if self.feedback_through != before {
             let _ = self
                 .commands
                 .send(Command::FeedbackPresented(self.feedback_through));
+        }
+        if let Some(through) = self.state.activity.exit_feedback_barrier
+            && self
+                .state
+                .activity
+                .feedback
+                .last()
+                .is_none_or(|item| item.sequence <= self.feedback_through)
+        {
+            let _ = self.commands.send(Command::ExitFeedbackDrained(through));
         }
         self.feedback_retried.retain(|(id, channel)| {
             self.state
@@ -927,12 +1156,14 @@ impl LibraryWindow {
     }
 }
 
-fn show_feedback_window(
-    title: &str,
-    execution: &Execution,
-    cx: &mut Context<LibraryWindow>,
-) -> bool {
-    let result = ResultWindow {
+fn reveal_feedback(ready: &mut Option<gpui_kit::AnyWindowHandle>, cx: &mut App) -> bool {
+    ready
+        .take()
+        .is_some_and(|handle| handle.update(cx, |_, w, _| w.activate_window()).is_ok())
+}
+
+fn feedback_result(title: &str, execution: &Execution) -> ResultWindow {
+    ResultWindow {
         title: title.into(),
         id: execution.id.clone(),
         body: result_body(execution),
@@ -941,18 +1172,23 @@ fn show_feedback_window(
             _ => None,
         },
         visibility: execution.result.clone(),
+        reveal: Reveal::default(),
         expiry_wakeup: None,
-    };
-    open_feedback_window(result, cx)
+    }
 }
 
-fn open_feedback_window(mut result: ResultWindow, cx: &mut Context<LibraryWindow>) -> bool {
+fn open_feedback_window(
+    mut result: ResultWindow,
+    cx: &mut Context<LibraryWindow>,
+) -> gpui_kit::Task<gpui_kit::Result<(gpui_kit::AnyWindowHandle, Entity<ResultWindow>)>> {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(540.), px(320.)), cx)),
+        show: false,
+        focus: false,
+        window_bounds: Some(WindowBounds::centered(None, size(px(540.), px(320.)), cx)),
         ..Default::default()
     };
     let owner = cx.entity();
-    lesportal_ui::open_window(zh!("feedback.result"), options, cx, move |_, cx| {
+    lesportal_ui::open_floating_window(zh!("feedback.result"), options, cx, move |_, cx| {
         cx.new(|cx| {
             cx.observe(&owner, |view: &mut ResultWindow, _, cx| {
                 view.sync_visibility(cx)
@@ -962,7 +1198,6 @@ fn open_feedback_window(mut result: ResultWindow, cx: &mut Context<LibraryWindow
             result
         })
     })
-    .is_ok()
 }
 
 #[cfg(test)]
@@ -1006,6 +1241,7 @@ mod tests {
             body: "synthetic result".into(),
             file: Some(root.path().join("synthetic.txt")),
             visibility: Some(lifetime),
+            reveal: Reveal::default(),
             expiry_wakeup: None,
         };
         let assert_hidden = |mut view: ResultWindow| {

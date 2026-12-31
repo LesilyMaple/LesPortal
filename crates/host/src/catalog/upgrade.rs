@@ -8,6 +8,9 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use std::{collections::BTreeMap, fs, path::Path};
 use uuid::Uuid;
 
+mod grants;
+mod retirement;
+
 pub(super) fn migrate(db: &Connection) -> CatalogResult<()> {
     db.execute_batch(
         "ALTER TABLE installations ADD COLUMN data_generation TEXT NOT NULL DEFAULT '';
@@ -54,23 +57,11 @@ pub(crate) struct UpgradePreview {
     pub new_hash: String,
     pub old_source: String,
     pub new_source: String,
-    pub old_publisher: String,
-    pub new_publisher: String,
-    pub old_permissions: Vec<String>,
-    pub new_permissions: Vec<String>,
     pub old_schema: u32,
-    pub new_schema: u32,
     pub was_enabled: bool,
 }
 
-fn publisher(m: &Manifest) -> String {
-    match &m.publisher.url {
-        Some(url) => format!("{} ({url})", m.publisher.name),
-        None => m.publisher.name.clone(),
-    }
-}
-
-fn preview(
+pub(super) fn preview(
     installed: &InstalledPackage,
     staged: &package_files::StagedPackage,
 ) -> CatalogResult<UpgradePreview> {
@@ -93,12 +84,7 @@ fn preview(
         new_hash: staged.hash.clone(),
         old_source: installed.source.clone(),
         new_source: staged.source.clone(),
-        old_publisher: publisher(old),
-        new_publisher: publisher(new),
-        old_permissions: old.requested_permissions.clone(),
-        new_permissions: new.requested_permissions.clone(),
         old_schema: old.data_schema_version(),
-        new_schema: new.data_schema_version(),
         was_enabled: installed.enabled,
     })
 }
@@ -250,7 +236,7 @@ impl Catalog {
         package_files::stage(
             source,
             &self.packages,
-            self.plugin_data.parent().ok_or("缺少便携数据根目录")?,
+            self.plugin_data.parent().ok_or("缺少数据根目录")?,
         )
     }
 
@@ -274,24 +260,32 @@ impl Catalog {
             }
             preview(&installed(&db, id)?, &staged)
         };
-        run().map_err(|e| format!("无法预览升级：{e}"))
+        run().map_err(|e| format!("检查升级包失败：{e}"))
     }
 
     pub(crate) fn begin_upgrade(
         &self,
         confirm: &UpgradePreview,
         old_process: Option<ProcessIdentity>,
+        debug_archive: Option<&str>,
+        downloaded: Option<Box<package_files::StagedPackage>>,
     ) -> Result<String, String> {
         let run = || -> CatalogResult<_> {
-            let staged = self.staged_upgrade(Path::new(&confirm.new_source))?;
+            let staged = match downloaded {
+                Some(verified) => *verified,
+                None => self.staged_upgrade(Path::new(&confirm.new_source))?,
+            };
             let id = &confirm.plugin_id;
             let mut db = self.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             require_idle(&tx, id)?;
             if preview(&installed(&tx, id)?, &staged)? != *confirm {
-                return Err("插件安装、启用选择或候选内容已改变，请重新预览并确认".into());
+                return Err("安装状态或升级包已改变，请重新选择升级包".into());
             }
             let op = Uuid::new_v4().to_string();
+            if let Some(digest) = debug_archive {
+                super::debug_updates::record(&tx, digest, Some(id), "submitted", &op)?;
+            }
             let changed=tx.execute("INSERT INTO upgrade_operations(operation,plugin_id,phase,old_manifest,old_hash,old_source,old_generation,
                 was_enabled,new_manifest,new_hash,new_source,old_pid,old_created)
                 SELECT ?2,plugin_id,'draining',manifest,content_hash,source,data_generation,enabled,?3,?4,?5,?6,?7
@@ -415,7 +409,19 @@ impl Catalog {
             if o.phase != "probing" || !o.new.owns_program || !o.new.owns_data {
                 return Err("候选不在校验阶段".into());
             }
-            self.runtime_version(&o.new, false)
+            let mut candidate = self.runtime_version(&o.new, false)?;
+            if o.was_enabled {
+                // Only the formal standby gets these encrypted values in the Host.
+                // The migration probe has none; standby dispatch waits for publish().
+                old_matches(&db, id, &o)?;
+                candidate.sealed_settings = grants::sealed_settings(
+                    &db,
+                    &o,
+                    &Manifest::parse(&o.old.manifest)?,
+                    &candidate.manifest,
+                )?;
+            }
+            Ok(candidate)
         };
         run().map_err(|e| format!("准备候选运行环境失败：{e}"))
     }
@@ -484,15 +490,19 @@ impl Catalog {
                 return Err("探活进程仍在运行，无法提交未启用的升级".into());
             }
             if tx.execute("UPDATE upgrade_operations SET phase='committed', diagnostic=NULL WHERE operation=?1 AND phase='probing'",[op])?!=1 {return Err("升级已不在候选校验阶段".into());}
-            tx.execute("UPDATE installations SET manifest=?2,content_hash=?3,source=?4,data_generation=?5,enabled=?6 WHERE plugin_id=?1",
-                params![id,o.new.manifest,o.new.hash,o.new.source,op,o.was_enabled])?;
             let accepted = Manifest::parse(&o.new.manifest)?;
+            grants::replace_installation(&tx, &o, &old.manifest, &accepted)?;
             super::governance::protect_history(&tx, &accepted)?;
             super::panel::protect_named_inputs(&tx, &accepted)?;
+            super::translation_actions::on_upgrade(&tx, &old.manifest, &accepted)?;
             self.commit_feedback_change(id, tx)?;
             host_log(format_args!(
                 "event=upgrade_committed plugin_id={id:?} operation={op}"
             ));
+            // Release the old executable lease before best-effort cleanup. A
+            // cleanup failure must never turn a durable commit into a rollback.
+            drop(old);
+            self.try_retire_programs(Some(op));
             Ok(())
         };
         run().map_err(|e| format!("提交升级失败：{e}"))

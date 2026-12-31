@@ -1,0 +1,4 @@
+interface:
+  display_name: "LesPortal 插件开发"
+  short_description: "从需求生成 Rust 插件，用官方 SDK 打包并排查导入与升级问题"
+  default_prompt: "用 $lesportal-plugin-dev 帮我做一个将命令面板输入的英文转成大写的 LesPortal 插件，生成可导入的 ZIP 并告诉我如何验收。"

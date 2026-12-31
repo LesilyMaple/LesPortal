@@ -3,6 +3,7 @@ mod cleanup;
 mod embedded;
 mod embedded_output;
 mod execution;
+mod icon_history_sync;
 mod transfer;
 mod wire;
 
@@ -52,6 +53,11 @@ struct Session<'a> {
     embedded: Option<embedded::Embedded>,
     pending: HashMap<String, Pending>,
     latest_catalog_request: Option<String>,
+    catalog_failed: bool,
+    icon_input: lesportal_protocol::script_editor::Assembly,
+    icons_ready: bool,
+    icon_sync: icon_history_sync::IconHistorySync,
+    icon_conflict: bool,
     transfer: Transfer,
     cleanup: Cleanup,
     jobs: HashMap<String, Job>,
@@ -74,6 +80,11 @@ pub fn run(events: &Sender<Event>, actions: mpsc::Receiver<Action>) -> io::Resul
         embedded: None,
         pending: HashMap::new(),
         latest_catalog_request: None,
+        catalog_failed: false,
+        icon_input: Default::default(),
+        icons_ready: false,
+        icon_sync: Default::default(),
+        icon_conflict: false,
         transfer: Transfer::default(),
         cleanup: Cleanup::default(),
         jobs: HashMap::new(),
@@ -102,7 +113,7 @@ impl Session<'_> {
     fn ui(&self, event: Event) -> io::Result<()> {
         if let Some(id) = self.embedded.as_ref().map(|p| p.owner.as_str()) {
             match &event {
-                Event::Run { .. } => self.send_editor_event(id, &event)?,
+                Event::Run { .. } | Event::Icons { .. } => self.send_editor_event(id, &event)?,
                 Event::ImportPreview { owner, .. }
                 | Event::Imported { owner, .. }
                 | Event::SyncState { owner, .. }
@@ -179,7 +190,9 @@ impl Session<'_> {
     }
 
     fn open(&mut self, id: String, handoff: bool) -> io::Result<()> {
-        if self.editing()
+        // A recovery-only refresh can supply this window's first snapshot.
+        if self.edit_pending()
+            || self.icon_sync.sending_changes()
             || self.window.as_ref().is_some_and(|window| {
                 !window.ready
                     || self.pending.values().any(
@@ -221,6 +234,7 @@ impl Session<'_> {
             active,
             ready: false,
         });
+        self.notify_icons()?;
         self.sync_catalog(Pending::Refresh)?;
         Ok(())
     }
@@ -307,11 +321,27 @@ impl Session<'_> {
                 owner,
                 id,
                 revision,
+                icon,
+                history,
+                history_edit,
                 script,
                 run,
                 shell_confirmed,
             } if self.edit_owner(&owner) => {
-                self.save(owner, id, revision, script, run, shell_confirmed, None)
+                if history.is_some() != history_edit.is_some() {
+                    return self.history_unavailable(&owner);
+                }
+                self.save(
+                    owner,
+                    id,
+                    revision,
+                    script,
+                    run,
+                    shell_confirmed,
+                    None,
+                    icon,
+                    history_edit.map(|edit| *edit),
+                )
             }
             Action::Delete {
                 owner,
@@ -336,7 +366,9 @@ impl Session<'_> {
                 items,
                 plain,
             } if self.edit_owner(&owner) => self.export_scripts(owner, destination, items, plain),
-            Action::RetrySync { owner } if self.edit_owner(&owner) => self.retry_sync(owner),
+            Action::RetrySync { owner, use_local } if self.edit_owner(&owner) => {
+                self.retry_sync(owner, use_local)
+            }
             Action::Stop(id)
                 if self.embedded.is_some() || self.window.as_ref().is_some_and(|w| w.ready) =>
             {
@@ -356,6 +388,7 @@ impl Session<'_> {
     ) -> io::Result<()> {
         let mode = setting("LESPORTAL_START_MODE")?;
         let mut active = mode == "normal";
+        let diagnostics = self.wire.features.iter().any(|f| f == "diagnostics.events");
         if active && self.store.is_ok() {
             self.sync_catalog(Pending::Refresh)?;
             self.schedule_cleanup(None);
@@ -365,6 +398,7 @@ impl Session<'_> {
             self.poll_cleanup()?;
             let quiet = self.window.is_none() && self.jobs.is_empty() && !self.transfer.busy();
             let wait_for_host = quiet && !self.cleanup.pending();
+            let mut transferring = false;
             if wait_for_host || self.wire.available()? {
                 let message = self.wire.read()?;
                 let editor_enabled = active
@@ -374,7 +408,36 @@ impl Session<'_> {
                         .iter()
                         .any(|f| f == lesportal_protocol::script_editor::FEATURE);
                 let handoff = matches!(message, Message::ForegroundInvoke { .. });
+                transferring = matches!(
+                    message,
+                    Message::ScriptIconData { .. }
+                        | Message::ScriptEditorNext { .. }
+                        | Message::ScriptEditorData { .. }
+                );
                 match message {
+                    Message::ScriptIconData { part } if active => {
+                        let snapshot = self
+                            .icon_input
+                            .push::<lesportal_ui::ScriptIconSnapshot>(part)?;
+                        self.wire.send(Message::ScriptIconNext)?;
+                        if let Some(mut snapshot) = snapshot
+                            && let Ok(store) = &mut self.store
+                        {
+                            // Source defaults are derived from each script, never user edits.
+                            snapshot.icons.retain(|_, icon| {
+                                icon.source_icon = None;
+                                *icon != lesportal_ui::ScriptIcon::default()
+                            });
+                            if !self.icons_ready || snapshot != *store.icons {
+                                self.icons_ready = true;
+                                store.icons = Arc::new(snapshot);
+                                self.icon_sync.observe(&store.icons.history);
+                                if !self.icon_sync.publishing() {
+                                    self.notify_icons()?;
+                                }
+                            }
+                        }
+                    }
                     Message::ScriptEditorNext { owner } if editor_enabled => {
                         self.editor_next(owner)?
                     }
@@ -483,7 +546,16 @@ impl Session<'_> {
             for result in finished.try_iter().take(32) {
                 self.finish_job(result)?;
             }
-            if !wait_for_host {
+            if active && diagnostics {
+                while let Some(code) = lesportal_ui::design::take_ui_diagnostic() {
+                    self.wire.send(Message::Diagnostic {
+                        level: "warn".into(),
+                        code,
+                        execution_id: None,
+                    })?;
+                }
+            }
+            if !wait_for_host && !transferring {
                 std::thread::sleep(Duration::from_millis(if quiet { 80 } else { 8 }));
             }
         }

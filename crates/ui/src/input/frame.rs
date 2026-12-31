@@ -1,9 +1,10 @@
+use crate::design;
 use gpui_kit::{Bounds, Hsla, Pixels, Rgba, Window, fill, point, px};
 use std::ops::Range;
 
 pub(super) fn paint(
     bounds: Bounds<Pixels>,
-    radius: Pixels,
+    radius: design::RadiusToken,
     background: Hsla,
     stroke: Hsla,
     focused: bool,
@@ -23,8 +24,13 @@ pub(super) fn paint(
         return;
     }
     let limit = width.min(height) as f32 * 0.5;
-    let radius = (radius.as_f32() * scale).clamp(0.0, limit);
-    let inset = ((if focused { 2.0 } else { 1.0 }) * scale).min(limit);
+    let radius = (radius.pixels().as_f32() * scale).clamp(0.0, limit);
+    let stroke_width = if focused {
+        design::FOCUS_WIDTH
+    } else {
+        design::HAIRLINE
+    };
+    let inset = (stroke_width.pixels().as_f32() * scale).min(limit);
     let cap = radius.max(inset).ceil() as i32;
     window.paint_layer(bounds, |window| {
         let mut frame = Frame {
@@ -116,7 +122,7 @@ impl Frame<'_> {
 /// Straight portions retain the exact fractional stroke width at any DPI.
 const SLICES: usize = 16;
 
-struct Scanline {
+pub(crate) struct Scanline {
     width: f32,
     height: f32,
     left: [f32; SLICES],
@@ -125,7 +131,7 @@ struct Scanline {
 }
 
 impl Scanline {
-    fn new(width: i32, height: i32, row: i32, radius: f32, inset: f32) -> Self {
+    pub(crate) fn new(width: i32, height: i32, row: i32, radius: f32, inset: f32) -> Self {
         let height = height as f32;
         let top = (row as f32).max(inset);
         let bottom = ((row + 1) as f32).min(height - inset);
@@ -145,7 +151,7 @@ impl Scanline {
         }
     }
 
-    fn coverage(&self, x: i32) -> f32 {
+    pub(crate) fn coverage(&self, x: i32) -> f32 {
         let x = x as f32;
         let end = x + 1.0;
         if self.height == 0.0 || end <= self.min_left {
@@ -170,7 +176,7 @@ fn blend_coverage(bg: Rgba, stroke: Rgba, outer: f32, inner: f32) -> Rgba {
     let base = (outer - ink) * bg.a;
     let a = base + ink;
     if a == 0.0 {
-        return Rgba::default();
+        return crate::design::TRANSPARENT.into();
     }
     Rgba {
         r: (bg.r * base + stroke.r * ink) / a,

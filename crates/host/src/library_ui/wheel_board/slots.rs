@@ -1,5 +1,5 @@
 use crate::catalog::wheel::{WheelBinding, WheelLayout};
-use crate::library::{LibraryState, PanelEntry};
+use crate::library::LibraryState;
 use lesportal_ui::zh;
 
 pub(in crate::library_ui) const RINGS: [&str; 3] = [
@@ -26,18 +26,10 @@ pub(in crate::library_ui) fn position(slot: u8) -> String {
         DIRECTIONS[(slot % 8) as usize]
     )
 }
-pub(in crate::library_ui) fn scope_name(scope: &str) -> &str {
-    if scope.is_empty() {
-        zh!("wheel.scopeGlobal")
-    } else {
-        scope
-    }
-}
-pub(in crate::library_ui) fn entry_title(e: &PanelEntry) -> String {
-    if e.target.config.is_some() {
-        format!(zh!("wheel.actionConfig"), e.action_title, e.title)
-    } else {
-        e.action_title.clone()
+pub(in crate::library_ui) fn entry_title(action: &str, config: Option<&str>) -> String {
+    match config {
+        Some(name) => format!(zh!("wheel.actionConfig"), action, name),
+        None => action.to_owned(),
     }
 }
 
@@ -45,43 +37,16 @@ pub(in crate::library_ui) fn unavailable_title(
     state: &LibraryState,
     binding: &WheelBinding,
 ) -> String {
-    let target = &binding.target;
-    let pkg = state
-        .packages
-        .iter()
-        .chain(&state.retained)
-        .find(|p| p.manifest.plugin_id == target.plugin);
-    let action = pkg
-        .and_then(|p| {
-            p.manifest
-                .actions
-                .iter()
-                .find(|a| a.action_id == target.action)
-                .map(|a| p.manifest.action_title(a))
-        })
-        .unwrap_or(&target.action);
-    let Some(config_id) = target.config.as_deref() else {
-        return action.into();
-    };
-    let config = pkg
-        .and_then(|p| {
-            p.named_configs
-                .iter()
-                .find(|c| c.id == config_id && c.action == target.action)
-        })
-        .map(|c| c.name.as_str())
-        .unwrap_or(config_id);
-    format!(zh!("wheel.actionConfig"), action, config)
+    state.unavailable_target_title(&binding.target)
 }
 
 pub(in crate::library_ui) struct SlotInfo {
     pub slot: u8,
     pub title: String,
     pub origin: &'static str,
-    pub local: bool,
-    pub binding: Option<WheelBinding>,
+    pub icon: Option<lesportal_ui::IconAppearance>,
+    pub bound: bool,
     pub unavailable: Option<String>,
-    pub(super) short_title: String,
 }
 
 pub(in crate::library_ui) fn describe_slots(
@@ -100,7 +65,7 @@ pub(in crate::library_ui) fn describe_slot(
     scope: &str,
     slot: u8,
 ) -> SlotInfo {
-    let (binding, local) = layout.effective(scope, slot);
+    let (binding, local, appearance) = layout.effective_with_appearance(scope, slot);
     let origin = if scope.is_empty() {
         zh!("wheel.scopeGlobal")
     } else if local {
@@ -108,37 +73,44 @@ pub(in crate::library_ui) fn describe_slot(
     } else {
         zh!("wheel.scopeInherited")
     };
-    let (title, short_title, unavailable) = match binding {
-        Some(b) => match state.wheel_entry(b) {
-            Ok(entry) => (entry_title(&entry), entry.title, None),
-            Err(reason) => {
-                let title = unavailable_title(state, b);
-                (title.clone(), title, Some(reason))
-            }
+    let custom_title = appearance.and_then(|a| a.title.as_deref());
+    let (title, unavailable) = match binding {
+        Some(b) => match state.wheel_target(b) {
+            Ok(entry) => (
+                custom_title.unwrap_or_else(|| entry.title()).to_owned(),
+                None,
+            ),
+            Err(reason) => (
+                custom_title
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| unavailable_title(state, b)),
+                Some(reason),
+            ),
         },
-        None => {
-            let title = if local {
+        None => (
+            if local {
                 zh!("wheel.appEmpty")
             } else {
                 zh!("wheel.unbound")
-            };
-            (title.to_owned(), String::new(), None)
-        }
+            }
+            .into(),
+            None,
+        ),
     };
-    // Titles supplied by plugins often start with a plugin name followed by a full-width colon.
-    let short_title = short_title
-        .split_once('：')
-        .map(|(_, suffix)| suffix.trim())
-        .filter(|suffix| !suffix.is_empty())
-        .unwrap_or(&short_title)
-        .to_owned();
+    let icon = binding.and_then(|binding| {
+        crate::wheel_icons::resolved(
+            state,
+            appearance.unwrap_or(&Default::default()),
+            &binding.target,
+            unavailable.is_some(),
+        )
+    });
     SlotInfo {
         slot,
         title,
         origin,
-        local,
-        binding: binding.cloned(),
+        bound: binding.is_some(),
+        icon,
         unavailable,
-        short_title,
     }
 }

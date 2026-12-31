@@ -1,10 +1,13 @@
 use super::{
     PanelActivation,
+    file_preview::Focus,
     foreground::Previous,
     hotkey,
     selection::{NativeSelection, Stamp, TrayWatch},
 };
-use crate::library::{Command, ContextFields, PanelContext, SelectionPermit, SelectionTrigger};
+use crate::library::{
+    Command, CommandSender, ContextFields, PanelContext, SelectionPermit, SelectionTrigger,
+};
 use std::{
     sync::{Arc, Mutex, TryLockError, mpsc},
     time::{Duration, Instant},
@@ -16,28 +19,33 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+pub(crate) mod copy;
+pub(super) mod files;
+mod items;
 #[cfg(test)]
 mod tests;
+mod text;
 
 // The GPUI settings and the dedicated registered-hotkey thread share this snapshot.
 static PANEL_FIELDS: Mutex<ContextFields> = Mutex::new(ContextFields {
     app: false,
     selection: false,
+    files: false,
     paste: false,
     handoff: false,
-    chord: false,
+    foreground_target: false,
 });
 
 fn panel_fields() -> ContextFields {
     *PANEL_FIELDS.lock().unwrap()
 }
 
-pub(super) fn needs_chord() -> bool {
-    panel_fields().chord
+pub(super) fn needs_foreground_target() -> bool {
+    panel_fields().foreground_target
 }
 
 pub(super) fn needs_selection() -> bool {
-    panel_fields().selection
+    panel_fields().needs_selection()
 }
 
 pub(super) fn set_panel_fields(fields: ContextFields) {
@@ -47,7 +55,62 @@ pub(super) fn set_panel_fields(fields: ContextFields) {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WindowTargets {
     pub paste: Option<super::paste::Target>,
-    pub chord: Option<super::foreground::ChordOrigin>,
+    pub foreground: Option<super::foreground::ForegroundTarget>,
+    pub(super) files: Option<files::Snapshot>,
+}
+
+fn pin_shell(target: Option<hotkey::Target>) -> Option<Focus> {
+    let target = target.filter(|t| t.captured.elapsed() < CAPTURE_BUDGET)?;
+    Focus::pin(target.window, target.pid)
+}
+
+impl WindowTargets {
+    pub(crate) fn panel_files(&self) -> &[String] {
+        self.files.as_ref().map_or(&[], |files| files.paths())
+    }
+
+    pub(crate) fn copied_files(&self) -> bool {
+        self.files.as_ref().is_some_and(files::Snapshot::copied)
+    }
+
+    pub(crate) fn clear_files(&mut self) {
+        self.files = None;
+    }
+
+    pub(crate) fn selected_files(&self, source: &super::foreground::Source) -> Vec<String> {
+        self.files
+            .as_ref()
+            .and_then(|files| files.verify(source))
+            .unwrap_or_default()
+    }
+}
+
+// Each trigger supplies the same capability request and its own pinned
+// origin. A file grant never counts as permission to read selected text.
+pub(super) struct SelectionPlan {
+    text: bool,
+    files: bool,
+    shell: Option<Focus>,
+    source: Option<Source>,
+}
+
+impl SelectionPlan {
+    pub(super) fn focused(
+        fields: ContextFields,
+        stamp: Option<Stamp>,
+        shell: Option<Focus>,
+    ) -> Self {
+        Self {
+            text: fields.selection,
+            files: fields.files,
+            shell,
+            source: stamp.map(Source::Focused),
+        }
+    }
+
+    pub(super) fn requested(&self) -> bool {
+        self.text || self.files || self.shell.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,6 +142,7 @@ pub(crate) struct PanelRequest {
     open_menu_by: Option<Instant>,
     application: Option<String>,
     tray_selection: Option<TraySource>,
+    shell: Option<Focus>,
     windows: WindowTargets,
 }
 
@@ -98,44 +162,30 @@ impl PanelRequest {
     }
 
     pub(super) fn open_tray(&self, hwnd: usize) {
-        if let Some(chord) = &self.windows.chord {
-            chord.open_tray(hwnd);
-        }
-    }
-
-    pub(crate) fn window_targets(&self) -> WindowTargets {
-        let current = panel_fields();
-        let paste = if !self.fields.paste || !current.paste {
-            None
-        } else if self.open_menu_by.is_some() {
-            self.windows.paste.clone()
-        } else {
-            self.target
-                .filter(|t| t.captured.elapsed() < CAPTURE_BUDGET)
-                .and_then(|t| super::paste::Target::pin(t.window, t.pid))
-        };
-        WindowTargets {
-            paste,
-            chord: self
-                .windows
-                .chord
-                .clone()
-                .filter(|_| self.fields.chord && current.chord),
+        if let Some(foreground) = &self.windows.foreground {
+            foreground.open_tray(hwnd);
         }
     }
 
     pub(super) fn pinned(
         target: Option<hotkey::Target>,
-        chord: Option<super::foreground::ChordOrigin>,
+        foreground: Option<super::foreground::ForegroundTarget>,
     ) -> Self {
         Self {
             previous: Previous::current(),
             activation: None,
-            windows: WindowTargets { paste: None, chord },
+            windows: WindowTargets {
+                paste: None,
+                foreground,
+                files: None,
+            },
             fields: panel_fields(),
             target,
             open_menu_by: None,
             application: None,
+            // Pin before queuing the request. Even without a path consumer the
+            // panel can show the names supplied by a verified Shell view.
+            shell: pin_shell(target),
             tray_selection: None,
         }
     }
@@ -144,7 +194,9 @@ impl PanelRequest {
         let open_menu_by = Instant::now() + TRAY_OPEN_TIMEOUT;
         let previous = Previous::current();
         let fields = panel_fields();
-        let chord = fields.chord.then(super::foreground::ChordOrigin::capture);
+        let foreground = fields
+            .foreground_target
+            .then(super::foreground::ForegroundTarget::capture);
         let target = hotkey::Target::foreground();
         let tray_selection = target
             .filter(|_| fields.selection)
@@ -158,7 +210,8 @@ impl PanelRequest {
             previous,
             activation: None,
             windows: WindowTargets {
-                chord,
+                foreground,
+                files: None,
                 paste: target
                     .filter(|_| fields.paste)
                     .and_then(|t| super::paste::Target::pin(t.window, t.pid)),
@@ -167,6 +220,7 @@ impl PanelRequest {
             target,
             open_menu_by: Some(open_menu_by),
             application,
+            shell: pin_shell(target),
             tray_selection,
         }
     }
@@ -183,51 +237,64 @@ impl PanelRequest {
         Some(self)
     }
 
-    pub(crate) async fn resolve(self, commands: mpsc::Sender<Command>) -> Option<TargetContext> {
+    pub(crate) async fn resolve(self, commands: CommandSender) -> Option<TargetContext> {
         let current = panel_fields();
         let fields = ContextFields {
             handoff: false,
-            chord: self.fields.chord && current.chord,
+            foreground_target: self.fields.foreground_target && current.foreground_target,
             app: self.fields.app && current.app,
             selection: self.fields.selection && current.selection,
+            files: self.fields.files && current.files,
             paste: self.fields.paste && current.paste,
         };
         let (tx, rx) = async_channel::bounded(1);
+        let activation = self.activation();
+        if self.shell.is_some_and(|focus| {
+            !activation.previous().matches(focus.root) || activation.check(0).is_err()
+        }) {
+            return None;
+        }
         let authority = SelectionAuthority::new(commands, SelectionTrigger::Panel);
         if self.open_menu_by.is_some() {
-            let mut snapshot = TargetContext {
+            let snapshot = TargetContext {
                 windows: WindowTargets {
                     paste: self.windows.paste.filter(|_| fields.paste),
-                    chord: self.windows.chord.filter(|_| fields.chord),
+                    foreground: self.windows.foreground.filter(|_| fields.foreground_target),
+                    ..Default::default()
                 },
+                application: self.application.filter(|_| fields.app),
                 ..Default::default()
             };
-            if fields.app {
-                snapshot.application = self.application;
-            }
-            if !fields.selection {
-                return Some(snapshot);
-            }
-            let Some(source) = self.tray_selection else {
-                snapshot.unavailable = Some(lesportal_ui::zh!("context.useGlobal").into());
-                return Some(snapshot);
+            let plan = SelectionPlan {
+                text: fields.selection,
+                files: fields.files,
+                shell: self.shell,
+                source: self.tray_selection.map(Source::Tray),
             };
-            TargetContext::read_selection(
-                snapshot,
-                Source::Tray(source),
-                Instant::now(),
+            TargetContext::read_pinned(snapshot, plan, Instant::now(), authority, move |result| {
+                let _ = tx.try_send(result);
+            });
+        } else {
+            TargetContext::from_trigger(
+                fields,
+                self.target,
+                self.shell,
                 authority,
-                move |result| {
+                move |mut result| {
+                    result.windows.foreground =
+                        self.windows.foreground.filter(|_| fields.foreground_target);
                     let _ = tx.try_send(result);
                 },
             );
-        } else {
-            TargetContext::at_trigger(fields, self.target, authority, move |mut result| {
-                result.windows.chord = self.windows.chord.filter(|_| fields.chord);
-                let _ = tx.try_send(result);
-            });
         }
-        rx.recv().await.ok()
+        let result = rx.recv().await.ok()?;
+        (activation.is_latest()
+            && result
+                .windows
+                .files
+                .as_ref()
+                .is_none_or(|f| activation.previous().matches(f.root())))
+        .then_some(result)
     }
 }
 
@@ -241,16 +308,32 @@ impl TargetContext {
         authorize: SelectionAuthority,
         done: impl FnOnce(Self) + Send + 'static,
     ) {
+        let shell = if fields.files {
+            pin_shell(target)
+        } else {
+            None
+        };
+        Self::from_trigger(fields, target, shell, authorize, done);
+    }
+
+    fn from_trigger(
+        fields: ContextFields,
+        target: Option<hotkey::Target>,
+        shell: Option<Focus>,
+        authorize: SelectionAuthority,
+        done: impl FnOnce(Self) + Send + 'static,
+    ) {
         let mut snapshot = Self {
             windows: WindowTargets {
                 paste: target
                     .filter(|t| fields.paste && t.captured.elapsed() < CAPTURE_BUDGET)
                     .and_then(|t| super::paste::Target::pin(t.window, t.pid)),
-                chord: None,
+                foreground: None,
+                files: None,
             },
             ..Default::default()
         };
-        if !fields.app && !fields.selection {
+        if !fields.app && !fields.needs_selection() && shell.is_none() {
             done(snapshot);
             return;
         }
@@ -267,37 +350,23 @@ impl TargetContext {
         if fields.app {
             snapshot.application = process_name(target.pid);
         }
-        if !fields.selection {
-            done(snapshot);
-            return;
-        }
-        let Some(stamp) = target.stamp.filter(|stamp| stamp.current()) else {
-            snapshot.unavailable = Some(lesportal_ui::zh!("context.selectionUnverified").into());
-            done(snapshot);
-            return;
-        };
-        Self::read_pinned(snapshot, stamp, target.captured, authorize, done);
+        let plan = SelectionPlan::focused(fields, target.stamp, shell);
+        Self::read_pinned(snapshot, plan, target.captured, authorize, done);
     }
 
     pub(super) fn read_pinned(
         snapshot: Self,
-        stamp: Stamp,
+        plan: SelectionPlan,
         started: Instant,
         authorize: SelectionAuthority,
         done: impl FnOnce(Self) + Send + 'static,
     ) {
-        Self::read_selection(snapshot, Source::Focused(stamp), started, authorize, done);
-    }
-
-    fn read_selection(
-        snapshot: Self,
-        source: Source,
-        started: Instant,
-        authorize: SelectionAuthority,
-        done: impl FnOnce(Self) + Send + 'static,
-    ) {
+        if !plan.requested() {
+            done(snapshot);
+            return;
+        }
         let job = CaptureWork {
-            source,
+            plan,
             authorize,
             snapshot,
             started,
@@ -338,7 +407,7 @@ impl TargetContext {
     }
 }
 struct CaptureWork {
-    source: Source,
+    plan: SelectionPlan,
     authorize: SelectionAuthority,
     snapshot: TargetContext,
     started: Instant,
@@ -353,14 +422,21 @@ impl TargetContext {
         self
     }
 }
+
+#[derive(Clone)]
 pub(super) struct SelectionAuthority {
-    commands: mpsc::Sender<Command>,
+    copied: Arc<std::sync::atomic::AtomicBool>,
+    commands: CommandSender,
     trigger: SelectionTrigger,
 }
 
 impl SelectionAuthority {
-    pub(super) fn new(commands: mpsc::Sender<Command>, trigger: SelectionTrigger) -> Self {
-        Self { commands, trigger }
+    pub(super) fn new(commands: CommandSender, trigger: SelectionTrigger) -> Self {
+        Self {
+            commands,
+            trigger,
+            copied: Default::default(),
+        }
     }
 
     fn permit(self, deadline: Instant) -> Result<Option<SelectionPermit>, String> {
@@ -368,6 +444,7 @@ impl SelectionAuthority {
             return Err(lesportal_ui::zh!("context.timedOut").into());
         }
         let (reply, response) = mpsc::sync_channel(1);
+        let sent = Instant::now();
         self.commands
             .send(Command::SelectionNeeded {
                 trigger: self.trigger,
@@ -376,8 +453,12 @@ impl SelectionAuthority {
             .map_err(|_| lesportal_ui::zh!("context.serviceFailed"))?;
         response
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .inspect(|_| crate::performance::Stage::SelectionPermit.record(sent))
             .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => lesportal_ui::zh!("context.timedOut"),
+                mpsc::RecvTimeoutError::Timeout => {
+                    crate::performance::Stage::SelectionTimeout.record(sent);
+                    lesportal_ui::zh!("context.timedOut")
+                }
                 mpsc::RecvTimeoutError::Disconnected => lesportal_ui::zh!("context.serviceFailed"),
             })?
     }
@@ -388,7 +469,7 @@ enum Source {
     Focused(Stamp),
     Tray(TraySource),
 }
-fn process_name(pid: u32) -> Option<String> {
+pub(super) fn process_name(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
@@ -486,12 +567,34 @@ impl<T: Send + 'static> Worker<T> {
 fn capture_jobs(jobs: mpsc::Receiver<CaptureWork>) {
     for job in jobs {
         let deadline = job.started + CAPTURE_BUDGET;
-        let text = if Instant::now() >= deadline {
-            Err(lesportal_ui::zh!("context.expired").into())
-        } else {
-            selected_text(&job.source, deadline, job.authorize)
+        let mut snapshot = job.snapshot;
+        let plan = job.plan;
+        let stamp = match &plan.source {
+            Some(Source::Focused(stamp)) => Some(*stamp),
+            _ => None,
         };
-        (job.done)(job.snapshot.with_read_result(text));
+        // All providers share one deadline. A verified file set wins. Merely
+        // recognizing a Shell host or a list does not suppress a text selection.
+        if plan.files || plan.shell.is_some() {
+            snapshot.windows.files = files::capture(
+                plan.shell,
+                stamp.filter(|_| plan.files),
+                deadline,
+                job.authorize.clone(),
+            );
+        }
+        if snapshot.windows.files.is_none() && plan.text {
+            let text = match &plan.source {
+                _ if Instant::now() >= deadline => Err(lesportal_ui::zh!("context.expired").into()),
+                Some(Source::Focused(s)) if !s.current() => {
+                    Err(lesportal_ui::zh!("context.selectionUnverified").into())
+                }
+                Some(source) => selected_text(source, deadline, job.authorize),
+                None => Err(lesportal_ui::zh!("context.selectionUnverified").into()),
+            };
+            snapshot = snapshot.with_read_result(text);
+        }
+        (job.done)(snapshot);
     }
 }
 
@@ -557,6 +660,39 @@ impl TraySource {
     }
 }
 
+/// Keep UI Automation on its own MTA. Shell views are opened on the other
+/// apartment and only a boolean about the focused role crosses this boundary.
+pub(super) struct ExplorerFocus(Worker<(u32, Instant, mpsc::SyncSender<Option<bool>>)>);
+
+impl ExplorerFocus {
+    pub(super) fn new() -> Self {
+        Self(Worker::new("preview-focus", 1, |requests| {
+            let mut session = None;
+            for (pid, deadline, reply) in requests {
+                let result = SelectionApi::get(&mut session, deadline)
+                    .and_then(|read| read.explorer_item(pid));
+                if result.is_err() {
+                    session = None;
+                }
+                let _ = reply.try_send(result.ok());
+            }
+        }))
+    }
+
+    pub(super) fn on_item(&self, pid: u32) -> Result<(), &'static str> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let timeout = Duration::from_millis(260);
+        self.0
+            .enqueue((pid, Instant::now() + timeout, tx))
+            .map_err(|_| "preview_focus_busy")?;
+        match rx.recv_timeout(timeout) {
+            Ok(Some(true)) => Ok(()),
+            Ok(Some(false)) => Err("preview_not_list"),
+            _ => Err("preview_focus_unavailable"),
+        }
+    }
+}
+
 struct Mta;
 impl Drop for Mta {
     fn drop(&mut self) {
@@ -601,12 +737,11 @@ fn selection_jobs(requests: mpsc::Receiver<(Stamp, Request)>) {
     let mut session = None;
     for (stamp, request) in requests {
         let result = (|| {
-            let Some(permit) = request.authorize.permit(request.deadline)? else {
+            let Some(permit) = request.authorize.clone().permit(request.deadline)? else {
                 return Ok(None);
             };
             let reader = SelectionApi::get(&mut session, request.deadline)?;
-            let anchor = reader.anchor(stamp)?;
-            reader.text(&anchor, || stamp.current(), true, permit)
+            reader.focused_text(stamp, permit, &request.authorize)
         })();
         let _ = request.reply.try_send(result);
     }
@@ -622,7 +757,7 @@ fn tray_jobs(requests: mpsc::Receiver<TrayPin>) {
             NativeSelection::Range(_) => Ok(None),
             NativeSelection::Unavailable => {
                 SelectionApi::get(&mut session, pin.deadline).and_then(|reader| {
-                    let mut anchor = reader.anchor(pin.watch.stamp)?;
+                    let mut anchor = reader.anchor(pin.watch.stamp, false)?;
                     // Retain independent endpoints even if a provider reuses its
                     // selection object for the next GetSelection call.
                     anchor.range = reader
@@ -662,6 +797,9 @@ fn tray_jobs(requests: mpsc::Receiver<TrayPin>) {
 struct Anchor {
     stamp: Stamp,
     element: IUIAutomationElement,
+    hit: Option<IUIAutomationElement>,
+    // A link or text node can have focus while its document owns the range.
+    document: Option<IUIAutomationElement>,
     pattern: IUIAutomationTextPattern,
     range: IUIAutomationTextRange,
 }
@@ -672,6 +810,39 @@ struct SelectionRead<'a> {
 }
 
 impl SelectionRead<'_> {
+    fn explorer_item(&self, pid: u32) -> Result<bool, String> {
+        // A label inside an Explorer item can receive accessibility focus.
+        // Do not walk up from an editor, a combo box or any unknown control.
+        let role = |e: &IUIAutomationElement| unsafe {
+            if self.call("preview_focus", || e.CurrentProcessId())? as u32 != pid {
+                return Ok(None);
+            }
+            self.call("preview_focus", || e.CurrentControlType())
+                .map(Some)
+        };
+        let focused = self.call("preview_focus", || unsafe { self.api.GetFocusedElement() })?;
+        let mut kind = role(&focused)?;
+        if kind == Some(UIA_TextControlTypeId) || kind == Some(UIA_ImageControlTypeId) {
+            let walker = self.call("preview_focus", || unsafe { self.api.ControlViewWalker() })?;
+            let parent = self.call("preview_focus", || unsafe {
+                walker.GetParentElement(&focused)
+            })?;
+            kind = role(&parent)?;
+            return Ok(
+                kind == Some(UIA_ListItemControlTypeId) || kind == Some(UIA_DataItemControlTypeId)
+            );
+        }
+        Ok(kind.is_some_and(|role| {
+            [
+                UIA_ListItemControlTypeId,
+                UIA_ListControlTypeId,
+                UIA_DataItemControlTypeId,
+                UIA_DataGridControlTypeId,
+            ]
+            .contains(&role)
+        }))
+    }
+
     fn call<T>(
         &self,
         failure: &'static str,
@@ -705,40 +876,7 @@ impl SelectionRead<'_> {
         result
     }
 
-    fn anchor(&self, stamp: Stamp) -> Result<Anchor, String> {
-        if !stamp.current() {
-            return Err(lesportal_ui::zh!("context.changedBefore").into());
-        }
-        let api = self.api;
-        let element = self.call(lesportal_ui::zh!("context.noFocus"), || unsafe {
-            api.GetFocusedElement()
-        })?;
-        let anchor = self.anchor_element(element, stamp)?;
-        if !stamp.current() {
-            return Err(lesportal_ui::zh!("context.changedBefore").into());
-        }
-        Ok(anchor)
-    }
-
-    fn native_anchor(&self, watch: &TrayWatch) -> Result<Anchor, String> {
-        let changed = lesportal_ui::zh!("context.changedBefore");
-        if !watch.current() {
-            return Err(changed.into());
-        }
-        let hwnd = windows::Win32::Foundation::HWND(watch.focus() as *mut _);
-        let element = self.call(changed, || unsafe { self.api.ElementFromHandle(hwnd) })?;
-        if self.call(changed, || unsafe { element.CurrentNativeWindowHandle() })? != hwnd {
-            return Err(changed.into());
-        }
-        self.anchor_element(element, watch.stamp)
-    }
-
-    fn anchor_element(
-        &self,
-        element: IUIAutomationElement,
-        stamp: Stamp,
-    ) -> Result<Anchor, String> {
-        stamp.ensure_readable()?;
+    fn check_element(&self, element: &IUIAutomationElement, stamp: Stamp) -> Result<(), String> {
         if self.call(lesportal_ui::zh!("context.leftApp"), || unsafe {
             element.CurrentProcessId()
         })? != stamp.pid as i32
@@ -753,120 +891,7 @@ impl SelectionRead<'_> {
         {
             return Err(lesportal_ui::zh!("context.protected").into());
         }
-        let pattern: IUIAutomationTextPattern = self
-            .call(lesportal_ui::zh!("context.inaccessible"), || unsafe {
-                element.GetCurrentPatternAs(UIA_TextPatternId)
-            })?;
-        let range = self.single_range(&pattern)?;
-        Ok(Anchor {
-            stamp,
-            element,
-            pattern,
-            range,
-        })
-    }
-
-    fn text(
-        &self,
-        anchor: &Anchor,
-        current: impl Fn() -> bool,
-        require_foreground_focus: bool,
-        permit: SelectionPermit,
-    ) -> ReadResult {
-        let changed = lesportal_ui::zh!("context.changedDuring");
-        let protected = || {
-            self.call(changed, || unsafe { anchor.element.CurrentIsPassword() })
-                .map(|value| value.as_bool())
-        };
-        let check = || -> Result<(), String> {
-            if !current() {
-                return Err(changed.into());
-            }
-            if require_foreground_focus {
-                let focused = self.call(changed, || unsafe { self.api.GetFocusedElement() })?;
-                if !self
-                    .call(changed, || unsafe {
-                        self.api.CompareElements(&anchor.element, &focused)
-                    })?
-                    .as_bool()
-                {
-                    return Err(changed.into());
-                }
-            }
-            if protected()? {
-                return Err(lesportal_ui::zh!("context.protected").into());
-            }
-            let selected = self.single_range(&anchor.pattern)?;
-            if !self
-                .call(changed, || unsafe { anchor.range.Compare(&selected) })?
-                .as_bool()
-                || !current()
-            {
-                return Err(changed.into());
-            }
-            Ok(())
-        };
-        let value = loop {
-            if !permit.wait_ready(self.deadline)? {
-                return Ok(None);
-            }
-            check()?;
-            if protected()? {
-                return Err(lesportal_ui::zh!("context.protected").into());
-            }
-            let value = self.with_timeout(|| {
-                read_body(
-                    anchor.stamp,
-                    &current,
-                    || permit.ready_now(),
-                    self.deadline,
-                    || {
-                        // The extra UTF-16 unit distinguishes a complete result from truncation.
-                        #[cfg(test)]
-                        tests::note_get_text();
-                        unsafe { anchor.range.GetText(4097) }
-                    },
-                )
-            })?;
-            if let Some(value) = value {
-                break value;
-            }
-            // A manager mutation overlapped source verification. Recheck both
-            // sources after the new policy settles within the original budget.
-        };
-        if value.len() > 4096 {
-            return Err(lesportal_ui::zh!("context.tooLong").into());
-        }
-        if value.is_empty() {
-            return Err(lesportal_ui::zh!("context.empty").into());
-        }
-        check()?;
-        if !permit.wait_ready(self.deadline)? {
-            return Ok(None);
-        }
-        if !current() || Instant::now() >= self.deadline {
-            return Err(changed.into());
-        }
-        anchor.stamp.ensure_readable()?;
-        Ok(Some(value.to_string()))
-    }
-
-    fn single_range(
-        &self,
-        pattern: &IUIAutomationTextPattern,
-    ) -> Result<IUIAutomationTextRange, String> {
-        let ranges = self.call(lesportal_ui::zh!("context.noSelection"), || unsafe {
-            pattern.GetSelection()
-        })?;
-        if self.call(lesportal_ui::zh!("context.oneRange"), || unsafe {
-            ranges.Length()
-        })? != 1
-        {
-            return Err(lesportal_ui::zh!("context.oneRange").into());
-        }
-        self.call(lesportal_ui::zh!("context.rangeFailed"), || unsafe {
-            ranges.GetElement(0)
-        })
+        Ok(())
     }
 }
 

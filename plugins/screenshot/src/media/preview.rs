@@ -2,8 +2,9 @@
 mod tests;
 
 use super::{
+    Ffmpeg,
     process::{self, Child},
-    recording::{ffmpeg, file_url},
+    recording::file_url,
 };
 use image::RgbaImage;
 use std::{
@@ -16,11 +17,17 @@ use std::{
 };
 
 pub const PREVIEW_FPS: u32 = 30;
-fn preview_cmd(path: &Path, seconds: f64, width: u32, fps: Option<f64>) -> Result<Command, String> {
+fn preview_cmd(
+    tool: &Ffmpeg,
+    path: &Path,
+    seconds: f64,
+    width: u32,
+    fps: Option<f64>,
+) -> Result<Command, String> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err("预览时间无效".into());
     }
-    let mut cmd = ffmpeg()?;
+    let mut cmd = tool.command();
     let w = width.clamp(8, 3840);
     let scale = format!("scale=w='min({w},iw)':h=-2");
     let filter = if let Some(fps) = fps {
@@ -38,8 +45,13 @@ fn preview_cmd(path: &Path, seconds: f64, width: u32, fps: Option<f64>) -> Resul
         .arg(filter);
     Ok(cmd)
 }
-pub fn preview_frame(path: &Path, seconds: f64, max_width: u32) -> Result<RgbaImage, String> {
-    let mut cmd = preview_cmd(path, seconds, max_width, None)?;
+pub fn preview_frame(
+    tool: &Ffmpeg,
+    path: &Path,
+    seconds: f64,
+    max_width: u32,
+) -> Result<RgbaImage, String> {
+    let mut cmd = preview_cmd(tool, path, seconds, max_width, None)?;
     cmd.args([
         "-frames:v",
         "1",
@@ -60,8 +72,14 @@ pub struct PreviewStream {
     child: Option<Child>,
 }
 impl PreviewStream {
-    pub fn start(path: &Path, seconds: f64, max_width: u32, fps: f64) -> Result<Self, String> {
-        let mut cmd = preview_cmd(path, seconds, max_width, Some(fps))?;
+    pub fn start(
+        tool: &Ffmpeg,
+        path: &Path,
+        seconds: f64,
+        max_width: u32,
+        fps: f64,
+    ) -> Result<Self, String> {
+        let mut cmd = preview_cmd(tool, path, seconds, max_width, Some(fps))?;
         cmd.args([
             "-c:v",
             "pam",

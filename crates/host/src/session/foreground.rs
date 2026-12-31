@@ -1,12 +1,15 @@
 use super::{ACK, ExecutionState, HANDSHAKE, host_log};
-use crate::desktop::foreground::Source;
+use crate::{
+    desktop::foreground::{Focus, SHELL_SELECTION, Source},
+    performance::foreground_event,
+};
 use lesportal_protocol::{ForegroundMode, ForegroundWindow, Message};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, HWND},
+    Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND},
     UI::WindowsAndMessaging::{
         GA_ROOT, GetAncestor, GetPropW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
         RemovePropW, SetPropW,
@@ -23,6 +26,7 @@ pub(super) struct Launch {
 
 impl Launch {
     pub(super) fn new(source: Arc<Source>, execution: &str) -> Self {
+        source.trace(|t| t.phase = "queue");
         Self {
             source,
             execution: execution.to_owned(),
@@ -40,16 +44,37 @@ impl Launch {
         ));
     }
 
-    pub(super) fn finish(&mut self, stage: &str, status: &'static str, code: Option<u32>) {
+    pub(super) fn finish(&mut self, stage: &'static str, status: &'static str, code: Option<u32>) {
         if !self.finished {
             self.finished = true;
+            crate::performance::foreground(stage, status, self.started);
             self.log(stage, status, code);
-            self.source.finish(status, code);
+            self.source.finish(stage, status, code);
         }
+    }
+
+    // A dropped launch may never receive a native result. Keep the observed
+    // exit cause without changing the status returned to the plugin.
+    pub(super) fn closing(&self, reason: &'static str) {
+        if !self.finished {
+            self.source.trace(|t| {
+                if t.reason.is_empty() {
+                    t.reason = reason;
+                }
+            });
+        }
+    }
+
+    pub(super) fn removed_from_queue(&self, state: Option<&ExecutionState>) {
+        self.closing(match state {
+            Some(ExecutionState::Cancelled | ExecutionState::CancelRequested) => "queue_cancelled",
+            _ => "queue_removed",
+        });
     }
 
     pub(super) fn interruption(&self) -> Option<&'static str> {
         if !self.source.observable() {
+            self.closing("observer_unavailable");
             Some("unavailable")
         } else if self.source.cancelled() {
             Some("cancelled")
@@ -123,6 +148,13 @@ impl Drop for WindowMark {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Receipt {
+    Pending,
+    Requested,
+    Rejected(Option<u32>),
+}
+
 enum Stage {
     Opening,
     Prepared {
@@ -132,7 +164,8 @@ enum Stage {
     Confirming {
         window: WindowMark,
         until: Instant,
-        attempted: bool,
+        sent: Instant,
+        receipt: Receipt,
     },
     Finished {
         status: &'static str,
@@ -145,21 +178,64 @@ pub(super) struct Handoff {
     binding: ForegroundWindow,
     pid: u32,
     prepare_deadline: Instant,
+    accepted_at: Option<Instant>,
     capture_cleared: bool,
+    direct_activation: bool,
+    recheck_transfer: bool,
+    grant_recorded: bool,
+    waited_for_switch: bool,
     stage: Stage,
 }
 
 impl Handoff {
     pub(super) fn new(launch: Launch, binding: ForegroundWindow, pid: u32) -> Self {
+        launch.source.trace(|t| t.phase = "opening");
         launch.log("invoke", "waiting", None);
         Self {
             launch,
             binding,
             pid,
             prepare_deadline: Instant::now() + HANDSHAKE,
+            accepted_at: None,
             capture_cleared: false,
+            direct_activation: false,
+            recheck_transfer: false,
+            grant_recorded: false,
+            waited_for_switch: false,
             stage: Stage::Opening,
         }
+    }
+
+    // AllowSetForegroundWindow checks the Host's right to delegate. It does
+    // not decide whether the window owner can activate its own window. Only
+    // a wheel selection or a verified Shell preview may use the latter path.
+    fn can_request_directly(&self, status: &str, code: Option<u32>) -> bool {
+        status == "denied"
+            && code == Some(ERROR_ACCESS_DENIED)
+            && self.binding.mode == ForegroundMode::Normal
+            && matches!(self.launch.source.entry(), "wheel" | SHELL_SELECTION)
+    }
+
+    pub(super) fn pregrant_failed(&mut self) -> bool {
+        let Some((status, code)) = self.launch.source.pregrant_failure(self.pid) else {
+            return false;
+        };
+        if self.can_request_directly(status, code) {
+            return false;
+        }
+        // Nothing went to the pipe. Finish locally, without creating and
+        // tearing down a plugin window for a grant already known to be invalid.
+        self.launch.finish("pregrant", status, code);
+        true
+    }
+
+    pub(super) fn accepted(&mut self, at: Instant) {
+        self.launch.source.trace(|t| t.phase = "accepted");
+        self.accepted_at = Some(at);
+    }
+
+    pub(super) fn closing(&self, reason: &'static str) {
+        self.launch.closing(reason);
     }
 
     pub(super) fn status(&self) -> Option<&'static str> {
@@ -169,16 +245,42 @@ impl Handoff {
         }
     }
 
+    fn target_keyboard_sample(&self) -> Option<&'static str> {
+        let Stage::Confirming { window, .. } = &self.stage else {
+            return None;
+        };
+        (self.recheck_transfer && window.live())
+            .then(|| crate::platform_log::keyboard_focus(window.handle as usize))
+    }
+
     pub(super) fn finish(
         &mut self,
-        step: &str,
+        step: &'static str,
         status: &'static str,
         code: Option<u32>,
     ) -> Message {
+        // The decision is final. Sample before dropping the identity mark,
+        // skipping revoked calls and never using keyboard focus to activate.
+        if step != "cancel"
+            && let Some(sample) = self.target_keyboard_sample()
+        {
+            foreground_event("final_keyboard", sample);
+            if status != "activated" {
+                self.launch.source.trace(|t| t.final_keyboard = sample);
+            }
+        }
         self.stage = Stage::Finished {
             status,
             at: Instant::now(),
         };
+        let step = match (self.direct_activation, step) {
+            (true, "activate") => "direct_activate",
+            (true, "foreground_verified") => "direct_verified",
+            _ => step,
+        };
+        if self.waited_for_switch {
+            foreground_event("after_transition", status);
+        }
         self.launch.finish(step, status, code);
         Message::ForegroundResult {
             execution_id: self.launch.execution.clone(),
@@ -187,10 +289,29 @@ impl Handoff {
         }
     }
 
-    fn grant(&mut self, capture: bool) -> Result<(), Message> {
-        match self.launch.source.grant(self.pid, capture) {
+    fn prepare_request(&mut self, capture: bool) -> Result<(), Message> {
+        let grant = self.launch.source.grant(self.pid, capture);
+        if !self.grant_recorded {
+            self.grant_recorded = true;
+            let result = match grant {
+                Ok(_) => "granted",
+                Err(("denied", Some(ERROR_ACCESS_DENIED))) => "access_denied",
+                Err((status, _)) => status,
+            };
+            self.launch.source.trace(|t| {
+                t.grant = result;
+                t.grant_code = grant.err().and_then(|(_, code)| code);
+            });
+            foreground_event("grant", result);
+        }
+        match grant {
             Ok(()) => {
                 self.launch.log("grant", "granted", None);
+                Ok(())
+            }
+            Err((status, code)) if !capture && self.can_request_directly(status, code) => {
+                self.launch.log("grant", status, code);
+                self.direct_activation = true;
                 Ok(())
             }
             Err((status, code)) => Err(self.finish("grant", status, code)),
@@ -201,7 +322,7 @@ impl Handoff {
         if self.binding.mode != ForegroundMode::Capture {
             return Err(self.finish("capture_mode", "denied", None));
         }
-        self.grant(true)
+        self.prepare_request(true)
     }
 
     pub(super) fn capture_cleared(&mut self) {
@@ -241,44 +362,102 @@ impl Handoff {
         if self.binding.window_id != window_id
             || (self.binding.mode == ForegroundMode::Capture && !self.capture_cleared)
         {
+            self.closing(if self.binding.window_id != window_id {
+                "window_binding_mismatch"
+            } else {
+                "capture_not_cleared"
+            });
             return Some(self.finish("window_binding", "denied", None));
         }
         let window = match WindowMark::pin(hwnd, self.pid) {
             Ok(mark) => mark,
             Err(code) => return Some(self.finish("window_identity", "unavailable", code)),
         };
-        self.launch.source.expect(hwnd);
+        if let Some(at) = self.accepted_at.take() {
+            crate::performance::Stage::AcceptToWindowReady.record(at);
+        }
         let until = Instant::now() + Duration::from_millis(500);
+        self.recheck_transfer =
+            self.launch
+                .source
+                .expect(hwnd, self.binding.mode == ForegroundMode::Normal, until);
         self.stage = Stage::Prepared { window, until };
         self.proceed()
     }
 
+    fn observe(&mut self, phase: &'static str) -> Focus {
+        let focus = self.launch.source.focus();
+        if !self.waited_for_switch
+            && matches!(
+                focus,
+                Focus::Switching | Focus::AwaitingEvent | Focus::SourcePending
+            )
+        {
+            self.waited_for_switch = true;
+            self.launch.source.trace(|t| t.wait = focus.label());
+            foreground_event(phase, focus.label());
+            self.launch.log(phase, focus.label(), None);
+        }
+        focus
+    }
+
     fn proceed(&mut self) -> Option<Message> {
-        // The window manager may temporarily expose no foreground window while a capture
-        // prompt retires. A zero HWND is never a grant to whichever app comes next.
-        if self.launch.source.transitioning() {
+        let focus = self.observe("prepare_wait");
+        if let Some(status) = focus.interruption() {
+            foreground_event("prepare_stop", focus.label());
+            return Some(self.finish("source_focus", status, None));
+        }
+        if matches!(
+            focus,
+            Focus::Switching | Focus::AwaitingEvent | Focus::WheelPending | Focus::SourcePending
+        ) {
             return None;
         }
+        // A toggle on the focused HWND still needs the receipt and final verification.
         if self.binding.mode == ForegroundMode::Normal
-            && let Err(reply) = self.grant(false)
+            && focus != Focus::Verified
+            && let Err(reply) = self.prepare_request(false)
         {
             return Some(reply);
         }
-        let Some(expected_foreground) = self.launch.source.expected_foreground() else {
-            if self.launch.source.transitioning() {
-                return None;
+        // Re-sample after the grant. Never combine two different foreground readings
+        // when deciding whether the source was lost.
+        let expected_foreground = match self.observe("prepare_wait") {
+            Focus::Switching
+            | Focus::AwaitingEvent
+            | Focus::WheelPending
+            | Focus::SourcePending => return None,
+            Focus::Source(hwnd) => hwnd,
+            Focus::Verified => match &self.stage {
+                Stage::Prepared { window, .. } => window.handle,
+                _ => return None,
+            },
+            other => {
+                foreground_event("prepare_stop", other.label());
+                return Some(self.finish("source_focus", other.interruption()?, None));
             }
-            return Some(self.finish("source_focus", "cancelled", None));
         };
         let Stage::Prepared { window, until } = std::mem::replace(&mut self.stage, Stage::Opening)
         else {
             return None;
         };
+        if self.recheck_transfer && Instant::now() >= until {
+            return Some(self.finish("source_focus", "timeout", None));
+        }
+        self.launch.source.trace(|t| {
+            t.phase = if self.direct_activation {
+                "direct_confirm"
+            } else {
+                "confirming"
+            };
+            t.attempt = "pending";
+        });
         self.launch.log("window_ready", "proceed", None);
         self.stage = Stage::Confirming {
             window,
             until,
-            attempted: false,
+            sent: Instant::now(),
+            receipt: Receipt::Pending,
         };
         Some(Message::ForegroundProceed {
             execution_id: self.launch.execution.clone(),
@@ -287,31 +466,55 @@ impl Handoff {
     }
 
     pub(super) fn attempted(&mut self, activated: bool, code: Option<u32>) -> Option<Message> {
-        let Stage::Confirming { attempted, .. } = &mut self.stage else {
+        let Stage::Confirming { receipt, sent, .. } = &mut self.stage else {
             return None;
         };
-        if *attempted {
+        if !matches!(receipt, Receipt::Pending) {
             return None;
         }
-        *attempted = true;
-        self.launch.log(
-            "activate",
-            if activated { "requested" } else { "rejected" },
-            code,
-        );
-        if activated {
-            return None;
-        }
-        let status = if !self.launch.source.observable() {
-            "unavailable"
-        } else if self.launch.source.cancelled()
-            || self.launch.source.expected_foreground().is_none()
-        {
-            "cancelled"
+        crate::performance::Stage::ProceedToAttempt.record(*sent);
+        *receipt = if activated {
+            Receipt::Requested
         } else {
-            "denied"
+            Receipt::Rejected(code)
         };
-        Some(self.finish("activate", status, code))
+        let result = match (activated, code) {
+            (true, _) => "requested",
+            (false, None) => "rejected_no_code",
+            (false, Some(ERROR_ACCESS_DENIED)) => "access_denied",
+            (false, Some(_)) => "rejected_with_code",
+        };
+        foreground_event("attempt", result);
+        let focus = self.observe("confirm_wait");
+        let keyboard = self.target_keyboard_sample();
+        if let Some(sample) = keyboard {
+            foreground_event("receipt_keyboard", sample);
+        }
+        self.launch.source.trace(|t| {
+            t.attempt = result;
+            t.attempt_code = code;
+            t.at_receipt = focus.label();
+            t.receipt_sample = t.sample;
+            if let Some(sample) = keyboard {
+                t.receipt_keyboard = sample;
+            }
+        });
+        foreground_event("at_receipt", focus.label());
+        self.launch.log("activate", result, code);
+        self.launch.log("at_receipt", focus.label(), None);
+        if let Some(status) = focus.interruption() {
+            return Some(self.finish("activate", status, code));
+        }
+        if !activated {
+            if self.recheck_transfer {
+                self.launch.source.trace(|t| t.recheck = "pending");
+            } else if code.is_some() || matches!(focus, Focus::Source(_)) {
+                return Some(self.finish("activate", "denied", code));
+            }
+        }
+        // The window owner's return code cannot prove who owns the foreground.
+        // Only the policy-checked poll may confirm it. Never repeat Proceed.
+        None
     }
 
     pub(super) fn poll(&mut self, revoked: bool) -> Option<Message> {
@@ -321,8 +524,12 @@ impl Handoff {
         if revoked {
             return Some(self.finish("cancel", "cancelled", None));
         }
-        if let Some(status) = self.launch.interruption() {
-            return Some(self.finish("source_focus", status, None));
+        if matches!(self.stage, Stage::Opening) {
+            let focus = self.launch.source.focus();
+            if let Some(status) = focus.interruption() {
+                foreground_event("opening_stop", focus.label());
+                return Some(self.finish("source_focus", status, None));
+            }
         }
         match &self.stage {
             Stage::Opening if Instant::now() >= self.prepare_deadline => {
@@ -340,23 +547,53 @@ impl Handoff {
             Stage::Confirming {
                 window,
                 until,
-                attempted,
+                receipt,
+                ..
             } => {
-                if Instant::now() >= *until {
-                    return Some(self.finish("foreground_verified", "timeout", None));
-                }
                 if !window.live() {
                     return Some(self.finish("window_identity", "unavailable", None));
                 }
-                if *attempted && self.launch.source.verified_target(window.handle) {
-                    return Some(self.finish("foreground_verified", "activated", None));
-                }
-                if self.launch.source.expected_foreground().is_none()
-                    && !self.launch.source.transitioning()
+                let (until, receipt) = (*until, *receipt);
+                let focus = self.observe("confirm_wait");
+                // The wheel hides itself at this same deadline. Its retirement
+                // must not replace an unconfirmed rejection with a user cancel.
+                let expired = Instant::now() >= until;
+                if expired
+                    && self.recheck_transfer
+                    && let Receipt::Rejected(code) = receipt
                 {
-                    return Some(self.finish("source_focus", "cancelled", None));
+                    self.launch.source.trace(|t| t.recheck = "unconfirmed");
+                    foreground_event("recheck", "unconfirmed");
+                    return Some(self.finish("activate", "denied", code));
                 }
-                None
+                if let Some(status) = focus.interruption() {
+                    foreground_event("confirm_stop", focus.label());
+                    return Some(self.finish("source_focus", status, None));
+                }
+                if expired {
+                    foreground_event("confirm_timeout", focus.label());
+                    return Some(self.finish("foreground_verified", "timeout", None));
+                }
+                match (receipt, focus) {
+                    (Receipt::Pending, _) => None,
+                    (Receipt::Rejected(code), Focus::Source(_)) if !self.recheck_transfer => {
+                        Some(self.finish("activate", "denied", code))
+                    }
+                    (_, Focus::Verified) => {
+                        if let Receipt::Rejected(code) = receipt {
+                            foreground_event(
+                                "recheck",
+                                if code.is_some() {
+                                    "verified_after_code"
+                                } else {
+                                    "verified_after_no_code"
+                                },
+                            );
+                        }
+                        Some(self.finish("foreground_verified", "activated", None))
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         }

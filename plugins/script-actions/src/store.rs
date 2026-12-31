@@ -2,6 +2,7 @@ mod assets;
 mod collection;
 #[cfg(all(windows, test))]
 mod collection_tests;
+mod icons;
 pub mod imports;
 mod references;
 
@@ -9,6 +10,7 @@ use crate::model::{Profile, Script, Source};
 use crate::ui::Entry;
 use assets::ManagedFile;
 use lesportal_protocol::{MAX_SCRIPT_ITEMS, ScriptCatalogItem};
+use lesportal_ui::{IconHistory, ScriptIconChange, ScriptIconSnapshot};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -47,6 +49,10 @@ struct Library {
     origins: BTreeMap<String, ImportOrigin>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retired: BTreeMap<String, ManagedFile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    icon_changes: BTreeMap<String, ScriptIconChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon_history: Option<IconHistory>,
 }
 
 #[derive(Clone)]
@@ -55,6 +61,11 @@ pub struct Store {
     // The Host may pass a path below a user-selected junction. Pin its initial physical location.
     collection_root: Option<PathBuf>,
     library: Arc<Library>,
+    // Only the Host persists committed icons. Workers see the snapshot they started with.
+    pub icons: Arc<ScriptIconSnapshot>,
+    // Acknowledged edits are retired in memory even if replacing the file
+    // fails. The next successful library write also persists that cleanup.
+    pub needs_icon_cleanup: bool,
     references: Arc<references::References>,
     // Content mismatches are reconsidered after a user edit, never on a lock-retry timer.
     preserved: Arc<HashSet<String>>,
@@ -110,6 +121,9 @@ impl Store {
                 "脚本来源与动作目录不一致。",
             ));
         }
+        if library.icon_changes.keys().any(|id| !ids.contains(id)) {
+            return Err(io::Error::other("待同步图标与动作目录不一致。"));
+        }
         if library
             .retired
             .iter()
@@ -129,6 +143,8 @@ impl Store {
             references,
             preserved: Arc::default(),
             library: Arc::new(library),
+            icons: Arc::default(),
+            needs_icon_cleanup: false,
             generation: 0,
             current: Arc::default(),
         })
@@ -142,6 +158,7 @@ impl Store {
                 script_id: e.id.clone(),
                 revision: e.revision,
                 name: e.script.name.clone(),
+                source_icon: Some(e.script.source.icon().into()),
                 chord: e.script.chord,
             })
             .collect()
@@ -188,6 +205,10 @@ impl Store {
     }
 
     fn commit(&mut self, mut library: Library) -> io::Result<()> {
+        if let Some(history) = &mut library.icon_history {
+            history.normalize();
+        }
+        icons::check_transfer_size(&library)?;
         // A provenance record is committed in the same replacement that removes its last owner.
         // Historical directories without an index record can never enter this collection.
         let live: HashSet<_> = library
@@ -229,6 +250,7 @@ impl Store {
         serde_json::to_writer(file.as_file_mut(), &library)?;
         file.as_file().sync_all()?;
         file.persist(self.directory.join("scripts-v1.json"))?;
+        self.needs_icon_cleanup = false;
         self.references = Arc::new(references::References::new(&library));
         self.library = Arc::new(library);
         self.generation = generation;
@@ -243,6 +265,8 @@ impl Store {
         mut script: Script,
         shell_confirmed: bool,
         assigned_id: Option<Uuid>,
+        icon: Option<ScriptIconChange>,
+        history: Option<IconHistory>,
     ) -> io::Result<(String, u64)> {
         script.name = script.name.trim().to_owned();
         let mut next = (*self.library).clone();
@@ -252,6 +276,17 @@ impl Store {
                 .iter_mut()
                 .find(|e| e.id == id && e.revision == revision)
                 .ok_or_else(|| io::Error::other("动作已修改或删除，请重新选择动作。"))?;
+            if (icon.is_some() || history.is_some())
+                && !shell_confirmed
+                && self.materialize(entry).script == script
+            {
+                self.stage_icon(&mut next, &id, icon)?;
+                if history.is_some() {
+                    next.icon_history = history;
+                }
+                self.commit(next)?;
+                return Ok((id, revision));
+            }
             let mut pending = Vec::new();
             if let Some(origin) = next.origins.get_mut(&id) {
                 if script.interpreter == crate::model::Interpreter::Custom
@@ -335,6 +370,13 @@ impl Store {
                 crate::runner::pin_interpreter(&mut script);
             }
             if entry.script == script && entry.pending == pending {
+                if icon.is_some() || history.is_some() {
+                    self.stage_icon(&mut next, &id, icon)?;
+                    if history.is_some() {
+                        next.icon_history = history;
+                    }
+                    self.commit(next)?;
+                }
                 return Ok((id, revision));
             }
             entry.revision = revision
@@ -370,6 +412,10 @@ impl Store {
             next.profiles.retain(|p| p.name != profile.name);
             next.profiles.push(profile.clone());
         }
+        self.stage_icon(&mut next, &saved_id, icon)?;
+        if history.is_some() {
+            next.icon_history = history;
+        }
         self.commit(next)?;
         Ok((saved_id, rev))
     }
@@ -383,6 +429,7 @@ impl Store {
             .ok_or_else(|| io::Error::other("动作已修改或删除，请重新选择动作。"))?;
         next.scripts.remove(index);
         next.origins.remove(id);
+        next.icon_changes.remove(id);
         self.commit(next)
     }
 }

@@ -2,7 +2,10 @@
 pub(crate) mod activity;
 pub(crate) mod ai;
 mod archive;
+pub(crate) use archive::extract_host;
+pub(crate) mod debug_updates;
 mod entrypoints;
+pub(crate) mod icons;
 pub(crate) use entrypoints::EntrypointPreferences;
 mod panel;
 #[cfg(test)]
@@ -11,12 +14,22 @@ pub(crate) mod presentation;
 pub(crate) mod wheel;
 #[cfg(test)]
 mod wheel_tests;
-pub(crate) use panel::{NamedConfig, TargetId, script_chord};
+pub(crate) use panel::{LEGACY_CONFIG, NamedConfig, TargetId};
+mod script_catalog;
+pub(crate) use script_catalog::{ScriptCatalogCommit, ScriptIconEdits, script_chord};
 mod governance;
+mod official;
 mod package_files;
-pub(crate) use governance::InstallPreview;
+pub(crate) mod portable;
+mod portable_account;
+mod portable_clipboard;
+pub(crate) use package_files::StagedPackage;
 mod process_identity;
+mod recording_tool;
 mod snapshot;
+pub(crate) use snapshot::copy_profile_tree;
+mod translation_actions;
+mod translation_sources;
 mod upgrade;
 
 pub(crate) use process_identity::ProcessIdentity;
@@ -39,6 +52,86 @@ use crate::plugin_process::host_log;
 
 pub(crate) type CatalogResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+pub(crate) fn update_lock(platform: &Path) -> CatalogResult<File> {
+    package_files::lock_library(&platform.join("host.lock"))
+}
+
+pub(crate) fn update_file(path: &Path) -> CatalogResult<File> {
+    package_files::file_handle(path)
+}
+
+pub(crate) fn profile_directory(path: &Path) -> CatalogResult<File> {
+    package_files::directory_handle(path)
+}
+
+// SQLite may reopen a sidecar during a later transaction on a cached connection.
+fn validate_database_paths(database: &Path, require_existing: bool) -> CatalogResult<()> {
+    for ext in ["", "-journal", "-wal", "-shm"] {
+        let mut name = database.as_os_str().to_owned();
+        name.push(ext);
+        match fs::symlink_metadata(Path::new(&name)) {
+            Ok(meta) if !meta.is_file() || meta.file_attributes() & 0x400 != 0 => {
+                return Err("平台数据库或日志路径不是普通文件".into());
+            }
+            Err(e)
+                if e.kind() != io::ErrorKind::NotFound || (require_existing && ext.is_empty()) =>
+            {
+                return Err(e.into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// Inspect the selected library without creating tables, changing its schema,
+// reconciling upgrades or running plugins in an unconfirmed directory.
+pub(crate) fn inspect_profile(root: &Path, check_copy: bool) -> CatalogResult<()> {
+    let path = root.join("Data/Platform/platform.sqlite");
+    validate_database_paths(&path, true)?;
+    let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF")?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if !(1..=17).contains(&version)
+        || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='installations')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err("请选择包含兼容 LesPortal 数据库的目录".into());
+    }
+    db.prepare("SELECT plugin_id, content_hash, manifest, source, enabled FROM installations")?;
+    if check_copy {
+        let status: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if status != "ok" {
+            return Err("数据库完整性检查未通过，保留原目录".into());
+        }
+        if version >= 4
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM upgrade_operations
+                 WHERE phase NOT IN ('committed','rolled_back'))",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err("资料库有未完成的插件升级，请先在原目录完成恢复".into());
+        }
+    }
+    // A credential belongs to one field, not the whole library. Keep the
+    // encrypted bytes intact and check availability when loading that field.
+    Ok(())
+}
+
+// Older signed catalogs and local update inboxes can still contain retired ZIPs.
+pub(crate) fn retired_plugin(id: &str) -> Option<&'static str> {
+    match id {
+        "lesportal.ai.provider" => Some("AI 服务已内置，请到「平台设置 → AI 服务」中配置。"),
+        "org.lesportal.browser" => Some("浏览器操作已停止提供，请在「脚本动作」中使用「发送快捷键」。"),
+        _ => None,
+    }
+}
+
 pub(crate) fn storage_busy(error: &(dyn Error + 'static)) -> bool {
     error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
         matches!(
@@ -51,6 +144,9 @@ pub(crate) fn storage_busy(error: &(dyn Error + 'static)) -> bool {
 #[derive(Clone)]
 pub(crate) struct Catalog {
     database: PathBuf,
+    connection_timeout: Duration,
+    pub(crate) debug_profile: bool,
+    pub(crate) portable_notice: Option<String>,
     packages: PathBuf,
     plugin_data: PathBuf,
     activity_revisions: Arc<activity::ActivityRevisions>,
@@ -81,7 +177,20 @@ pub(crate) fn action_contract(
     format!("{}@{}@{}", action.contract_version, hash, source)
 }
 
+pub(crate) const CLIPBOARD_PLUGIN: &str = "org.lesportal.clipboard";
+
 impl InstalledPackage {
+    pub(crate) fn supports_clipboard_settings(&self) -> bool {
+        self.manifest.plugin_id == CLIPBOARD_PLUGIN
+            && self
+                .manifest
+                .required_features
+                .iter()
+                .any(|f| f == lesportal_protocol::clipboard::FEATURE)
+            && semver::Version::parse(&self.manifest.version)
+                .is_ok_and(|v| v.pre.is_empty() && v >= semver::Version::new(1, 0, 12))
+    }
+
     pub(crate) fn action_contract(&self, id: &str) -> Option<String> {
         self.manifest
             .actions
@@ -128,24 +237,62 @@ impl RuntimePackage {
     }
 }
 
+// Pin the new profile before canonicalization, theme loading or diagnostics.
+// The worker separately holds its catalog handles for the lifetime of SQLite.
+pub(crate) fn pin_installed_profile(root: &Path) -> io::Result<[File; 3]> {
+    let prepare = || -> CatalogResult<[File; 3]> {
+        let parent = root.parent().ok_or("缺少本地应用数据目录")?;
+        package_files::local_directory(parent)?;
+        let data = root.join("Data");
+        Ok([
+            package_files::ensure_directory(root)?,
+            package_files::ensure_directory(&data)?,
+            package_files::ensure_directory(&data.join("Platform"))?,
+        ])
+    };
+    prepare().map_err(|e| io::Error::other(format!("无法打开数据目录：{e}")))
+}
+
 impl Catalog {
-    pub(crate) fn open(root: &Path) -> Result<Self, String> {
-        Self::open_inner(root).map_err(|e| format!("打开便携插件数据失败：{e}"))
+    pub(crate) fn open_debug(root: &Path) -> Result<Self, String> {
+        let _directory = package_files::ensure_directory(root)
+            .map_err(|e| format!("打开开发便携目录失败：{e}"))?;
+        let mut catalog =
+            Self::open_inner(root, false).map_err(|e| format!("打开插件数据目录失败：{e}"))?;
+        catalog.debug_profile = true;
+        Ok(catalog)
     }
 
-    fn open_inner(root: &Path) -> CatalogResult<Self> {
+    pub(crate) fn open(root: &Path) -> Result<Self, String> {
+        let result = Self::open_inner(root, true).and_then(|mut catalog| {
+            if crate::installation::switchable()
+                && crate::installation::current()?.profile.as_path() == root
+            {
+                package_files::ensure_directory(&root.join("Updates"))?;
+                catalog.prepare_portable()?;
+            }
+            crate::installation::profile_ready(root)?;
+            Ok(catalog)
+        });
+        result.map_err(|e| format!("打开插件数据目录失败：{e}"))
+    }
+
+    fn open_inner(root: &Path, release: bool) -> CatalogResult<Self> {
         let root = package_files::local_directory(root)?;
         let mut guards = vec![package_files::directory_handle(&root)?];
-        let data = root.join("data");
-        let platform = data.join("platform");
-        let plugin_data = data.join("plugins");
-        let packages = root.join("plugins");
+        let data = root.join("Data");
+        let platform = data.join("Platform");
+        let plugin_data = data.join("Plugins");
+        let packages = root.join("Plugins");
         for path in [&data, &platform, &packages, &plugin_data] {
             guards.push(package_files::ensure_directory(path)?);
         }
         guards.push(package_files::lock_library(&platform.join("host.lock"))?);
         let this = Self {
             database: platform.join("platform.sqlite"),
+            connection_timeout: Duration::from_secs(3),
+            debug_profile: false,
+            portable_notice: None,
             packages,
             plugin_data,
             activity_revisions: Arc::default(),
@@ -171,7 +318,7 @@ impl Catalog {
                 );
                 PRAGMA user_version = 1;",
             )?,
-            1..=14 => {}
+            1..=17 => {}
             other => return Err(format!("不支持的平台数据库版本 {other}").into()),
         }
         if schema < 2 {
@@ -239,6 +386,18 @@ impl Catalog {
         if schema < 14 {
             entrypoints::migrate(&tx)?;
         }
+        if schema < 15 {
+            wheel::migrate_scenes(&tx)?;
+        }
+        if schema < 16 {
+            wheel::migrate_appearance(&tx)?;
+        }
+        if schema < 17 && !tx.table_exists(None, "ai_service")? {
+            ai::migrate_service(&tx)?;
+        }
+        icons::initialize(&tx)?;
+        official::initialize(&tx, release && schema == 0)?;
+        translation_actions::reconcile_installed(&tx)?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS task_history_time ON task_history(submitted)",
         )?;
@@ -252,8 +411,15 @@ impl Catalog {
             .expect("catalog database has a platform directory")
     }
 
+    pub(crate) fn without_busy_wait(&self) -> Self {
+        Self {
+            connection_timeout: Duration::ZERO,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn connection(&self) -> CatalogResult<Connection> {
-        self.connection_with_timeout(Duration::from_secs(3))
+        self.connection_with_timeout(self.connection_timeout)
     }
 
     pub(crate) fn connection_with_timeout(&self, timeout: Duration) -> CatalogResult<Connection> {
@@ -273,24 +439,7 @@ impl Catalog {
     }
 
     fn validate_database_paths(&self, require_existing: bool) -> CatalogResult<()> {
-        // SQLite may reopen a sidecar during a later transaction on a cached connection.
-        for ext in ["", "-journal", "-wal", "-shm"] {
-            let mut name = self.database.as_os_str().to_owned();
-            name.push(ext);
-            match fs::symlink_metadata(Path::new(&name)) {
-                Ok(meta) if !meta.is_file() || meta.file_attributes() & 0x400 != 0 => {
-                    return Err("平台数据库或日志路径不是普通文件".into());
-                }
-                Err(e)
-                    if e.kind() != io::ErrorKind::NotFound
-                        || (require_existing && ext.is_empty()) =>
-                {
-                    return Err(e.into());
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        validate_database_paths(&self.database, require_existing)
     }
 
     fn open_connection(&self, busy_timeout: Duration) -> CatalogResult<Connection> {
@@ -338,28 +487,55 @@ impl Catalog {
         Ok(packages)
     }
 
-    fn install_staged(
+    pub(crate) fn install_staged(
         &self,
         staged: package_files::StagedPackage,
     ) -> CatalogResult<InstalledPackage> {
-        let id = &staged.manifest.plugin_id;
+        self.import_staged(staged).map(|(package, _)| package)
+    }
+
+    // Only the transaction knows whether this was a new installation or
+    // a repeat of an existing version whose enable choice must be preserved.
+    pub(crate) fn import_staged(
+        &self,
+        staged: package_files::StagedPackage,
+    ) -> CatalogResult<(InstalledPackage, bool)> {
+        use crate::platform_log::import_step;
         let mut db = self.connection()?;
+        import_step("install_db_open");
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        upgrade::require_idle(&tx, id)?;
-        let generation = data_generation(&tx, id)?.unwrap_or_default();
-        let existing: Option<(String, String, String)> = tx
+        import_step("install_writer_ready");
+        let (pkg, changed) = self.install_in_transaction(&tx, &staged)?;
+        import_step("install_record_ready");
+        if changed {
+            // Once the user installs something, even a failed first launch must
+            // no longer seed this library (including after a later uninstall).
+            tx.execute("DELETE FROM official_setup WHERE phase='pending'", [])?;
+            self.commit_feedback_change(&pkg.manifest.plugin_id, tx)?;
+            import_step("install_committed");
+        }
+        Ok((pkg, changed))
+    }
+
+    fn install_in_transaction(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        staged: &StagedPackage,
+    ) -> CatalogResult<(InstalledPackage, bool)> {
+        let id = &staged.manifest.plugin_id;
+        upgrade::require_idle(tx, id)?;
+        let generation = data_generation(tx, id)?.unwrap_or_default();
+        let existing: Option<(String, String)> = tx
             .query_row(
-                "SELECT state, content_hash, source FROM installations WHERE plugin_id = ?1",
+                "SELECT state, content_hash FROM installations WHERE plugin_id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((state, hash, origin)) = existing {
+        if let Some((state, hash)) = existing {
             if state == "installed" {
-                if staged.hash != hash || staged.source != origin {
-                    return Err(
-                        format!("pluginId {id} 已登记了其他内容或来源，请保留现有安装").into(),
-                    );
+                if staged.hash != hash {
+                    return Err(format!("插件 {id} 已安装其他内容，请选择更高版本的插件包。").into());
                 }
                 // A repeated import cannot repair or silently bless a changed managed executable.
                 package_files::verified(
@@ -370,20 +546,23 @@ impl Catalog {
                     &generation,
                     generation.is_empty(),
                 )?;
-                return installed(&tx, id);
+                return Ok((installed(tx, id)?, false));
             }
             if state != "retained" {
                 return Err("请先完成上次卸载，再重新导入".into());
             }
-            let previous = installed(&tx, id)?;
+            let previous = installed(tx, id)?;
             if previous.manifest.data_schema_version() != staged.manifest.data_schema_version() {
                 return Err("标准数据版本不同，已保留原数据。请导入数据版本兼容的插件包。".into());
             }
+            translation_actions::on_upgrade(tx, &previous.manifest, &staged.manifest)?;
         }
         let destination = self.packages.join(&staged.hash);
+        crate::platform_log::import_step("placing_files");
         if !destination.try_exists()? {
             fs::rename(staged.dir.path(), &destination)?;
         }
+        crate::platform_log::import_step("files_placed");
         // An orphan left by interruption is reusable only after the same full verification.
         let _snapshot = package_files::verified(
             &self.packages,
@@ -393,6 +572,7 @@ impl Catalog {
             &generation,
             generation.is_empty(),
         )?;
+        crate::platform_log::import_step("installed_files_verified");
         tx.execute(
             "INSERT INTO installations(plugin_id, manifest, content_hash, source)
              VALUES (?1, ?2, ?3, ?4)
@@ -401,11 +581,9 @@ impl Catalog {
                  state = 'installed', enabled = 0 WHERE state = 'retained'",
             params![id, staged.bytes, staged.hash, staged.source],
         )?;
-        governance::protect_history(&tx, &staged.manifest)?;
-        panel::protect_named_inputs(&tx, &staged.manifest)?;
-        let pkg = installed(&tx, id)?;
-        self.commit_feedback_change(id, tx)?;
-        Ok(pkg)
+        governance::protect_history(tx, &staged.manifest)?;
+        panel::protect_named_inputs(tx, &staged.manifest)?;
+        Ok((installed(tx, id)?, true))
     }
 
     /// 在等待会话退出前撤销授权并持久记录用户选择。中断后只能按原选择继续。
@@ -540,11 +718,15 @@ impl Catalog {
     }
 
     fn set_enabled_inner(&self, id: &str, enabled: bool) -> CatalogResult<()> {
+        use crate::platform_log::import_step;
+        import_step("change_enabled");
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        import_step("enable_writer_ready");
         upgrade::require_idle(&tx, id)?;
         if enabled {
             self.pinned_record(&tx, id, false)?.verify_entrypoint()?;
+            import_step("enable_verified");
         }
         if tx.execute(
             "UPDATE installations SET enabled = ?1 WHERE plugin_id = ?2 AND state = 'installed'",
@@ -554,6 +736,7 @@ impl Catalog {
             return Err("插件未安装或正在卸载".into());
         }
         tx.commit()?;
+        import_step("enabled_state_committed");
         Ok(())
     }
 
@@ -565,6 +748,30 @@ impl Catalog {
             .verify_entrypoint()
             .map_err(|e| format!("准备插件运行环境失败：{e}"))?;
         Ok(package)
+    }
+
+    // Keep the installed generation and its standard directory pinned while
+    // the Host reads or atomically replaces a plugin-owned preference file.
+    fn installed_standard_data(
+        &self,
+        db: &Connection,
+        package: &InstalledPackage,
+    ) -> CatalogResult<(PathBuf, Vec<File>)> {
+        let id = &package.manifest.plugin_id;
+        let generation: String = db
+            .query_row(
+                "SELECT data_generation FROM installations
+                 WHERE plugin_id=?1 AND content_hash=?2 AND source=?3 AND state='installed'",
+                params![id, package.content_hash, package.source],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or("插件已更换或正在卸载")?;
+        let (data, mut guards) =
+            package_files::generation_directory(&self.plugin_data, id, &generation, false)?;
+        let standard = data.join("standard");
+        guards.push(package_files::directory_handle(&standard)?);
+        Ok((standard, guards))
     }
 
     pub(crate) fn prepare_session(
@@ -591,7 +798,7 @@ impl Catalog {
             .optional()?
             .ok_or("找不到指定插件")?;
         if require_enabled && !enabled {
-            return Err("插件尚未确认启用".into());
+            return Err("插件未启用".into());
         }
         let generation = data_generation(db, id)?.ok_or("找不到插件数据代")?;
         let mut package = package_files::prepare(
@@ -623,7 +830,7 @@ impl Catalog {
         action_id: &str,
         contract: &str,
         value: &Value,
-    ) -> Result<(), String> {
+    ) -> Result<ActionConfigs, String> {
         self.store_config(id, action_id, contract, value, None)
             .map_err(|e| format!("保存动作配置失败：{e}"))
     }
@@ -635,24 +842,13 @@ impl Catalog {
         contract: &str,
         value: &Value,
         name: Option<&str>,
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<ActionConfigs> {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         upgrade::require_idle(&tx, id)?;
-        let (bytes, hash, source): (Vec<u8>, String, String) = tx
-            .query_row(
-                "SELECT manifest,content_hash,source FROM installations WHERE plugin_id = ?1 AND state = 'installed'",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .ok_or("插件未安装或正在卸载")?;
+        let (manifest, hash, source) = config_owner(&tx, id)?;
         if id == lesportal_protocol::SCRIPT_PLUGIN && action_id == lesportal_protocol::SCRIPT_RUN {
             return Err("请在脚本管理窗口中保存脚本。".into());
-        }
-        let manifest = Manifest::parse(&bytes)?;
-        if manifest.plugin_id != id {
-            return Err("插件登记身份与 Manifest 不一致".into());
         }
         let action = manifest
             .actions
@@ -682,8 +878,7 @@ impl Catalog {
                 params![id, action_id, parameters, action.contract_version],
             )?;
         }
-        tx.commit()?;
-        Ok(())
+        commit_configs(tx, &manifest)
     }
 }
 
@@ -733,16 +928,53 @@ fn migrate_uninstall_schema(db: &Connection) -> CatalogResult<()> {
     Ok(())
 }
 
-fn installed(db: &Connection, id: &str) -> CatalogResult<InstalledPackage> {
-    let (bytes, content_hash, source, enabled, state): (Vec<u8>, String, String, bool, String) = db.query_row(
-        "SELECT manifest, content_hash, source, enabled, state FROM installations WHERE plugin_id = ?1",
-        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    ).optional()?.ok_or("找不到指定插件")?;
+// Read just the action data affected by an edit. Reuse the installation
+// reader's compatibility rules, without opening settings or other plugins.
+pub(crate) struct ActionConfigs {
+    configs: BTreeMap<String, Value>,
+    unavailable_configs: BTreeMap<String, UnavailableConfig>,
+    named_configs: Arc<Vec<NamedConfig>>,
+}
+
+impl ActionConfigs {
+    pub(crate) fn apply_to(self, package: &mut InstalledPackage) {
+        package.configs = self.configs;
+        package.unavailable_configs = self.unavailable_configs;
+        // Panel and desktop route invalidation use Arc identity.
+        if package.named_configs != self.named_configs {
+            package.named_configs = self.named_configs;
+        }
+    }
+}
+
+fn config_owner(db: &Connection, id: &str) -> CatalogResult<(Manifest, String, String)> {
+    let (bytes, hash, source): (Vec<u8>, String, String) = db
+        .query_row(
+            "SELECT manifest,content_hash,source FROM installations WHERE plugin_id = ?1 AND state = 'installed'",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or("插件未安装或正在卸载")?;
     let manifest = Manifest::parse(&bytes)?;
     if manifest.plugin_id != id {
         return Err("插件登记身份与 Manifest 不一致".into());
     }
-    let mut named_configs = panel::named_configs(db, &manifest)?;
+    Ok((manifest, hash, source))
+}
+
+fn commit_configs(
+    tx: rusqlite::Transaction<'_>,
+    manifest: &Manifest,
+) -> CatalogResult<ActionConfigs> {
+    let result = action_configs(&tx, manifest)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn action_configs(db: &Connection, manifest: &Manifest) -> CatalogResult<ActionConfigs> {
+    let id = &manifest.plugin_id;
+    let mut named_configs = panel::named_configs(db, manifest)?;
     let mut configs = BTreeMap::new();
     let mut unavailable_configs = BTreeMap::new();
     let mut query = db.prepare(
@@ -775,6 +1007,27 @@ fn installed(db: &Connection, id: &str) -> CatalogResult<InstalledPackage> {
             }
         }
     }
+    Ok(ActionConfigs {
+        configs,
+        unavailable_configs,
+        named_configs: Arc::new(named_configs),
+    })
+}
+
+fn installed(db: &Connection, id: &str) -> CatalogResult<InstalledPackage> {
+    let (bytes, content_hash, source, enabled, state): (Vec<u8>, String, String, bool, String) = db.query_row(
+        "SELECT manifest, content_hash, source, enabled, state FROM installations WHERE plugin_id = ?1",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).optional()?.ok_or("找不到指定插件")?;
+    let manifest = Manifest::parse(&bytes)?;
+    if manifest.plugin_id != id {
+        return Err("插件登记身份与 Manifest 不一致".into());
+    }
+    let ActionConfigs {
+        configs,
+        unavailable_configs,
+        named_configs,
+    } = action_configs(db, &manifest)?;
     let (settings, unavailable_settings, saved_secrets) = governance::settings(db, &manifest)?;
     Ok(InstalledPackage {
         manifest,
@@ -783,7 +1036,7 @@ fn installed(db: &Connection, id: &str) -> CatalogResult<InstalledPackage> {
         enabled,
         configs,
         unavailable_configs,
-        named_configs: Arc::new(named_configs),
+        named_configs,
         settings,
         unavailable_settings,
         saved_secrets,

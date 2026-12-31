@@ -1,4 +1,7 @@
-use super::{Binding, parse_chord, parse_key};
+mod blacklist;
+
+use super::{Binding, KeyUse, parse_key};
+pub(crate) use blacklist::{AppRule, BlacklistChange, BlacklistField, BlockedEntries};
 use gpui_kit::{KeybindingKeystroke, Keystroke, OperatingSystem};
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
@@ -45,7 +48,7 @@ impl Navigation {
             Self::Close => "close",
         }
     }
-    fn default_key(self) -> &'static str {
+    pub(crate) fn default_key(self) -> &'static str {
         match self {
             Self::Focus => "Ctrl+Space",
             Self::Previous => "Up",
@@ -84,7 +87,14 @@ impl HomeOrder {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub panel_key: String,
+    pub app_blacklist: BTreeMap<String, AppRule>,
     pub wheel_threshold: Option<u16>,
+    pub elevated_wheel: bool,
+    pub wheel_skip_injected: bool,
+    pub selection_copy: bool,
+    // Previous versions exposed editable navigation. Keep those rows intact
+    // for older installations, but activate only the overrides still needed.
+    legacy_keys: BTreeMap<Navigation, String>,
     keys: BTreeMap<Navigation, String>,
     pub close_mode: CloseMode,
     pub close_on_blur: bool,
@@ -94,7 +104,12 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             panel_key: "Ctrl+Alt+Space".into(),
+            app_blacklist: BTreeMap::new(),
             wheel_threshold: None,
+            elevated_wheel: false,
+            wheel_skip_injected: false,
+            selection_copy: false,
+            legacy_keys: BTreeMap::new(),
             keys: BTreeMap::new(),
             close_mode: CloseMode::Tray,
             close_on_blur: true,
@@ -109,6 +124,36 @@ fn is_search_input(chord: &str) -> bool {
 }
 
 impl Preferences {
+    pub(crate) fn resolve_navigation(&mut self, bindings: &[Binding]) {
+        self.keys.clear();
+        // A legacy global chord can own a new default. Follow displaced
+        // defaults too, e.g. when an old Focus key was itself the Menu key.
+        // At most six overrides can be added. Never rewrite stored bindings.
+        let global =
+            |key: &str| self.panel_key == key || bindings.iter().any(|binding| binding.key == key);
+        loop {
+            let before = self.keys.len();
+            for (&nav, old) in &self.legacy_keys {
+                if self.keys.contains_key(&nav)
+                    || old == nav.default_key()
+                    || is_search_input(old)
+                    || global(old)
+                    || self.keys.values().any(|key| key == old)
+                {
+                    continue;
+                }
+                if global(nav.default_key())
+                    || self.keys.values().any(|key| key == nav.default_key())
+                {
+                    self.keys.insert(nav, old.clone());
+                }
+            }
+            if self.keys.len() == before {
+                break;
+            }
+        }
+    }
+
     pub(crate) fn nav_key(&self, nav: Navigation) -> &str {
         self.keys
             .get(&nav)
@@ -136,7 +181,7 @@ impl Preferences {
         })
     }
     pub(crate) fn validate_plugin_chord(&self, key: &str) -> Result<String, String> {
-        let (key, _, _) = parse_chord(key)?;
+        let (key, _, _) = parse_key(key, KeyUse::Action)?;
         if key == self.panel_key {
             return Err(format!(
                 lesportal_ui::zh!("navigation.openConflict"),
@@ -145,7 +190,7 @@ impl Preferences {
         }
         if let Some(n) = Navigation::ALL
             .into_iter()
-            .find(|&n| self.nav_key(n) == key)
+            .find(|&n| self.nav_key(n) == key || n.default_key() == key)
         {
             return Err(format!(
                 lesportal_ui::zh!("navigation.navigationConflict"),
@@ -159,9 +204,11 @@ impl Preferences {
 
 #[derive(Clone)]
 pub(crate) enum Change {
-    WheelThreshold(Option<u16>),
     PanelKey(String),
-    Navigation(Navigation, String),
+    AppBlacklist(BTreeMap<String, AppRule>),
+    ElevatedWheel(bool),
+    WheelSkipInjected(bool),
+    SelectionCopy(bool),
     CloseMode(CloseMode),
     Blur(bool),
     HomeOrder(HomeOrder),
@@ -176,12 +223,21 @@ pub(crate) fn migrate(db: &Connection) -> rusqlite::Result<()> {
 pub(crate) fn load_preferences(db: &Connection) -> rusqlite::Result<Preferences> {
     let mut prefs = Preferences::default();
     let mut stmt = db.prepare("SELECT name,value FROM desktop_preferences")?;
-    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (name, value) = row?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        if name == "app_blacklist" {
+            prefs.app_blacklist = blacklist::decode(row.get(1));
+            continue;
+        }
+        let value: String = row.get(1)?;
         match name.as_str() {
             "wheel_drag_dip" => {
                 prefs.wheel_threshold = value.parse().ok().filter(|n| (1..=128).contains(n));
             }
+            "elevated_wheel" => prefs.elevated_wheel = value == "true",
+            "wheel_skip_injected" => prefs.wheel_skip_injected = value == "true",
+            "selection_copy" => prefs.selection_copy = value == "true",
             "panel" => prefs.panel_key = value,
             "main_close" => {
                 prefs.close_mode = match value.as_str() {
@@ -199,12 +255,15 @@ pub(crate) fn load_preferences(db: &Connection) -> rusqlite::Result<Preferences>
                 }
             }
             other => {
-                if let Some(nav) = Navigation::ALL.into_iter().find(|n| n.setting() == other) {
-                    prefs.keys.insert(nav, value);
+                if let Some(nav) = Navigation::ALL.into_iter().find(|n| n.setting() == other)
+                    && let Ok((key, _, _)) = parse_key(&value, KeyUse::Navigation)
+                {
+                    prefs.legacy_keys.insert(nav, key);
                 }
             }
         }
     }
+    prefs.resolve_navigation(&[]);
     Ok(prefs)
 }
 
@@ -216,14 +275,12 @@ pub(crate) fn probe_system_chord(mods: u32, vk: u32) -> Result<(), String> {
     let hwnd = std::ptr::null_mut();
     if unsafe { RegisterHotKey(hwnd, 1, mods, vk) } == 0 {
         let error = std::io::Error::last_os_error();
-        crate::plugin_process::host_log(format_args!(
-            "event=shortcut_registration_probe_failed win32={:?}",
-            error.raw_os_error()
-        ));
-        return Err(format!(
-            lesportal_ui::zh!("navigation.systemConflict"),
-            error
-        ));
+        crate::platform_log::record(
+            "shortcut_registration_probe_failed",
+            None,
+            error.raw_os_error(),
+        );
+        return Err(lesportal_ui::zh!("navigation.systemConflict").into());
     }
     unsafe {
         UnregisterHotKey(hwnd, 1);
@@ -236,17 +293,11 @@ pub(crate) fn save_change(
     change: Change,
     bindings: &[Binding],
 ) -> Result<(), String> {
-    let prefs = load_preferences(db).map_err(|e| e.to_string())?;
     let (name, value) = match change {
-        Change::WheelThreshold(Some(n)) if !(1..=128).contains(&n) => {
-            return Err(lesportal_ui::zh!("wheel.runtime.threshold").into());
-        }
-        Change::WheelThreshold(value) => (
-            "wheel_drag_dip",
-            value
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "system".into()),
-        ),
+        Change::AppBlacklist(rules) => ("app_blacklist", blacklist::encode(&rules)?),
+        Change::ElevatedWheel(enabled) => ("elevated_wheel", enabled.to_string()),
+        Change::WheelSkipInjected(skip) => ("wheel_skip_injected", skip.to_string()),
+        Change::SelectionCopy(enabled) => ("selection_copy", enabled.to_string()),
         Change::CloseMode(m) => (
             "main_close",
             match m {
@@ -266,31 +317,22 @@ pub(crate) fn save_change(
             }
             .to_owned(),
         ),
-        Change::PanelKey(_) | Change::Navigation(_, _) => {
-            let (name, nav, parsed) = match &change {
-                Change::Navigation(n, raw) => (n.setting(), Some(*n), parse_key(raw)),
-                Change::PanelKey(raw) => ("panel", None, parse_chord(raw)),
-                _ => unreachable!(),
-            };
-            let (key, mods, vk) = parsed?;
-            if nav.is_some() && is_search_input(&key) {
-                return Err(lesportal_ui::zh!("navigation.printableKey").into());
-            }
-            if nav.map(|n| prefs.nav_key(n)).unwrap_or(&prefs.panel_key) == key {
+        Change::PanelKey(raw) => {
+            let mut prefs = load_preferences(db).map_err(|e| e.to_string())?;
+            prefs.resolve_navigation(bindings);
+            let (key, mods, vk) = parse_key(&raw, KeyUse::Panel)?;
+            if prefs.panel_key == key {
                 return Ok(());
             }
-            if let Some(b) = bindings.iter().find(|b| b.key == key) {
+            if bindings.iter().any(|binding| binding.key == key) {
                 return Err(format!(
-                    lesportal_ui::zh!("navigation.pluginConflict"),
-                    b.plugin,
-                    b.action,
+                    lesportal_ui::zh!("desktop.panelConflict"),
                     key = key
                 ));
             }
-            if prefs.panel_key == key
-                || Navigation::ALL
-                    .into_iter()
-                    .any(|n| Some(n) != nav && prefs.nav_key(n) == key)
+            if Navigation::ALL
+                .into_iter()
+                .any(|n| prefs.nav_key(n) == key || n.default_key() == key)
             {
                 return Err(format!(
                     lesportal_ui::zh!("navigation.hostConflict"),
@@ -298,7 +340,7 @@ pub(crate) fn save_change(
                 ));
             }
             probe_system_chord(mods, vk)?;
-            (name, key)
+            ("panel", key)
         }
     };
     db.execute("INSERT INTO desktop_preferences(name,value) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",params![name,value]).map_err(|e|e.to_string())?;
@@ -311,7 +353,7 @@ mod tests {
 
     #[test]
     fn desktop_policy_round_trip_and_navigation_conflicts() {
-        // Unmodified navigation keys and rejected collisions never call RegisterHotKey.
+        // Rejected collisions never call RegisterHotKey.
         let mut db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
         let baseline = load_preferences(&db).unwrap();
@@ -325,28 +367,12 @@ mod tests {
             ),
             Some(Navigation::Submit)
         );
-        save_change(
-            &mut db,
-            Change::Navigation(Navigation::Submit, "F6".into()),
-            &[],
+        db.execute(
+            "INSERT INTO desktop_preferences VALUES ('submit', 'F6')",
+            [],
         )
         .unwrap();
-        assert!(
-            save_change(
-                &mut db,
-                Change::Navigation(Navigation::Menu, "F6".into()),
-                &[]
-            )
-            .is_err()
-        );
-        assert!(
-            save_change(
-                &mut db,
-                Change::Navigation(Navigation::Menu, "a".into()),
-                &[]
-            )
-            .is_err()
-        );
+        assert!(save_change(&mut db, Change::PanelKey("Alt+Enter".into()), &[]).is_err());
         assert!(save_change(&mut db, Change::PanelKey("Alt+F4".into()), &[]).is_err());
         save_change(&mut db, Change::CloseMode(CloseMode::Minimize), &[]).unwrap();
         save_change(&mut db, Change::Blur(false), &[]).unwrap();
@@ -357,15 +383,16 @@ mod tests {
                 &Keystroke::parse("enter").unwrap(),
                 KeybindingKeystroke::from_keystroke
             ),
-            None
+            Some(Navigation::Submit)
         );
         assert_eq!(
             reloaded.navigation(
                 &Keystroke::parse("f6").unwrap(),
                 KeybindingKeystroke::from_keystroke
             ),
-            Some(Navigation::Submit)
+            None
         );
+        assert_eq!(reloaded.legacy_keys[&Navigation::Submit], "F6");
         assert_eq!(
             reloaded.nav_key(Navigation::Menu),
             baseline.nav_key(Navigation::Menu)
@@ -377,8 +404,43 @@ mod tests {
     }
 
     #[test]
-    fn shifted_search_characters_cannot_be_bound_or_intercepted() {
-        let mut db = Connection::open_in_memory().unwrap();
+    fn legacy_global_conflicts_keep_only_displaced_navigation_until_unbound() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO desktop_preferences VALUES
+                ('focus', 'Alt+Enter'), ('menu', 'F6'), ('submit', 'F7')",
+        )
+        .unwrap();
+        let mut prefs = load_preferences(&db).unwrap();
+        let binding = Binding {
+            plugin: "example".into(),
+            action: "run".into(),
+            contract: "1".into(),
+            key: "Ctrl+Space".into(),
+            config: None,
+            use_saved: false,
+        };
+        prefs.resolve_navigation(&[binding]);
+        assert_eq!(prefs.nav_key(Navigation::Focus), "Alt+Enter");
+        assert_eq!(prefs.nav_key(Navigation::Menu), "F6");
+        assert_eq!(prefs.nav_key(Navigation::Submit), "Enter");
+        prefs.resolve_navigation(&[]);
+        assert_eq!(prefs.nav_key(Navigation::Focus), "Ctrl+Space");
+        assert_eq!(prefs.nav_key(Navigation::Menu), "Alt+Enter");
+        db.execute(
+            "INSERT INTO desktop_preferences VALUES ('panel', 'Alt+Enter')",
+            [],
+        )
+        .unwrap();
+        let prefs = load_preferences(&db).unwrap();
+        assert_eq!(prefs.nav_key(Navigation::Menu), "F6");
+        assert_eq!(prefs.nav_key(Navigation::Focus), "Ctrl+Space");
+    }
+
+    #[test]
+    fn shifted_search_characters_cannot_be_intercepted() {
+        let db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
         for (saved, event) in [
             ("Shift+A", "shift-a"),
@@ -400,15 +462,7 @@ mod tests {
                 None,
                 "{saved}"
             );
-            assert!(
-                save_change(
-                    &mut db,
-                    Change::Navigation(Navigation::Submit, saved.into()),
-                    &[]
-                )
-                .is_err(),
-                "{saved}"
-            );
+            assert_eq!(prefs.nav_key(Navigation::Submit), "Enter");
         }
     }
 

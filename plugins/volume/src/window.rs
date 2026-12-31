@@ -54,7 +54,10 @@ pub enum Event {
     Confirmed(String),
     Abort(String),
     Dismiss(String),
-    Inspect(String),
+    Inspect {
+        id: String,
+        refresh_audio: bool,
+    },
     Quit,
 }
 pub enum Reply {
@@ -72,7 +75,6 @@ struct Popup {
     view: Entity<MixerView>,
     hwnd: u64,
     host: u32,
-    anchor: Anchor,
     height: f32,
     guard_until: Instant,
     behind_panel: bool,
@@ -83,50 +85,45 @@ struct Popup {
 }
 
 impl Popup {
-    fn open(
+    async fn open(
         call: Call,
         host: u32,
         anchor: Anchor,
         local: &async_channel::Sender<Event>,
         cx: &mut AsyncApp,
-    ) -> Result<Self, Fault> {
+    ) -> Result<Option<Self>, Fault> {
         let id = &call.id;
-        let (window, view, hwnd, height, keys) = cx
-            .update(|cx| -> gpui_kit::Result<_> {
-                let options = WindowOptions {
-                    window_bounds: Some(WindowBounds::centered(
-                        size(px(placement::WIDTH), px(180.)),
-                        cx,
-                    )),
-                    show: false,
-                    focus: false,
-                    titlebar: None,
-                    kind: WindowKind::PopUp,
-                    is_resizable: false,
-                    is_minimizable: false,
-                    window_background: lesportal_ui::window_background(),
-                    ..Default::default()
-                };
-                let (window, view) = gpui_kit::open_window(options, cx, |w, cx| {
-                    let (id, local) = (id.clone(), local.clone());
-                    w.on_window_should_close(cx, move |_, _| {
-                        let _ = local.try_send(Event::Dismiss(id.clone()));
-                        false
-                    });
-                    cx.new(|cx| MixerView::new(call.id.clone(), w, cx))
-                })?;
+        let opening = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    None,
+                    size(px(placement::WIDTH), px(180.)),
+                    cx,
+                )),
+                show: false,
+                focus: false,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            };
+            let (id, local) = (id.clone(), local.clone());
+            lesportal_ui::open_floating_window("音量混音器", options, cx, move |w, cx| {
+                let dismiss = id.clone();
+                let queue = local.clone();
+                w.on_window_should_close(cx, move |_, _| {
+                    let _ = local.try_send(Event::Dismiss(dismiss.clone()));
+                    false
+                });
+                cx.new(|cx| MixerView::new(id, queue, w, cx))
+            })
+        });
+        let (window, view, hwnd) = opening
+            .await
+            .and_then(|(window, view)| {
                 let hwnd =
                     window.update(cx, |_, w, _| lesportal_ui::foreground_window_handle(w))?;
-                let height = view.read(cx).preferred_height();
-                let (id, local) = (id.clone(), local.clone());
-                let keys = cx.intercept_keystrokes(move |event, w, cx| {
-                    if w.window_handle() == window && event.keystroke.key == "escape" {
-                        let _ = local.try_send(Event::Dismiss(id.clone()));
-                        cx.stop_propagation();
-                        w.prevent_default();
-                    }
-                });
-                Ok((window, view, hwnd, height, keys))
+                Ok((window, view, hwnd))
             })
             .map_err(|err| {
                 (
@@ -136,9 +133,24 @@ impl Popup {
                         .map(|n| n as u32),
                 )
             })?;
+        if !call.live() {
+            let _ = window.update(cx, |_, w, _| w.remove_window());
+            return Ok(None);
+        }
+        let (height, keys) = cx.update(|cx| {
+            let (id, local) = (id.clone(), local.clone());
+            let keys = cx.intercept_keystrokes(move |event, w, cx| {
+                if w.window_handle() == window && event.keystroke.key == "escape" {
+                    let _ = local.try_send(Event::Dismiss(id.clone()));
+                    cx.stop_propagation();
+                    w.prevent_default();
+                }
+            });
+            (view.read(cx).preferred_height(), keys)
+        });
         // SetWindowPos and SetForegroundWindow synchronously send native messages;
         // never hold a GPUI App or Window update during either call.
-        let reveal = anchor.place(hwnd, height, true).and_then(|_| {
+        let reveal = anchor.show(hwnd, height).and_then(|_| {
             if call.confirmed {
                 lesportal_ui::request_window_foreground(hwnd, placement::foreground())
                     .map_err(|code| ("WINDOW_ACTIVATE", code))?;
@@ -160,23 +172,32 @@ impl Popup {
             .ok();
         let (id, queue) = (id.clone(), local.clone());
         let inspection = cx.spawn(async move |cx| {
+            let mut refresh_audio = false;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(125))
                     .await;
-                if queue.send(Event::Inspect(id.clone())).await.is_err() {
+                // Inspect focus every 125 ms and sample sessions every 250 ms.
+                if queue
+                    .send(Event::Inspect {
+                        id: id.clone(),
+                        refresh_audio,
+                    })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
+                refresh_audio = !refresh_audio;
             }
         });
-        Ok(Self {
+        Ok(Some(Self {
             owner: call,
             toggle_off: None,
             window,
             view,
             hwnd,
             host,
-            anchor,
             height,
             _inspection: inspection,
             _keys: keys,
@@ -184,14 +205,26 @@ impl Popup {
             dismiss_requested: false,
             outside,
             guard_until: Instant::now() + Duration::from_millis(250),
-        })
+        }))
     }
 
-    fn inspect(&mut self, cx: &AsyncApp) -> Result<bool, Fault> {
-        let height = cx.update(|cx| self.view.read(cx).preferred_height());
-        if height != self.height {
-            self.anchor.place(self.hwnd, height, false)?;
-            self.height = height;
+    fn inspect(&mut self, refresh_audio: bool, cx: &mut AsyncApp) -> Result<bool, Fault> {
+        if refresh_audio {
+            let height = self
+                .window
+                .update(cx, |_, w, cx| {
+                    self.view.update(cx, |view, cx| {
+                        view.refresh(w, cx);
+                        view.preferred_height()
+                    })
+                })
+                .map_err(|_| ("WINDOW_REFRESH", None))?;
+            // Apply the matching height in this same turn, after releasing
+            // the GPUI borrow and before yielding to the next frame.
+            if height != self.height {
+                Anchor::resize(self.hwnd, height)?;
+                self.height = height;
+            }
         }
         if self.outside.as_ref().is_some_and(outside::Watch::clicked) {
             self.dismiss_requested = true;
@@ -240,7 +273,7 @@ impl Popup {
     }
 }
 
-fn event_loop(
+async fn event_loop(
     open: &mut Option<Popup>,
     event: Event,
     local: &async_channel::Sender<Event>,
@@ -262,13 +295,18 @@ fn event_loop(
                     let _ = replies.send(Reply::Ready(id, popup.hwnd));
                 }
             } else {
-                match anchor.and_then(|a| Popup::open(call, host, a, local, cx)) {
-                    Ok(popup) => {
+                let result = match anchor {
+                    Ok(anchor) => Popup::open(call, host, anchor, local, cx).await,
+                    Err(fault) => Err(fault),
+                };
+                match result {
+                    Ok(Some(popup)) => {
                         if !popup.owner.confirmed {
                             let _ = replies.send(Reply::Ready(id, popup.hwnd));
                         }
                         *open = Some(popup);
                     }
+                    Ok(None) => {}
                     Err(fault) => {
                         let _ = replies.send(Reply::Failed(id, fault));
                     }
@@ -325,12 +363,14 @@ fn event_loop(
                 }
             }
         }
-        Event::Inspect(id) => {
+        Event::Inspect { id, refresh_audio } => {
             if let Some(popup) = open.as_mut().filter(|p| p.owner.id == id) {
-                close = popup.inspect(cx).unwrap_or_else(|(step, code)| {
-                    let _ = replies.send(Reply::Failed(id, (step, code)));
-                    true
-                });
+                close = popup
+                    .inspect(refresh_audio, cx)
+                    .unwrap_or_else(|(step, code)| {
+                        let _ = replies.send(Reply::Failed(id, (step, code)));
+                        true
+                    });
             }
         }
         _ => {}
@@ -359,12 +399,12 @@ pub fn run(
             lesportal_ui::when_appearance_ready(path, cx, move |cx| {
                 cx.spawn(async move |cx| {
                     let mut open = None;
-                    event_loop(&mut open, first, &local, &replies, cx);
+                    event_loop(&mut open, first, &local, &replies, cx).await;
                     while let Ok(event) = rx.recv().await {
                         if matches!(event, Event::Quit) {
                             break;
                         }
-                        event_loop(&mut open, event, &local, &replies, cx);
+                        event_loop(&mut open, event, &local, &replies, cx).await;
                     }
                     if let Some(popup) = open {
                         popup.close(&replies, cx);

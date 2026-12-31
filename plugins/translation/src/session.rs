@@ -2,9 +2,9 @@ mod diagnostics;
 mod lookup;
 
 use crate::{
-    bridge::{Source, UiAction, UiEvent},
+    bridge::{RequestError, Source, UiAction, UiEvent},
+    http::LookupError,
     translation::{self, Direction},
-    youdao,
 };
 use async_channel::Sender;
 use lesportal_protocol::{
@@ -28,6 +28,10 @@ use std::{
     time::Duration,
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
+
+pub(crate) fn record_ui_failure(execution: &str, step: &'static str, system_code: Option<u32>) {
+    diagnostics::record(Some(execution), None, step, step, system_code);
+}
 
 fn setting(key: &str) -> io::Result<String> {
     env::var(key).map_err(io::Error::other)
@@ -76,8 +80,9 @@ struct AiRequest {
 }
 
 struct LookupRequest {
+    provider: Source,
     ui_id: u64,
-    task: JoinHandle<Result<youdao::LookupResult, youdao::LookupError>>,
+    task: JoinHandle<Result<String, LookupError>>,
 }
 
 // This execution only raises the existing window. Ongoing work stays with its owner.
@@ -110,7 +115,7 @@ struct Session<'a> {
     window: Option<Window>,
     refocus: Option<Refocus>,
     ai_request: Option<AiRequest>,
-    lookup_request: Option<LookupRequest>,
+    lookup_requests: Vec<LookupRequest>,
     lookup_runtime: Option<Runtime>,
     sequence: u64,
     completed: VecDeque<String>,
@@ -118,7 +123,7 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     fn connect(events: &'a Sender<UiEvent>, actions: mpsc::Receiver<UiAction>) -> io::Result<Self> {
-        let manifest = Manifest::parse(include_bytes!("../package/manifest.json"))?;
+        let manifest = Manifest::parse_embedded(include_bytes!("../package/manifest.json"))?;
         let host = setting("LESPORTAL_HOST_PID")?
             .parse()
             .map_err(io::Error::other)?;
@@ -135,7 +140,7 @@ impl<'a> Session<'a> {
             window: None,
             refocus: None,
             ai_request: None,
-            lookup_request: None,
+            lookup_requests: Vec::new(),
             lookup_runtime: None,
             sequence: 0,
             completed: VecDeque::new(),
@@ -197,7 +202,7 @@ impl<'a> Session<'a> {
         &mut self,
         execution: &str,
         child: Option<&str>,
-        step: &'static str,
+        step: &str,
         code: &str,
         system: Option<u32>,
     ) -> io::Result<()> {
@@ -236,12 +241,11 @@ impl<'a> Session<'a> {
                     })?;
                 }
             }
-            Source::Youdao => {
-                if let Some(active) = self
-                    .lookup_request
-                    .take_if(|active| ui_id.is_none_or(|id| id == active.ui_id))
-                {
-                    active.task.abort();
+            _ => {
+                if let Some(index) = self.lookup_requests.iter().position(|active| {
+                    active.provider == provider && ui_id.is_none_or(|id| id == active.ui_id)
+                }) {
+                    self.lookup_requests.swap_remove(index).task.abort();
                 }
             }
         }
@@ -249,7 +253,9 @@ impl<'a> Session<'a> {
     }
 
     fn cancel_all(&mut self) -> io::Result<()> {
-        self.cancel_request(Source::Youdao, None)?;
+        for active in self.lookup_requests.drain(..) {
+            active.task.abort();
+        }
         self.cancel_request(Source::Ai, None)
     }
 
@@ -258,7 +264,7 @@ impl<'a> Session<'a> {
         &mut self,
         id: String,
         action_id: String,
-        parameters: Value,
+        mut parameters: Value,
         handoff: bool,
     ) -> io::Result<()> {
         if self.completed.contains(&id)
@@ -267,26 +273,23 @@ impl<'a> Session<'a> {
         {
             return Ok(());
         }
-        let source = self
+        if !self
             .manifest
             .actions
             .iter()
-            .find(|a| a.action_id == action_id)
-            .filter(|a| a.input.validate(&parameters).is_ok())
-            .and_then(|a| Source::for_action(&a.action_id));
-        let Some(source) = source else {
+            .any(|a| a.action_id == action_id && a.input.validate(&parameters).is_ok())
+        {
             self.diagnostic(&id, None, "OPEN_INPUT", "INPUT_INVALID", None)?;
             self.remember(id.clone());
             return self.error(id, "INPUT_INVALID");
-        };
+        }
         self.send(Message::Accepted {
             execution_id: id.clone(),
         })?;
-        let text = parameters
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
+        let text = match parameters.get_mut("text").map(Value::take) {
+            Some(Value::String(text)) if !text.trim().is_empty() => Some(text),
+            _ => None,
+        };
         self.supersede_refocus()?;
         if text.is_none() && self.window.is_some() {
             self.refocus = Some(Refocus {
@@ -315,7 +318,6 @@ impl<'a> Session<'a> {
         });
         self.ui(UiEvent::Open {
             execution: id,
-            source,
             text,
             handoff,
         })
@@ -419,7 +421,7 @@ impl<'a> Session<'a> {
     ) -> io::Result<()> {
         self.sequence += 1;
         let wire_id = format!("translation-{}", self.sequence);
-        let start = translation::messages(&source, direction)
+        let start = translation::messages(source, direction)
             .map_err(|error| (error.code().to_owned(), error.message()))
             .and_then(|messages| {
                 ai_chat_start(
@@ -451,7 +453,7 @@ impl<'a> Session<'a> {
                 self.ui(UiEvent::Translated {
                     execution: id,
                     request: number,
-                    result: Err(text.into()),
+                    result: Err(RequestError::ai(text, &code)),
                 })?;
             }
         }
@@ -485,15 +487,14 @@ impl<'a> Session<'a> {
                         error.code(),
                         None,
                     )?;
-                    Err(error.message().to_owned())
+                    Err(RequestError::new(error.message(), false))
                 }
             },
             Err(error) => {
                 self.diagnostic(&id, error.execution_id(), "AI_CHAT", error.code(), None)?;
-                Err(format!(
-                    "{}（{}）",
+                Err(RequestError::ai(
                     diagnostics::ai_message(error.code()),
-                    error.code()
+                    error.code(),
                 ))
             }
         };
@@ -539,7 +540,7 @@ impl<'a> Session<'a> {
                 self.cancel_request(provider, None)?;
                 match provider {
                     Source::Ai => self.start_ai(execution, request, source, direction),
-                    Source::Youdao => self.start_lookup(execution, request, source),
+                    _ => self.start_lookup(execution, request, provider, source, direction),
                 }
             }
             UiAction::CancelRequest {
@@ -568,6 +569,7 @@ impl<'a> Session<'a> {
     fn serve(&mut self) -> io::Result<()> {
         let mode = setting("LESPORTAL_START_MODE")?;
         let mut active = mode == "normal";
+        let diagnostics = self.features.iter().any(|f| f == "diagnostics.events");
         loop {
             // With no window there is no UI work until the next Host invocation.
             let mut idle = self.window.is_none();
@@ -687,6 +689,15 @@ impl<'a> Session<'a> {
                 }
             }
             self.advance_lookup()?;
+            if active && diagnostics {
+                while let Some(code) = lesportal_ui::design::take_ui_diagnostic() {
+                    self.send(Message::Diagnostic {
+                        level: "warn".into(),
+                        code,
+                        execution_id: None,
+                    })?;
+                }
+            }
             if self.window.is_some() {
                 thread::sleep(Duration::from_millis(8));
             }

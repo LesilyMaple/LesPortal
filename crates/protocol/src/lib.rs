@@ -1,4 +1,5 @@
 mod app_chord;
+pub mod clipboard;
 mod json;
 mod manifest;
 pub mod package;
@@ -15,38 +16,51 @@ use serde_json::Value;
 pub use app_chord::AppChord;
 pub use manifest::{
     ActionDefinition, ActionEntrypoint, Capability, Dependency, ForegroundChord, ForegroundMode,
-    ForegroundWindow, Manifest, PluginSetting, Publisher, WindowDefinition,
+    ForegroundWindow, Manifest, PluginSetting, Publisher, WindowDefinition, github_repository,
 };
 pub use schema::Schema;
 
 pub const HOST_API: &str = "0.1.0";
 pub const SCRIPT_CATALOG: &str = "scriptActions.catalog";
 pub const SCRIPT_CHORD: &str = "scriptActions.foregroundChord.v1";
+pub const SCRIPT_SYSTEM_KEYS: &str = "scriptActions.systemKeys.v1";
+pub const SCRIPT_ICONS: &str = "scriptActions.icons.v1";
+pub const SCRIPT_ICON_STYLE: &str = "scriptActions.iconStyle.v1";
 pub const SCRIPT_PLUGIN: &str = "org.lesportal.script-actions";
 pub const SCRIPT_RUN: &str = "script-actions.run";
 pub const SCRIPT_MANAGE: &str = "script-actions.manage";
 pub const MAX_SCRIPT_ITEMS: usize = 1024;
 pub const FOREGROUND_HANDOFF: &str = "windows.foregroundHandoff";
 pub const FOREGROUND_CHORD: &str = "input.foregroundChord";
+pub const FOREGROUND_TOPMOST: &str = "windows.foregroundTopmost";
 pub const PALETTE_TEXT_INPUT: &str = "palette.textInput";
 pub const AI_CAPABILITY: &str = "ai.chat";
 pub const AI_STREAM: &str = "ai.chat.stream";
-pub const AI_PROVIDER_FEATURE: &str = "ai.provider";
-pub const AI_PROVIDER: &str = "lesportal.ai.provider";
-pub const AI_CHAT_ACTION: &str = "ai.provider.chat";
-pub const AI_MODELS_ACTION: &str = "ai.provider.models";
-pub const AI_VERIFY_ACTION: &str = "ai.provider.verify";
+pub const TRANSLATION_PLUGIN: &str = "org.lesportal.translation";
+pub const TRANSLATION_SOURCES: &str = "translation.sources.v1";
+pub const TRANSLATION_UAPI: &str = "translation.sources.uapi.v1";
+// The Host must understand all three opt-in sources before the plugin can use them.
+pub const TRANSLATION_EXTRA: &str = "translation.sources.extra.v1";
+// Require a Host that can edit the public plugin's separate preference file.
+pub const TRANSLATION_PUBLIC: &str = "translation.sources.public.v1";
 pub const FEATURES: &[&str] = &[
+    TRANSLATION_SOURCES,
+    TRANSLATION_UAPI,
+    TRANSLATION_EXTRA,
+    TRANSLATION_PUBLIC,
     SCRIPT_CATALOG,
     SCRIPT_CHORD,
+    SCRIPT_SYSTEM_KEYS,
+    SCRIPT_ICONS,
+    SCRIPT_ICON_STYLE,
     script_editor::FEATURE,
     AI_CAPABILITY,
     AI_STREAM,
-    AI_PROVIDER_FEATURE,
     "actions.invoke",
     "windows.open",
     FOREGROUND_HANDOFF,
     FOREGROUND_CHORD,
+    FOREGROUND_TOPMOST,
     PALETTE_TEXT_INPUT,
     "upgrade.prepare",
     "runtime.control",
@@ -54,6 +68,9 @@ pub const FEATURES: &[&str] = &[
     "actions.cancel",
     "desktop.interaction",
     "clipboard.paste",
+    clipboard::FEATURE,
+    clipboard::PRIVACY_FEATURE,
+    clipboard::SELECTION_GUARD,
     "storage.privateHistory",
     "publicAction.invoke",
     "settings.secret.read",
@@ -143,13 +160,27 @@ pub struct ScriptCatalogItem {
     pub script_id: String,
     pub name: String,
     pub revision: u64,
+    /// Presentation hint only. Never part of the arguments for a saved run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chord: Option<AppChord>,
+}
+
+pub fn is_script_source_icon(id: &str) -> bool {
+    matches!(
+        id,
+        "square-terminal" | "file-terminal" | "app-window" | "keyboard"
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Message {
+    #[serde(rename = "scriptActions.icons.data")]
+    ScriptIconData { part: script_editor::Part },
+    #[serde(rename = "scriptActions.icons.next")]
+    ScriptIconNext,
     #[serde(rename = "scriptActions.editor.mount")]
     ScriptEditorMount { owner: String, open: bool },
     #[serde(rename = "scriptActions.editor.data")]
@@ -205,18 +236,6 @@ pub enum Message {
     },
     #[serde(rename = "ai.chat.cancel")]
     AiChatCancel { request_id: String },
-    #[serde(rename = "ai.provider.open")]
-    AiProviderOpen { execution_id: String },
-    #[serde(rename = "ai.provider.config")]
-    AiProviderConfig {
-        execution_id: String,
-        base_url: Option<String>,
-        api_key: Option<String>,
-        model: Option<String>,
-        error: Option<String>,
-    },
-    #[serde(rename = "ai.provider.delta")]
-    AiProviderDelta { execution_id: String, text: String },
     #[serde(rename = "diagnostics.event")]
     Diagnostic {
         level: String,
@@ -316,6 +335,40 @@ pub enum Message {
         step: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         system_code: Option<u32>,
+    },
+    #[serde(rename = "windows.foregroundTopmost.request")]
+    ForegroundTopmostRequest { execution_id: String },
+    #[serde(rename = "windows.foregroundTopmost.result")]
+    ForegroundTopmostResult {
+        execution_id: String,
+        status: String,
+        step: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_code: Option<u32>,
+    },
+    #[serde(rename = "clipboard.selection.begin")]
+    ClipboardSelectionBegin {
+        request_id: u64,
+        source_pid: u32,
+        baseline: u32,
+    },
+    #[serde(rename = "clipboard.selection.ready")]
+    ClipboardSelectionReady { request_id: u64 },
+    #[serde(rename = "clipboard.selection.end")]
+    ClipboardSelectionEnd {
+        request_id: u64,
+        temporary: u32,
+        restored: u32,
+    },
+    #[serde(rename = "clipboard.settings.request")]
+    ClipboardSettingsRequest {
+        request_id: u64,
+        request: clipboard::ClipboardRequest,
+    },
+    #[serde(rename = "clipboard.settings.result")]
+    ClipboardSettingsResult {
+        request_id: u64,
+        result: Result<clipboard::ClipboardSettings, String>,
     },
     #[serde(rename = "clipboard.paste.request")]
     ClipboardPasteRequest {

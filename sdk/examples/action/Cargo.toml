@@ -1,9 +1,13 @@
 [package]
+build = "../../../crates/ui-lint/build/check.rs"
 name = "lesportal-sdk-action"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[build-dependencies]
+lesportal-ui-lint = { path = "../../../crates/ui-lint" }
 
 [dependencies]
 lesportal-sdk-runtime = { path = "../../runtime" }

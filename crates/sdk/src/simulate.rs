@@ -1,4 +1,5 @@
 use super::{checked, executable, invalid, limited, resources, write};
+use lesportal_protocol as protocol;
 use lesportal_protocol::{
     FEATURES, Frame, HOST_API, MAX_FRAME_BYTES, Manifest, Message,
     package::entry_path,
@@ -19,6 +20,35 @@ use uuid::Uuid;
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const RESULT: Duration = Duration::from_secs(30);
+
+// New Host features need an explicit headless behavior before the simulator offers them.
+const SIMULATED_FEATURES: &[&str] = &[
+    protocol::TRANSLATION_SOURCES,
+    protocol::TRANSLATION_UAPI,
+    protocol::TRANSLATION_EXTRA,
+    protocol::TRANSLATION_PUBLIC,
+    protocol::AI_CAPABILITY,
+    protocol::AI_STREAM,
+    "actions.invoke",
+    "windows.open",
+    protocol::FOREGROUND_HANDOFF,
+    protocol::FOREGROUND_CHORD,
+    protocol::FOREGROUND_TOPMOST,
+    protocol::PALETTE_TEXT_INPUT,
+    "upgrade.prepare",
+    "runtime.control",
+    "runtime.backgroundSettings",
+    "actions.cancel",
+    "desktop.interaction",
+    "clipboard.paste",
+    protocol::clipboard::FEATURE,
+    "storage.privateHistory",
+    "publicAction.invoke",
+    "settings.secret.read",
+    "capability.query",
+    "diagnostics.events",
+];
+
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
     fn drop(&mut self) {
@@ -58,18 +88,32 @@ pub(super) fn run(
         if manifest
             .required_features
             .iter()
-            .any(|f| f == lesportal_protocol::SCRIPT_CATALOG)
+            .any(|f| f == protocol::SCRIPT_CATALOG)
         {
             return Err(invalid(
                 "SCRIPT_CATALOG_UNAVAILABLE · SDK 模拟目录没有 Host 脚本库和交互授权，请从已启用的插件运行已保存脚本",
             ));
+        }
+        let offered: Vec<_> = FEATURES
+            .iter()
+            .copied()
+            .filter(|f| SIMULATED_FEATURES.contains(f))
+            .collect();
+        if let Some(feature) = manifest
+            .required_features
+            .iter()
+            .find(|f| !offered.contains(&f.as_str()))
+        {
+            return Err(invalid(format!(
+                "VERSION_INCOMPATIBLE · SDK 模拟器不支持必需特性 {feature}"
+            )));
         }
         let def = manifest
             .actions
             .iter()
             .find(|a| a.action_id == action && a.visibility == "public")
             .ok_or_else(|| invalid("ACTION_NOT_FOUND · 请选择已声明的公开动作"))?;
-        let parameters = lesportal_protocol::parse_json(&limited(input, MAX_FRAME_BYTES)?)?;
+        let parameters = protocol::parse_json(&limited(input, MAX_FRAME_BYTES)?)?;
         def.input
             .validate(&parameters)
             .map_err(|e| invalid(format!("INPUT_INVALID · {e}")))?;
@@ -159,11 +203,7 @@ pub(super) fn run(
             &mut pipe.until(deadline, &stopping),
             &send(Message::Hello {
                 host_api: HOST_API.to_owned(),
-                features: FEATURES
-                    .iter()
-                    .filter(|x| **x != lesportal_protocol::SCRIPT_CATALOG)
-                    .map(|x| x.to_string())
-                    .collect(),
+                features: offered.iter().map(|f| f.to_string()).collect(),
             }),
         )?;
         let receive = |deadline| -> io::Result<Message> {
@@ -171,7 +211,7 @@ pub(super) fn run(
             f.validate_session(&manifest.plugin_id, &runtime, 1)?;
             Ok(f.message)
         };
-        let features = validate_registration(&manifest, receive(deadline)?)?;
+        let features = validate_registration(&manifest, &offered, receive(deadline)?)?;
         writeln!(log, "event=registered execution_id={execution}")?;
         let stop_child = |child: &mut Child| -> io::Result<()> {
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -184,9 +224,7 @@ pub(super) fn run(
             }
             Ok(())
         };
-        if features
-            .iter()
-            .any(|f| f == lesportal_protocol::FOREGROUND_HANDOFF)
+        if features.iter().any(|f| f == protocol::FOREGROUND_HANDOFF)
             && manifest.foreground_window(action).is_some()
         {
             stop_child(&mut child.0)?;
@@ -264,8 +302,20 @@ pub(super) fn run(
                         system_code: None,
                     }
                 }
+                Message::ForegroundTopmostRequest { execution_id }
+                    if execution_id == execution && manifest.foreground_topmost(action) =>
+                {
+                    Message::ForegroundTopmostResult {
+                        execution_id,
+                        status: "cancelled".into(),
+                        step: "NO_DESKTOP".into(),
+                        system_code: None,
+                    }
+                }
                 Message::Cancelled { execution_id }
-                    if execution_id == execution && manifest.foreground_chord(action).is_some() =>
+                    if execution_id == execution
+                        && (manifest.foreground_chord(action).is_some()
+                            || manifest.foreground_topmost(action)) =>
                 {
                     break Err(invalid("ACTION_CANCELLED · 模拟器没有本次触发的前台窗口"));
                 }
@@ -317,6 +367,38 @@ pub(super) fn run(
                     Message::CapabilityProviders {
                         request_id,
                         providers: Vec::new(),
+                    }
+                }
+                Message::PublicInvoke {
+                    request_id, parent, ..
+                } if parent == execution
+                    && features.iter().any(|f| f == "publicAction.invoke")
+                    && (1..=128).contains(&request_id.len())
+                    && request_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+                {
+                    // Host checks caller permission before looking up the target. No other
+                    // plugins are loaded here, so there is never a child execution.
+                    let code = if manifest
+                        .requested_permissions
+                        .iter()
+                        .any(|p| p == "publicAction.invoke")
+                    {
+                        "ACTION_UNAVAILABLE"
+                    } else {
+                        "PERMISSION_DENIED"
+                    };
+                    writeln!(
+                        log,
+                        "event=public_action_rejected execution_id={execution} code={code}"
+                    )?;
+                    Message::PublicResult {
+                        request_id,
+                        parent,
+                        child: None,
+                        output: None,
+                        error: Some(code.into()),
                     }
                 }
                 Message::AiChatStart {
@@ -382,7 +464,11 @@ pub(super) fn run(
         }
     }
 }
-fn validate_registration(m: &Manifest, reply: Message) -> io::Result<Vec<String>> {
+fn validate_registration(
+    m: &Manifest,
+    offered: &[&str],
+    reply: Message,
+) -> io::Result<Vec<String>> {
     let Message::Register {
         version,
         actions,
@@ -397,8 +483,7 @@ fn validate_registration(m: &Manifest, reply: Message) -> io::Result<Vec<String>
         || !m.required_features.iter().all(|f| features.contains(f))
         || features.iter().any(|f| {
             !seen.insert(f)
-                || f == lesportal_protocol::SCRIPT_CATALOG
-                || !FEATURES.contains(&f.as_str())
+                || !offered.contains(&f.as_str())
                 || !(m.required_features.contains(f) || m.optional_features.contains(f))
         })
     {

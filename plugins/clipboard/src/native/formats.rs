@@ -1,12 +1,9 @@
+mod office;
 use super::system;
-use crate::data::{Fault, Payload, Res, encode_png};
-use image::{
-    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::bmp::BmpDecoder,
-};
-use std::{
-    ffi::OsString, io::Cursor, os::windows::ffi::OsStringExt, path::Path, ptr, thread,
-    time::Duration,
-};
+use crate::data::{Captured, Fault, Payload, Res, images};
+use lesportal_protocol::clipboard::{ClipboardPrivacy, normalize_process};
+use office::Primary;
+use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path, ptr, thread, time::Duration};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GlobalFree, HGLOBAL, HWND},
     Globalization::{CP_ACP, MultiByteToWideChar},
@@ -22,7 +19,7 @@ use windows_sys::Win32::{
     },
 };
 
-const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_RICH_UNITS: usize = 1_000_000;
 // Allow up to four encoded bytes per character and padding in a clipboard HGLOBAL.
 const MAX_RICH_BYTES: usize = 4 * MAX_RICH_UNITS + 65_536;
@@ -33,7 +30,10 @@ pub(super) enum Capture {
 impl Capture {
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
-            Self::Dib(data) | Self::Ready(Payload::Image(data)) => data.capacity(),
+            Self::Dib(data) => images::Format::Dib.charge(data).unwrap_or(usize::MAX),
+            Self::Ready(Payload::Image(data)) => {
+                images::Format::Png.charge(data).unwrap_or(usize::MAX)
+            }
             Self::Ready(Payload::Text { text, html, rtf }) => {
                 text.capacity()
                     + html.as_ref().map_or(0, Vec::capacity)
@@ -45,30 +45,17 @@ impl Capture {
             }
         }
     }
-    pub(super) fn into_payload(self) -> Res<Payload> {
-        match self {
-            Self::Ready(Payload::Text { text, html, rtf }) => Ok(Payload::Text {
+    pub(super) fn into_payload(self) -> Res<Captured> {
+        let payload = match self {
+            Self::Ready(Payload::Text { text, html, rtf }) => Payload::Text {
                 text,
                 html: html.and_then(|v| bounded_rich(v, false)),
                 rtf: rtf.and_then(|v| bounded_rich(v, true)),
-            }),
-            Self::Ready(value) => Ok(value),
-            Self::Dib(bytes) => {
-                let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(bytes))
-                    .map_err(|_| Fault::new("剪贴板位图头无效"))?;
-                let mut limits = Limits::default();
-                limits.max_alloc = Some(MAX_IMAGE_BYTES as u64);
-                decoder
-                    .set_limits(limits)
-                    .map_err(|_| Fault::new("剪贴板位图过大"))?;
-                if decoder.total_bytes() > MAX_IMAGE_BYTES as u64 {
-                    return Err(Fault::new("剪贴板位图过大"));
-                }
-                let decoded = DynamicImage::from_decoder(decoder)
-                    .map_err(|_| Fault::new("剪贴板位图解码失败"))?;
-                Ok(Payload::Image(encode_png(&decoded)?))
-            }
-        }
+            },
+            Self::Ready(value) => value,
+            Self::Dib(bytes) => return images::decode_dib(bytes).map(Captured::Bitmap),
+        };
+        Ok(Captured::Original(payload))
     }
 }
 
@@ -135,7 +122,7 @@ fn bounded_rich(mut raw: Vec<u8>, rtf: bool) -> Option<Vec<u8>> {
     (units <= MAX_RICH_UNITS).then_some(raw)
 }
 pub(super) enum Snapshot {
-    Content(Capture, String),
+    Content(Capture, String, bool),
     Excluded,
     Skipped,
 }
@@ -145,7 +132,9 @@ pub(super) struct Formats {
     html: u32,
     rtf: u32,
     exclude: u32,
+    ignore: u32,
     include: u32,
+    upload: u32,
 }
 
 struct Open;
@@ -159,11 +148,23 @@ impl Open {
                 return Ok(Some(Self));
             }
             if attempt == 4 {
-                return Err(system("系统剪贴板被占用，请重试"));
+                return Err(system(if sequence.is_some() {
+                    "系统剪贴板被占用，请重试"
+                } else {
+                    "写入前剪贴板被占用"
+                }));
             }
             thread::sleep(Duration::from_millis(7));
         }
         unreachable!()
+    }
+    fn close(self) -> Res<()> {
+        if unsafe { CloseClipboard() } == 0 {
+            // Drop still makes a best-effort release on this error path.
+            return Err(system("写入后关闭剪贴板失败"));
+        }
+        std::mem::forget(self);
+        Ok(())
     }
 }
 impl Drop for Open {
@@ -185,7 +186,10 @@ struct Writable(HGLOBAL);
 // The process-global allocation is only exposed after unlocking. The single owner may free it or
 // transfer it to the system from any thread; no Rust reference into the allocation crosses threads.
 unsafe impl Send for Writable {}
-pub(super) struct Prepared(Vec<(u32, Writable)>);
+pub(super) struct Prepared {
+    formats: Vec<(u32, Writable)>,
+    first_content: usize,
+}
 impl Drop for Writable {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -197,11 +201,26 @@ impl Drop for Writable {
 }
 
 fn bytes(format: u32, limit: usize) -> Res<Vec<u8>> {
+    with_bytes(format, limit, None, <[u8]>::to_vec)
+}
+fn image_bytes(format: u32, encoding: images::Format) -> Res<Vec<u8>> {
+    with_bytes(format, images::MAX_ENCODED, Some(encoding), <[u8]>::to_vec)
+}
+// The borrowed bytes stay under GlobalLock. Only owned results leave this scope.
+fn with_bytes<T>(
+    format: u32,
+    limit: usize,
+    image: Option<images::Format>,
+    read: impl FnOnce(&[u8]) -> T,
+) -> Res<T> {
     let handle = unsafe { GetClipboardData(format) };
     if handle.is_null() {
         return Err(system("读取剪贴板格式失败"));
     }
     let size = unsafe { GlobalSize(handle) };
+    if image.is_some() && size > limit {
+        return Err(images::too_large());
+    }
     if size == 0 || size > limit {
         return Err(Fault::new("剪贴板格式长度无效或过大"));
     }
@@ -210,41 +229,93 @@ fn bytes(format: u32, limit: usize) -> Res<Vec<u8>> {
         return Err(system("锁定剪贴板格式失败"));
     }
     let _lock = Locked(handle);
-    Ok(unsafe { std::slice::from_raw_parts(raw, size) }.to_vec())
+    let data = unsafe { std::slice::from_raw_parts(raw, size) };
+    if let Some(encoding) = image {
+        // Inspect only the fixed header while the system clipboard is open.
+        encoding.charge(data)?;
+    }
+    Ok(read(data))
 }
 fn available(format: u32) -> bool {
     unsafe { IsClipboardFormatAvailable(format) != 0 }
 }
-fn source_name() -> String {
+
+// Windows specifies a DWORD. GlobalSize can include allocator padding.
+// An unreadable or invalid explicit permission must not grant access.
+fn permitted(format: u32) -> bool {
+    !available(format)
+        || with_bytes(format, 64, None, |data| {
+            data.starts_with(&1u32.to_le_bytes())
+        })
+        .unwrap_or(false)
+}
+
+fn process_name(window: HWND) -> Option<(String, String)> {
+    if window.is_null() {
+        return None;
+    }
     unsafe {
-        let mut w = GetClipboardOwner();
-        if w.is_null() {
-            w = GetForegroundWindow();
-        }
         let mut pid = 0;
-        GetWindowThreadProcessId(w, &mut pid);
-        if pid == 0 {
-            return String::new();
+        if GetWindowThreadProcessId(window, &mut pid) == 0 || pid == 0 {
+            return None;
         }
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return String::new();
+            return None;
         }
         let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
         CloseHandle(h);
         if ok == 0 {
-            return String::new();
+            return None;
         }
-        let s = OsString::from_wide(&buf[..len as usize]);
-        Path::new(&s)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_owned()
+        let path = OsString::from_wide(&buf[..len as usize]);
+        let path = Path::new(&path);
+        let process = normalize_process(path.file_name()?.to_str()?)?;
+        Some((process, path.file_stem()?.to_str()?.to_owned()))
     }
 }
+
+fn excluded(process: &str, privacy: &ClipboardPrivacy) -> bool {
+    let password_manager = matches!(
+        process,
+        "keepass.exe"
+            | "keepassxc.exe"
+            | "1password.exe"
+            | "bitwarden.exe"
+            | "enpass.exe"
+            | "lastpass.exe"
+            | "lastapp.exe"
+            | "lastapp_x64.exe"
+            | "roboform.exe"
+            | "identities.exe"
+            | "robotaskbaricon.exe"
+    );
+    (privacy.password_managers && password_manager)
+        || privacy
+            .excluded
+            .iter()
+            .any(|app| app.enabled && app.process == process)
+}
+
+fn allowed_source(owner: HWND, privacy: &ClipboardPrivacy) -> Option<String> {
+    if let Some((process, stem)) = process_name(owner) {
+        return (!excluded(&process, privacy)).then_some(stem);
+    }
+    // The foreground app can veto an unknown copy, never identify its source.
+    if privacy.skip_unknown {
+        return None;
+    }
+    if (privacy.password_managers || privacy.excluded.iter().any(|app| app.enabled))
+        && process_name(unsafe { GetForegroundWindow() })
+            .is_some_and(|(process, _)| excluded(&process, privacy))
+    {
+        return None;
+    }
+    Some(String::new())
+}
+
 fn read_files() -> Res<Vec<String>> {
     let h = unsafe { GetClipboardData(u32::from(CF_HDROP)) };
     if h.is_null() {
@@ -286,66 +357,111 @@ impl Formats {
             html: reg("HTML Format")?,
             rtf: reg("Rich Text Format")?,
             exclude: reg("ExcludeClipboardContentFromMonitorProcessing")?,
+            ignore: reg("Clipboard Viewer Ignore")?,
             include: reg("CanIncludeInClipboardHistory")?,
+            upload: reg("CanUploadToCloudClipboard")?,
         })
     }
-    pub(super) fn read(&self, window: HWND, seq: u32) -> Res<Snapshot> {
+    pub(super) fn read(&self, window: HWND, seq: u32, privacy: &ClipboardPrivacy) -> Res<Snapshot> {
         let Some(_open) = Open::acquire(window, Some(seq))? else {
             return Ok(Snapshot::Skipped);
         };
-        if unsafe { GetClipboardSequenceNumber() } != seq {
+        if seq == 0 || unsafe { GetClipboardSequenceNumber() } != seq {
             return Ok(Snapshot::Skipped);
         }
-        if available(self.exclude) {
+        if available(self.exclude) || available(self.ignore) {
             return Ok(Snapshot::Excluded);
         }
-        if available(self.include) {
-            let permission = bytes(self.include, 64)
-                .ok()
-                .and_then(|v| v.get(..4)?.try_into().ok().map(u32::from_le_bytes));
-            if permission.is_none_or(|v| v == 0) {
+        let owner = unsafe { GetClipboardOwner() };
+        let Some(source) = allowed_source(owner, privacy) else {
+            return Ok(Snapshot::Excluded);
+        };
+        if !permitted(self.include) {
+            return Ok(Snapshot::Excluded);
+        }
+        // The local history and device sync permissions are independent. A delayed
+        // rendering of either marker can change the sequence before we read content.
+        let block_cloud = !permitted(self.upload);
+        let current =
+            || unsafe { GetClipboardOwner() == owner && GetClipboardSequenceNumber() == seq };
+        if !current() {
+            return Ok(Snapshot::Skipped);
+        }
+        let value = if available(CF_HDROP.into()) {
+            // Explorer can publish the same file paths in secondary text formats.
+            if !privacy.files {
                 return Ok(Snapshot::Excluded);
             }
-        }
-        let source = source_name();
-        let value = if available(CF_HDROP.into()) {
             Capture::Ready(Payload::Files(read_files()?))
-        } else if available(CF_UNICODETEXT.into()) {
-            let raw = bytes(CF_UNICODETEXT.into(), MAX_IMAGE_BYTES)?;
-            let chars: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .take_while(|&v| v != 0)
-                .collect();
-            let text = String::from_utf16_lossy(&chars);
-            let rich = |format| {
-                available(format)
-                    .then(|| bytes(format, MAX_RICH_BYTES).ok())
-                    .flatten()
-            };
-            Capture::Ready(Payload::Text {
-                text,
-                html: rich(self.html),
-                rtf: rich(self.rtf),
-            })
-        } else if available(self.png) {
-            Capture::Ready(Payload::Image(bytes(self.png, MAX_IMAGE_BYTES)?))
-        } else if available(CF_DIBV5.into()) {
-            Capture::Dib(bytes(CF_DIBV5.into(), MAX_IMAGE_BYTES)?)
-        } else if available(CF_DIB.into()) {
-            Capture::Dib(bytes(CF_DIB.into(), MAX_IMAGE_BYTES)?)
         } else {
-            return Ok(Snapshot::Skipped);
+            let primary = if available(CF_UNICODETEXT.into()) {
+                office::primary(&source, self.png)
+            } else {
+                Primary::Picture
+            };
+            // Do not turn a disabled primary image into a secondary URL or HTML.
+            let text = if primary == Primary::Picture {
+                None
+            } else {
+                Some(with_bytes(
+                    CF_UNICODETEXT.into(),
+                    MAX_TEXT_BYTES,
+                    None,
+                    |raw| {
+                        let units = raw
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .take_while(|&v| v != 0);
+                        char::decode_utf16(units)
+                            .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+                            .collect::<String>()
+                    },
+                )?)
+            };
+            if !current() {
+                return Ok(Snapshot::Skipped);
+            }
+            if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
+                // Keep cell separators exactly as supplied. Do not ask Excel or
+                // WPS for delayed HTML, RTF, embedded objects or bitmap previews.
+                let rich = |format| {
+                    (primary == Primary::Text && available(format))
+                        .then(|| bytes(format, MAX_RICH_BYTES).ok())
+                        .flatten()
+                };
+                Capture::Ready(Payload::Text {
+                    text,
+                    html: rich(self.html),
+                    rtf: rich(self.rtf),
+                })
+            } else if primary == Primary::Cells {
+                return Ok(Snapshot::Skipped);
+            } else if !privacy.images {
+                return Ok(Snapshot::Excluded);
+            } else if available(self.png) {
+                Capture::Ready(Payload::Image(image_bytes(self.png, images::Format::Png)?))
+            } else if available(CF_DIBV5.into()) {
+                Capture::Dib(image_bytes(CF_DIBV5.into(), images::Format::Dib)?)
+            } else if available(CF_DIB.into()) {
+                Capture::Dib(image_bytes(CF_DIB.into(), images::Format::Dib)?)
+            } else {
+                return Ok(Snapshot::Skipped);
+            }
         };
-        if unsafe { GetClipboardSequenceNumber() } != seq {
+        if !current() {
             Ok(Snapshot::Skipped)
         } else {
-            Ok(Snapshot::Content(value, source))
+            Ok(Snapshot::Content(value, source, block_cloud))
         }
     }
 
-    pub(super) fn prepare(&self, payload: &Payload) -> Res<Prepared> {
+    pub(super) fn prepare(&self, payload: &Payload, block_cloud: bool) -> Res<Prepared> {
         let mut formats = Vec::new();
+        if block_cloud {
+            // This must succeed before any payload is published.
+            formats.push((self.upload, Writable::new(&0u32.to_le_bytes())?));
+        }
+        let first_content = formats.len();
         match payload {
             Payload::Text { text, html, rtf } => {
                 if text.contains('\0') {
@@ -390,12 +506,21 @@ impl Formats {
                 formats.push((u32::from(CF_HDROP), Writable::new(&data)?));
             }
             Payload::Image(png) => {
-                let dib = to_dib(png)?;
+                // Release the temporary DIB before allocating the second copy of the PNG.
+                let dib = images::dib_for_write(png)?
+                    .as_deref()
+                    .map(Writable::new)
+                    .transpose()?;
                 formats.push((self.png, Writable::new(png)?));
-                formats.push((u32::from(CF_DIBV5), Writable::new(&dib)?));
+                if let Some(dib) = dib {
+                    formats.push((u32::from(CF_DIBV5), dib));
+                }
             }
         }
-        Ok(Prepared(formats))
+        Ok(Prepared {
+            formats,
+            first_content,
+        })
     }
 }
 impl Prepared {
@@ -415,19 +540,40 @@ impl Prepared {
         if unsafe { EmptyClipboard() } == 0 {
             return Err(system("替换剪贴板失败"));
         }
-        for (format, mut data) in self.0 {
+        let mut failure = None;
+        for (index, (format, mut data)) in self.formats.into_iter().enumerate() {
             if unsafe { SetClipboardData(format, data.0) }.is_null() {
-                return Err(system("写入剪贴板格式失败，请重试"));
+                // Capture the error before GlobalFree or CloseClipboard can replace it.
+                let error = std::io::Error::last_os_error();
+                // None means that the restriction itself failed. Only payloads
+                // count towards partial success, even after a successful marker.
+                failure = Some((index.checked_sub(self.first_content), error));
+                break;
             }
             data.0 = ptr::null_mut();
         }
-        drop(open);
+        let closed = open.close();
         let expected = unsafe { GetClipboardSequenceNumber() };
-        if expected == 0
-            || unsafe { GetClipboardOwner() } != window
-            || unsafe { GetClipboardSequenceNumber() } != expected
-        {
+        let owner = unsafe { GetClipboardOwner() };
+        let current = unsafe { GetClipboardSequenceNumber() };
+        let changed = (!owner.is_null() && owner != window)
+            || (expected != 0 && current != 0 && current != expected);
+        if let Some((written, error)) = failure {
+            let stage = match (written, changed) {
+                (None, false) => "剪贴板已清空，无法限制云同步，未写入新内容，请重试",
+                (Some(0), false) => "清空后首个剪贴板格式写入失败",
+                (_, false) => "后续剪贴板格式写入失败",
+                (None | Some(0), true) => "清空后写入失败且剪贴板已改变",
+                (_, true) => "部分写入后剪贴板已改变",
+            };
+            return Err(Fault::io(stage, &error));
+        }
+        closed?;
+        if changed {
             return Err(Fault::new("剪贴板内容已改变，请重新选择"));
+        }
+        if owner.is_null() || expected == 0 || current == 0 {
+            return Err(Fault::new("无法确认剪贴板内容，请重新选择"));
         }
         Ok(expected)
     }
@@ -448,40 +594,4 @@ impl Writable {
         }
         Ok(result)
     }
-}
-fn to_dib(png: &[u8]) -> Res<Vec<u8>> {
-    let mut reader = ImageReader::with_format(Cursor::new(png), ImageFormat::Png);
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(MAX_IMAGE_BYTES as u64);
-    reader.limits(limits);
-    let image = reader
-        .decode()
-        .map_err(|_| Fault::new("原图读取失败"))?
-        .to_rgba8();
-    let w = i32::try_from(image.width()).map_err(|_| Fault::new("原图尺寸无效"))?;
-    let h = i32::try_from(image.height()).map_err(|_| Fault::new("原图尺寸无效"))?;
-    let mut data = vec![0u8; 124];
-    data.reserve(image.as_raw().len());
-    data[0..4].copy_from_slice(&124u32.to_le_bytes());
-    data[4..8].copy_from_slice(&w.to_le_bytes());
-    data[8..12].copy_from_slice(&(-h).to_le_bytes());
-    data[12..14].copy_from_slice(&1u16.to_le_bytes());
-    data[14..16].copy_from_slice(&32u16.to_le_bytes());
-    data[16..20].copy_from_slice(&3u32.to_le_bytes());
-    for (i, mask) in [
-        0x00ff0000u32,
-        0x0000ff00,
-        0x000000ff,
-        0xff000000,
-        0x73524742,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        data[40 + 4 * i..44 + 4 * i].copy_from_slice(&mask.to_le_bytes());
-    }
-    for p in image.pixels() {
-        data.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
-    }
-    Ok(data)
 }

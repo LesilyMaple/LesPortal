@@ -11,7 +11,7 @@ set "LESPORTAL_RIGHT_CLICK_TRACE=1"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command ^
     "$ErrorActionPreference = 'Stop';" ^
     "$sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId;" ^
-    "$existing = Get-Process -Name lesportal-desktop,lesportal-host -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId };" ^
+    "$existing = Get-Process -Name lesportal-debug,lesportal-desktop,lesportal-host -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId };" ^
     "if ($existing) { Write-Host 'LesPortal is already running. Choose Exit in its tray menu, then run this script again.'; exit 2 };" ^
     "$directory = (Get-Item -LiteralPath $env:LESPORTAL_TRACE_DIRECTORY).FullName;" ^
     "$started = [DateTime]::UtcNow;" ^

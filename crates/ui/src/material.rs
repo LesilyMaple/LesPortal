@@ -5,7 +5,8 @@ mod effect;
 mod frame;
 mod scene;
 mod wheel;
-pub(crate) use frame::extend_client_frame;
+pub use frame::CapturePopupMask;
+pub(crate) use frame::{arm_header_drag, extend_client_frame};
 pub(crate) use scene::edge_tint;
 pub use wheel::{WheelBackdrop, wheel_backdrop_inset};
 
@@ -23,6 +24,7 @@ use std::{
 };
 use windows::{
     System::{DispatcherQueue, DispatcherQueueController},
+    UI::Composition::Compositor,
     Win32::System::WinRT::{
         CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
         DispatcherQueueOptions,
@@ -38,12 +40,12 @@ use windows_sys::{
         },
         Graphics::{
             Dwm::{
-                DWMWA_CLOAKED, DWMWA_USE_HOSTBACKDROPBRUSH, DwmGetWindowAttribute,
-                DwmSetWindowAttribute,
+                DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_HOSTBACKDROPBRUSH,
+                DwmGetWindowAttribute, DwmSetWindowAttribute,
             },
             Gdi::{
                 ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-                MONITORINFO, MonitorFromWindow,
+                MONITORINFO, MonitorFromWindow, ValidateRect,
             },
         },
         System::{
@@ -66,6 +68,9 @@ const E_PENDING: windows::core::HRESULT = windows::core::HRESULT(0x8000_000Au32 
 
 thread_local! {
     static QUEUE: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
+    // The last HWND can disappear while a commit is in flight. Keep an owner
+    // on the dispatcher thread, independently of all per-window targets.
+    static COMPOSITOR: RefCell<Option<Compositor>> = const { RefCell::new(None) };
     static WINDOWS: RefCell<HashMap<usize, Rc<Binding>>> = RefCell::new(HashMap::new());
     // Native window callbacks cannot borrow the GPUI context. The shared appearance
     // watcher consumes this on its next tick, even if the Kit view was previously idle.
@@ -74,6 +79,8 @@ thread_local! {
 
 #[derive(Default)]
 struct Binding {
+    header_drag: Cell<Option<frame::HeaderDrag>>,
+    minimum_client: Cell<Option<gpui_kit::Size<gpui_kit::Pixels>>>,
     corner_radius: Cell<f32>,
     region: Cell<Option<frame::WindowRegion>>,
     corner_colors: Cell<Option<[Rgba; 2]>>,
@@ -81,12 +88,17 @@ struct Binding {
     smooth_corners: Cell<bool>,
     corners_failed: Cell<bool>,
     syncing_geometry: Cell<bool>,
+    restoring_gaussian: Cell<bool>,
     temporarily_raised: Cell<bool>,
+    painted: Cell<bool>,
+    handoff: Cell<bool>,
+    solid_only: Cell<bool>,
     requested: Cell<Option<MaterialRequest>>,
     current: Cell<Option<Background>>,
     status: Cell<Option<MaterialStatus>>,
     scene_failed: Cell<bool>,
     material: RefCell<Option<Rc<MaterialWindow>>>,
+    retiring: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -269,6 +281,30 @@ impl NativeWindow {
     }
 }
 
+fn thread_compositor() -> Result<Compositor> {
+    if let Some(owner) = COMPOSITOR.with_borrow(Clone::clone) {
+        return Ok(owner);
+    }
+    // WinRT can reenter this thread. Do not borrow the slot while creating
+    // the compositor or replace an owner installed by a nested call.
+    let owner = Compositor::new()?;
+    if let Some(existing) = COMPOSITOR.with_borrow(Clone::clone) {
+        return Ok(existing);
+    }
+    COMPOSITOR.set(Some(owner.clone()));
+    Ok(owner)
+}
+
+// GPUI may still have native destruction messages queued after clearing its
+// windows. Detach targets now, keeping the thread owner through the final
+// callbacks. Never pump a nested GPUI loop or shut down a borrowed dispatcher.
+pub(crate) fn retire_window_surfaces() {
+    let bindings = WINDOWS.with_borrow(|windows| windows.values().cloned().collect::<Vec<_>>());
+    for binding in bindings {
+        binding.release_surface();
+    }
+}
+
 fn gaussian_scene(hwnd: HWND, dark: bool, build: u32) -> Result<scene::Scene> {
     if build >= 22000 {
         if unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) } == 0 {
@@ -287,7 +323,8 @@ fn gaussian_scene(hwnd: HWND, dark: bool, build: u32) -> Result<scene::Scene> {
     } else {
         accent::enable_host_backdrop(hwnd)?;
     }
-    scene::Scene::new(windows::Win32::Foundation::HWND(hwnd), dark)
+    let compositor = thread_compositor()?;
+    scene::Scene::new(windows::Win32::Foundation::HWND(hwnd), dark, compositor)
 }
 
 impl MaterialWindow {
@@ -498,6 +535,39 @@ fn binding(hwnd: HWND) -> Option<Rc<Binding>> {
     WINDOWS.with(|all| all.borrow().get(&(hwnd as usize)).cloned())
 }
 
+/// Keep the last presented client frame while another window takes focus.
+/// The owner still receives activation, visibility, close and key messages.
+#[must_use]
+pub struct HandoffFrame {
+    hwnd: HWND,
+    owner: std::rc::Weak<Binding>,
+}
+
+impl HandoffFrame {
+    pub fn hold(window: &Window) -> Option<Self> {
+        let hwnd = window_hwnd(window)?;
+        let owner = binding(hwnd)?;
+        if owner.handoff.replace(true) {
+            return None;
+        }
+        owner.header_drag.set(None);
+        Some(Self {
+            hwnd,
+            owner: Rc::downgrade(&owner),
+        })
+    }
+}
+
+impl Drop for HandoffFrame {
+    fn drop(&mut self) {
+        // A closed window's HWND may already have been reused.
+        if let Some(owner) = self.owner.upgrade() {
+            owner.handoff.set(false);
+            unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        }
+    }
+}
+
 fn is_topmost(hwnd: HWND) -> bool {
     unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 }
 }
@@ -568,6 +638,62 @@ fn ensure_binding(hwnd: HWND) -> Option<Rc<Binding>> {
     Some(binding)
 }
 
+fn set_transitions_disabled(hwnd: HWND, disabled: bool) -> Result<()> {
+    let value = i32::from(disabled);
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&raw const value).cast(),
+            size_of::<i32>() as u32,
+        )
+    };
+    windows::core::HRESULT(hr).ok()
+}
+
+fn resume_transitions_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe {
+        RegisterWindowMessageW(windows_sys::w!("LesPortal.UI.ResumeTransitions"))
+    })
+}
+
+impl Binding {
+    fn begin_restore(&self, hwnd: HWND) {
+        if self.restoring_gaussian.get()
+            || unsafe { IsIconic(hwnd) == 0 || IsWindowVisible(hwnd) == 0 }
+        {
+            return;
+        }
+        // A live sibling, not the saved preference, distinguishes Gaussian
+        // from system blur and its single-window fallbacks.
+        let Some(surface) = self.material.borrow().clone() else {
+            return;
+        };
+        let resume = resume_transitions_message();
+        if resume == 0 || set_transitions_disabled(hwnd, true).is_err() {
+            return;
+        }
+        self.restoring_gaussian.set(true);
+        let _ = set_transitions_disabled(surface.visual.0, true);
+        // Keep both HWNDs still through the nested size and Z-order messages.
+        // A posted reset also covers a cancelled restore without a WM_SIZE.
+        if unsafe { PostMessageW(hwnd, resume, 0, 0) } == 0 {
+            self.end_restore(hwnd);
+        }
+    }
+
+    fn end_restore(&self, hwnd: HWND) {
+        if self.restoring_gaussian.replace(false) {
+            let _ = set_transitions_disabled(hwnd, false);
+            let surface = self.material.borrow().clone();
+            if let Some(surface) = surface {
+                let _ = set_transitions_disabled(surface.visual.0, false);
+            }
+        }
+    }
+}
+
 fn corner_update_message() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
     *MESSAGE.get_or_init(|| unsafe {
@@ -581,7 +707,7 @@ fn over(top: Rgba, base: Rgba) -> Rgba {
     let under = base.a * (1.0 - top.a);
     let a = top.a + under;
     if a == 0.0 {
-        return Rgba::default();
+        return crate::design::TRANSPARENT.into();
     }
     Rgba {
         r: (top.r * top.a + base.r * under) / a,
@@ -591,7 +717,13 @@ fn over(top: Rgba, base: Rgba) -> Rgba {
     }
 }
 
-pub(crate) fn update_corner_colors(window: &Window, surface: Hsla, caption: Hsla, dark: bool) {
+pub(crate) fn update_corner_colors(
+    window: &Window,
+    surface: Hsla,
+    reading: Hsla,
+    caption: Hsla,
+    dark: bool,
+) {
     let Some(hwnd) = window_hwnd(window) else {
         return;
     };
@@ -601,6 +733,8 @@ pub(crate) fn update_corner_colors(window: &Window, surface: Hsla, caption: Hsla
     } else {
         surface.into()
     };
+    // Include the floating command sheet even at fractional-DPI edge pixels.
+    let base = over(reading.into(), base);
     let colors = [over(caption.into(), base), base];
     if binding.corner_colors.replace(Some(colors)) != Some(colors) {
         // Applying a region can reenter GPUI. Do it after this render call returns.
@@ -655,8 +789,62 @@ unsafe extern "system" fn host_proc(
         drop(old);
         return unsafe { DefSubclassProc(hwnd, msg, w, l) };
     }
+    if msg >= 0xc000 && msg == resume_transitions_message() {
+        if let Some(binding) = binding(hwnd) {
+            binding.end_restore(hwnd);
+        }
+        return 0;
+    }
+    // The shell can restore via a system command or directly via ShowWindow.
+    if msg == WM_SYSCOMMAND
+        && w & 0xfff0 == SC_RESTORE as usize
+        && let Some(binding) = binding(hwnd)
+    {
+        binding.begin_restore(hwnd);
+    }
+    // GPUI presents on WM_PAINT. Acknowledge the invalidation without
+    // changing WS_VISIBLE, which is needed for foreground handoff.
+    if msg == WM_PAINT
+        && binding(hwnd).is_some_and(|b| b.handoff.get() && b.painted.get())
+        && unsafe { ValidateRect(hwnd, null()) } != 0
+    {
+        return 0;
+    }
+    // The previous frame's controls may still be live. Allow button releases
+    // through so GPUI can finish any existing mouse capture.
+    if matches!(
+        msg,
+        WM_MOUSEMOVE
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | DM_POINTERHITTEST
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_NCMOUSEMOVE
+            | WM_NCLBUTTONDOWN
+            | WM_NCLBUTTONDBLCLK
+            | WM_NCRBUTTONDOWN
+            | WM_NCMBUTTONDOWN
+            | WM_CHAR
+            | WM_UNICHAR
+            | WM_IME_CHAR
+            | WM_IME_STARTCOMPOSITION
+            | WM_IME_COMPOSITION
+    ) && binding(hwnd).is_some_and(|owner| owner.handoff.get())
+    {
+        return 0;
+    }
     let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
     if let Some(binding) = binding(hwnd) {
+        if msg == WM_QUERYOPEN && result != 0 {
+            binding.begin_restore(hwnd);
+        }
+        if matches!(msg, WM_SIZE | WM_DPICHANGED) {
+            // Resizing can replace the renderer's backing surface.
+            binding.painted.set(false);
+        }
         if msg == WM_DWMCOMPOSITIONCHANGED {
             // DWM can replace the scene as well as the foreground's accent policy.
             binding.requested.set(None);
@@ -744,10 +932,40 @@ pub(crate) fn applied_background(window: &Window) -> Option<Background> {
 
 impl Binding {
     fn release_surface(&self) {
+        self.retiring.set(false);
         // DestroyWindow can synchronously send further Z-order messages. Release the
         // RefCell borrow before dropping the last reference to the auxiliary HWND.
         let old = self.material.borrow_mut().take();
         drop(old);
+    }
+
+    fn retire_after_paint(self: &Rc<Self>, window: &Window) {
+        let Some(surface) = self.material.borrow().clone() else {
+            return;
+        };
+        if !surface.visible.get() {
+            self.release_surface();
+            return;
+        }
+        // configure runs while building this frame. The previous frame is
+        // still transparent until the new opaque or frosted client presents.
+        // Keep the backdrop bound so it follows moves, hides and owner teardown.
+        if self.retiring.replace(true) {
+            return;
+        }
+        let owner = Rc::downgrade(self);
+        let old = Rc::downgrade(&surface);
+        window.on_next_frame(move |_, _| {
+            let Some(owner) = owner.upgrade() else { return };
+            let same = owner
+                .material
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| old.ptr_eq(&Rc::downgrade(s)));
+            if same && owner.retiring.get() {
+                owner.release_surface();
+            }
+        });
     }
 
     fn apply(
@@ -775,21 +993,33 @@ impl Binding {
         Ok(background)
     }
 
-    fn solid(&self, window: &mut Window, hwnd: HWND, status: MaterialStatus) -> Background {
-        self.release_surface();
+    fn solid(
+        self: &Rc<Self>,
+        window: &mut Window,
+        hwnd: HWND,
+        status: MaterialStatus,
+    ) -> Background {
         if self.current.get() != Some(Background::Opaque) {
             window.set_background_appearance(Background::Opaque);
             let _ = accent::clear(hwnd);
             self.current.set(Some(Background::Opaque));
         }
         self.status.set(Some(status));
+        self.retire_after_paint(window);
         Background::Opaque
     }
 
-    fn frosted(&self, window: &mut Window, hwnd: HWND, status: MaterialStatus) -> Background {
-        self.release_surface();
+    fn frosted(
+        self: &Rc<Self>,
+        window: &mut Window,
+        hwnd: HWND,
+        status: MaterialStatus,
+    ) -> Background {
         match self.apply(window, hwnd, Background::Blurred, status) {
-            Ok(bg) => bg,
+            Ok(bg) => {
+                self.retire_after_paint(window);
+                bg
+            }
             Err(error) => {
                 eprintln!("LesPortal 系统磨砂无法启用：{error}");
                 self.solid(window, hwnd, MaterialStatus::FallbackSolid)
@@ -805,9 +1035,10 @@ impl Binding {
         request: MaterialRequest,
         dark_changed: bool,
     ) -> Result<Background> {
+        let resuming = self.retiring.replace(false);
         let previous = self.material.borrow().clone();
         let surface = if let Some(surface) = previous {
-            if dark_changed {
+            if dark_changed || resuming {
                 surface.scene.set_dark(request.dark)?;
             }
             surface
@@ -831,6 +1062,15 @@ impl Binding {
     }
 }
 
+/// Pin this HWND to an opaque frame while retaining the application's
+/// theme, scale, system caption and normal material lifetime management.
+/// Call from the window builder, before the first frame is composed.
+pub fn use_solid_surface(window: &Window) {
+    if let Some(owner) = window_hwnd(window).and_then(ensure_binding) {
+        owner.solid_only.set(true);
+    }
+}
+
 pub(crate) fn configure(
     window: &mut Window,
     preference: MaterialPreference,
@@ -844,6 +1084,21 @@ pub(crate) fn configure(
     let Some(b) = ensure_binding(hwnd) else {
         window.set_background_appearance(Background::Opaque);
         return Background::Opaque;
+    };
+    if !b.painted.get() {
+        // A fast submission can precede the first GPUI frame. Never hold a
+        // blank client area, even if native paint messages arrived during setup.
+        let owner = Rc::downgrade(&b);
+        window.on_next_frame(move |_, _| {
+            if let Some(owner) = owner.upgrade() {
+                owner.painted.set(true);
+            }
+        });
+    }
+    let preference = if b.solid_only.get() {
+        MaterialPreference::Solid
+    } else {
+        preference
     };
     let request = MaterialRequest {
         preference,

@@ -1,143 +1,97 @@
 use super::*;
 use crate::library::GovernanceCommand;
-use crate::main_style::{self, AUXILIARY, CARD_TITLE};
+use crate::main_style;
+use gpui_kit::{App, Focusable, component::input::InputEvent};
+use lesportal_ui::{design, zh};
+
+fn setting_hint(kind: &str, secret: bool) -> Option<String> {
+    match kind {
+        "array" => Some(format!(
+            zh!("host.governance.structuredInput"),
+            zh!("host.governance.array")
+        )),
+        "object" => Some(format!(
+            zh!("host.governance.structuredInput"),
+            zh!("host.governance.object")
+        )),
+        "number" => Some(zh!("host.governance.numberInput").to_owned()),
+        "integer" => Some(zh!("host.governance.intInput").to_owned()),
+        "boolean" => Some(zh!("host.governance.boolInput").to_owned()),
+        _ if secret => Some(zh!("host.governance.secretInput").to_owned()),
+        _ => None,
+    }
+}
 
 pub(super) struct SettingEditor {
     plugin: String,
     hash: String,
     source: String,
     key: String,
-    kind: String,
     input: Entity<InputState>,
-    saving: Option<u64>,
+    pub(super) saving: Option<u64>,
+    error: Option<String>,
+}
+
+impl SettingEditor {
+    fn matches(&self, package: &InstalledPackage) -> bool {
+        package.manifest.plugin_id == self.plugin
+            && package.content_hash == self.hash
+            && package.source == self.source
+    }
+
+    fn command(&self, package: Option<&InstalledPackage>, cx: &App) -> Result<Command, String> {
+        let field = package
+            .filter(|p| self.matches(p))
+            .and_then(|p| p.manifest.settings.iter().find(|f| f.key == self.key))
+            .ok_or_else(|| {
+                crate::platform_log::record("plugin_setting_changed", None, None);
+                lesportal_ui::zh!("host.governance.changedSetting").to_owned()
+            })?;
+        let text = self.input.read(cx).value();
+        let value = if field.schema.type_name() == "string" {
+            Value::String(text.to_string())
+        } else {
+            serde_json::from_str::<Value>(&text).map_err(|_| {
+                crate::platform_log::record("plugin_setting_type", None, None);
+                setting_hint(field.schema.type_name(), false)
+                    .unwrap_or_else(|| zh!("host.governance.invalidType").to_owned())
+            })?
+        };
+        field.schema.validate(&value).map_err(|reason| {
+            crate::platform_log::record("plugin_setting_invalid", None, None);
+            let reason = reason.to_string();
+            crate::library::public_error("field_validation", reason.trim_start_matches("$："))
+        })?;
+        Ok(Command::Governance(GovernanceCommand::SaveSetting {
+            plugin: self.plugin.clone(),
+            hash: self.hash.clone(),
+            source: self.source.clone(),
+            key: self.key.clone(),
+            value,
+        }))
+    }
 }
 
 impl LibraryWindow {
-    pub(super) fn install_review(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let Some(review) = &self.state.install_review else {
-            return div();
-        };
-        let pkg = &review.package;
-        let m = &pkg.manifest;
-        let token = review.token.clone();
-        let mut panel = self.surfaces.card(cx)
-            .child(
-                Label::new(format!(lesportal_ui::zh!("library.installTitle"), m.name))
-                    .text_size(CARD_TITLE),
-            )
-            .child(Label::new(format!(
-                lesportal_ui::zh!("library.author"),
-                m.plugin_id, m.version, m.publisher.name
-            )))
-            .child(
-                Label::new(format!(lesportal_ui::zh!("library.origin"), pkg.source))
-                    .text_size(AUXILIARY),
-            )
-            .child(
-                Label::new(format!(
-                    lesportal_ui::zh!("library.fingerprint"),
-                    pkg.content_hash
-                ))
-                .text_size(AUXILIARY),
-            )
-            .child(
-                Label::new(format!(
-                    lesportal_ui::zh!("library.permissionList"),
-                    if m.requested_permissions.is_empty() {
-                        lesportal_ui::zh!("host.library.none").into()
-                    } else {
-                        m.requested_permissions.join("、")
-                    }
-                ))
-                .text_size(AUXILIARY),
-            )
-            .child(Label::new(lesportal_ui::zh!("library.trustDetails")).text_size(AUXILIARY));
-        if let Some(url) = &m.publisher.url {
-            panel = panel.child(
-                Label::new(format!(
-                    lesportal_ui::zh!("host.governance.website"),
-                    url = url
-                ))
-                .text_size(AUXILIARY),
-            );
-        }
-        for line in self.state.dependency_details(m) {
-            panel = panel.child(Label::new(line).text_size(AUXILIARY));
-        }
-        panel.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    main_style::button("install-only")
-                        .primary()
-                        .label(lesportal_ui::zh!("library.installOnly"))
-                        .disabled(self.pending.is_some())
-                        .on_click({
-                            let token = token.clone();
-                            cx.listener(move |v, _, _, cx| {
-                                v.send(
-                                    Command::Governance(GovernanceCommand::Confirm {
-                                        token: token.clone(),
-                                        enable: false,
-                                    }),
-                                    cx,
-                                )
-                            })
-                        }),
-                )
-                .child(
-                    main_style::button("install-trust-enable")
-                        .outline()
-                        .label(lesportal_ui::zh!("library.installEnable"))
-                        .disabled(self.pending.is_some())
-                        .on_click({
-                            let token = token.clone();
-                            cx.listener(move |v, _, _, cx| {
-                                v.send(
-                                    Command::Governance(GovernanceCommand::Confirm {
-                                        token: token.clone(),
-                                        enable: true,
-                                    }),
-                                    cx,
-                                )
-                            })
-                        }),
-                )
-                .child(
-                    main_style::button("install-cancel")
-                        .label(lesportal_ui::zh!("library.cancel"))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.send(
-                                Command::Governance(GovernanceCommand::Dismiss(token.clone())),
-                                cx,
-                            )
-                        })),
-                ),
-        )
-    }
-    pub(super) fn governance_fields(
-        &self,
-        p: &InstalledPackage,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::Div {
+    pub(super) fn governance_fields(&self, p: &InstalledPackage) -> gpui_kit::Div {
         let m = &p.manifest;
-        let mut panel = div().flex().flex_col().gap_2();
+        let mut panel = design::field();
         for line in self.state.dependency_details(m) {
-            panel = panel.child(Label::new(line).text_size(AUXILIARY));
+            panel = panel.child(
+                design::auxiliary(Label::new(line), self.manager.text_scale).whitespace_normal(),
+            );
         }
         for capability in &m.capabilities {
             panel = panel.child(
-                Label::new(format!(
-                    lesportal_ui::zh!("host.governance.capability"),
-                    capability.capability_id, capability.version, capability.action_id
-                ))
-                .text_size(AUXILIARY),
+                design::auxiliary(
+                    Label::new(format!(
+                        lesportal_ui::zh!("host.governance.capability"),
+                        capability.capability_id, capability.version, capability.action_id
+                    )),
+                    self.manager.text_scale,
+                )
+                .whitespace_normal(),
             );
-        }
-        if !m.settings.is_empty() || !p.unavailable_settings.is_empty() {
-            panel = panel.child(self.plugin_setting_fields(p, false, cx));
         }
         panel
     }
@@ -149,14 +103,20 @@ impl LibraryWindow {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let m = &p.manifest;
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(Label::new(lesportal_ui::zh!("library.settings")).text_size(CARD_TITLE));
+        let scale = self.manager.text_scale;
+        let mut panel = design::field().child(design::card_title(
+            Label::new(lesportal_ui::zh!("library.settings")),
+            scale,
+        ));
         for line in &p.unavailable_settings {
-            panel = panel.child(Label::new(line.clone()).text_size(AUXILIARY));
+            panel = panel.child(design::feedback_row(
+                design::FeedbackTone::Warning,
+                line.clone(),
+                scale,
+                cx,
+            ));
         }
+        let mut fields = div().flex().flex_col().min_w_0();
         for (n, f) in m.settings.iter().enumerate() {
             let secret = f.schema.has_sensitive_fields();
             let label = if secret {
@@ -179,150 +139,233 @@ impl LibraryWindow {
             let hash = p.content_hash.clone();
             let source = p.source.clone();
             let key = f.key.clone();
-            if f.schema.type_name() == "boolean" && !secret {
-                panel = panel.child(
-                    Checkbox::new(("plugin-setting-bool", n))
-                        .label(f.title.clone())
-                        .checked(p.settings.get(&key).and_then(Value::as_bool) == Some(true))
-                        .disabled(read_only || self.pending.is_some())
-                        .on_change(cx.listener(move |v, checked, _, cx| {
-                            v.send(
-                                Command::Governance(GovernanceCommand::SaveSetting {
-                                    plugin: id.clone(),
-                                    hash: hash.clone(),
-                                    source: source.clone(),
-                                    key: key.clone(),
-                                    value: Value::Bool(*checked),
-                                }),
-                                cx,
-                            )
-                        })),
+            let kind = f.schema.type_name();
+            let field = design::field()
+                .min_h(main_style::ROW_MIN_HEIGHT)
+                .justify_center()
+                .py(design::ROW_PADDING_Y)
+                .when(n != 0, |d| {
+                    d.border_t(design::HAIRLINE.pixels())
+                        .border_color(cx.theme().border)
+                });
+            if kind == "boolean" && !secret {
+                fields = fields.child(
+                    field
+                        .child(
+                            design::form_row()
+                                .child(
+                                    design::medium_body(Label::new(f.title.clone()), scale)
+                                        .whitespace_normal()
+                                        .min_w_0()
+                                        .flex_1(),
+                                )
+                                .child(
+                                    design::switch(("plugin-setting-bool", n))
+                                        .accessibility_label(f.title.clone())
+                                        .tab_stop(true)
+                                        .checked(
+                                            p.settings.get(&key).and_then(Value::as_bool)
+                                                == Some(true),
+                                        )
+                                        .disabled(
+                                            read_only
+                                                || self.pending.is_some()
+                                                || self.state.activity.closing,
+                                        )
+                                        .on_change(cx.listener(move |v, checked: &bool, _, cx| {
+                                            let _ = v.send_form(
+                                                Command::Governance(
+                                                    GovernanceCommand::SaveSetting {
+                                                        plugin: id.clone(),
+                                                        hash: hash.clone(),
+                                                        source: source.clone(),
+                                                        key: key.clone(),
+                                                        value: Value::Bool(*checked),
+                                                    },
+                                                ),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .children(self.setting_feedback(p, &f.key, cx)),
                 );
                 continue;
             }
-            let mut row = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(Label::new(format!("{} · {}", f.title, label)));
-            if !read_only
-                && let Some(editor) = self.setting_editor.as_ref().filter(|e| {
-                    e.plugin == id && e.hash == hash && e.source == source && e.key == key
-                })
+            let description = design::compact_field()
+                .child(design::medium_body(Label::new(f.title.clone()), scale).whitespace_normal())
+                .child(design::muted(label.clone(), scale, cx));
+            if let Some(editor) = self
+                .setting_editor
+                .as_ref()
+                .filter(|e| e.matches(p) && e.key == key)
             {
-                row = row
-                    .child(main_style::input(&editor.input).aria_label(f.title.clone()))
+                let saving = editor.saving.is_some();
+                let row = field
+                    .child(description)
                     .child(
-                        main_style::button(("plugin-setting-save", n))
-                            .label(lesportal_ui::zh!("host.governance.save"))
-                            .disabled(self.pending.is_some())
-                            .on_click(cx.listener(|v, _, _, cx| v.submit_setting(cx))),
+                        main_style::input(&editor.input)
+                            .aria_label(f.title.clone())
+                            .disabled(read_only || saving),
                     )
+                    .children(design::save_feedback(
+                        saving,
+                        editor.error.as_deref(),
+                        scale,
+                        cx,
+                    ))
                     .child(
-                        main_style::button(("plugin-setting-cancel", n))
-                            .label(lesportal_ui::zh!("library.cancel"))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.setting_editor = None;
-                                cx.notify();
-                            })),
+                        design::actions()
+                            .justify_end()
+                            .child(
+                                main_style::button(("plugin-setting-save", n))
+                                    .primary()
+                                    .label(lesportal_ui::zh!("host.governance.save"))
+                                    .disabled(
+                                        read_only
+                                            || saving
+                                            || self.pending.is_some()
+                                            || self.state.activity.closing,
+                                    )
+                                    .on_click(cx.listener(|v, _, _, cx| v.submit_setting(cx))),
+                            )
+                            .child(
+                                main_style::button(("plugin-setting-cancel", n))
+                                    .outline()
+                                    .label(lesportal_ui::zh!("library.cancel"))
+                                    .disabled(saving)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        if v.setting_editor
+                                            .as_ref()
+                                            .is_some_and(|e| e.saving.is_none())
+                                        {
+                                            v.setting_editor = None;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
                     );
+                fields = fields.child(row);
             } else {
-                let kind = f.schema.type_name().to_owned();
                 let initial = if secret || !p.settings.contains_key(&key) {
                     String::new()
                 } else {
                     label
                 };
-                row = row.child(
-                    main_style::button(("plugin-setting-edit", n))
-                        .label(if secret {
-                            lesportal_ui::zh!("host.governance.newValue")
-                        } else {
-                            lesportal_ui::zh!("host.governance.edit")
-                        })
-                        .disabled(read_only)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let input = cx.new(|cx| {
-                                let mut state = InputState::new(w, cx);
-                                state.set_masked(secret, w, cx);
-                                state.set_value(initial.clone(), w, cx);
-                                state
-                            });
-                            v.setting_editor = Some(SettingEditor {
-                                plugin: id.clone(),
-                                hash: hash.clone(),
-                                source: source.clone(),
-                                key: key.clone(),
-                                kind: kind.clone(),
-                                input,
-                                saving: None,
-                            });
-                            cx.notify();
-                        })),
+                let edit = if secret {
+                    zh!("host.governance.newValue")
+                } else {
+                    zh!("host.governance.edit")
+                };
+                let row = design::form_row()
+                    .flex_wrap()
+                    .child(
+                        description
+                            .flex_1()
+                            .min_w(gpui_kit::px(148.) * scale)
+                            .max_w_full(),
+                    )
+                    .child(
+                        main_style::button(("plugin-setting-edit", n))
+                            .accessibility_label(format!("{} · {edit}", f.title))
+                            .outline()
+                            .label(edit)
+                            .disabled(read_only || self.setting_editor.is_some())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                if v.setting_editor.is_some() {
+                                    return;
+                                }
+                                v.clear_setting_feedback(&id, &key);
+                                let input = cx.new(|cx| {
+                                    let mut state = InputState::new(w, cx);
+                                    if let Some(hint) = setting_hint(kind, secret) {
+                                        state = state.placeholder(hint);
+                                    }
+                                    state.set_masked(secret, w, cx);
+                                    state.set_value(initial.clone(), w, cx);
+                                    state
+                                });
+                                cx.subscribe_in(
+                                    &input,
+                                    w,
+                                    |v, input, event: &InputEvent, _, cx| {
+                                        if matches!(event, InputEvent::Change)
+                                            && let Some(editor) = v.setting_editor.as_mut()
+                                            && &editor.input == input
+                                            && editor.saving.is_none()
+                                            && editor.error.take().is_some()
+                                        {
+                                            cx.notify();
+                                        }
+                                    },
+                                )
+                                .detach();
+                                input.focus_handle(cx).focus(w, cx);
+                                v.setting_editor = Some(SettingEditor {
+                                    plugin: id.clone(),
+                                    hash: hash.clone(),
+                                    source: source.clone(),
+                                    key: key.clone(),
+                                    input,
+                                    saving: None,
+                                    error: None,
+                                });
+                                cx.notify();
+                            })),
+                    );
+                fields = fields.child(
+                    field
+                        .child(row)
+                        .children(self.setting_feedback(p, &f.key, cx)),
                 );
             }
-            panel = panel.child(row);
         }
-        panel
+        panel.when(!m.settings.is_empty(), |d| d.child(fields))
     }
     fn submit_setting(&mut self, cx: &mut Context<Self>) {
-        let Some(e) = self.setting_editor.as_ref() else {
-            return;
-        };
-        let text = e.input.read(cx).value();
-        let value = if e.kind == "string" {
-            Value::String(text.to_string())
-        } else {
-            match serde_json::from_str::<Value>(&text) {
-                Ok(v) => v,
-                Err(_) => {
-                    self.local_error =
-                        Some(lesportal_ui::zh!("host.governance.invalidType").into());
-                    cx.notify();
-                    return;
-                }
-            }
-        };
-        let field = self
-            .package()
-            .filter(|p| p.content_hash == e.hash && p.source == e.source)
-            .and_then(|p| p.manifest.settings.iter().find(|f| f.key == e.key));
-        let Some(field) = field else {
-            self.setting_editor = None;
-            self.local_error = Some(lesportal_ui::zh!("host.governance.changedSetting").into());
-            cx.notify();
-            return;
-        };
-        if let Err(reason) = field.schema.validate(&value) {
-            self.local_error = Some(reason.to_string());
-            cx.notify();
+        if self.pending.is_some()
+            || self.state.activity.closing
+            || self
+                .package()
+                .is_some_and(|p| self.settings_blocked_reason(p).is_some())
+        {
             return;
         }
-        let cmd = GovernanceCommand::SaveSetting {
-            plugin: e.plugin.clone(),
-            hash: e.hash.clone(),
-            source: e.source.clone(),
-            key: e.key.clone(),
-            value,
+        let Some(e) = self.setting_editor.as_ref().filter(|e| e.saving.is_none()) else {
+            return;
         };
-        self.send(Command::Governance(cmd), cx);
+        let sent = e
+            .command(self.package(), cx)
+            .and_then(|command| self.send_form(command, cx));
         if let Some(e) = &mut self.setting_editor {
-            e.saving = self.pending;
+            match sent {
+                Ok(id) => {
+                    e.error = None;
+                    e.saving = Some(id);
+                }
+                Err(message) => e.error = Some(message),
+            }
+            cx.notify();
         }
     }
     pub(super) fn settle_setting(&mut self) {
         let Some(e) = &self.setting_editor else {
             return;
         };
-        let current = self
-            .package()
-            .is_some_and(|p| p.content_hash == e.hash && p.source == e.source);
-        let acknowledged = e.saving.is_some_and(|n| self.state.completed >= n);
-        if !current || (acknowledged && self.state.notice.as_ref().is_some_and(Result::is_ok)) {
+        if !self.package().is_some_and(|p| e.matches(p)) {
             self.setting_editor = None;
-        } else if acknowledged && let Some(e) = &mut self.setting_editor {
+            return;
+        }
+        let Some(result) = e.saving.and_then(|id| self.form_result(id)) else {
+            return;
+        };
+        if let Err(message) = result
+            && let Some(e) = &mut self.setting_editor
+        {
             e.saving = None;
+            e.error = Some(message);
+        } else {
+            self.setting_editor = None;
         }
     }
 }

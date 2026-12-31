@@ -33,7 +33,7 @@ impl Layer {
         })
     }
 
-    pub(super) fn lower(&self, commands: &Sender<Command>) -> bool {
+    pub(super) fn lower(&self, commands: &CommandSender) -> bool {
         if let Err(error) = self.change(false) {
             report_error(commands, &self.request, self.reused, error);
             return false;
@@ -43,7 +43,7 @@ impl Layer {
 }
 
 pub(super) fn report(
-    commands: &Sender<Command>,
+    commands: &CommandSender,
     request: &PanelActivation,
     reused: bool,
     stage: &'static str,
@@ -62,7 +62,7 @@ pub(super) fn report(
 }
 
 pub(super) fn report_error(
-    commands: &Sender<Command>,
+    commands: &CommandSender,
     request: &PanelActivation,
     reused: bool,
     error: PanelActivationError,
@@ -75,6 +75,15 @@ pub(super) fn report_error(
         _ => "unavailable",
     };
     report(commands, request, reused, error.stage, status, error.code);
+    // A focus change is an intentional dismissal. Lowering is cleanup and
+    // can fail alongside the original request, which owns the feedback.
+    if request.is_latest() && !matches!(error.stage, "cancelled" | "lower_panel") {
+        topmost_hint::attention(
+            topmost_hint::HintKey::PanelOpen,
+            lesportal_ui::zh!("host.palette.openFailed"),
+            None,
+        );
+    }
 }
 
 impl Palette {
@@ -124,6 +133,8 @@ impl Palette {
             reused,
         };
         self.layer = Some(layer.clone());
+        let layout = surface::Layout::for_window(w, self);
+        let height = self.target_height(w, layout.extra_height);
         let commands = self.commands.clone();
         let deadline = Instant::now() + CONFIRM_BUDGET;
         cx.spawn_in(w, async move |view, cx| {
@@ -136,6 +147,9 @@ impl Palette {
                         stage: "foreground_verified",
                         code: None,
                     });
+                }
+                if !reused || foreground::front() != hwnd {
+                    placement::position(hwnd, height, true);
                 }
                 request.reveal(hwnd)?;
                 if hwnd != 0 && foreground::front() == hwnd {

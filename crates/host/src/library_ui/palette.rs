@@ -1,6 +1,16 @@
 mod activation;
 mod editor;
+pub(crate) mod icons;
+mod motion;
+mod operations;
+mod placement;
+mod result_list;
+mod result_row;
+pub(super) mod surface;
 mod text_entry;
+pub(super) use icons::{action_tile, kit_icon, plugin_icon, plugin_tile};
+pub(super) use motion::SelectionMotion;
+pub(super) use result_row::result_row_height;
 pub(super) use text_entry::TextEntry;
 
 use super::shortcut_recording::ShortcutRecording;
@@ -11,19 +21,66 @@ use crate::{
     library::{ActivityCommand, PanelCommand, PanelContext, PanelEntry, PanelReceipt, TargetId},
 };
 use editor::{EditMode, Editor};
-use gpui_kit::component::{input::InputEvent, list::ListItem};
+use gpui_kit::component::input::{InputEvent, Rope};
 use gpui_kit::{
     AnyWindowHandle, App, EntityInputHandler, Focusable, InputPreference, Keystroke, MouseButton,
-    ScrollStrategy, Subscription, UniformListScrollHandle, WeakEntity, WindowBounds, WindowOptions,
-    px, size, uniform_list,
+    ScrollStrategy, Subscription, UniformListScrollHandle, WeakEntity, px, uniform_list,
 };
-use lesportal_ui::{ReadingSurface, ScrollContainer};
+use lesportal_protocol::ActionDefinition;
+use lesportal_ui::{ScrollContainer, design};
+
+pub(super) const DEFAULT_WIDTH: gpui_kit::Pixels = px(584.);
+const DEFAULT_HEIGHT: gpui_kit::Pixels = px(400.);
+pub(super) const DEFAULT_ROWS: f32 = 6.;
+
+#[derive(Clone, Copy)]
+pub(super) struct ParameterForm {
+    pub has_fields: bool,
+    pub can_save: bool,
+    pub can_save_json: bool,
+}
+
+impl ParameterForm {
+    pub(super) fn for_action(action: &ActionDefinition) -> Option<Self> {
+        let input = &action.input;
+        let has_fields = !input.properties().is_empty();
+        // An open object with no declared fields can still be edited as raw JSON.
+        let extra = input.allows_additional_properties();
+        if !has_fields && !extra {
+            return None;
+        }
+        let public = input.accepts_public_value();
+        let can_save = public
+            && input
+                .properties()
+                .values()
+                .any(|f| f.accepts_public_value());
+        Some(Self {
+            has_fields,
+            can_save,
+            can_save_json: can_save || (extra && public),
+        })
+    }
+}
 
 impl LibraryWindow {
-    pub(super) fn activate_palette(
+    pub(super) fn pending_panel_failure(&self, execution: &str, cx: &App) -> bool {
+        self.palette
+            .as_ref()
+            .and_then(|(_, view)| view.upgrade())
+            .is_some_and(|panel| {
+                panel
+                    .read(cx)
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|source| source.pending_panel_failure(execution))
+            })
+    }
+
+    fn activate_palette(
         &self,
         activation: &PanelActivation,
-        targets: impl FnOnce() -> crate::desktop::WindowTargets,
+        context: &TargetContext,
         cx: &mut Context<Self>,
     ) -> bool {
         // A request may return from selection capture after a newer entrance was delivered.
@@ -44,9 +101,11 @@ impl LibraryWindow {
                         if crate::desktop::foreground::front() != hwnd
                             && activation.check(hwnd).is_ok()
                         {
-                            p.context.windows = targets();
-                            if let Some(chord) = &p.context.windows.chord {
-                                chord.present(hwnd);
+                            p.context = context.clone().into();
+                            p.pressed = None;
+                            p.filter(false, None);
+                            if let Some(target) = &p.context.windows.foreground {
+                                target.present(hwnd);
                             }
                             p.previous = activation.previous();
                         }
@@ -90,8 +149,7 @@ impl LibraryWindow {
             activation.cancel();
             return;
         }
-        if matches!(start, PaletteStart::Normal)
-            && self.activate_palette(&activation, || context.windows.clone(), cx)
+        if matches!(start, PaletteStart::Normal) && self.activate_palette(&activation, &context, cx)
         {
             return;
         }
@@ -108,51 +166,86 @@ impl LibraryWindow {
         if let Some((handle, _)) = self.palette.take() {
             let _ = handle.update(cx, |_, w, _| w.remove_window());
         }
-        let options = WindowOptions {
-            focus: false,
-            window_bounds: Some(WindowBounds::centered(size(px(584.), px(400.)), cx)),
-            window_min_size: Some(size(px(360.), px(270.))),
-            ..Default::default()
-        };
+        let options = placement::options(&candidates, &start, cx);
         let owner = cx.weak_entity();
         let owner_window = window.window_handle();
         let previous = activation.previous();
-        let opened =
-            lesportal_ui::open_window(lesportal_ui::zh!("palette.title"), options, cx, |w, app| {
+        let state = self.state.clone();
+        let commands = self.commands.clone();
+        let opening = lesportal_ui::open_floating_window(
+            lesportal_ui::zh!("palette.title"),
+            options,
+            cx,
+            move |w, app| {
                 app.new(|cx| {
-                    let mut p = Palette::new(
-                        self.state.clone(),
+                    Palette::new(
+                        state,
                         candidates,
-                        self.commands.clone(),
+                        commands,
                         (owner, owner_window),
                         previous,
                         context,
                         start,
                         w,
                         cx,
+                    )
+                })
+            },
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let result = opening.await;
+            let handle = result.as_ref().ok().map(|(handle, _)| *handle);
+            let kept = cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    if !activation.is_latest() || view.state.activity.closing {
+                        return false;
+                    }
+                    match result {
+                        Ok((handle, palette)) => {
+                            view.palette = Some((handle, palette.downgrade()));
+                            view.sync_palette(cx);
+                            if handle
+                                .update(cx, |_, w, app| {
+                                    palette.update(app, |p, cx| {
+                                        p.begin_activation(activation.clone(), false, w, cx);
+                                    });
+                                })
+                                .is_ok()
+                            {
+                                return true;
+                            }
+                            view.palette = None;
+                        }
+                        Err(error) => {
+                            crate::platform_log::record_failure("panel_create", &error.to_string());
+                        }
+                    }
+                    activation::report(
+                        &view.commands,
+                        &activation,
+                        false,
+                        "create_window",
+                        "unavailable",
+                        None,
                     );
-                    p.begin_activation(activation.clone(), false, w, cx);
-                    p
+                    let text = lesportal_ui::zh!("host.palette.openFailed");
+                    if window.is_window_active() {
+                        view.local_error = Some(text.into());
+                        cx.notify();
+                    } else {
+                        topmost_hint::attention(topmost_hint::HintKey::PanelOpen, text, None);
+                    }
+                    false
                 })
             });
-        match opened {
-            Ok((handle, p)) => {
-                self.palette = Some((handle, p.downgrade()));
-            }
-            Err(e) => {
+            if !matches!(kept, Ok(Ok(true))) {
                 activation.cancel();
-                activation::report(
-                    &self.commands,
-                    &activation,
-                    false,
-                    "create_window",
-                    "unavailable",
-                    None,
-                );
-                self.local_error = Some(format!(lesportal_ui::zh!("palette.openFailed"), e = e));
-                cx.notify();
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |_, w, _| w.remove_window());
+                }
             }
-        }
+        })
+        .detach();
     }
     pub(super) fn sync_palette(&mut self, cx: &mut Context<Self>) {
         if self.state.activity.closing {
@@ -168,13 +261,11 @@ impl LibraryWindow {
         if palette
             .update(cx, |p, cx| {
                 let changed = !Arc::ptr_eq(&p.candidates, &candidates);
-                let reorder = self.state.panel_ranking_changed(&p.state)
-                    && p.last_query.trim().is_empty()
-                    && !p.browse_all;
+                let reorder = self.state.panel_ranking_changed(&p.state) && p.needle.is_empty();
                 p.state = self.state.clone();
                 if changed {
                     p.candidates = candidates;
-                    p.filter(false, None, cx);
+                    p.filter(false, None);
                     if p.shortcut_recording.is_some()
                         && !p.current().is_some_and(|c| {
                             p.state.entrypoint_enabled(
@@ -191,13 +282,25 @@ impl LibraryWindow {
                         }
                     }
                 } else if reorder {
-                    p.filter(false, None, cx);
+                    p.filter(false, None);
                 }
+                p.settle_menu_save();
                 cx.notify();
             })
             .is_err()
         {
             self.palette = None;
+        }
+    }
+
+    pub(super) fn palette_service_ended(&self, cx: &mut Context<Self>) {
+        if let Some((_, palette)) = &self.palette {
+            let _ = palette.update(cx, |p, cx| {
+                if p.menu_save.take().is_some() {
+                    p.error = Some(lesportal_ui::zh!("palette.disconnected").into());
+                    cx.notify();
+                }
+            });
         }
     }
 }
@@ -212,20 +315,62 @@ pub(super) struct Choice {
 pub(super) enum PaletteStart {
     Normal,
     Edit(TargetId),
-    Preview {
-        query: String,
-        selected: Choice,
-        browse_all: bool,
-    },
+}
+
+// The palette and wheel search these same five fields. Only the wheel
+// additionally matches configuration IDs. Keep the display labels untouched.
+#[derive(Clone)]
+pub(super) struct SearchLabels([Option<Box<str>>; 3]);
+
+pub(super) fn folded_label(text: &str) -> Option<Box<str>> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let folded = text.to_lowercase();
+    (folded != text).then(|| folded.into_boxed_str())
+}
+
+impl SearchLabels {
+    pub(super) fn new(entry: &PanelEntry) -> Self {
+        let labels: [&str; 3] = [&entry.title, &entry.action_title, &entry.plugin_name];
+        Self(labels.map(folded_label))
+    }
+
+    pub(super) fn fields<'a>(&'a self, entry: &'a PanelEntry) -> [&'a str; 5] {
+        let [title, action, plugin] = &self.0;
+        [
+            title.as_deref().unwrap_or(&entry.title),
+            action.as_deref().unwrap_or(&entry.action_title),
+            plugin.as_deref().unwrap_or(&entry.plugin_name),
+            // Manifest IDs already use lowercase ASCII.
+            &entry.target.plugin,
+            &entry.target.action,
+        ]
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct Candidate {
     pub(super) use_query: bool,
     pub(super) entry: PanelEntry,
-    search: String,
+    search: SearchLabels,
+    display_title: String,
 }
 impl Candidate {
+    fn search_fields(&self) -> [&str; 5] {
+        self.search.fields(&self.entry)
+    }
+
+    fn exact_name(&self, needle: &str) -> bool {
+        // The original index joined fields with LF before calling lines().
+        // An ending CR therefore formed CRLF with the following separator.
+        self.search_fields().into_iter().any(|field| {
+            field
+                .split('\n')
+                .any(|line| line.strip_suffix('\r').unwrap_or(line) == needle)
+        })
+    }
+
     fn matches_choice(&self, c: &Choice) -> bool {
         self.use_query == c.use_query
             && self.entry.target == c.id
@@ -257,19 +402,12 @@ pub(super) fn build_index(state: &LibraryState) -> Vec<Candidate> {
     let mut candidates: Vec<_> = entries
         .into_iter()
         .map(|entry| {
-            let search = format!(
-                "{}\n{}\n{}\n{}\n{}",
-                entry.title,
-                entry.action_title,
-                entry.plugin_name,
-                entry.target.plugin,
-                entry.target.action
-            )
-            .to_lowercase();
+            let search = SearchLabels::new(&entry);
             Candidate {
                 entry,
                 search,
                 use_query: false,
+                display_title: String::new(),
             }
         })
         .collect();
@@ -283,73 +421,64 @@ pub(super) fn build_index(state: &LibraryState) -> Vec<Candidate> {
         })
         .collect();
     candidates.extend(text_actions);
+    result_row::prepare_titles(&mut candidates);
     candidates
 }
 
-pub(super) fn search_index(
+// Both keys are trimmed and lowercased once per edit. Submission keeps the original text.
+fn search_index(
     candidates: &[Candidate],
-    query: &str,
-    browse_all: bool,
+    needle: &str,
     context: &PanelContext,
     state: &LibraryState,
-    previous_query: Option<&str>,
+    previous_needle: Option<&str>,
     visible: &mut Vec<usize>,
 ) {
-    let needle = query.trim().to_lowercase();
     let ordinary = candidates.partition_point(|c| !c.use_query);
-    let narrowing = previous_query.is_some_and(|previous| {
-        let previous = previous.trim().to_lowercase();
-        !previous.is_empty() && needle.starts_with(&previous)
-    });
-    if narrowing {
-        visible.retain(|&i| {
-            i < ordinary
-                && candidates[i]
-                    .search
-                    .lines()
-                    .any(|name| name.contains(&needle))
-        });
-    } else {
+    if needle.is_empty() {
+        // Show every registered action. Use captured context to break ties
+        // without hiding actions that may need extra input.
         visible.clear();
-        visible.extend(
-            candidates[..ordinary]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| {
-                    let entry = &c.entry;
-                    let matched = if !needle.is_empty() || browse_all {
-                        c.search.lines().any(|name| name.contains(&needle))
-                    } else {
-                        entry.context_match(context).is_some_and(|applies| {
-                            let rank = state.panel_ranking(&entry.target);
-                            applies || rank.favorite || rank.uses > 0 || rank.last_used > 0
-                        })
-                    };
-                    matched.then_some(i)
-                }),
-        );
-    }
-    if !needle.is_empty() {
-        // Explicit text routes follow normal matches. Looking up this command by its
-        // full name or identifier keeps its ordinary invocation and original selection.
-        visible.extend(
-            (ordinary..candidates.len())
-                .filter(|&i| !candidates[i].search.lines().any(|name| name == needle)),
-        );
-    } else if !browse_all {
+        visible.extend(0..ordinary);
         visible.sort_by_cached_key(|&i| {
-            let target = &candidates[i].entry.target;
-            let rank = state.panel_ranking(target);
-            std::cmp::Reverse(state.activity.desktop.home_order.rank(
-                rank.favorite,
-                rank.uses,
-                rank.last_used,
+            let entry = &candidates[i].entry;
+            let rank = state.panel_ranking(&entry.target);
+            std::cmp::Reverse((
+                state
+                    .activity
+                    .desktop
+                    .home_order
+                    .rank(rank.favorite, rank.uses, rank.last_used),
+                entry.context_match(context),
             ))
         });
+        return;
     }
+    // A trimmed multiline query cannot match any individual line. Keep every
+    // explicit text route, including when the preceding query was a prefix.
+    if needle.contains('\n') {
+        visible.clear();
+        visible.extend(ordinary..candidates.len());
+        return;
+    }
+    let matches = |i: usize| {
+        candidates[i]
+            .search_fields()
+            .into_iter()
+            .any(|field| field.contains(needle))
+    };
+    if previous_needle.is_some_and(|previous| !previous.is_empty() && needle.starts_with(previous))
+    {
+        visible.retain(|&i| i < ordinary && matches(i));
+    } else {
+        visible.clear();
+        visible.extend((0..ordinary).filter(|&i| matches(i)));
+    }
+    // Explicit text routes follow ordinary matches and require actual text.
+    visible.extend((ordinary..candidates.len()).filter(|&i| !candidates[i].exact_name(needle)));
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
     Favorite,
     Parameters,
@@ -358,23 +487,31 @@ enum MenuAction {
     Unbind,
 }
 
+struct MenuSave {
+    request: u64,
+    reply: async_channel::Receiver<Result<(), String>>,
+}
+
 pub(super) struct Palette {
     previous: Previous,
     activation: Option<PanelActivation>,
     layer: Option<activation::Layer>,
     handoff: Option<Arc<Source>>,
     state: Arc<LibraryState>,
-    commands: Sender<Command>,
+    commands: CommandSender,
     owner: (WeakEntity<LibraryWindow>, AnyWindowHandle),
     context: PanelContext,
     query: TextEntry,
-    last_query: String,
+    last_query: Rope,
+    needle: String,
     candidates: Arc<Vec<Candidate>>,
     visible: Vec<usize>,
     selected: Option<Choice>,
+    row_hint: usize,
     pressed: Option<Choice>,
-    browse_all: bool,
-    menu: Option<usize>,
+    placement: placement::Placement,
+    menu: Option<MenuAction>,
+    menu_save: Option<MenuSave>,
     editor: Option<Editor>,
     shortcut_recording: Option<ShortcutRecording>,
     shortcut_focus: gpui_kit::FocusHandle,
@@ -382,8 +519,13 @@ pub(super) struct Palette {
     cancel_focus: gpui_kit::FocusHandle,
     pending: bool,
     error: Option<String>,
-    info: Option<String>,
+    inline_failure: Option<(String, PanelFailure)>,
     scroll: UniformListScrollHandle,
+    menu_scroll: Entity<gpui_kit::ScrollHandle>,
+    query_rows: usize,
+    highlight: SelectionMotion,
+    text_scale: f32,
+    held_commands: std::collections::HashSet<String>,
     _keys: Subscription,
 }
 
@@ -397,7 +539,7 @@ impl Drop for Palette {
             && !source.expected_target()
             && !source.transitioning()
         {
-            source.cancel();
+            source.cancel("panel_drop");
         }
         if let Some(token) = self.confirm.take() {
             let _ = self
@@ -411,7 +553,7 @@ impl Palette {
     fn new(
         state: Arc<LibraryState>,
         candidates: Arc<Vec<Candidate>>,
-        commands: Sender<Command>,
+        commands: CommandSender,
         owner: (WeakEntity<LibraryWindow>, AnyWindowHandle),
         previous: Previous,
         context: TargetContext,
@@ -419,32 +561,37 @@ impl Palette {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_query = match &start {
-            PaletteStart::Preview { query, .. } => query.clone(),
-            _ => String::new(),
-        };
-        let query = TextEntry::plain(&initial_query, lesportal_ui::zh!("palette.query"), w, cx);
+        let query = TextEntry::plain("", lesportal_ui::zh!("palette.query"), w, cx);
         query.on_change(w, cx, |p, w, cx| {
-            let query = p.query.value(cx).to_string();
-            if p.last_query == query {
+            let query = p.query.query_text(cx);
+            if &p.last_query == query {
                 return;
             }
-            let previous = std::mem::replace(&mut p.last_query, query);
-            p.browse_all = false;
+            let text = std::borrow::Cow::<str>::from(query);
+            let previous = std::mem::replace(&mut p.needle, text.trim().to_lowercase());
+            p.last_query = query.clone();
             p.menu = None;
             p.shortcut_recording = None;
             p.pressed = None;
             p.error = None;
-            p.info = None;
             ScrollContainer::cancel(w, cx);
-            p.filter(true, Some(&previous), cx);
+            p.filter(true, Some(&previous));
             cx.notify();
         });
         cx.observe_window_activation(w, |p, w, cx| {
+            if w.is_window_active() {
+                let scale = lesportal_ui::system_text_scale();
+                if p.text_scale != scale {
+                    p.text_scale = scale;
+                    cx.notify();
+                }
+            }
             if p.activation.is_none() && p.handoff.is_none() {
                 p.sync_layer(w, cx);
             }
             if !w.is_window_active() {
+                p.held_commands.clear();
+                p.inline_failure.take();
                 if p.activation.is_some() {
                     // The native verification owns cancellation and cleanup until it completes.
                     return;
@@ -453,7 +600,7 @@ impl Palette {
                     if source.released() || source.expected_target() || !source.cancelled() {
                         return;
                     }
-                    source.cancel();
+                    source.cancel("panel_blur");
                 }
                 if p.state.activity.desktop.close_on_blur {
                     w.remove_window();
@@ -465,21 +612,24 @@ impl Palette {
         let own = w.window_handle();
         let view = cx.weak_entity();
         let keys = cx.intercept_keystrokes(move |event, w, app| {
-            if w.window_handle() != own || event.input_preference == InputPreference::CharacterInput
-            {
+            if w.window_handle() != own {
                 return;
             }
             let _ = view.update(app, |p, cx| {
-                if p.on_key(&event.keystroke, w, cx) {
+                // GPUI dispatches key bindings before the native window procedure.
+                let key = &event.keystroke;
+                let handled = event.input_preference != InputPreference::CharacterInput
+                    && p.on_key(key, w, cx);
+                if handled || (p.handoff.is_some() && !key.modifiers.alt && !key.modifiers.platform)
+                {
                     ScrollContainer::cancel(w, cx);
                     cx.stop_propagation();
                     w.prevent_default();
                 }
             });
         });
-        let info = context.unavailable.clone();
-        if let Some(chord) = &context.windows.chord {
-            chord.present(crate::desktop::interaction::Origin::new(w).hwnd());
+        if let Some(target) = &context.windows.foreground {
+            target.present(crate::desktop::interaction::Origin::new(w).hwnd());
         }
         let mut p = Self {
             previous,
@@ -491,19 +641,16 @@ impl Palette {
             owner,
             context: context.into(),
             query,
-            last_query: initial_query,
+            last_query: Rope::new(),
+            needle: String::new(),
             candidates,
             visible: vec![],
             selected: None,
+            row_hint: 0,
             pressed: None,
-            browse_all: matches!(
-                start,
-                PaletteStart::Preview {
-                    browse_all: true,
-                    ..
-                }
-            ),
+            placement: Default::default(),
             menu: None,
+            menu_save: None,
             editor: None,
             shortcut_recording: None,
             shortcut_focus: cx.focus_handle(),
@@ -511,11 +658,16 @@ impl Palette {
             cancel_focus: cx.focus_handle(),
             pending: false,
             error: None,
-            info,
+            inline_failure: None,
             scroll: UniformListScrollHandle::new(),
+            menu_scroll: cx.new(|_| gpui_kit::ScrollHandle::new()),
+            query_rows: 3,
+            highlight: SelectionMotion::default(),
+            text_scale: lesportal_ui::system_text_scale(),
+            held_commands: Default::default(),
             _keys: keys,
         };
-        p.filter(true, None, cx);
+        p.filter(true, None);
         p.query.focus_handle(cx).focus(w, cx);
         if let PaletteStart::Edit(id) = start {
             if let Some(c) = p.candidates.iter().find(|c| c.entry.target == id) {
@@ -524,25 +676,14 @@ impl Palette {
             } else {
                 p.error = Some(lesportal_ui::zh!("palette.unavailable").into());
             }
-        } else if let PaletteStart::Preview { selected, .. } = start {
-            p.selected = Some(selected);
-            if let Some(row) = p
-                .visible
-                .iter()
-                .position(|&i| Some(p.candidates[i].choice()) == p.selected)
-            {
-                p.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-            } else {
-                p.stale(cx);
-            }
         }
         p
     }
-    fn filter(&mut self, reset: bool, previous: Option<&str>, cx: &mut Context<Self>) {
+    fn filter(&mut self, reset: bool, previous: Option<&str>) {
+        self.highlight = SelectionMotion::default();
         search_index(
             &self.candidates,
-            &self.query.value(cx),
-            self.browse_all,
+            &self.needle,
             &self.context,
             &self.state,
             previous,
@@ -550,15 +691,44 @@ impl Palette {
         );
         // Asynchronous refresh preserves even an unavailable selection until explicit navigation.
         if reset || self.selected.is_none() {
+            self.row_hint = 0;
             self.selected = self.visible.first().map(|&i| self.candidates[i].choice());
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        } else if let Some(index) = self.selected_index() {
+            // Reordering after a favorite change must keep the Enter target visible.
+            self.row_hint = index;
+            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        } else if self.menu.take().is_some() {
+            self.shortcut_recording = None;
         }
     }
+    // A stale row after sorting, a catalogue refresh or a delayed click can
+    // never select the new occupant. Only the full choice identifies a target.
+    fn hinted_candidate(&self, choice: &Choice) -> Option<&Candidate> {
+        let candidate = self.candidates.get(*self.visible.get(self.row_hint)?)?;
+        candidate.matches_choice(choice).then_some(candidate)
+    }
     fn candidate(&self, c: &Choice) -> Option<&Candidate> {
-        self.candidates.iter().find(|e| e.matches_choice(c))
+        self.hinted_candidate(c)
+            .or_else(|| self.candidates.iter().find(|e| e.matches_choice(c)))
     }
     fn current(&self) -> Option<&Candidate> {
         self.selected.as_ref().and_then(|c| self.candidate(c))
+    }
+    fn selected_index(&self) -> Option<usize> {
+        self.visible_index(self.selected.as_ref()?)
+    }
+    fn visible_index(&self, choice: &Choice) -> Option<usize> {
+        if self.hinted_candidate(choice).is_some() {
+            return Some(self.row_hint);
+        }
+        self.visible
+            .iter()
+            .position(|&i| self.candidates[i].matches_choice(choice))
+    }
+    fn visible_choice(&self) -> Option<&Candidate> {
+        self.selected_index()
+            .map(|i| &self.candidates[self.visible[i]])
     }
     fn stale(&mut self, cx: &mut Context<Self>) {
         self.error = Some(
@@ -573,34 +743,42 @@ impl Palette {
         let Some(last) = self.visible.len().checked_sub(1) else {
             return;
         };
-        let index = self.selected.as_ref().and_then(|c| {
-            self.visible
-                .iter()
-                .position(|i| self.candidates[*i].matches_choice(c))
-        });
-        let index = match (index, next) {
+        let previous = self.selected_index();
+        let index = match (previous, next) {
             (Some(i), true) => (i + 1).min(last),
             (Some(i), false) => i.saturating_sub(1),
             (None, true) => 0,
             (None, false) => last,
         };
+        self.highlight.step(previous, index);
+        self.row_hint = index;
         self.selected = Some(self.candidates[self.visible[index]].choice());
         self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         self.error = None;
     }
     fn restore_focus(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let input = self
-            .editor
-            .as_ref()
-            .and_then(|e| e.inputs().last())
-            .unwrap_or_else(|| self.query.clone());
-        input.focus_handle(cx).focus(w, cx);
+        let focus = match &self.editor {
+            Some(editor) => editor
+                .inputs()
+                .last()
+                .map(|input| input.focus_handle(cx))
+                .unwrap_or_else(|| self.cancel_focus.clone()),
+            None => self.query.focus_handle(cx),
+        };
+        focus.focus(w, cx);
     }
     fn leave_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.editor = None;
         self.query.focus_handle(cx).focus(w, cx);
     }
     fn on_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        // The pre-binding interceptor has no KeyDownEvent::is_held. Consume repeats
+        // even if the first press changed focus, the menu, or the modifier state.
+        // A shifted digit can arrive as "!" on press and "1" on release.
+        let binding = cx.keyboard_mapper().map_key_equivalent(key.clone(), true);
+        if self.held_commands.contains(binding.key()) {
+            return true;
+        }
         if self.shortcut_recording.is_some() {
             return false;
         }
@@ -609,20 +787,35 @@ impl Palette {
         }) else {
             return false;
         };
-        // Leave the composition editor in control of Enter, Esc and the arrows.
-        let mut inputs = vec![self.query.clone()];
-        if let Some(editor) = &self.editor {
-            inputs.extend(editor.inputs());
+        let handled = self.navigate_key(nav, w, cx);
+        if handled && !matches!(nav, Navigation::Previous | Navigation::Next) {
+            self.held_commands.insert(binding.key().to_owned());
         }
-        if inputs.into_iter().any(|input| input.composing(w, cx)) {
+        handled
+    }
+
+    fn navigate_key(&mut self, nav: Navigation, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(source) = &self.handoff {
+            if matches!(nav, Navigation::Close) {
+                source.cancel("panel_close");
+                w.remove_window();
+            }
+            return true;
+        }
+        // Leave the composition editor in control of Enter, Esc and the arrows.
+        if self.query.composing(w, cx)
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.inputs().any(|input| input.composing(w, cx)))
+        {
             return false;
+        }
+        if self.menu_save.is_some() {
+            return true;
         }
         if matches!(nav, Navigation::Close) {
             if self.pending {
-                if let Some(source) = &self.handoff {
-                    source.cancel();
-                    w.remove_window();
-                }
                 return true;
             }
             if let Some(token) = self.confirm.take() {
@@ -632,7 +825,12 @@ impl Palette {
                 self.restore_focus(w, cx);
             } else if self.editor.is_some() {
                 self.leave_editor(w, cx);
-            } else if self.menu.take().is_none() {
+            } else if self.menu.take().is_some() {
+                self.restore_focus(w, cx);
+            } else if self.query.query_text(cx).len() != 0 {
+                self.query.clear(w, cx);
+                self.restore_focus(w, cx);
+            } else {
                 w.remove_window();
             }
             cx.notify();
@@ -646,15 +844,23 @@ impl Palette {
             Navigation::Focus => self.query.focus_handle(cx).focus(w, cx),
             Navigation::Previous | Navigation::Next => {
                 let next = matches!(nav, Navigation::Next);
-                if let Some(i) = self.menu {
-                    if self.shortcut_focus.is_focused(w) {
-                        self.query.focus_handle(cx).focus(w, cx);
-                    }
-                    self.menu = Some(if next {
-                        (i + 1).min(self.menu_actions().len().saturating_sub(1))
+                // Return Enter and subsequent typing to the query first.
+                if !query_focused {
+                    self.query.focus_handle(cx).focus(w, cx);
+                }
+                if let Some(action) = self.menu {
+                    let items = self.menu_actions();
+                    let current = items.iter().position(|(item, _)| *item == action);
+                    let last = items.len().saturating_sub(1);
+                    let index = if next {
+                        current.map_or(0, |i| (i + 1).min(last))
                     } else {
-                        i.saturating_sub(1)
-                    });
+                        current.map_or(last, |i| i.saturating_sub(1))
+                    };
+                    if let Some((item, _)) = items.get(index) {
+                        self.menu = Some(*item);
+                        self.menu_scroll.read(cx).scroll_to_item(index);
+                    }
                 } else {
                     self.move_selection(next);
                 }
@@ -662,20 +868,18 @@ impl Palette {
             Navigation::Menu => {
                 if self.menu.take().is_none() {
                     self.open_menu(w, cx);
+                } else {
+                    self.restore_focus(w, cx);
                 }
             }
             Navigation::Submit if query_focused => {
-                if let Some(i) = self.menu {
-                    if let Some((a, _)) = self.menu_actions().get(i) {
-                        self.apply_menu(*a, w, cx);
-                    }
+                if let Some(action) = self.menu {
+                    self.apply_menu(action, w, cx);
+                    return true;
                 } else if let Some(c) = self.selected.clone() {
                     self.submit(c, None, w, cx);
                 } else if self.candidates.is_empty() {
                     self.show_library(w, cx);
-                } else if self.query.value(cx).trim().is_empty() {
-                    self.browse_all = true;
-                    self.filter(true, None, cx);
                 }
             }
             _ => return false,
@@ -721,7 +925,7 @@ impl Palette {
                     if scripts {
                         v.open_script_settings(w, cx);
                     } else {
-                        v.navigate(ShellPage::Manage, cx);
+                        v.navigate(ShellPage::Catalog, cx);
                     }
                     if v.desktop.is_none() {
                         w.activate_window();
@@ -744,7 +948,7 @@ impl Palette {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending {
+        if self.busy() {
             return;
         }
         if let Some(request) = self.activation.take() {
@@ -758,13 +962,15 @@ impl Palette {
         let (send, recv) = async_channel::bounded(1);
         let origin = crate::desktop::interaction::Origin::new(w);
         let source = Source::panel(self.previous, origin.clone());
-        let command = Command::FromForeground(
-            source.clone(),
-            Box::new(Command::FromSurface(
-                Arc::downgrade(&origin),
-                Box::new(Command::Panel(build(send))),
-            )),
+        let command = Command::FromSurface(
+            Arc::downgrade(&origin),
+            Box::new(Command::Panel(build(send))),
         );
+        // Keep the submitted frame on screen while live state (including
+        // rankings and confirmation tokens) continues to update underneath.
+        let frame = lesportal_ui::HandoffFrame::hold(w);
+        ScrollContainer::cancel(w, cx);
+        self.pressed = None;
         self.error = None;
         self.pending = true;
         self.handoff = Some(source.clone());
@@ -772,6 +978,9 @@ impl Palette {
         let commands = self.commands.clone();
         let layer = self.layer.clone();
         cx.spawn_in(w, async move |view, cx| {
+            // Release on every exit, after hiding the panel or installing the
+            // confirmation, cancellation or failure state for the next paint.
+            let _frame = frame;
             if !matches!(
                 view.read_with(cx, |p, _| p
                     .handoff
@@ -794,10 +1003,28 @@ impl Palette {
             }
             // Retire the panel's temporary Z order before a plugin can create its window.
             if layer.is_some_and(|layer| !layer.lower(&commands)) {
-                source.cancel();
-                let _ = cx.update(|w, _| w.remove_window());
+                // The native call can reenter the panel. A dismissal that won
+                // the race stays silent, as does ordinary layer cleanup.
+                if matches!(
+                    view.read_with(cx, |p, _| p
+                        .handoff
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(s, &source))),
+                    Ok(true)
+                ) {
+                    if !source.done() {
+                        source.cancel("panel_lower_failed");
+                        topmost_hint::attention(
+                            topmost_hint::HintKey::PanelSubmit,
+                            lesportal_ui::zh!("host.palette.submitBlocked"),
+                            None,
+                        );
+                    }
+                    let _ = cx.update(|w, _| w.remove_window());
+                }
                 return;
             }
+            let command = Command::from_desktop(Some(source.clone()), command);
             let receipt = if commands.send(command).is_err() {
                 Err(lesportal_ui::zh!("palette.disconnected").into())
             } else {
@@ -805,7 +1032,8 @@ impl Palette {
                     .await
                     .unwrap_or_else(|_| Err(lesportal_ui::zh!("palette.noReceipt").into()))
             };
-            let outcome = if matches!(&receipt, Ok(PanelReceipt::Submitted(_))) && source.enrolled()
+            let outcome = if matches!(&receipt, Ok(PanelReceipt::Submitted(_)) | Err(_))
+                && source.enrolled()
             {
                 Some(source.completion.recv().await.unwrap_or("unavailable"))
             } else {
@@ -829,25 +1057,22 @@ impl Palette {
                             {
                                 w.remove_window();
                             } else if outcome != Some("cancelled") {
-                                let title = p
-                                    .current()
-                                    .map_or(lesportal_ui::zh!("palette.target"), |choice| {
-                                        choice.entry.title.as_str()
-                                    });
-                                p.error = Some(format!(
-                                    lesportal_ui::zh!("foreground.failed"),
-                                    title = title
-                                ));
+                                p.show_handoff_failure(
+                                    &source,
+                                    lesportal_ui::zh!("host.task.activate").into(),
+                                    w,
+                                    cx,
+                                );
                             }
                         }
                         Ok(PanelReceipt::Submitted(_execution)) => {
-                            let chord = p.context.windows.chord.as_ref();
-                            if let Some(chord) = chord {
-                                chord.release(origin.hwnd());
+                            let target = p.context.windows.foreground.as_ref();
+                            if let Some(target) = target {
+                                target.release(origin.hwnd());
                             }
                             origin.hide_transient();
-                            if let Some(chord) = chord {
-                                chord.retire();
+                            if let Some(target) = target {
+                                target.retire();
                             }
                             w.remove_window();
                         }
@@ -861,7 +1086,12 @@ impl Palette {
                             p.menu = None;
                         }
                         Err(e) => {
-                            p.error = Some(e);
+                            let message = crate::library::public_error("panel_command", &e);
+                            if source.enrolled() {
+                                p.show_handoff_failure(&source, message, w, cx);
+                            } else {
+                                p.error = Some(message);
+                            }
                             p.restore_focus(w, cx);
                         }
                     }
@@ -877,24 +1107,44 @@ impl Palette {
         })
         .detach();
     }
-    fn submit(&mut self, c: Choice, input: Option<Value>, w: &mut Window, cx: &mut Context<Self>) {
-        if self.candidate(&c).is_none() {
-            self.stale(cx);
+    fn show_handoff_failure(
+        &mut self,
+        source: &Source,
+        message: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut receipt) = source.take_panel_failure() else {
+            return;
+        };
+        if !w.is_window_active()
+            || source.released()
+            || !matches!(
+                self.owner.0.update(cx, |owner, _| receipt.reserve(owner)),
+                Ok(true)
+            )
+        {
             return;
         }
-        if self.editor.is_none()
-            && !self
-                .visible
-                .iter()
-                .any(|&i| self.candidates[i].matches_choice(&c))
-        {
-            self.error = Some(lesportal_ui::zh!("palette.filtered").into());
-            cx.notify();
-            return;
+        self.error = Some(message.clone());
+        self.inline_failure = Some((message, receipt));
+    }
+
+    fn submit(&mut self, c: Choice, input: Option<Value>, w: &mut Window, cx: &mut Context<Self>) {
+        if self.visible_index(&c).is_none() {
+            if self.candidate(&c).is_none() {
+                self.stale(cx);
+                return;
+            }
+            if self.editor.is_none() {
+                self.error = Some(lesportal_ui::zh!("palette.filtered").into());
+                cx.notify();
+                return;
+            }
         }
         let mut context = self.context.clone();
         if c.use_query && input.is_none() {
-            context.palette_text = Some(self.query.value(cx).to_string());
+            context.palette_text = Some(String::from(self.query.query_text(cx)));
         }
         self.await_submit(
             |reply| PanelCommand::Submit {
@@ -909,12 +1159,16 @@ impl Palette {
         );
     }
     fn open_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.current().is_none() {
+        let Some(index) = self.selected_index() else {
             self.stale(cx);
             return;
-        }
+        };
+        ScrollContainer::cancel(w, cx);
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         self.error = None;
-        self.menu = Some(0);
+        self.pressed = None;
+        self.menu = self.menu_actions().first().map(|(action, _)| *action);
+        self.menu_scroll.read(cx).scroll_to_item(0);
         self.query.focus_handle(cx).focus(w, cx);
         cx.notify();
     }
@@ -938,31 +1192,44 @@ impl Palette {
             .map(|d| d.registered_keys())
             .unwrap_or_default();
         let (status, error) = owner.shortcut_registration(binding, &registered);
-        let (text, color) = match error {
-            Some(reason) => (format!("{status} · {reason}"), cx.theme().danger),
-            None => (status.to_owned(), cx.theme().muted_foreground),
+        let label = match error {
+            Some(reason) => design::error(format!("{status} · {reason}"), 1., cx),
+            None => design::hint(status.to_owned(), cx),
         };
-        Some(
-            Label::new(text)
-                .min_w_0()
-                .max_w_full()
-                .whitespace_normal()
-                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                .text_color(color),
-        )
+        Some(label.min_w_0().max_w_full().whitespace_normal())
+    }
+
+    fn action_definition(&self, target: &TargetId) -> Option<&ActionDefinition> {
+        self.state
+            .packages
+            .iter()
+            .find(|p| p.manifest.plugin_id == target.plugin)?
+            .manifest
+            .actions
+            .iter()
+            .find(|a| a.action_id == target.action)
     }
 
     fn menu_actions(&self) -> Vec<(MenuAction, String)> {
         let Some(c) = self.current() else {
             return vec![];
         };
-        if c.use_query {
-            return vec![(
-                MenuAction::Parameters,
-                lesportal_ui::zh!("palette.parameters").into(),
-            )];
-        }
         let e = &c.entry;
+        let parameters = self
+            .action_definition(&e.target)
+            .and_then(ParameterForm::for_action)
+            .filter(|form| form.has_fields && !e.target.is_script())
+            .map(|form| {
+                let label = if form.can_save {
+                    lesportal_ui::zh!("palette.parameters")
+                } else {
+                    lesportal_ui::zh!("form.only")
+                };
+                (MenuAction::Parameters, label.to_owned())
+            });
+        if c.use_query {
+            return parameters.into_iter().collect();
+        }
         let mut ops = vec![(
             MenuAction::Favorite,
             if self.state.favorites.contains(&e.target) {
@@ -972,12 +1239,7 @@ impl Palette {
             }
             .into(),
         )];
-        if !e.target.is_script() {
-            ops.push((
-                MenuAction::Parameters,
-                lesportal_ui::zh!("palette.parameters").into(),
-            ));
-        }
+        ops.extend(parameters);
         if e.target.config.is_some() && !e.target.is_script() {
             ops.push((
                 MenuAction::Rename,
@@ -987,8 +1249,6 @@ impl Palette {
         let bound = self.menu_binding();
         let label = if self.shortcut_recording.is_some() {
             lesportal_ui::zh!("shortcut.pressKeys").into()
-        } else if self.pending {
-            lesportal_ui::zh!("shortcut.saving").into()
         } else if let Some(binding) = bound {
             format!(
                 "{} · {}",
@@ -1013,13 +1273,19 @@ impl Palette {
         ops
     }
     fn apply_menu(&mut self, action: MenuAction, w: &mut Window, cx: &mut Context<Self>) {
-        if self.pending {
+        if self.busy() || self.menu.is_none() {
             return;
         }
-        let Some(c) = self.current() else {
+        let Some(c) = self.visible_choice() else {
+            self.menu = None;
             self.stale(cx);
             return;
         };
+        // An asynchronous update can remove Bind and move Unbind into its place.
+        // Keep the menu open, but never dispatch a replacement from the old slot.
+        if !self.menu_actions().iter().any(|(item, _)| *item == action) {
+            return;
+        }
         let choice = c.choice();
         let enabled = !self.state.favorites.contains(&choice.id);
         if !matches!(action, MenuAction::Bind) {
@@ -1027,24 +1293,22 @@ impl Palette {
             self.menu = None;
         }
         match action {
-            MenuAction::Favorite => self.mutate(
+            MenuAction::Favorite => self.save_menu_action(
                 |r| PanelCommand::Favorite {
                     target: choice.id,
                     enabled,
                     reply: Some(r),
                 },
-                lesportal_ui::zh!("palette.favoriteSaved"),
                 w,
                 cx,
             ),
-            MenuAction::Unbind => self.mutate(
+            MenuAction::Unbind => self.save_menu_action(
                 |r| PanelCommand::Bind {
                     target: choice.id,
                     key: None,
                     expected_contract: None,
                     reply: Some(r),
                 },
-                lesportal_ui::zh!("palette.unbound"),
                 w,
                 cx,
             ),
@@ -1067,11 +1331,7 @@ impl Palette {
             return;
         }
         self.error = None;
-        self.info = None;
-        self.menu = self
-            .menu_actions()
-            .iter()
-            .position(|(action, _)| matches!(action, MenuAction::Bind));
+        self.menu = Some(MenuAction::Bind);
         let recording = ShortcutRecording::start(
             w,
             cx,
@@ -1086,17 +1346,18 @@ impl Palette {
                     return;
                 }
                 match result {
-                    Ok(Some(key)) if p.candidate(&choice).is_some() => p.mutate(
-                        |reply| PanelCommand::Bind {
-                            target: choice.id,
-                            key: Some(key),
-                            expected_contract: Some(choice.contract),
-                            reply: Some(reply),
-                        },
-                        lesportal_ui::zh!("form.bound"),
-                        w,
-                        cx,
-                    ),
+                    Ok(Some(key)) if p.candidate(&choice).is_some() => {
+                        return p.save_menu_action(
+                            |reply| PanelCommand::Bind {
+                                target: choice.id,
+                                key: Some(key),
+                                expected_contract: Some(choice.contract),
+                                reply: Some(reply),
+                            },
+                            w,
+                            cx,
+                        );
+                    }
                     Ok(Some(_)) => p.stale(cx),
                     Ok(None) => {}
                     Err(reason) => p.error = Some(reason),
@@ -1114,14 +1375,68 @@ impl Palette {
         self.shortcut_recording = None;
         cx.notify();
     }
-    fn mutate(
+
+    // Menu writes block activation but keep the search field editable and results legible.
+    fn busy(&self) -> bool {
+        self.pending || self.menu_save.is_some()
+    }
+
+    fn save_menu_action(
         &mut self,
         build: impl FnOnce(async_channel::Sender<Result<(), String>>) -> PanelCommand,
-        ok: &'static str,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending {
+        if self.busy() {
+            return;
+        }
+        self.pressed = None;
+        if self.menu.is_none() {
+            self.restore_focus(w, cx);
+        }
+        let (send, reply) = async_channel::bounded(1);
+        let request = self
+            .owner
+            .0
+            .update(cx, |owner, _| owner.target_edits.next_request());
+        if let Ok(request) = request
+            && self
+                .commands
+                .send(Command::FromCatalog(request, build(send)))
+                .is_ok()
+        {
+            self.menu_save = Some(MenuSave { request, reply });
+            self.error = None;
+        } else {
+            self.error = Some(lesportal_ui::zh!("palette.disconnected").into());
+        }
+        cx.notify();
+    }
+
+    fn settle_menu_save(&mut self) {
+        // An older snapshot can arrive after the reply. Consume it only with
+        // the snapshot that also contains the updated favorites or bindings.
+        if let Some(save) = &self.menu_save
+            && save.request <= self.state.catalog_ack
+        {
+            let result = save
+                .reply
+                .try_recv()
+                .unwrap_or_else(|_| Err(lesportal_ui::zh!("palette.noReply").into()));
+            self.menu_save = None;
+            if let Err(reason) = result {
+                self.error = Some(crate::library::public_error("panel_command", &reason));
+            }
+        }
+    }
+
+    fn mutate(
+        &mut self,
+        build: impl FnOnce(async_channel::Sender<Result<(), String>>) -> PanelCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
             return;
         }
         let (tx, rx) = async_channel::bounded(1);
@@ -1143,13 +1458,12 @@ impl Palette {
                     p.pending = false;
                     match result {
                         Ok(()) => {
-                            p.info = Some(ok.into());
                             if p.menu.is_none() {
                                 p.leave_editor(w, cx);
                             }
                         }
                         Err(e) => {
-                            p.error = Some(e);
+                            p.error = Some(crate::library::public_error("panel_command", &e));
                             if p.menu.is_none() {
                                 p.restore_focus(w, cx);
                             }
@@ -1162,155 +1476,31 @@ impl Palette {
         .detach();
     }
 
-    fn result_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let render = cx.processor(|p, range: std::ops::Range<usize>, _, cx| {
-            range
-                .map(|i| {
-                    let c = &p.candidates[p.visible[i]];
-                    let e = &c.entry;
-                    let choice = c.choice();
-                    let selected = p.selected.as_ref() == Some(&choice);
-                    let down = choice.clone();
-                    let up = choice.clone();
-                    let mut detail = vec![e.plugin_name.as_str()];
-                    if e.target.config.is_some() {
-                        detail.push(&e.action_title);
-                    }
-                    let rank = p.state.panel_ranking(&e.target);
-                    if rank.favorite {
-                        detail.push(lesportal_ui::zh!("palette.favorite"));
-                    }
-                    if rank.uses > 0 {
-                        detail.push(lesportal_ui::zh!("palette.recent"));
-                    }
-                    if rank.uses > 1 {
-                        detail.push(lesportal_ui::zh!("palette.frequent"));
-                    }
-                    if !c.use_query && e.context_match(&p.context) == Some(true) {
-                        detail.push(lesportal_ui::zh!("palette.contextual"));
-                    }
-                    let description = detail.join(" · ");
-                    let title = c.row_title();
-                    ListItem::new(format!("target-{:?}-{}", e.target, c.use_query))
-                        .accessibility_label(format!("{title} · {description}"))
-                        .selected(selected)
-                        .h(lesportal_ui::RESULT_ROW_HEIGHT)
-                        .w_full()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .child(Label::new(title).truncate())
-                                .child(
-                                    Label::new(description)
-                                        .truncate()
-                                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                        )
-                        .when(selected, |row| {
-                            row.child(
-                                Label::new(
-                                    p.state
-                                        .activity
-                                        .desktop
-                                        .nav_key(Navigation::Submit)
-                                        .to_owned(),
-                                )
-                                .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                                .text_color(cx.theme().muted_foreground),
-                            )
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |p, _, w, cx| {
-                                if p.pending {
-                                    return;
-                                }
-                                p.shortcut_recording = None;
-                                p.selected = Some(down.clone());
-                                p.pressed = Some(down.clone());
-                                p.query.focus_handle(cx).focus(w, cx);
-                                p.error = None;
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |p, _, w, cx| {
-                                if p.pressed.take().as_ref() == Some(&up) {
-                                    p.submit(up.clone(), None, w, cx);
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |p, _, w, cx| {
-                                if p.pending {
-                                    return;
-                                }
-                                p.shortcut_recording = None;
-                                p.selected = Some(choice.clone());
-                                p.open_menu(w, cx);
-                            }),
-                        )
-                })
-                .collect::<Vec<_>>()
-        });
-        let list = uniform_list("palette-results", self.visible.len(), render)
-            .flex_grow(1.)
-            .min_h(px(0.));
-        ScrollContainer::uniform_list(list, &self.scroll)
-    }
-
-    fn result_area(&self, window: &Window, cx: &mut Context<Self>) -> gpui_kit::Div {
+    fn result_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
         let mut body = div()
-            .bg(ReadingSurface::List.color(window, cx))
+            .m(design::LIST_INSET)
             .flex()
             .flex_col()
-            .flex_grow(1.)
-            .min_h(px(0.))
+            .flex_1()
+            .min_h_0()
             .overflow_hidden();
         if !self.visible.is_empty() {
-            body = body.child(self.result_rows(cx));
+            body = body.child(self.result_rows(window, cx));
         } else {
-            let (title, description) = if !self.state.writable && self.state.notice.is_some() {
-                (
-                    lesportal_ui::zh!("palette.errorTitle"),
-                    lesportal_ui::zh!("palette.errorHint"),
-                )
+            let title = if !self.state.writable && self.state.notice.is_some() {
+                lesportal_ui::zh!("palette.errorTitle")
             } else if !self.state.writable {
-                (
-                    lesportal_ui::zh!("palette.loadingTitle"),
-                    lesportal_ui::zh!("palette.loadingHint"),
-                )
+                lesportal_ui::zh!("palette.loadingTitle")
             } else if self.candidates.is_empty() {
-                (
-                    lesportal_ui::zh!("palette.empty"),
-                    lesportal_ui::zh!("palette.emptyHint"),
-                )
-            } else if self.query.value(cx).trim().is_empty() {
-                (
-                    lesportal_ui::zh!("palette.homeEmpty"),
-                    lesportal_ui::zh!("palette.homeHint"),
-                )
+                lesportal_ui::zh!("palette.empty")
             } else {
-                (
-                    lesportal_ui::zh!("palette.noMatch"),
-                    lesportal_ui::zh!("palette.matchHint"),
-                )
+                lesportal_ui::zh!("palette.noMatch")
             };
-            let mut empty = Empty::new().header(
-                EmptyHeader::new()
-                    .title(EmptyTitle::new().child(Label::new(title)))
-                    .description(EmptyDescription::new().child(Label::new(description))),
-            );
-            if self.candidates.is_empty() {
+            let mut empty = design::empty(Label::new(title));
+            if self.candidates.is_empty() && self.state.writable {
                 empty = empty.content(
-                    EmptyContent::new().child(
-                        Button::new("palette-import")
+                    design::empty_content().child(
+                        design::window_button("palette-import")
                             .outline()
                             .label(lesportal_ui::zh!("palette.import"))
                             .on_click(cx.listener(|p, _, w, cx| p.show_library(w, cx))),
@@ -1334,27 +1524,43 @@ impl Palette {
 
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut page = div()
-            .id("command-palette")
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .font_family("Microsoft YaHei UI")
-            .text_color(cx.theme().foreground)
-            .p_3();
+        let layout = surface::Layout::for_window(window, self);
+        self.sync_height(window, layout.extra_height, cx);
+        let mut page = if self.confirm.is_some() || self.editor.is_some() {
+            design::compact_page()
+        } else {
+            design::field().size_full().gap_0()
+        }
+        .id("command-palette")
+        .capture_key_up(cx.listener(|p, event: &gpui_kit::KeyUpEvent, _, cx| {
+            if !p.held_commands.is_empty() {
+                let binding = cx
+                    .keyboard_mapper()
+                    .map_key_equivalent(event.keystroke.clone(), true);
+                p.held_commands.remove(binding.key());
+            }
+        }))
+        .map(|page| design::PanelEntrance::Commands.reveal(page, window, cx))
+        .map(|root| design::window_font(root, cx))
+        .text_color(cx.theme().foreground);
         if self.confirm.is_some() {
             let title = self
                 .current()
-                .map(|c| c.entry.title.as_str())
+                .map(|c| c.display_title.as_str())
                 .unwrap_or(lesportal_ui::zh!("palette.target"));
-            page = page
+            let heading =
+                design::card_title(Label::new(lesportal_ui::zh!("palette.confirmHeading")), 1.);
+            let prompt = design::field()
+                .id("palette-risk-prompt")
+                .flex_1()
+                .min_h_0()
+                .pr(design::SCROLL_GUTTER)
                 .child(
                     Label::new(format!(
                         lesportal_ui::zh!("palette.confirmTitle"),
                         title = title
                     ))
-                    .text_lg(),
+                    .whitespace_normal(),
                 )
                 .child(Label::new(lesportal_ui::zh!("palette.risk")))
                 .children(
@@ -1367,7 +1573,7 @@ impl Render for Palette {
                         .map(Label::new),
                 )
                 .child(
-                    Button::new("confirm-panel-risk")
+                    design::window_button("confirm-panel-risk")
                         .primary()
                         .label(lesportal_ui::zh!("palette.confirm"))
                         .disabled(
@@ -1390,7 +1596,7 @@ impl Render for Palette {
                         })),
                 )
                 .child(
-                    Button::new("decline-panel-risk")
+                    design::window_button("decline-panel-risk")
                         .track_focus(&self.cancel_focus)
                         .outline()
                         .label(lesportal_ui::zh!("palette.cancel"))
@@ -1404,127 +1610,61 @@ impl Render for Palette {
                             cx.notify();
                         })),
                 );
-        } else if let Some(editor) = &self.editor {
-            page = page.child(editor.view(self.pending, cx));
-        } else {
             page = page
-                .child(self.query.control(
-                    lesportal_ui::zh!("palette.queryLabel"),
-                    self.candidates.last().is_some_and(|c| c.use_query),
-                    self.pending,
-                    |input| input.bg(cx.theme().colors.list).cleanable(true),
+                .child(surface::heading(heading, self.busy(), window, cx))
+                .child(ScrollContainer::vertical(prompt).with_scrollbar());
+        } else if let Some(editor) = &self.editor {
+            page = page
+                .child(surface::heading(
+                    design::card_title(Label::new(editor.heading()), 1.).truncate(),
+                    self.busy(),
+                    window,
+                    cx,
                 ))
+                .child(editor.view(self.pending, cx));
+        } else {
+            if self.query.is_expanded() && self.query_rows != layout.query_rows {
+                self.query_rows = layout.query_rows;
+                self.query.limit_rows(self.query_rows, cx);
+            }
+            let header = surface::Header { busy: self.busy() }.render(
+                &self.query,
+                layout.selection,
+                self.candidates.last().is_some_and(|c| c.use_query),
+                self.text_scale,
+                window,
+                cx,
+            );
+            page = page
+                .relative()
+                .child(header)
                 .child(self.result_area(window, cx));
-            if let Some(menu) = self.menu {
-                let mut actions = div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .p_2()
-                    .border_1()
-                    .border_color(cx.theme().border);
-                for (i, (action, label)) in self.menu_actions().into_iter().enumerate() {
-                    let button = Button::new(("palette-operation", i))
-                        .outline()
-                        .disabled(self.pending)
-                        .when(matches!(action, MenuAction::Bind), |button| {
-                            button.track_focus(&self.shortcut_focus)
-                        })
-                        .selected(i == menu)
-                        .toggled(i == menu)
-                        .label(label)
-                        .on_click(cx.listener(move |p, _, w, cx| p.apply_menu(action, w, cx)));
-                    if matches!(action, MenuAction::Bind) {
-                        actions =
-                            actions.child(
-                                div()
-                                    .flex()
-                                    .when(self.shortcut_recording.is_some(), |target| {
-                                        target.on_mouse_down_out(cx.listener(|p, _, w, cx| {
-                                            p.cancel_shortcut_recording(w, cx)
-                                        }))
-                                    })
-                                    .child(button),
-                            );
-                        actions = actions.children(self.menu_registration_status(cx));
-                    } else {
-                        actions = actions.child(button);
-                    }
+            if let Some(action) = self.menu {
+                page = page.child(self.operations(action, layout.error_height, window, cx));
+            }
+        }
+        if let Some((message, receipt)) = self.inline_failure.take()
+            && self.error.as_ref() == Some(&message)
+            && !self.pending
+            && window.is_window_active()
+        {
+            window.on_next_frame(move |window, _| {
+                if window.is_window_active() {
+                    receipt.presented();
                 }
-                page = page.child(actions);
-            }
-            let mut controls = div().flex().flex_wrap().items_center().gap_2();
-            if !self.candidates.is_empty() {
-                controls = controls.child(
-                    Button::new("browse-actions")
-                        .ghost()
-                        .label(if self.browse_all {
-                            lesportal_ui::zh!("palette.home")
-                        } else {
-                            lesportal_ui::zh!("palette.browse")
-                        })
-                        .disabled(self.pending)
-                        .on_click(cx.listener(|p, _, w, cx| {
-                            let browse = !p.browse_all;
-                            p.last_query.clear();
-                            if !p.query.value(cx).is_empty() {
-                                p.query.clear(w, cx);
-                            }
-                            p.menu = None;
-                            p.shortcut_recording = None;
-                            p.error = None;
-                            p.browse_all = browse;
-                            p.filter(true, None, cx);
-                            p.query.focus_handle(cx).focus(w, cx);
-                            cx.notify();
-                        })),
-                );
-            }
-            controls = controls.child(
-                Button::new("palette-more")
-                    .outline()
-                    .label(lesportal_ui::zh!("palette.more"))
-                    .disabled(self.current().is_none() || self.pending)
-                    .on_click(cx.listener(|p, _, w, cx| {
-                        if p.menu.take().is_some() {
-                            p.shortcut_recording = None;
-                            cx.notify();
-                        } else {
-                            p.open_menu(w, cx);
-                        }
-                    })),
-            );
-            let keys = &self.state.activity.desktop;
-            controls = controls.child(
-                Label::new(format!(
-                    lesportal_ui::zh!("palette.keys"),
-                    keys.nav_key(Navigation::Submit),
-                    keys.nav_key(Navigation::Menu),
-                    keys.nav_key(Navigation::Close)
-                ))
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-            );
-            page = page.child(controls);
+            });
         }
-        if self.selected.is_some() && self.current().is_none() && self.error.is_none() {
+        if let Some(reason) = layout.error {
             page = page.child(
-                Label::new(lesportal_ui::zh!("palette.selectAgain"))
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                    .text_color(cx.theme().danger),
-            );
-        }
-        if let Some(reason) = &self.error {
-            page = page.child(
-                Label::new(reason.clone())
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                    .text_color(cx.theme().danger),
-            );
-        } else if let Some(info) = &self.info {
-            page = page.child(
-                Label::new(info.clone())
-                    .text_size(lesportal_ui::SECONDARY_TEXT_SIZE)
-                    .text_color(cx.theme().muted_foreground),
+                ScrollContainer::vertical(
+                    div()
+                        .id("panel-local-error")
+                        .max_h(layout.error_height)
+                        .px(design::space::XL)
+                        .pb(design::COMPACT_INSET)
+                        .child(design::error(reason, 1., cx)),
+                )
+                .with_scrollbar(),
             );
         }
         page
@@ -1583,14 +1723,13 @@ mod text_route_tests {
         assert!(!routes[0].matches_choice(&routes[2].choice()));
         let mut visible = vec![];
         let context = PanelContext::default();
-        search_index(&index, "echo", false, &context, &state, None, &mut visible);
+        search_index(&index, "echo", &context, &state, None, &mut visible);
         assert!(visible.iter().all(|&i| !index[i].use_query));
-        search_index(&index, "ec", false, &context, &state, None, &mut visible);
+        search_index(&index, "ec", &context, &state, None, &mut visible);
         assert!(index[*visible.last().unwrap()].use_query);
         search_index(
             &index,
             "echo\r\n\r\nkeep this",
-            false,
             &context,
             &state,
             Some("ec"),

@@ -146,6 +146,7 @@ pub(super) fn read_limited(path: &Path, remaining: &mut usize) -> io::Result<Can
     };
     Ok(Candidate {
         source_id: None,
+        icon: None,
         shell_unset: extension == "sh",
         script,
         attachment: Some(file),

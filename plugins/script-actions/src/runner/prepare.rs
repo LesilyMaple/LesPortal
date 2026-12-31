@@ -47,9 +47,10 @@ impl Spec {
 }
 
 pub(super) fn internal(k: &OsStr) -> bool {
-    k.to_string_lossy()
-        .to_ascii_uppercase()
-        .starts_with("LESPORTAL_")
+    const PREFIX: &[u8] = b"LESPORTAL_";
+    k.as_encoded_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|name| name.eq_ignore_ascii_case(PREFIX))
 }
 
 pub(super) fn home() -> Result<PathBuf> {
@@ -188,7 +189,7 @@ fn file_text(file: &Path) -> Result<String> {
 fn inline_powershell(s: &Script, spec: &mut Spec) -> Result<()> {
     spec.args
         .extend(["-NoLogo", "-NoProfile", "-Command"].map(OsString::from));
-    if s.arguments.is_empty() && s.body.encode_utf16().count() < 12000 {
+    if s.arguments.is_empty() && s.body.encode_utf16().take(12000).count() < 12000 {
         spec.args.push(s.body.clone().into());
         return Ok(());
     }
@@ -196,24 +197,33 @@ fn inline_powershell(s: &Script, spec: &mut Spec) -> Result<()> {
     // inline document larger than the Windows command-line limit without
     // changing execution policy or converting a referenced file into code.
     let prefix = format!("LES_PS_{}_", Uuid::new_v4().simple());
-    let payload =
-        serde_json::to_string(&serde_json::json!({"body":s.body,"arguments":s.arguments}))
-            .map_err(|e| RunError::message("POWERSHELL_INPUT", e.to_string()))?;
-    let mut chunk = String::new();
+    #[derive(serde::Serialize)]
+    struct Input<'a> {
+        body: &'a str,
+        arguments: &'a [String],
+    }
+    let payload = serde_json::to_string(&Input {
+        body: &s.body,
+        arguments: &s.arguments,
+    })
+    .map_err(|e| RunError::message("POWERSHELL_INPUT", e.to_string()))?;
+    let mut start = 0;
     let mut units = 0;
-    for c in payload.chars() {
+    for (i, c) in payload.char_indices() {
         if units + c.len_utf16() > 12000 {
             spec.vars.push((
                 format!("{prefix}{}", spec.vars.len()).into(),
-                OsString::from(std::mem::take(&mut chunk)),
+                OsString::from(&payload[start..i]),
             ));
+            start = i;
             units = 0;
         }
-        chunk.push(c);
         units += c.len_utf16();
     }
-    spec.vars
-        .push((format!("{prefix}{}", spec.vars.len()).into(), chunk.into()));
+    spec.vars.push((
+        format!("{prefix}{}", spec.vars.len()).into(),
+        OsString::from(&payload[start..]),
+    ));
     let command = format!(
         r#"$text = for ($i=0; $i -lt {count}; $i++) {{
         $key = '{prefix}' + $i
@@ -229,7 +239,11 @@ fn inline_powershell(s: &Script, spec: &mut Spec) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare(s: &Script, temp: &Path, home: &Path) -> Result<Spec> {
+// Keep validation tied to the immutable script. A helper must validate its
+// own deserialized request, while a local run can use the original check.
+pub(super) struct CheckedProcess<'a>(&'a Script);
+
+pub(super) fn validate_process(s: &Script) -> Result<CheckedProcess<'_>> {
     s.validate()
         .map_err(|m| RunError::message("INVALID_SCRIPT", m))?;
     if s.source == Source::Shortcut {
@@ -238,17 +252,26 @@ pub(super) fn prepare(s: &Script, temp: &Path, home: &Path) -> Result<Spec> {
             "发送按键须由主程序处理。",
         ));
     }
+    Ok(CheckedProcess(s))
+}
+
+pub(super) fn prepare(
+    CheckedProcess(s): CheckedProcess<'_>,
+    temp: &Path,
+    home: &Path,
+) -> Result<Spec> {
     let supplied_dir = s.working_directory.trim();
     let (mut cwd, mut target, linux_file) = resolve_locations(s, home);
-    if s.source == Source::Program
-        && !target.is_file()
-        && let Some(found) = path_exe(s.path.trim())
-    {
-        target = found;
-    }
     if s.source != Source::Inline && !linux_file {
-        let meta = fs::metadata(&target).map_err(io_error("TARGET_FILE"))?;
-        if !meta.is_file() {
+        let mut meta = fs::metadata(&target);
+        if s.source == Source::Program
+            && !meta.as_ref().is_ok_and(|m| m.is_file())
+            && let Some(found) = path_exe(s.path.trim())
+        {
+            target = found;
+            meta = fs::metadata(&target);
+        }
+        if !meta.map_err(io_error("TARGET_FILE"))?.is_file() {
             return Err(RunError::message("TARGET_FILE", "目标路径不是文件。"));
         }
         if supplied_dir.is_empty()

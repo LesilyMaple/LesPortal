@@ -204,6 +204,18 @@ pub(crate) struct ForceStopEvidence {
     pub pid: u32,
 }
 
+/// Expiry can occur between the in-memory check and registration in the outbox.
+#[derive(Debug)]
+pub(crate) struct DeliveryExpired;
+
+impl std::fmt::Display for DeliveryExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(lesportal_ui::zh!("feedback.historyExpired"))
+    }
+}
+
+impl std::error::Error for DeliveryExpired {}
+
 #[derive(Clone)]
 pub(crate) struct TaskRow {
     pub plugin: String,
@@ -224,6 +236,7 @@ pub(crate) struct TaskRow {
     pub notification_failed: bool,
     pub force_stop: Option<ForceStopEvidence>,
     pub timestamp: i64,
+    pub local_time: String,
     pub detail: Option<String>,
 }
 
@@ -732,6 +745,49 @@ impl Catalog {
         }
         Ok(count)
     }
+    // Platform AI has no installation or feedback policy. Keep trace metadata only.
+    pub(crate) fn record_ai_task(
+        &self,
+        id: &str,
+        action: &str,
+        root: &str,
+        parent: Option<&str>,
+    ) -> CatalogResult<()> {
+        self.connection()?.execute(
+            "INSERT INTO task_history(id,action_id,root,parent,status) VALUES(?1,?2,?3,?4,'执行中')",
+            params![id,action,root,parent],
+        )?;
+        self.activity_revisions.changed(true, false);
+        Ok(())
+    }
+
+    pub(crate) fn finish_ai_task(
+        &self,
+        id: &str,
+        error: Option<&str>,
+        diagnostics: &[&str],
+    ) -> CatalogResult<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let status = match error {
+            None => "已完成",
+            Some("AI_CANCELLED") => "已取消",
+            Some(_) => "失败",
+        };
+        tx.execute(
+            "UPDATE task_history SET status=?2,code=?3,finished=unixepoch()
+            WHERE id=?1 AND plugin_id IS NULL AND finished IS NULL",
+            params![id, status, error],
+        )?;
+        for code in diagnostics {
+            tx.execute("INSERT INTO diagnostic_events(category,origin,level,execution) VALUES(?1,'host','error',?2)",params![code,id])?;
+        }
+        tx.commit()?;
+        self.activity_revisions
+            .changed(true, !diagnostics.is_empty());
+        Ok(())
+    }
+
     pub(crate) fn record_submission<'a>(
         &self,
         cached: &mut Option<Connection>,
@@ -751,11 +807,7 @@ impl Catalog {
                 "SELECT coalesce((SELECT detail_days FROM activity_preferences WHERE plugin_id=?1),0)",
                 [plugin], |r| r.get(0),
             )?;
-            let days = if plugin == lesportal_protocol::AI_PROVIDER || input.is_none() {
-                0
-            } else {
-                days
-            };
+            let days = if input.is_none() { 0 } else { days };
             let detail = input
                 .filter(|v| days > 0 && !action.input.contains_sensitive_value(v))
                 .map(|v| redact(v).to_string());
@@ -811,6 +863,7 @@ impl Catalog {
         if snapshot.executions.is_empty() {
             return Ok(());
         }
+        let _history = crate::performance::Stage::HistoryPersist.timer();
         let mut db = self.connection_with_timeout(std::time::Duration::ZERO)?;
         let tx = db.transaction()?;
         let mut changed = false;
@@ -853,8 +906,7 @@ impl Catalog {
                 && old != status
             {
                 changed = true;
-                let detail = if plugin != lesportal_protocol::AI_PROVIDER
-                    && expiry.is_some()
+                let detail = if expiry.is_some()
                     && let Some(output) = output
                 {
                     let raw: Vec<u8> = tx.query_row(
@@ -984,6 +1036,39 @@ impl Catalog {
         Ok(())
     }
 
+    const TASK_PAGE_SIZE: usize = 200;
+    const FEEDBACK_FAILED: &str = "(window_failed OR notification_failed OR copy_failed)";
+
+    fn task_source_condition(filter: Option<&str>) -> &'static str {
+        match filter {
+            Some(super::ai::AI_SERVICE) => "plugin_id IS NULL AND ?1 IS NOT NULL",
+            Some(_) => "plugin_id=?1",
+            None => "?1 IS NULL",
+        }
+    }
+
+    // Feedback pages can extend far beyond the report. Limit by source and
+    // recency first, then count the tasks hidden by this status (not by paging).
+    pub(crate) fn feedback_report_counts(
+        db: &Connection,
+        filter: Option<&str>,
+    ) -> CatalogResult<(usize, usize)> {
+        let sql = format!(
+            "SELECT count(*), count(*) FILTER (WHERE NOT failed)
+             FROM (SELECT {} AS failed FROM task_history WHERE {}
+                   ORDER BY submitted DESC,rowid DESC LIMIT ?2)",
+            Self::FEEDBACK_FAILED,
+            Self::task_source_condition(filter),
+        );
+        let counts = db.query_row(&sql, params![filter, Self::TASK_PAGE_SIZE as i64], |row| {
+            Ok((
+                row.get::<_, u32>(0)? as usize,
+                row.get::<_, u32>(1)? as usize,
+            ))
+        })?;
+        Ok(counts)
+    }
+
     pub(crate) fn task_rows(&self, filter: Option<&str>) -> CatalogResult<Vec<TaskRow>> {
         self.task_page(&self.connection()?, filter, None)
             .map(|(rows, _)| rows)
@@ -1011,8 +1096,8 @@ impl Catalog {
             {
                 continue;
             }
-            let more = rows.len() > 200;
-            rows.truncate(200);
+            let more = rows.len() > Self::TASK_PAGE_SIZE;
+            rows.truncate(Self::TASK_PAGE_SIZE);
             let mut expiry = self.activity_revisions.result_expiry.lock().unwrap();
             for task in &mut rows {
                 task.visibility = Some(SessionResult {
@@ -1107,24 +1192,27 @@ impl Catalog {
         id: Option<&str>,
     ) -> CatalogResult<Vec<TaskRow>> {
         // Use the primary key for individual retries and partial indexes for failed pages.
-        let mut condition = match (id, filter) {
-            (Some(_), _) => "id=?1",
-            (None, Some(_)) => "plugin_id=?1",
-            (None, None) => "?1 IS NULL",
+        let mut condition = match id {
+            Some(_) => "id=?1",
+            None => Self::task_source_condition(filter),
         }
         .to_owned();
         if failed_page.is_some() {
-            condition.push_str(" AND (window_failed OR notification_failed OR copy_failed)");
+            condition.push_str(" AND ");
+            condition.push_str(Self::FEEDBACK_FAILED);
         }
         let mut q = db.prepare(&format!("SELECT plugin_id,action_id,id,root,parent,status,code,delivery,submitted,
             config_id,window_failed,notification_failed,
-            force_runtime,force_generation,force_pid,expires,copy_failed,detail_expired FROM task_history WHERE {condition}
+            force_runtime,force_generation,force_pid,expires,copy_failed,detail_expired,
+            strftime('%Y-%m-%d %H:%M:%S',submitted,'unixepoch','localtime') FROM task_history WHERE {condition}
             ORDER BY submitted DESC,rowid DESC LIMIT ?2 OFFSET ?3"))?;
-        let limit = if failed_page.is_some() { 201 } else { 200 };
-        let offset = i64::from(failed_page.unwrap_or(0)) * 200;
+        let limit = Self::TASK_PAGE_SIZE as i64 + i64::from(failed_page.is_some());
+        let offset = i64::from(failed_page.unwrap_or(0)) * Self::TASK_PAGE_SIZE as i64;
         Ok(q.query_map(params![id.or(filter), limit, offset], |r| {
             Ok(TaskRow {
-                plugin: r.get(0)?,
+                plugin: r
+                    .get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| super::ai::AI_SERVICE.into()),
                 action: r.get(1)?,
                 id: r.get(2)?,
                 root: r.get(3)?,
@@ -1145,6 +1233,7 @@ impl Catalog {
                     _ => FeedbackStatus::Retryable,
                 },
                 detail_expired: r.get(17)?,
+                local_time: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
                 window_failed: r.get(10)?,
                 notification_failed: r.get(11)?,
                 force_stop: match r.get::<_, Option<String>>(12)? {
@@ -1171,6 +1260,16 @@ impl Catalog {
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let mut deleted = BTreeSet::new();
+        if id == super::ai::AI_SERVICE {
+            tx.execute(
+                "DELETE FROM task_history WHERE plugin_id IS NULL AND finished IS NOT NULL",
+                [],
+            )?;
+            tx.execute("DELETE FROM diagnostic_events WHERE plugin_id IS NULL", [])?;
+            tx.execute("DELETE FROM ai_setup_failures", [])?;
+            self.commit_history_clear(id, tx)?;
+            return Ok(deleted);
+        }
         {
             let mut finished = tx.prepare("SELECT EXISTS(SELECT 1 FROM task_history WHERE id=?1 AND plugin_id=?2 AND finished IS NOT NULL)")?;
             for execution in cached {
@@ -1225,6 +1324,7 @@ impl Catalog {
                 let (code, origin, level, execution) = match event {
                     DiagnosticEvent::Host(
                         code @ ("PLUGIN_FAILED"
+                        | "ACTION_CONFIG_DELETE_FAILED"
                         | "SHORTCUT_BIND_FAILED"
                         | "SHORTCUT_CAPTURE_FAILED"),
                     ) => (*code, "host", "error", None),
@@ -1263,10 +1363,12 @@ impl Catalog {
     }
 
     pub(crate) fn events(db: &Connection, filter: Option<&str>) -> CatalogResult<Vec<Diagnostic>> {
-        let mut q=db.prepare("SELECT plugin_id,stamp,category,origin,level,execution FROM diagnostic_events WHERE (?1 IS NULL OR plugin_id=?1) ORDER BY rowid DESC LIMIT 200")?;
+        let mut q=db.prepare("SELECT plugin_id,stamp,category,origin,level,execution FROM diagnostic_events WHERE (?1 IS NULL OR plugin_id=?1 OR (plugin_id IS NULL AND ?1='host.ai')) ORDER BY rowid DESC LIMIT 200")?;
         Ok(q.query_map([filter], |r| {
             Ok(Diagnostic {
-                plugin: r.get(0)?,
+                plugin: r
+                    .get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| super::ai::AI_SERVICE.into()),
                 time: r.get(1)?,
                 code: r.get(2)?,
                 origin: r.get(3)?,
@@ -1280,6 +1382,7 @@ impl Catalog {
         &self,
         id: Option<&str>,
         directory: &std::path::Path,
+        performance: Option<serde_json::Value>,
     ) -> CatalogResult<PathBuf> {
         let directory = super::package_files::local_directory(directory)?;
         self.maintain_detail_expiry(&self.connection()?)?;
@@ -1301,7 +1404,13 @@ impl Catalog {
             .collect::<Vec<_>>();
         let events=Self::events(&self.connection()?, id)?.into_iter().map(|e|json!({"plugin":e.plugin,"time":e.time,"code":e.code,"origin":e.origin,"level":e.level,"execution":e.execution})).collect::<Vec<_>>();
         let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
-        serde_json::to_writer_pretty(&mut temp, &json!({"tasks":tasks,"events":events}))?;
+        let mut report = json!({"tasks": tasks, "events": events});
+        if id.is_none()
+            && let Some(performance) = performance
+        {
+            report["performance"] = performance;
+        }
+        serde_json::to_writer_pretty(&mut temp, &report)?;
         temp.flush()?;
         temp.as_file().sync_all()?;
         let path = directory.join(format!(
@@ -1312,7 +1421,10 @@ impl Catalog {
         Ok(path)
     }
     pub(crate) fn bindings(&self) -> CatalogResult<Vec<Binding>> {
-        let db = self.connection()?;
+        Self::read_bindings(&self.connection()?)
+    }
+
+    fn read_bindings(db: &Connection) -> CatalogResult<Vec<Binding>> {
         let mut q = db.prepare(
             "SELECT plugin_id,action_id,contract,chord,NULLIF(config_id,''),use_saved FROM action_bindings ORDER BY chord",
         )?;
@@ -1328,6 +1440,31 @@ impl Catalog {
         })?
         .collect::<rusqlite::Result<_>>()?)
     }
+    pub(super) fn clear_config_bindings(
+        tx: &rusqlite::Transaction<'_>,
+        target: &super::TargetId,
+        keys: &[String],
+    ) -> CatalogResult<Vec<Binding>> {
+        let mut bindings = Self::read_bindings(tx)?;
+        let affected = bindings.iter().filter(|b| target.owns_config_binding(b));
+        // read_bindings returns chord order, as shown in the confirmation.
+        if affected.clone().map(|b| &b.key).ne(keys) {
+            return Err(lesportal_ui::zh!("shortcut.targetChanged").into());
+        }
+        for binding in affected {
+            tx.execute(
+                "DELETE FROM action_bindings WHERE plugin_id=?1 AND action_id=?2 AND config_id=?3",
+                params![
+                    target.plugin,
+                    target.action,
+                    binding.config.as_deref().unwrap_or("")
+                ],
+            )?;
+        }
+        bindings.retain(|b| !target.owns_config_binding(b));
+        Ok(bindings)
+    }
+
     pub(crate) fn bind_action(
         &self,
         id: &str,
@@ -1336,17 +1473,23 @@ impl Catalog {
         config: Option<&str>,
         use_saved: bool,
         key: Option<&str>,
-    ) -> CatalogResult<()> {
-        let db = self.connection()?;
+    ) -> CatalogResult<Vec<Binding>> {
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(key) = key {
-            db.execute("INSERT INTO action_bindings(plugin_id,action_id,contract,chord,config_id,use_saved) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(plugin_id,action_id,config_id) DO UPDATE SET contract=excluded.contract,chord=excluded.chord,use_saved=excluded.use_saved",params![id,action,contract,key,config.unwrap_or(""),use_saved]).map_err(|e|format!("快捷键未保存，键位可能已被占用：{e}"))?;
+            super::script_catalog::require_script_target(&tx, id, action, config)?;
+            tx.execute("INSERT INTO action_bindings(plugin_id,action_id,contract,chord,config_id,use_saved) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(plugin_id,action_id,config_id) DO UPDATE SET contract=excluded.contract,chord=excluded.chord,use_saved=excluded.use_saved",params![id,action,contract,key,config.unwrap_or(""),use_saved]).map_err(|e|format!("快捷键未保存，键位可能已被占用：{e}"))?;
         } else {
-            db.execute(
+            tx.execute(
                 "DELETE FROM action_bindings WHERE plugin_id=?1 AND action_id=?2 AND config_id=?3",
                 params![id, action, config.unwrap_or("")],
             )?;
         }
-        Ok(())
+        // A failed read must roll back the change. Admission and shortcut
+        // registration both use this same ordered set after commit.
+        let bindings = Self::read_bindings(&tx)?;
+        tx.commit()?;
+        Ok(bindings)
     }
     pub(crate) fn deliver(
         &self,
@@ -1375,7 +1518,7 @@ impl Catalog {
                 params![id, dest.to_str().ok_or("目录名不是 Unicode")?, bytes],
             )?;
             if inserted == 0 {
-                return Err(lesportal_ui::zh!("feedback.historyExpired").into());
+                return Err(DeliveryExpired.into());
             }
         } else if prior != "failed" && prior != "delivering" {
             return Err("没有可重试的投递".into());

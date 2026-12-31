@@ -1,7 +1,7 @@
 mod toolbar;
 use super::record::{self, Command as RecordCommand, Event as RecordEvent};
 use crate::{
-    editor::{Run, texture},
+    editor::Run,
     geometry::{Area, Pt},
     media, native,
 };
@@ -32,6 +32,7 @@ enum Frame {
 const SPEEDS: [f64; 6] = [0.5, 1., 1.5, 2., 3., 4.];
 
 fn decode(
+    tool: &media::Ffmpeg,
     path: &Path,
     max_width: u32,
     commands: mpsc::Receiver<(u64, Command)>,
@@ -44,14 +45,14 @@ fn decode(
     let mut rate = 1.;
     let mut next = Instant::now();
     let mut fps = f64::from(media::PREVIEW_FPS);
-    loop {
+    'decoder: loop {
         let wait = if stream.is_some() {
             next.saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(8))
         } else {
             Duration::from_secs(60)
         };
-        let received = commands.recv_timeout(wait);
+        let mut received = commands.recv_timeout(wait);
         if let Ok((id, _)) = &received
             && let Err(reason) = media::PreviewStream::release(&mut stream)
         {
@@ -62,6 +63,19 @@ fn decode(
                 break;
             }
             continue;
+        }
+        // The view only consumes the latest generation. A new visual request
+        // may have arrived while the old decoder was stopping. Never skip a
+        // file handoff or read beyond it.
+        while matches!(
+            &received,
+            Ok((_, Command::Still(_) | Command::Play(..) | Command::Pause))
+        ) {
+            match commands.try_recv() {
+                Ok(next) => received = Ok(next),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break 'decoder,
+            }
         }
         match received {
             Ok((_, Command::Pause)) => {}
@@ -76,8 +90,8 @@ fn decode(
                 }
             }
             Ok((id, Command::Still(at))) => {
-                let message = match media::preview_frame(path, at, max_width) {
-                    Ok(image) => Frame::Image(id, at, texture(image)),
+                let message = match media::preview_frame(tool, path, at, max_width) {
+                    Ok(image) => Frame::Image(id, at, lesportal_ui::design::capture_texture(image)),
                     Err(e) => Frame::Error(id, e),
                 };
                 if frames.send_blocking(message).is_err() {
@@ -91,7 +105,7 @@ fn decode(
                 // Advance media time at the chosen speed without copying up to
                 // 120 full-resolution images per second on 4× playback.
                 fps = f64::from(media::PREVIEW_FPS) / rate.max(1.);
-                match media::PreviewStream::start(path, at, max_width, fps) {
+                match media::PreviewStream::start(tool, path, at, max_width, fps) {
                     Ok(s) => {
                         stream = Some(s);
                         next = Instant::now();
@@ -109,7 +123,11 @@ fn decode(
                 match s.try_frame() {
                     Ok(Some(img)) => {
                         if frames
-                            .send_blocking(Frame::Image(generation, position, texture(img)))
+                            .send_blocking(Frame::Image(
+                                generation,
+                                position,
+                                lesportal_ui::design::capture_texture(img),
+                            ))
                             .is_err()
                         {
                             break;
@@ -148,6 +166,26 @@ fn decode(
     let _ = media::PreviewStream::release(&mut stream);
 }
 
+struct CopiedRecording {
+    path: tempfile::TempPath,
+    metadata: std::fs::Metadata,
+}
+impl CopiedRecording {
+    fn unchanged(&self) -> bool {
+        self.path.symlink_metadata().is_ok_and(|current| {
+            current.is_file()
+                && current.len() == self.metadata.len()
+                && current.modified().ok() == self.metadata.modified().ok()
+        })
+    }
+}
+
+struct PendingCopy {
+    // Dropping this request cancels its timer before another copy can start.
+    _timer: Task<()>,
+    slow: bool,
+}
+
 struct Player {
     run: Rc<Run>,
     session: Rc<record::Session>,
@@ -162,6 +200,10 @@ struct Player {
     repeat: bool,
     dragging: bool,
     busy: bool,
+    copy_request: u64,
+    pending_copy: Option<PendingCopy>,
+    copy_error: String,
+    copied: Option<CopiedRecording>,
     image: Option<Arc<RenderImage>>,
     notice: String,
     opened: bool,
@@ -182,7 +224,7 @@ impl Player {
             Command::Still(self.at)
         };
         if self.decoder.send((self.generation, cmd)).is_err() {
-            self.notice = "视频预览解码器已停止".into();
+            self.notice = "无法继续预览，录像已保留".into();
             if !self.run.ticket.cancelled.load(Ordering::Acquire) {
                 self.run
                     .ticket
@@ -194,6 +236,7 @@ impl Player {
     }
     fn release(&mut self, cmd: RecordCommand, cx: &mut Context<Self>) {
         if matches!(cmd, RecordCommand::Keep) || self.run.ticket.cancelled.load(Ordering::Acquire) {
+            self.pending_copy = None;
             self.session.stop();
             self.busy = true;
             self.playing = false;
@@ -213,7 +256,7 @@ impl Player {
             .is_err()
         {
             self.busy = false;
-            self.notice = "无法交接录屏文件，原分段已保留".into();
+            self.notice = "无法处理录像，原文件已保留".into();
             if !self.run.ticket.cancelled.load(Ordering::Acquire) {
                 self.run
                     .ticket
@@ -222,12 +265,83 @@ impl Player {
         }
         cx.notify();
     }
+    fn copy_result(&mut self, result: Result<(), String>) {
+        let ticket = &self.run.ticket;
+        match result {
+            Ok(()) => {
+                ticket.diagnostic("info", "MP4_CLIPBOARD_READY");
+                self.copy_error.clear();
+            }
+            Err(e) => {
+                if !ticket.cancelled.load(Ordering::Acquire) {
+                    ticket.error("MP4_CLIPBOARD_WRITE_FAILED", &e);
+                    self.copy_error = "录屏未能复制到剪贴板，请重试".into();
+                }
+            }
+        }
+    }
+    fn publish_copy(&mut self, w: &Window, mut path: tempfile::TempPath) {
+        let result = path
+            .symlink_metadata()
+            .map_err(|e| e.to_string())
+            .and_then(|metadata| {
+                if !metadata.is_file() || metadata.len() == 0 {
+                    return Err("录屏副本无效".into());
+                }
+                native::copy_file(w, &mut path, &self.run.ticket)?;
+                self.copied = Some(CopiedRecording { path, metadata });
+                Ok(())
+            });
+        self.copy_result(result);
+    }
+    fn copy(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if let Some(copy) = self.copied.as_mut().filter(|copy| copy.unchanged()) {
+            let result = native::copy_file(w, &mut copy.path, &self.run.ticket);
+            self.copy_result(result);
+            return;
+        }
+        // The worker only reads the finished MP4. Keep the decoder and playback
+        // running, but serialize the copy with save/discard and session shutdown.
+        if self.session.commands.send(RecordCommand::Copy).is_ok() {
+            self.copy_error.clear();
+            // Playback can seek while the file is copied, so its generation
+            // cannot identify this request.
+            self.copy_request = self.copy_request.wrapping_add(1);
+            let request = self.copy_request;
+            let owner = w.window_handle();
+            let delay = lesportal_ui::design::feedback_delay(cx);
+            let timer = cx.spawn(async move |view, cx| {
+                delay.await;
+                let _ = view.update(cx, |v, cx| {
+                    if v.run.owns_window(owner)
+                        && v.copy_request == request
+                        && let Some(copy) = &mut v.pending_copy
+                    {
+                        copy.slow = true;
+                        cx.notify();
+                    }
+                });
+            });
+            self.pending_copy = Some(PendingCopy {
+                _timer: timer,
+                slow: false,
+            });
+        } else {
+            self.copy_error = "无法复制录屏，录像已保留".into();
+            self.run
+                .ticket
+                .error("MP4_CLIPBOARD_REQUEST_FAILED", &self.copy_error);
+        }
+    }
     fn command(&mut self, label: &str, w: &mut Window, cx: &mut Context<Self>) {
         if label == "关闭" || self.run.ticket.cancelled.load(Ordering::Acquire) {
             self.release(RecordCommand::Keep, cx);
             return;
         }
-        if self.run.ended.get() || self.busy {
+        if self.run.ended.get()
+            || self.busy
+            || (self.pending_copy.is_some() && matches!(label, "复制" | "保存" | "丢弃"))
+        {
             return;
         }
         if !self.opened && matches!(label, "播放" | "前一帧" | "后一帧" | "快退" | "快进")
@@ -243,7 +357,7 @@ impl Player {
                     .send((self.generation, Command::Pause))
                     .is_err()
                 {
-                    self.notice = "视频预览解码器已停止".into();
+                    self.notice = "无法继续预览，录像已保留".into();
                     self.run
                         .ticket
                         .error("DECODER_HANDOFF_FAILED", &self.notice);
@@ -268,6 +382,7 @@ impl Player {
                 }
             }
             "循环" => self.repeat = !self.repeat,
+            "复制" => self.copy(w, cx),
             "保存" => {
                 self.busy = true;
                 let owner = w.window_handle();
@@ -275,7 +390,7 @@ impl Player {
                 cx.spawn(async move |view, cx| {
                     let result = choice.await;
                     let _ = view.update(cx, |v, cx| {
-                        if !v.run.active(owner) {
+                        if !v.run.owns_window(owner) {
                             return;
                         }
                         v.busy = false;
@@ -295,7 +410,7 @@ impl Player {
         cx.notify();
     }
 }
-pub(super) fn open(
+pub(super) async fn open(
     path: PathBuf,
     dir: PathBuf,
     duration: Duration,
@@ -303,14 +418,15 @@ pub(super) fn open(
     session: Rc<record::Session>,
     events: async_channel::Receiver<RecordEvent>,
     run: Rc<Run>,
-    cx: &mut App,
+    cx: &mut AsyncApp,
 ) -> Result<(), String> {
     let (commands, requests) = mpsc::channel();
     let rec = session.commands.clone();
+    let tool = session.tool.clone();
     let (frames, pictures) = async_channel::bounded(2);
     std::thread::Builder::new()
         .name("screenshot-preview-decoder".into())
-        .spawn(move || decode(&path, area.w as u32, requests, &frames, &rec))
+        .spawn(move || decode(&tool, &path, area.w as u32, requests, &frames, &rec))
         .map_err(|e| e.to_string())?;
     let (monitor, display_id) =
         native::monitor_at(Pt::new(area.x + area.w / 2, area.y + area.h / 2))
@@ -333,7 +449,8 @@ pub(super) fn open(
         )),
         ..Default::default()
     };
-    let (handle, _) = lesportal_ui::open_window("录制预览", options, cx, |w, cx| {
+    let owner = run.clone();
+    let build = move |w: &mut Window, cx: &mut App| {
         let duration = duration.as_secs_f64().max(1. / 30.);
         cx.new(|cx| {
             let focus = cx.focus_handle();
@@ -396,7 +513,7 @@ pub(super) fn open(
                                 Frame::CommandFailed(id, code, reason) if id == v.generation => {
                                     if !v.run.ticket.cancelled.load(Ordering::Acquire) {
                                         v.run.ticket.error(code, &reason);
-                                        v.notice = reason;
+                                        v.notice = "录像暂时无法操作，请重试".into();
                                     }
                                     v.busy = false;
                                     v.playing = false;
@@ -408,7 +525,7 @@ pub(super) fn open(
                                         v.run.finish(Err("录屏预览失败".into()), cx);
                                     }
                                 }
-                                _ => {}
+                                _ => return,
                             }
                             cx.notify();
                         })
@@ -425,28 +542,49 @@ pub(super) fn open(
                         &event,
                         RecordEvent::Saved | RecordEvent::SavedWithRecovery | RecordEvent::Closed
                     );
-                    let res = view.update(cx, |v: &mut Player, cx| {
-                        match event {
-                            RecordEvent::PreviewError(e) => {
-                                v.busy = false;
-                                v.notice = e;
+                    let res = cx.update(|w, app| {
+                        view.update(app, |v: &mut Player, cx| {
+                            match event {
+                                RecordEvent::ClipboardReady(path) => {
+                                    if v.pending_copy.take().is_some()
+                                        && v.run.owns_window(w.window_handle())
+                                    {
+                                        v.publish_copy(w, path);
+                                    }
+                                }
+                                RecordEvent::PreviewError(e) => {
+                                    if !v.run.owns_window(w.window_handle()) {
+                                        return;
+                                    }
+                                    // File commands are serialized. Retrying a copy must not
+                                    // remove a previous save or playback failure.
+                                    if v.pending_copy.take().is_some() {
+                                        v.copy_error = e;
+                                    } else {
+                                        v.notice = e;
+                                    }
+                                    v.busy = false;
+                                }
+                                RecordEvent::SavedWithRecovery | RecordEvent::Saved => {
+                                    v.run.complete("saved", v.area, cx)
+                                }
+                                RecordEvent::Closed if v.copied.is_some() => {
+                                    v.run.complete("recording-copied", v.area, cx)
+                                }
+                                RecordEvent::Closed => v.run.finish(Ok(None), cx),
+                                _ => {}
                             }
-                            RecordEvent::SavedWithRecovery | RecordEvent::Saved => {
-                                v.run.complete("saved", v.area, cx)
-                            }
-                            RecordEvent::Closed => v.run.finish(Ok(None), cx),
-                            _ => {}
-                        }
-                        cx.notify();
+                            cx.notify();
+                        })
                     });
-                    if closed || res.is_err() {
+                    if closed || !matches!(res, Ok(Ok(()))) {
                         break;
                     }
                 }
             })
             .detach();
             let mut v = Player {
-                run: run.clone(),
+                run,
                 session,
                 area,
                 dir,
@@ -459,6 +597,10 @@ pub(super) fn open(
                 repeat: true,
                 dragging: false,
                 busy: false,
+                copy_request: 0,
+                pending_copy: None,
+                copy_error: String::new(),
+                copied: None,
                 image: None,
                 notice: String::new(),
                 opened: false,
@@ -468,10 +610,12 @@ pub(super) fn open(
             v.seek(0., true, cx);
             v
         })
-    })
-    .map_err(|e| e.to_string())?;
+    };
+    let (handle, _) = cx
+        .update(|cx| lesportal_ui::open_floating_window("录制预览", options, cx, build))
+        .await
+        .map_err(|e| e.to_string())?;
     // Retain the control window for an actionable error if preview creation fails.
-    run.clear(cx);
-    run.views.borrow_mut().push(handle);
+    cx.update(|cx| owner.attach_result(handle, cx));
     Ok(())
 }

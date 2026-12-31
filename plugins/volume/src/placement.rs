@@ -1,6 +1,9 @@
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+    Graphics::Gdi::{
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow,
+    },
     UI::{
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -36,15 +39,18 @@ pub struct Anchor {
 impl Anchor {
     pub fn at_pointer() -> Result<Self, Fault> {
         let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return Err(last_error("WINDOW_POINTER"));
+        }
+        Self::on_monitor(unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    fn on_monitor(monitor: HMONITOR) -> Result<Self, Fault> {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         unsafe {
-            if GetCursorPos(&mut p) == 0 {
-                return Err(last_error("WINDOW_POINTER"));
-            }
-            let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
             if GetMonitorInfoW(monitor, &mut info) == 0 {
                 return Err(last_error("WINDOW_WORK_AREA"));
             }
@@ -61,15 +67,34 @@ impl Anchor {
         }
     }
 
-    // A cross-monitor WM_DPICHANGED may apply its own suggested rectangle during the
-    // first move. Position the hidden HWND first, then use final target pixels to reveal.
-    pub fn place(&self, hwnd: u64, height: f32, reveal: bool) -> Result<(), Fault> {
+    pub fn show(&self, hwnd: u64, height: f32) -> Result<(), Fault> {
+        self.place(hwnd, height, None)
+    }
+
+    // A new session changes the list height. Keep the popup where the user dragged
+    // it, including when the new monitor has a different DPI.
+    pub fn resize(hwnd: u64, height: f32) -> Result<(), Fault> {
+        let mut current = RECT::default();
+        if unsafe { GetWindowRect(hwnd as HWND, &mut current) } == 0 {
+            return Err(last_error("WINDOW_POSITION"));
+        }
+        let monitor = unsafe { MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST) };
+        Self::on_monitor(monitor)?.place(hwnd, height, Some(current))
+    }
+
+    fn place(&self, hwnd: u64, height: f32, current: Option<RECT>) -> Result<(), Fault> {
         let area = self.work;
         let available = area.right - area.left;
         let width = ((WIDTH * self.scale_x).round() as i32).min(available);
         let top = area.top + (area.bottom - area.top) / 6;
         let height = ((height * self.scale_y).ceil() as i32).min(area.bottom - top);
-        let left = area.left + (available - width) / 2;
+        let (left, top) = match current {
+            Some(rect) => (
+                rect.left.clamp(area.left, area.right - width),
+                rect.top.clamp(area.top, area.bottom - height),
+            ),
+            None => (area.left + (available - width) / 2, top),
+        };
         let place = |extra| unsafe {
             if SetWindowPos(
                 hwnd as HWND,
@@ -86,14 +111,14 @@ impl Anchor {
                 Ok(())
             }
         };
-        if reveal {
+        // WM_DPICHANGED can apply a suggested rectangle during the first move.
+        // Position the hidden HWND before revealing it at the final target pixels.
+        let Some(actual) = current else {
             place(0)?;
             return place(SWP_SHOWWINDOW);
-        }
-        let mut actual = RECT::default();
-        if unsafe { GetWindowRect(hwnd as HWND, &mut actual) } == 0
-            || (actual.left, actual.top, actual.right, actual.bottom)
-                != (left, top, left + width, top + height)
+        };
+        if (actual.left, actual.top, actual.right, actual.bottom)
+            != (left, top, left + width, top + height)
         {
             place(0)?;
         }
@@ -105,7 +130,7 @@ pub fn foreground() -> u64 {
     unsafe { GetForegroundWindow() as usize as u64 }
 }
 
-/// Both surfaces temporarily become foreground before dispatching volume.mixer.
+/// Older Hosts can also foreground a launch window before dispatching volume.mixer.
 pub fn is_launch_surface(hwnd: u64, host: u32) -> bool {
     let mut pid = 0;
     let mut title = [0u16; 96];

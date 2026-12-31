@@ -1,7 +1,7 @@
 //! Non-interactive capture outline. An owned HWND per visible edge keeps the
 //! backing buffers narrow, even for selections spanning several screens.
 use crate::{geometry::Area, native};
-use gpui_kit::Hsla;
+use lesportal_ui::design::{self, CaptureOutline};
 use std::{ptr::null_mut, sync::OnceLock};
 use windows_sys::Win32::{
     Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM},
@@ -11,11 +11,6 @@ use windows_sys::Win32::{
 };
 
 const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("LesPortal.Screenshot.CaptureEdge");
-
-fn colorref(color: Hsla) -> u32 {
-    let color = color.to_rgb();
-    u32::from_le_bytes([color.r, color.g, color.b, 0.].map(|v| (v * 255.).round() as u8))
-}
 
 fn for_each_edge(owner: HWND, mut visit: impl FnMut(HWND)) {
     unsafe {
@@ -32,10 +27,9 @@ fn for_each_edge(owner: HWND, mut visit: impl FnMut(HWND)) {
     }
 }
 
-pub(super) fn set_color(owner: HWND, color: Hsla) {
-    let brush = colorref(color);
+pub(super) fn set_color(owner: HWND, color: CaptureOutline) {
     for_each_edge(owner, |edge| unsafe {
-        SetWindowLongPtrW(edge, GWLP_USERDATA, brush as isize);
+        SetWindowLongPtrW(edge, GWLP_USERDATA, color as isize);
         InvalidateRect(edge, null_mut(), 0);
     });
 }
@@ -52,11 +46,7 @@ unsafe extern "system" fn edge_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_ERASEBKGND => 1,
         WM_PAINT => unsafe {
-            let mut paint = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut paint);
-            SetDCBrushColor(dc, GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32);
-            FillRect(dc, &paint.rcPaint, GetStockObject(DC_BRUSH));
-            EndPaint(hwnd, &paint);
+            design::paint_capture_edge(hwnd);
             0
         },
         _ => unsafe { DefWindowProcW(hwnd, message, w, l) },
@@ -67,7 +57,7 @@ pub(super) fn show(
     owner: HWND,
     region: Area,
     monitors: &[Area],
-    color: Hsla,
+    color: CaptureOutline,
     n: i32,
 ) -> Result<(), String> {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -83,7 +73,6 @@ pub(super) fn show(
     }) {
         return Err("无法创建采集边框".into());
     }
-    let brush = colorref(color);
     let edges = [
         Area::new(region.x - n, region.y - n, region.w + 2 * n, n),
         Area::new(region.x - n, region.bottom(), region.w + 2 * n, n),
@@ -118,7 +107,7 @@ pub(super) fn show(
             if hwnd.is_null() {
                 return Err("无法创建采集边框".into());
             }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, brush as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, color as isize);
             if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
                 return Err("无法显示采集边框".into());
             }

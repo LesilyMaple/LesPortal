@@ -224,7 +224,7 @@ fn tray_worker_releases_missing_and_dismissed_menus_but_keeps_an_open_menu() {
     let worker = thread::spawn(move || tray_jobs(jobs));
     thread::sleep(opens_by.saturating_duration_since(Instant::now()));
 
-    let (commands, decisions) = mpsc::channel();
+    let (commands, decisions) = CommandSender::channel();
     let (reply, result) = mpsc::sync_channel(1);
     let budget = Duration::from_secs(3);
     let source = menu.tray_selection.unwrap();
@@ -240,7 +240,7 @@ fn tray_worker_releases_missing_and_dismissed_menus_but_keeps_an_open_menu() {
     let Command::SelectionNeeded {
         trigger: SelectionTrigger::Panel,
         reply,
-    } = decisions.recv_timeout(budget).unwrap()
+    } = decisions.recv_timeout(budget).unwrap().1
     else {
         panic!("expected a panel permit request")
     };

@@ -1,10 +1,6 @@
 //! Original LesTool toolbar artwork, alongside the Kit's default component assets.
-use gpui_kit::{
-    AssetSource, Result, SharedString,
-    assets::Assets,
-    component::{Icon, Sizable},
-    px,
-};
+use gpui_kit::{AssetSource, Result, SharedString, assets::Assets, component::Icon};
+use lesportal_ui::design;
 use std::borrow::Cow;
 
 macro_rules! toolbar_icons {
@@ -53,8 +49,12 @@ toolbar_icons! {
 
 impl ToolbarIcon {
     pub(crate) fn icon(self) -> Icon {
-        let size = if self == Self::Cancel { 14. } else { 18. };
-        Icon::default().path(self.path()).with_size(px(size))
+        let size = if self == Self::Cancel {
+            design::INDICATOR_ICON_SIZE
+        } else {
+            design::TOOL_ICON_SIZE
+        };
+        design::sized_icon(Icon::default().path(self.path()), size)
     }
 }
 

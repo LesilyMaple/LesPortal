@@ -1,11 +1,12 @@
 #![windows_subsystem = "windows"]
 
 mod bridge;
-mod preferences;
+mod http;
+mod providers;
 mod session;
 mod translation;
+mod uapi;
 mod ui;
-mod youdao;
 
 fn main() {
     let (events, receive_events) = async_channel::unbounded();

@@ -1,8 +1,8 @@
 use super::*;
-use crate::{library::TargetId, main_style};
+use crate::main_style;
 use gpui_kit::Div;
-use lesportal_ui::{CompactButtonStyle, CompactControlSize, compact_button, zh};
-use std::{collections::BTreeSet, ops::Range};
+use lesportal_ui::{design, system_text_scale, zh};
+use std::ops::Range;
 
 pub(super) fn named_config_page(
     requested: usize,
@@ -20,15 +20,17 @@ pub(super) fn named_config_page(
         return (start..end, None);
     }
 
-    let mut navigation = div().flex().flex_wrap().items_center().gap_2().child(
-        Label::new(format!(
+    let scale = system_text_scale();
+    let mut navigation = design::actions().child(design::muted(
+        format!(
             zh!("library.configPage"),
             first = start + 1,
             last = end,
             total = total,
-        ))
-        .text_size(main_style::AUXILIARY),
-    );
+        ),
+        scale,
+        cx,
+    ));
     for (id, label, page) in [
         (
             buttons[0],
@@ -55,111 +57,4 @@ pub(super) fn named_config_page(
         );
     }
     (start..end, Some(navigation))
-}
-
-impl LibraryWindow {
-    pub(super) fn config_shortcuts(
-        &self,
-        package: &InstalledPackage,
-        registered: &BTreeSet<String>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let expanded = self.shortcut_config_page.is_some();
-        let total = package.named_configs.len();
-        let label = if expanded {
-            format!(zh!("detail.configShortcutsCollapse"), total = total)
-        } else {
-            format!(zh!("detail.configShortcutsExpand"), total = total)
-        };
-        let size = CompactControlSize::new(self.manager.text_scale);
-        let mut section = div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().flex().child(compact_button(
-                "toggle-config-shortcuts",
-                label,
-                CompactButtonStyle::Outline,
-                false,
-                size,
-                cx,
-                |button| {
-                    button
-                        .toggled(expanded)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.set_shortcut_config_page(
-                                view.shortcut_config_page.is_none().then_some(0),
-                            );
-                            cx.notify();
-                        }))
-                },
-            )));
-        let Some(requested) = self.shortcut_config_page else {
-            return section;
-        };
-        let (range, navigation) = named_config_page(
-            requested,
-            total,
-            ["previous-shortcut-config-page", "next-shortcut-config-page"],
-            |view, page| view.set_shortcut_config_page(Some(page)),
-            cx,
-        );
-        section = section.children(navigation);
-        let manifest = &package.manifest;
-        let plugin = &manifest.plugin_id;
-        let ready = self.state.runtime_discoverable(plugin)
-            && !self.state.pending_uninstalls.contains_key(plugin);
-        for config in &package.named_configs[range] {
-            let target = TargetId {
-                plugin: plugin.clone(),
-                action: config.action.clone(),
-                config: Some(config.id.clone()),
-            };
-            let action = manifest
-                .actions
-                .iter()
-                .find(|a| a.action_id == config.action);
-            let title = format!(
-                zh!("wheel.actionConfig"),
-                action.map_or(config.action.as_str(), |a| manifest.action_title(a)),
-                config.name,
-            );
-            let issue = match (&config.parameters, action) {
-                (Err(reason), _) => Some(reason.clone()),
-                (_, None) => Some(zh!("invoke.actionRemoved").into()),
-                (_, Some(action)) => self.shortcut_action_issue(package, action, ready, true),
-            };
-            let usable = issue.is_none();
-            let mut row = div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .gap_1()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .py_2()
-                .child(
-                    Label::new(title.clone())
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(size.text_size())
-                        .line_height(size.line_height()),
-                );
-            if let Some(reason) = issue {
-                row = row.child(
-                    Label::new(reason)
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(main_style::AUXILIARY * self.manager.text_scale)
-                        .text_color(cx.theme().danger),
-                );
-            }
-            section =
-                section.child(row.child(self.target_trigger_controls(
-                    package, action, target, &title, usable, registered, cx,
-                )));
-        }
-        section
-    }
 }

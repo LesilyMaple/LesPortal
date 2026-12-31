@@ -1,504 +1,487 @@
 use super::*;
-use crate::main_style;
+use super::{page_edits::Field, shortcut_recording::ShortcutRecording};
 use crate::{
-    desktop::{Change, CloseMode, HomeOrder, Navigation},
-    library::{ActivityCommand, PanelCommand, TargetId},
+    desktop::{Change, CloseMode, HomeOrder, Navigation, TargetContext},
+    library::ActivityCommand,
+    main_style,
 };
-use gpui_kit::component::Selectable;
+use gpui_kit::{Div, FocusHandle, Pixels, component::menu::DropdownMenu, px};
+use lesportal_ui::{CompactButtonStyle, CompactControlSize, compact_button, design, zh};
 
-#[derive(Clone, Copy)]
-enum EditedKey {
-    Open,
-    Nav(Navigation),
-}
+const PANEL_KEY: &str = "home-edit-hotkey";
+const ORDERS: [(HomeOrder, &str); 3] = [
+    (HomeOrder::Favorites, zh!("desktop.favorites")),
+    (HomeOrder::Recent, zh!("desktop.recent")),
+    (HomeOrder::Frequent, zh!("desktop.frequent")),
+];
+
+const CLOSE_MODES: [(CloseMode, &str); 3] = [
+    (CloseMode::Tray, zh!("desktop.tray")),
+    (CloseMode::Minimize, zh!("desktop.minimize")),
+    (CloseMode::Exit, zh!("desktop.exit")),
+];
 
 pub(super) struct DesktopSettings {
-    editing: Option<EditedKey>,
-    key: Entity<InputState>,
-    threshold: Entity<InputState>,
-    threshold_open: bool,
-    threshold_invalid: bool,
+    focus: FocusHandle,
+    recording: Option<ShortcutRecording>,
 }
+
 impl DesktopSettings {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
+    pub(super) fn new(_window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
         Self {
-            editing: None,
-            threshold_open: false,
-            threshold_invalid: false,
-            threshold: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(lesportal_ui::zh!("wheel.thresholdField"))
-            }),
-            key: cx.new(|cx| InputState::new(window, cx).placeholder("Ctrl+Alt+J")),
+            focus: cx.focus_handle().tab_stop(true),
+            recording: None,
         }
+    }
+
+    pub(super) fn cancel_recording(&mut self) {
+        self.recording = None;
     }
 }
 
 impl LibraryWindow {
-    fn desktop_choice(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        active: bool,
-        change: Change,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        main_style::button(id)
-            .outline()
-            .selected(active)
-            .toggled(active)
-            .label(label)
-            .on_click(cx.listener(move |v, _, _, cx| {
-                v.send(
-                    Command::Activity(ActivityCommand::Desktop(change.clone())),
-                    cx,
-                );
-            }))
-    }
-
-    pub(super) fn wheel_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        use super::wheel_preview::wheel_button;
-        let current = self.state.activity.desktop.wheel_threshold;
-        let threshold = current
-            .map(|v| format!(lesportal_ui::zh!("wheel.thresholdValue"), v))
-            .unwrap_or_else(|| lesportal_ui::zh!("wheel.thresholdSystem").into());
-        let scale = self.manager.text_scale;
-        let open = self.desktop_settings.threshold_open;
-        let disabled = !self.state.writable || self.state.activity.closing;
-        let mut section = self.surfaces.card(cx).py(if open { main_style::CARD_PADDING } else { gpui_kit::px(4.) }).child(
-            main_style::button("wheel-threshold-section")
-                .w_full()
-                .h_auto()
-                .min_h(main_style::CONTROL_HEIGHT * scale)
-                .ghost()
-                .accessibility_label(format!(
-                    "{} · {}",
-                    lesportal_ui::zh!("wheel.overview.settings"),
-                    threshold
-                ))
-                .toggled(open)
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(gpui_kit::component::Icon::default().size_4().path(
-                                    if open {
-                                        "icons/chevron-down.svg"
-                                    } else {
-                                        "icons/chevron-right.svg"
-                                    },
-                                ))
-                                .child(
-                                    Label::new(lesportal_ui::zh!("wheel.overview.settings"))
-                                        .text_size(main_style::BODY * scale),
-                                ),
-                        )
-                        .child(
-                            Label::new(format!(
-                                lesportal_ui::zh!("wheel.thresholdCurrent"),
-                                threshold
-                            ))
-                            .text_size(main_style::AUXILIARY * scale)
-                            .text_color(cx.theme().muted_foreground),
-                        ),
-                )
-                .on_click(cx.listener(|v, _, w, cx| {
-                    v.desktop_settings.threshold_open = !v.desktop_settings.threshold_open;
-                    v.desktop_settings.threshold_invalid = false;
-                    if v.desktop_settings.threshold_open {
-                        let value = v
-                            .state
-                            .activity
-                            .desktop
-                            .wheel_threshold
-                            .map(|n| n.to_string())
-                            .unwrap_or_default();
-                        v.desktop_settings
-                            .threshold
-                            .update(cx, |s, cx| s.set_value(value, w, cx));
-                    }
-                    cx.notify();
-                })),
-        );
-        if !open {
-            return section;
-        }
-        section = section
-            .child(
-                main_style::input(&self.desktop_settings.threshold)
-                    .aria_label(lesportal_ui::zh!("wheel.thresholdField")),
-            )
-            .when(self.desktop_settings.threshold_invalid, |s| {
-                s.child(
-                    Label::new(lesportal_ui::zh!("wheel.thresholdInvalid"))
-                        .text_size(main_style::AUXILIARY * scale)
-                        .text_color(cx.theme().danger),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        wheel_button(
-                            "wheel-custom-threshold",
-                            lesportal_ui::zh!("wheel.thresholdApply"),
-                            scale,
-                        )
-                        .outline()
-                        .disabled(disabled)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            let raw = v.desktop_settings.threshold.read(cx).value();
-                            match raw.trim().parse::<u16>() {
-                                Ok(value @ 1..=128) => {
-                                    v.desktop_settings.threshold_invalid = false;
-                                    v.send(
-                                        Command::Activity(ActivityCommand::Desktop(
-                                            Change::WheelThreshold(Some(value)),
-                                        )),
-                                        cx,
-                                    );
-                                }
-                                _ => {
-                                    v.desktop_settings.threshold_invalid = true;
-                                    cx.notify();
-                                }
+    pub(super) fn watch_foreground(installed: &crate::desktop::Desktop, cx: &mut Context<Self>) {
+        let changes = installed.foreground_events();
+        cx.spawn(async move |view, cx| {
+            loop {
+                let hwnd = if let Some(events) = &changes {
+                    let Ok(hwnd) = events.recv().await else { break };
+                    hwnd
+                } else {
+                    // Only needed if Windows rejected the foreground observer.
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(250))
+                        .await;
+                    0
+                };
+                if view
+                    .update(cx, |v, cx| {
+                        let Some(desktop) = &v.desktop else { return };
+                        if let Some(errors) = desktop.foreground_changed(&v.state, hwnd) {
+                            v.catalog.invalidate_key_status();
+                            v.update_key_status(errors, cx);
+                            if let Some((_, palette)) = &v.palette {
+                                let _ = palette.update(cx, |_, cx| cx.notify());
                             }
-                        })),
-                    )
-                    .child(
-                        wheel_button(
-                            "wheel-system-threshold",
-                            lesportal_ui::zh!("wheel.thresholdSystem"),
-                            scale,
-                        )
-                        .outline()
-                        .selected(current.is_none())
-                        .toggled(current.is_none())
-                        .disabled(disabled)
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.desktop_settings.threshold_invalid = false;
-                            v.desktop_settings
-                                .threshold
-                                .update(cx, |s, cx| s.set_value("", w, cx));
-                            v.send(
-                                Command::Activity(ActivityCommand::Desktop(
-                                    Change::WheelThreshold(None),
-                                )),
-                                cx,
-                            );
-                        })),
-                    ),
-            );
-        section
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
-    fn edit_key_button(
-        &self,
-        id: usize,
-        chord: &str,
-        which: EditedKey,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let chord = chord.to_owned();
-        main_style::button(("desktop-change-key", id))
-            .ghost()
-            .label(lesportal_ui::zh!("registry.change"))
-            .on_click(cx.listener(move |v, _, window, cx| {
-                v.desktop_settings.editing = Some(which);
-                v.desktop_settings
-                    .key
-                    .update(cx, |input, cx| input.set_value(chord.clone(), window, cx));
+    fn desktop_disabled(&self, id: &'static str) -> bool {
+        self.pending.is_some()
+            || !self.state.writable
+            || self.state.activity.closing
+            || self.page_edits.saving(&Field::Desktop(id))
+    }
+
+    fn save_desktop(&mut self, id: &'static str, change: Change, cx: &mut Context<Self>) {
+        self.save_edit(
+            Field::Desktop(id),
+            Command::Activity(ActivityCommand::Desktop(change)),
+            cx,
+        );
+    }
+
+    fn cancel_panel_recording(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.desktop_settings.cancel_recording();
+        cx.notify();
+    }
+
+    fn change_panel_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.desktop_settings.recording.is_some() {
+            self.cancel_panel_recording(window, cx);
+            return;
+        }
+        if self.desktop_disabled(PANEL_KEY) {
+            return;
+        }
+        self.page_edits.clear_error(&Field::Desktop(PANEL_KEY));
+        let recording = ShortcutRecording::start_with_report(
+            window,
+            cx,
+            &self.desktop_settings.focus,
+            crate::desktop::KeyUse::Panel,
+            || crate::platform_log::record("panel_shortcut_capture_failed", None, None),
+            Self::cancel_panel_recording,
+            |view, result, _, cx| {
+                view.desktop_settings.cancel_recording();
+                match result {
+                    Ok(Some(key)) => {
+                        return view.save_desktop(PANEL_KEY, Change::PanelKey(key), cx);
+                    }
+                    Ok(None) => {}
+                    Err(reason) => view.page_edits.fail(Field::Desktop(PANEL_KEY), reason),
+                }
                 cx.notify();
-            }))
+            },
+        );
+        match recording {
+            Ok(recording) => self.desktop_settings.recording = Some(recording),
+            Err(reason) => self.page_edits.fail(Field::Desktop(PANEL_KEY), reason),
+        }
+        cx.notify();
     }
 
-    pub(super) fn panel_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let prefs = &self.state.activity.desktop;
-        let home = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .child(Label::new(lesportal_ui::zh!("desktop.order")))
-            .child(self.desktop_choice(
-                "home-favorites",
-                lesportal_ui::zh!("desktop.favorites"),
-                prefs.home_order == HomeOrder::Favorites,
-                Change::HomeOrder(HomeOrder::Favorites),
-                cx,
-            ))
-            .child(self.desktop_choice(
-                "home-recent",
-                lesportal_ui::zh!("desktop.recent"),
-                prefs.home_order == HomeOrder::Recent,
-                Change::HomeOrder(HomeOrder::Recent),
-                cx,
-            ))
-            .child(self.desktop_choice(
-                "home-frequent",
-                lesportal_ui::zh!("desktop.frequent"),
-                prefs.home_order == HomeOrder::Frequent,
-                Change::HomeOrder(HomeOrder::Frequent),
-                cx,
-            ));
-
-        self.surfaces
-            .card(cx)
-            .child(
-                Label::new(lesportal_ui::zh!("host.shell.panelSettings"))
-                    .text_size(main_style::CARD_TITLE),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(
-                        main_style::button("open-command-palette")
-                            .outline()
-                            .label(lesportal_ui::zh!("desktop.open"))
-                            .on_click(cx.listener(|v, _, window, cx| {
-                                v.open_palette(
-                                    crate::desktop::TargetContext::capture(),
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(Label::new(prefs.panel_key.clone()))
-                    .child(
-                        main_style::button("home-edit-hotkey")
-                            .ghost()
-                            .label(lesportal_ui::zh!("registry.change"))
-                            .on_click(cx.listener(|v, _, window, cx| {
-                                let chord = v.state.activity.desktop.panel_key.clone();
-                                v.navigate(ShellPage::Keys, cx);
-                                v.desktop_settings.editing = Some(EditedKey::Open);
-                                v.desktop_settings
-                                    .key
-                                    .update(cx, |i, cx| i.set_value(chord, window, cx));
-                            })),
-                    ),
-            )
-            .child(home)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(Label::new(lesportal_ui::zh!("desktop.blur")))
-                    .child(self.desktop_choice(
-                        "blur-close",
-                        lesportal_ui::zh!("desktop.blurClose"),
-                        prefs.close_on_blur,
-                        Change::Blur(true),
-                        cx,
-                    ))
-                    .child(self.desktop_choice(
-                        "blur-keep",
-                        lesportal_ui::zh!("desktop.blurKeep"),
-                        !prefs.close_on_blur,
-                        Change::Blur(false),
-                        cx,
-                    )),
-            )
-    }
-
-    pub(super) fn close_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let prefs = &self.state.activity.desktop;
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .child(Label::new(lesportal_ui::zh!("desktop.close")))
-            .child(self.desktop_choice(
-                "close-tray",
-                lesportal_ui::zh!("desktop.tray"),
-                prefs.close_mode == CloseMode::Tray,
-                Change::CloseMode(CloseMode::Tray),
-                cx,
-            ))
-            .child(self.desktop_choice(
-                "close-minimize",
-                lesportal_ui::zh!("desktop.minimize"),
-                prefs.close_mode == CloseMode::Minimize,
-                Change::CloseMode(CloseMode::Minimize),
-                cx,
-            ))
-            .child(self.desktop_choice(
-                "close-exit",
-                lesportal_ui::zh!("desktop.exit"),
-                prefs.close_mode == CloseMode::Exit,
-                Change::CloseMode(CloseMode::Exit),
-                cx,
-            ))
-    }
-
-    pub(super) fn shortcut_settings_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let prefs = &self.state.activity.desktop;
-        let mut section = self.surfaces.card(cx);
+    fn panel_shortcut(&self, cx: &mut Context<Self>) -> Div {
+        let key = &self.state.activity.desktop.panel_key;
+        let listening = self.desktop_settings.recording.is_some();
         let registered = self
             .desktop
             .as_ref()
-            .map(|d| d.registered_keys())
-            .unwrap_or_default();
-        let status = |key: &str| {
-            if registered.contains(key) {
-                lesportal_ui::zh!("desktop.registered")
-            } else {
-                lesportal_ui::zh!("desktop.unregistered")
-            }
+            .is_some_and(|desktop| desktop.registered_keys().contains(key));
+        let paused = self.desktop.as_ref().is_some_and(|d| d.key_paused(key));
+        let status = if paused {
+            zh!("desktop.pausedByApp")
+        } else if registered {
+            zh!("desktop.registered")
+        } else {
+            zh!("desktop.unregistered")
         };
-        section = section.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(Label::new(format!(
-                    lesportal_ui::zh!("registry.globalBinding"),
-                    prefs.panel_key,
-                    status(&prefs.panel_key)
-                )))
-                .child(self.edit_key_button(0, &prefs.panel_key, EditedKey::Open, cx)),
-        );
-        for (i, nav) in Navigation::ALL.into_iter().enumerate() {
-            let key = prefs.nav_key(nav);
-            section = section.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(Label::new(format!(
-                        lesportal_ui::zh!("registry.localBinding"),
-                        nav.label(),
-                        key = key
-                    )))
-                    .child(self.edit_key_button(i + 1, key, EditedKey::Nav(nav), cx)),
-            );
-        }
-        if let Some(which) = self.desktop_settings.editing {
-            let editing = match which {
-                EditedKey::Open => lesportal_ui::zh!("desktop.open"),
-                EditedKey::Nav(n) => n.label(),
-            };
-            section = section
-                .child(Label::new(format!(
-                    lesportal_ui::zh!("registry.editBinding"),
-                    editing = editing
-                )))
-                .child(
-                    main_style::input(&self.desktop_settings.key)
-                        .aria_label(lesportal_ui::zh!("desktop.newKey")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            main_style::button("save-desktop-key")
-                                .primary()
-                                .label(lesportal_ui::zh!("desktop.saveKey"))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    let key = v.desktop_settings.key.read(cx).value().to_string();
-                                    let change = match which {
-                                        EditedKey::Open => Change::PanelKey(key),
-                                        EditedKey::Nav(n) => Change::Navigation(n, key),
-                                    };
-                                    v.send(Command::Activity(ActivityCommand::Desktop(change)), cx);
-                                })),
-                        )
-                        .child(
-                            main_style::button("cancel-desktop-key")
-                                .ghost()
-                                .label(lesportal_ui::zh!("desktop.finish"))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.desktop_settings.editing = None;
-                                    cx.notify();
-                                })),
-                        ),
-                );
-        }
-        for (index, binding) in self.state.activity.bindings.iter().enumerate() {
-            let target = TargetId {
-                plugin: binding.plugin.clone(),
-                action: binding.action.clone(),
-                config: binding.config.clone(),
-            };
-            let active = self.state.binding_input(binding).is_some();
-            let state = if active {
-                status(&binding.key)
-            } else {
-                lesportal_ui::zh!("desktop.unavailable")
-            };
-            let source = match &binding.config {
-                None => format!("{} / {}", binding.plugin, binding.action),
-                Some(config) => {
-                    let name = self
-                        .state
-                        .packages
-                        .iter()
-                        .chain(&self.state.retained)
-                        .find(|p| p.manifest.plugin_id == binding.plugin)
-                        .and_then(|p| p.named_configs.iter().find(|c| c.id == *config))
-                        .map(|c| c.name.as_str())
-                        .unwrap_or(config);
-                    format!(
-                        lesportal_ui::zh!("registry.configSource"),
-                        binding.plugin, binding.action, name
+        let label = if listening {
+            zh!("library.cancel")
+        } else {
+            zh!("registry.change")
+        };
+        let scale = self.manager.text_scale;
+        let size = CompactControlSize::new(scale);
+        let toggle = main_style::button(PANEL_KEY)
+            .outline()
+            .h(size.face_height())
+            .track_focus(&self.desktop_settings.focus)
+            .toggled(listening)
+            .disabled(!listening && self.desktop_disabled(PANEL_KEY))
+            .tooltip(format!("{key} · {status}"))
+            .accessibility_label(format!(
+                "{} · {key} · {status} · {label}",
+                zh!("desktop.panelShortcut")
+            ))
+            .child(design::auxiliary(div(), scale).child(label))
+            .on_click(cx.listener(|view, _, window, cx| view.change_panel_key(window, cx)));
+        let controls = design::actions()
+            .max_w_full()
+            .when_else(
+                listening,
+                |row| {
+                    row.child(
+                        design::auxiliary(Label::new(zh!("shortcut.pressKeys")), scale)
+                            .whitespace_normal()
+                            .max_w_full(),
                     )
-                }
-            };
-            section = section.child(
-                div()
-                    .flex()
+                },
+                |row| {
+                    row.child(super::key_hint::keycap(key, cx))
+                        .when(registered && !paused, |row| {
+                            row.child(design::muted(status, scale, cx))
+                        })
+                },
+            )
+            .child(toggle)
+            .when(listening, |row| {
+                row.on_mouse_down_out(cx.listener(|v, _, window, cx| {
+                    v.cancel_panel_recording(window, cx);
+                }))
+            });
+        design::compact_field()
+            .items_end()
+            .max_w_full()
+            .child(controls)
+            .children(self.edit_feedback(&Field::Desktop(PANEL_KEY), cx))
+            .when((!registered || paused) && !listening, |row| {
+                let reason = self.key_errors.iter().find(|text| {
+                    text.strip_prefix(key)
+                        .is_some_and(|tail| tail.starts_with(' '))
+                });
+                let message = reason.map_or_else(
+                    || format!("{key} · {status}"),
+                    |text| crate::library::public_error("shortcut_registration", text),
+                );
+                row.child(
+                    if paused {
+                        design::muted(message, scale, cx)
+                    } else {
+                        design::error(message, scale, cx)
+                    }
+                    .max_w_full(),
+                )
+            })
+    }
+
+    fn desktop_menu<T: Copy + Eq + 'static>(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        choices: [(T, &'static str); 3],
+        current: fn(&Self) -> T,
+        change: fn(T) -> Change,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let active = current(self);
+        let label = choices
+            .iter()
+            .find(|(value, _)| *value == active)
+            .map_or(choices[0].1, |(_, name)| *name);
+        let owner = cx.weak_entity();
+        let menu = compact_button(
+            id,
+            label,
+            CompactButtonStyle::Outline,
+            self.desktop_disabled(id),
+            CompactControlSize::new(self.manager.text_scale),
+            cx,
+            |button| {
+                button
+                    .dropdown_caret(true)
+                    .accessibility_label(format!("{title} · {label}"))
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (value, name) in choices {
+                            let owner = owner.clone();
+                            menu = menu.item(
+                                design::menu_item(name).checked(active == value).on_click(
+                                    move |_, _, app| {
+                                        let _ = owner.update(app, |v, cx| {
+                                            if !v.desktop_disabled(id) && current(v) != value {
+                                                v.save_desktop(id, change(value), cx);
+                                            }
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    })
+            },
+        );
+        design::compact_field()
+            .max_w_full()
+            .items_end()
+            .child(menu)
+            .children(self.edit_feedback(&Field::Desktop(id), cx))
+    }
+
+    fn order_menu(&self, cx: &mut Context<Self>) -> Div {
+        self.desktop_menu(
+            "panel-home-order",
+            zh!("desktop.panelOrder"),
+            ORDERS,
+            |v| v.state.activity.desktop.home_order,
+            Change::HomeOrder,
+            cx,
+        )
+    }
+
+    pub(super) fn close_mode_menu(&self, cx: &mut Context<Self>) -> Div {
+        self.desktop_menu(
+            "window-close-mode",
+            zh!("desktop.close"),
+            CLOSE_MODES,
+            |v| v.state.activity.desktop.close_mode,
+            Change::CloseMode,
+            cx,
+        )
+    }
+
+    pub(super) fn login_start_setting(&self, cx: &mut Context<Self>) -> Option<Div> {
+        use crate::installation::login::Status;
+
+        let id = "settings-login-start";
+        let status = self.state.activity.login_start?;
+        let hint = match status {
+            Status::Enabled | Status::Disabled => zh!("desktop.loginStartHint"),
+            Status::Blocked => zh!("desktop.loginStartBlocked"),
+            Status::Conflict => zh!("desktop.loginStartConflict"),
+            Status::Failed => zh!("desktop.loginStartFailure"),
+        };
+        let toggle = design::switch(id)
+            .checked(status == Status::Enabled)
+            .disabled(
+                self.desktop_disabled(id) || !matches!(status, Status::Enabled | Status::Disabled),
+            )
+            .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                view.save_edit(
+                    Field::Desktop(id),
+                    Command::Activity(ActivityCommand::LoginStart(Some(*checked))),
+                    cx,
+                );
+            }));
+        Some(
+            design::compact_field()
+                .child(design::switch_row(
+                    id,
+                    zh!("desktop.loginStart"),
+                    hint,
+                    toggle,
+                    self.manager.text_scale,
+                    cx,
+                ))
+                .children(self.edit_feedback(&Field::Desktop(id), cx)),
+        )
+    }
+
+    fn desktop_switch(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        hint: &'static str,
+        checked: bool,
+        change: fn(bool) -> Change,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let toggle = design::switch(id)
+            .checked(checked)
+            .disabled(self.desktop_disabled(id))
+            .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                view.save_desktop(id, change(*checked), cx);
+            }));
+        design::compact_field()
+            .child(design::switch_row(
+                id,
+                title,
+                hint,
+                toggle,
+                self.manager.text_scale,
+                cx,
+            ))
+            .children(self.edit_feedback(&Field::Desktop(id), cx))
+    }
+
+    pub(super) fn elevated_wheel_setting(&self, cx: &mut Context<Self>) -> Div {
+        self.desktop_switch(
+            "settings-elevated-wheel",
+            zh!("desktop.elevatedWheel"),
+            zh!("desktop.elevatedWheelHint"),
+            self.state.activity.desktop.elevated_wheel,
+            Change::ElevatedWheel,
+            cx,
+        )
+    }
+
+    pub(super) fn wheel_skip_injected_setting(&self, cx: &mut Context<Self>) -> Div {
+        self.desktop_switch(
+            "settings-wheel-skip-injected",
+            zh!("desktop.wheelSkipInjected"),
+            zh!("desktop.wheelSkipInjectedHint"),
+            self.state.activity.desktop.wheel_skip_injected,
+            Change::WheelSkipInjected,
+            cx,
+        )
+    }
+
+    pub(super) fn selection_copy_setting(&self, cx: &mut Context<Self>) -> Div {
+        self.desktop_switch(
+            "settings-selection-copy",
+            zh!("desktop.selectionCopy"),
+            zh!("desktop.selectionCopyHint"),
+            self.state.activity.desktop.selection_copy,
+            Change::SelectionCopy,
+            cx,
+        )
+    }
+
+    pub(super) fn panel_settings_view(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let prefs = &self.state.activity.desktop;
+        let scale = self.manager.text_scale;
+        let inner = width - (main_style::CARD_PADDING.pixels() + design::HAIRLINE.pixels()) * 2.;
+        let stacked = inner < px(448.) * scale;
+        let setting = |name: &'static str, description: &'static str, cx: &gpui_kit::App| {
+            design::form_row()
+                .flex_none()
+                .when(stacked, |row| {
+                    row.flex_col()
+                        .items_start()
+                        .justify_start()
+                        .gap(design::FIELD_GAP)
+                })
+                .when(!stacked, |row| row.flex_wrap())
+                .child(
+                    design::compact_field()
+                        .when(!stacked, |text| text.flex_1().min_w(px(168.) * scale))
+                        .child(design::section_title(name, scale).whitespace_normal())
+                        .child(design::muted(description, scale, cx)),
+                )
+        };
+        let id = "panel-blur";
+        let blur = design::switch(id)
+            .checked(prefs.close_on_blur)
+            .disabled(self.desktop_disabled(id))
+            .on_change(cx.listener(move |v, checked: &bool, _, cx| {
+                v.save_desktop(id, Change::Blur(*checked), cx);
+            }));
+        let open = main_style::button("open-command-palette")
+            .outline()
+            .label(zh!("desktop.open"))
+            .on_click(cx.listener(|v, _, window, cx| {
+                v.open_palette(TargetContext::capture(), None, window, cx);
+            }));
+        let shortcut = self
+            .surfaces
+            .card(cx)
+            .child(
+                design::form_row()
                     .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(Label::new(format!(
-                        lesportal_ui::zh!("registry.registration"),
-                        binding.key,
-                        source = source,
-                        state = state
-                    )))
-                    .child(
-                        main_style::button(("desktop-remove-binding", index))
-                            .ghost()
-                            .label(lesportal_ui::zh!("desktop.unbind"))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.send(
-                                    Command::Panel(PanelCommand::Bind {
-                                        target: target.clone(),
-                                        key: None,
-                                        expected_contract: None,
-                                        reply: None,
-                                    }),
-                                    cx,
-                                );
-                            })),
-                    ),
+                    .child(design::card_title(
+                        Label::new(zh!("desktop.panelEntry")),
+                        scale,
+                    ))
+                    .child(open),
+            )
+            .child(
+                setting(
+                    zh!("desktop.panelShortcut"),
+                    zh!("desktop.panelKeyHint"),
+                    cx,
+                )
+                .child(self.panel_shortcut(cx)),
+            )
+            .children(Navigation::ALL.into_iter().filter_map(|nav| {
+                let current = prefs.nav_key(nav);
+                let key = nav.default_key();
+                (current != key).then(|| {
+                    design::muted(
+                        format!(
+                            zh!("desktop.navigationFallback"),
+                            key = key,
+                            action = nav.label(),
+                            current = current
+                        ),
+                        scale,
+                        cx,
+                    )
+                })
+            }));
+        let behavior = self
+            .surfaces
+            .card(cx)
+            .child(design::card_title(
+                Label::new(zh!("desktop.panelBehavior")),
+                scale,
+            ))
+            .child(
+                setting(zh!("desktop.panelOrder"), zh!("desktop.orderHint"), cx)
+                    .child(self.order_menu(cx)),
+            )
+            .child(
+                design::divided_group(cx)
+                    .child(design::switch_row(
+                        id,
+                        zh!("desktop.closeOnBlur"),
+                        zh!("desktop.blurHint"),
+                        blur,
+                        scale,
+                        cx,
+                    ))
+                    .children(self.edit_feedback(&Field::Desktop(id), cx)),
             );
-        }
-        for reason in &self.key_errors {
-            section = section.child(
-                Label::new(reason.clone())
-                    .text_color(cx.theme().danger)
-                    .text_size(main_style::AUXILIARY),
-            );
-        }
-        section
+        design::card_stack()
+            .w_full()
+            .child(shortcut)
+            .child(behavior)
     }
 }

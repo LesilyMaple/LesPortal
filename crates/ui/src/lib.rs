@@ -1,30 +1,58 @@
 //! Shared GPUI Kit presentation for the Host and standalone window template.
-include!(concat!(env!("OUT_DIR"), "/strings.rs"));
+::core::include!(::core::concat!(::core::env!("OUT_DIR"), "/strings.rs"));
 
+// Host, plugin processes and generated window projects share the same backend.
+const _: () = assert!(gpui_kit::GPUI_FAST);
+
+#[cfg(windows)]
+pub mod application_icon;
 mod compact;
+pub mod design;
 #[cfg(windows)]
 mod foreground;
+#[cfg(windows)]
+mod icons;
 mod input;
 #[cfg(windows)]
 mod layered_bitmap;
+#[cfg(windows)]
+pub use icons::{
+    IconAppearance, IconCatalog, IconChoice, IconColors, IconEntry, IconEvent, IconHistory,
+    IconPaint, IconPicker, IconPreset, IconRgb, IconStyle, IconSurface, IconView, MAX_ICON_BYTES,
+    ScriptIcon, ScriptIconChange, ScriptIconSnapshot, ScriptIconUpdate, kit_icon,
+};
 #[cfg(windows)]
 mod material;
 mod scroll;
 mod surface;
 mod titlebar;
+#[cfg(windows)]
+mod transient_hint;
 pub use compact::{
-    CompactButtonStyle, CompactControlSize, MAIN_CONTROL_RADIUS, compact_button, main_window_button,
+    CompactButtonStyle, CompactControlSize, MAIN_CONTROL_RADIUS, PANEL_CONTROL_RADIUS,
+    compact_button, main_window_button,
 };
 #[cfg(windows)]
-pub use foreground::{foreground_window_handle, request_window_foreground};
+pub use foreground::{
+    PointerPlacement, foreground_window_handle, pointer_display, pointer_window_options,
+    request_window_foreground,
+};
 pub use input::Input;
 #[cfg(windows)]
 pub use layered_bitmap::LayeredBitmap;
 #[cfg(windows)]
-pub use material::{WheelBackdrop, set_window_temporarily_topmost, wheel_backdrop_inset};
+pub use material::{
+    CapturePopupMask, HandoffFrame, WheelBackdrop, set_window_temporarily_topmost,
+    use_solid_surface, wheel_backdrop_inset,
+};
 pub use scroll::ScrollContainer;
 pub use surface::ReadingSurface;
-pub use titlebar::open_window;
+pub use titlebar::{
+    begin_floating_drag, floating_header, open_floating_window, open_window,
+    open_window_with_caption, toggle_maximized,
+};
+#[cfg(windows)]
+pub use transient_hint::{HintError, TransientHint};
 
 /// Native Windows build used when selecting supported desktop window behavior.
 #[cfg(windows)]
@@ -33,8 +61,8 @@ pub fn windows_build_number() -> u32 {
 }
 
 /// Secondary text on reading surfaces, independent of the Kit rem scale.
-pub const SECONDARY_TEXT_SIZE: gpui_kit::Pixels = gpui_kit::px(13.);
-pub const RESULT_ROW_HEIGHT: gpui_kit::Pixels = gpui_kit::px(48.);
+pub const SECONDARY_TEXT_SIZE: gpui_kit::Pixels = design::CAPTION;
+pub const RESULT_ROW_HEIGHT: gpui_kit::Pixels = design::PANEL_RESULT_HEIGHT.pixels();
 
 /// User-configured text scaling, separate from the monitor's display scale.
 pub fn system_text_scale() -> f32 {
@@ -42,9 +70,9 @@ pub fn system_text_scale() -> f32 {
     if let Ok(scale) = windows::UI::ViewManagement::UISettings::new()
         .and_then(|settings| settings.TextScaleFactor())
     {
-        return (scale as f32).max(1.);
+        return design::runtime::observe_system_scale(scale as f32);
     }
-    1.
+    design::runtime::last_system_scale()
 }
 
 use gpui_kit::{
@@ -195,13 +223,14 @@ thread_local! {
 }
 
 impl Appearance {
-    pub const MIN_GAUSSIAN_SIGMA_DIP: u8 = 1;
-    pub const DEFAULT_GAUSSIAN_SIGMA_DIP: u8 = 12;
-    pub const MAX_GAUSSIAN_SIGMA_DIP: u8 = 250;
+    pub const MIN_GAUSSIAN_SIGMA_DIP: u8 = design::window_tokens::MIN_GAUSSIAN_SIGMA_DIP;
+    pub const DEFAULT_GAUSSIAN_SIGMA_DIP: u8 = design::window_tokens::DEFAULT_GAUSSIAN_SIGMA_DIP;
+    pub const MAX_GAUSSIAN_SIGMA_DIP: u8 = design::window_tokens::MAX_GAUSSIAN_SIGMA_DIP;
 
-    pub const MIN_FROSTED_OPACITY_PERCENT: u8 = 40;
-    pub const DEFAULT_FROSTED_OPACITY_PERCENT: u8 = 64;
-    pub const MAX_FROSTED_OPACITY_PERCENT: u8 = 85;
+    pub const MIN_FROSTED_OPACITY_PERCENT: u8 = design::window_tokens::MIN_FROSTED_OPACITY_PERCENT;
+    pub const DEFAULT_FROSTED_OPACITY_PERCENT: u8 =
+        design::window_tokens::DEFAULT_FROSTED_OPACITY_PERCENT;
+    pub const MAX_FROSTED_OPACITY_PERCENT: u8 = design::window_tokens::MAX_FROSTED_OPACITY_PERCENT;
 
     pub fn current() -> Self {
         CURRENT.get()
@@ -314,12 +343,7 @@ pub fn window_background() -> WindowBackgroundAppearance {
 }
 
 #[cfg(windows)]
-pub fn frosted_tint(dark: bool, opacity_percent: u8) -> Hsla {
-    // The material's luminosity and tint colors pre-composed in sRGB.
-    gpui_kit::rgb(if dark { 0x161619 } else { 0xf9f9fa })
-        .alpha(f32::from(opacity_percent) / 100.0)
-        .into()
-}
+pub use design::window_tokens::frosted_tint;
 
 #[cfg(windows)]
 pub fn gaussian_edge_tint(dark: bool) -> Hsla {
@@ -368,6 +392,10 @@ pub fn when_appearance_ready(
     cx: &mut App,
     ready: impl FnOnce(&mut App) + 'static,
 ) {
+    design::runtime::check_contract();
+    #[cfg(windows)]
+    cx.on_app_quit(|_| async { material::retire_window_surfaces() })
+        .detach();
     let set: ThemeSet =
         serde_json::from_str(include_str!("../resources/lesportal-pane-theme.json"))
             .expect("embedded LesPortal theme must be valid");

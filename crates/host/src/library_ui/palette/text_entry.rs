@@ -1,7 +1,7 @@
 use super::*;
 use gpui_kit::{
     AnyElement, FocusHandle, SharedString,
-    component::input::{Textarea, TextareaState},
+    component::input::{Rope, TextareaState},
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -52,6 +52,23 @@ impl TextEntry {
         self.paragraphs.as_ref().filter(|_| self.expanded.get())
     }
 
+    pub(super) fn is_expanded(&self) -> bool {
+        self.active_paragraphs().is_some()
+    }
+
+    pub(super) fn limit_rows(&self, rows: usize, cx: &mut App) {
+        if let Some(editor) = self.active_paragraphs() {
+            editor.update(cx, |editor, cx| editor.set_auto_grow(1, rows, cx));
+        }
+    }
+
+    // Only the plain search query uses this unmasked view. Parameter controls
+    // continue to read their formatted values via value().
+    pub(super) fn query_text<'a>(&'a self, cx: &'a App) -> &'a Rope {
+        self.active_paragraphs()
+            .map_or_else(|| self.line.read(cx).text(), |p| p.read(cx).text())
+    }
+
     pub(in crate::library_ui) fn value(&self, cx: &App) -> SharedString {
         self.active_paragraphs()
             .map_or_else(|| self.line.read(cx).value(), |p| p.read(cx).value())
@@ -75,10 +92,12 @@ impl TextEntry {
     }
 
     pub(in crate::library_ui) fn clear(&self, w: &mut Window, cx: &mut App) {
-        self.expanded.set(false);
-        self.line.update(cx, |i, cx| i.set_value("", w, cx));
-        if let Some(p) = &self.paragraphs {
-            p.update(cx, |i, cx| i.set_value("", w, cx));
+        // A user edit must emit Change to restore the full list. The paragraph
+        // subscription also switches back to the single-line editor on empty.
+        if let Some(p) = self.active_paragraphs() {
+            p.update(cx, |i, cx| i.clean(w, cx));
+        } else {
+            self.line.update(cx, |i, cx| i.clean(w, cx));
         }
     }
 
@@ -113,21 +132,35 @@ impl TextEntry {
         }
     }
 
+    pub(super) fn search(&self, allow_paragraphs: bool, busy: bool, scale: f32) -> AnyElement {
+        let label = lesportal_ui::zh!("palette.queryLabel");
+        if let Some(p) = self.active_paragraphs() {
+            return design::query_textarea(p, scale)
+                .aria_label(label)
+                .disabled(busy)
+                .into_any_element();
+        }
+        self.control(label, allow_paragraphs, busy, Some(scale))
+    }
+
     pub(in crate::library_ui) fn control(
         &self,
         label: impl Into<SharedString>,
         allow_paragraphs: bool,
         busy: bool,
-        line_style: impl FnOnce(Input) -> Input,
+        search_scale: Option<f32>,
     ) -> AnyElement {
         let label = label.into();
         if let Some(p) = self.active_paragraphs() {
-            return Textarea::new(p)
+            return design::textarea(p)
                 .aria_label(label)
                 .disabled(busy)
                 .into_any_element();
         }
-        let mut line = line_style(Input::new(&self.line).aria_label(label).disabled(busy));
+        let mut line = design::input(&self.line).aria_label(label).disabled(busy);
+        if let Some(scale) = search_scale {
+            line = line.command_search(scale);
+        }
         if let Some(p) = self
             .paragraphs
             .as_ref()

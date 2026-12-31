@@ -17,9 +17,9 @@ fn installed_fixture() -> (tempfile::TempDir, Catalog, Library, String) {
     header[86] = 2;
     header[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
     fs::write(source.join("lesportal-example.exe"), header).unwrap();
-    let preview = catalog.preview_install(&source).unwrap();
-    catalog.import_confirmed(&preview).unwrap();
-    let id = preview.manifest.plugin_id.as_str();
+    let staged = catalog.stage_install(&source).unwrap();
+    let installed = catalog.install_staged(staged).unwrap();
+    let id = installed.manifest.plugin_id.as_str();
     catalog.set_enabled(id, true).unwrap();
     let mut library = Library {
         activity_store: Some(catalog.clone()),
@@ -56,7 +56,7 @@ fn session_worker_checks_the_pinned_image_before_spawning() {
     );
     library.advance_runtime(&catalog);
     assert!(library.state.runtime.blocked.contains(&plugin));
-    assert!(!library.runtime.attempts.contains_key(&plugin));
+    assert!(!library.recovery.attempts.contains_key(&plugin));
 }
 
 fn old_session(id: &str) -> Session {
@@ -135,19 +135,46 @@ fn ai_privacy_follows_declared_action_scope_and_private_parent_receipts() {
 }
 
 #[test]
-fn ai_background_requires_both_grants_for_the_running_installation() {
-    let (_temp, _catalog, mut library, plugin) = installed_fixture();
+fn background_follows_explicit_choice_across_versions_and_requires_service_role() {
+    let (_temp, catalog, mut library, plugin) = installed_fixture();
+    catalog
+        .set_runtime_choice(&plugin, "background", "false")
+        .unwrap();
+    catalog
+        .set_runtime_choice(&plugin, "recoveryPaused", "true")
+        .unwrap();
+    catalog
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE runtime_choices SET trusted_hash='previous' WHERE plugin_id=?1",
+            [&plugin],
+        )
+        .unwrap();
+    library.refresh(&catalog).unwrap();
+    assert!(!library.state.runtime.blocked.contains(&plugin));
+    let manifest = &mut library.state.packages[0].manifest;
+    manifest.runtime =
+        Some(serde_json::from_value(serde_json::json!({"mode":"onDemand"})).unwrap());
+    manifest.roles.push("backgroundServices".into());
+    assert!(!library.start_on_enable(&plugin));
+    library.state.runtime.choices.clear();
+    assert!(library.start_on_enable(&plugin));
     library.state.packages[0]
         .manifest
         .roles
-        .push("backgroundServices".into());
-    let caller = library.state.packages[0].clone();
-    assert!(!library.state.ai_background_granted(&caller, true));
-    library
-        .state
-        .runtime
-        .choices
-        .insert((plugin.clone(), "background".into()), "true".into());
+        .retain(|role| role != "backgroundServices");
+    assert!(!library.start_on_enable(&plugin));
+}
+
+#[test]
+fn background_default_does_not_grant_ai() {
+    let (_temp, _catalog, mut library, plugin) = installed_fixture();
+    let mut caller = library.state.packages[0].clone();
+    caller.manifest.roles.push("backgroundServices".into());
+    caller.manifest.runtime =
+        Some(serde_json::from_value(serde_json::json!({"mode":"onDemand"})).unwrap());
+    assert!(library.state.runtime.background_enabled(&caller));
     assert!(!library.state.ai_background_granted(&caller, true));
     library.state.ai.background.insert(
         plugin.clone(),
@@ -155,6 +182,14 @@ fn ai_background_requires_both_grants_for_the_running_installation() {
     );
     assert!(!library.state.ai_background_granted(&caller, false));
     assert!(library.state.ai_background_granted(&caller, true));
+    let key = (plugin.clone(), "background".into());
+    library
+        .state
+        .runtime
+        .choices
+        .insert(key.clone(), "false".into());
+    assert!(!library.state.ai_background_granted(&caller, true));
+    library.state.runtime.choices.remove(&key);
     library
         .state
         .ai
@@ -210,15 +245,15 @@ fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause(
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!library.state.runtime.blocked.contains(id));
     assert_eq!(library.live[id].snapshot().runtime_id, original);
-    assert!(library.runtime.attempts[id].is_empty());
-    assert!(library.runtime.recovery_retries.contains_key(id));
+    assert!(library.recovery.attempts[id].is_empty());
+    assert!(library.recovery.retries.contains_key(id));
     db.execute_batch("ROLLBACK").unwrap();
     library.advance_runtime(&catalog);
     assert_eq!(library.live[id].snapshot().runtime_id, original);
-    library.runtime.recovery_retries.get_mut(id).unwrap().at = Instant::now();
+    library.recovery.retries.get_mut(id).unwrap().at = Instant::now();
     library.advance_runtime(&catalog);
     assert_ne!(library.live[id].snapshot().runtime_id, original);
-    assert_eq!(library.runtime.attempts[id].len(), 1);
+    assert_eq!(library.recovery.attempts[id].len(), 1);
     let status: String = db
         .query_row(
             "SELECT status FROM task_history WHERE id='old-task'",
@@ -227,7 +262,7 @@ fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause(
         )
         .unwrap();
     assert_eq!(status, "异常中断");
-    assert!(library.runtime.recovery_retries.is_empty());
+    assert!(library.recovery.retries.is_empty());
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while !library.live[id].is_finished() {
@@ -235,7 +270,7 @@ fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause(
         std::thread::sleep(Duration::from_millis(5));
     }
     library
-        .runtime
+        .recovery
         .attempts
         .get_mut(id)
         .unwrap()
@@ -244,15 +279,15 @@ fn temporary_writer_preserves_generation_and_restart_budget_then_persists_pause(
     let started = Instant::now();
     library.advance_runtime(&catalog);
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(library.runtime.recovery_retries[id].pause);
+    assert!(library.recovery.retries[id].pause);
     assert!(!library.state.runtime.blocked.contains(id));
     // A lock can outlive the restart rate-limit window. Preserve the pause decision.
-    library.runtime.attempts.get_mut(id).unwrap().clear();
+    library.recovery.attempts.get_mut(id).unwrap().clear();
     db.execute_batch("ROLLBACK").unwrap();
-    library.runtime.recovery_retries.get_mut(id).unwrap().at = Instant::now();
+    library.recovery.retries.get_mut(id).unwrap().at = Instant::now();
     library.advance_runtime(&catalog);
     assert!(library.state.runtime.blocked.contains(id));
-    assert!(library.runtime.recovery_retries.is_empty());
+    assert!(library.recovery.retries.is_empty());
     assert!(catalog.runtime_choices().unwrap().contains(&(
         id.into(),
         "recoveryPaused".into(),
@@ -339,17 +374,6 @@ fn upgrade_waits_for_the_old_generations_history_without_entering_rollback() {
             &catalog,
         )
         .unwrap();
-    wait_phase(&mut library, UpgradePhase::Preview);
-    let token = library.state.upgrades[&id].token.clone();
-    library
-        .apply(
-            Command::ApproveUpgrade {
-                plugin: id.clone(),
-                token,
-            },
-            &catalog,
-        )
-        .unwrap();
     wait_phase(&mut library, UpgradePhase::Draining);
 
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -405,23 +429,11 @@ fn both_cancel_and_failed_candidate_resume_the_same_rollback_after_a_writer() {
             )
             .unwrap();
         drive_until(&mut library, &|lib| {
-            lib.state.upgrades[&id].phase == UpgradePhase::Preview
-        });
-        let token = library.state.upgrades[&id].token.clone();
-        library
-            .apply(
-                Command::ApproveUpgrade {
-                    plugin: id.clone(),
-                    token: token.clone(),
-                },
-                &catalog,
-            )
-            .unwrap();
-        drive_until(&mut library, &|lib| {
             lib.state.upgrades[&id].phase == UpgradePhase::Draining
         });
         let operation = catalog.pending_upgrades().unwrap().remove(&id).unwrap();
         if cancel {
+            let token = library.state.upgrades[&id].token.clone();
             library
                 .apply(
                     Command::CancelUpgrade {

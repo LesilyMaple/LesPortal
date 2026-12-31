@@ -47,14 +47,9 @@ impl Library {
     fn editor_available(&self) -> bool {
         self.state.writable
             && !self.state.activity.closing
-            && !self.state.upgrade_blocks(SCRIPT_PLUGIN)
-            && !self.state.pending_disables.contains(SCRIPT_PLUGIN)
-            && !self.state.pending_uninstalls.contains_key(SCRIPT_PLUGIN)
-            && !self.state.runtime.blocked.contains(SCRIPT_PLUGIN)
             && self.state.packages.iter().any(|p| {
                 p.manifest.plugin_id == SCRIPT_PLUGIN
-                    && p.enabled
-                    && p.pending_uninstall.is_none()
+                    && self.state.maintains_runtime(p)
                     && p.manifest
                         .required_features
                         .iter()
@@ -73,7 +68,10 @@ impl Library {
         owner: String,
         events: Events,
     ) -> Result<(), String> {
-        if Uuid::parse_str(&owner).is_err() || !self.editor_available() {
+        if Uuid::parse_str(&owner).is_err()
+            || !self.editor_available()
+            || self.state.draining_dependencies(SCRIPT_PLUGIN)
+        {
             return Err("脚本编辑页不可用，请检查插件版本、启用状态和当前操作。".into());
         }
         if let Some(current) = self
@@ -92,8 +90,7 @@ impl Library {
             .live
             .get(SCRIPT_PLUGIN)
             .ok_or("脚本插件尚未启动")?
-            .snapshot()
-            .runtime_id;
+            .runtime_id();
         self.runtime.scripts.editor = Some(Editor {
             owner,
             runtime,
@@ -118,8 +115,8 @@ impl Library {
         }
         let old = self.runtime.scripts.editor.take().unwrap();
         if let Some(s) = self.live.get(SCRIPT_PLUGIN)
-            && s.snapshot().runtime_id == old.runtime
             && old.mounted
+            && s.inspect(|state| state.runtime_id == old.runtime)
         {
             s.unmount_editor(owner);
         }
@@ -155,17 +152,18 @@ impl Library {
             self.close_script_editor(&owner, Some("脚本插件会话已结束，请重新进入。"));
             return true;
         };
-        let s = session.snapshot();
-        if s.runtime_id != editor.runtime
-            || matches!(
-                s.phase,
-                SessionPhase::Failed(_) | SessionPhase::Exited { .. }
-            )
-        {
+        let Some(ready) = session.inspect(|s| {
+            (s.runtime_id == editor.runtime
+                && !matches!(
+                    s.phase,
+                    SessionPhase::Failed(_) | SessionPhase::Exited { .. }
+                ))
+            .then(|| s.ready_for_calls())
+        }) else {
             self.close_script_editor(&owner, Some("脚本插件会话已变更，请重新进入。"));
             return true;
-        }
-        if !s.ready_for_calls() {
+        };
+        if !ready {
             return false;
         }
         if !session.editor_capable() {
@@ -186,10 +184,10 @@ impl Library {
                 e.owner == owner
                     && e.mounted
                     && !e.events.is_closed()
-                    && self.live.get(SCRIPT_PLUGIN).is_some_and(|s| {
-                        let live = s.snapshot();
-                        live.runtime_id == e.runtime && live.ready_for_calls()
-                    })
+                    && self
+                        .live
+                        .get(SCRIPT_PLUGIN)
+                        .is_some_and(|s| s.inspect(|live| live.ready_for_runtime(&e.runtime)))
             })
     }
     pub(super) fn editor_feedback(&self, owner: &str, operation: &str, reason: String) {
@@ -206,7 +204,12 @@ impl Library {
             let _ = e.events.try_send(Ok(event));
         }
     }
-    pub(super) fn editor_action(&mut self, owner: &str, action: Value) {
+    pub(super) fn editor_action(
+        &mut self,
+        owner: &str,
+        action: Value,
+        history_edit: Option<Box<lesportal_script_editor::IconHistoryDraft>>,
+    ) {
         if !self.live_editor(owner) {
             return;
         }
@@ -244,7 +247,7 @@ impl Library {
                 base: action["Save"]["revision"].as_u64().unwrap_or(0),
             });
         let body = serde_json::json!({"new_id":new_id,"ticket":ticket.as_ref().map(|t|&t.nonce),"action":action});
-        if let Err(e) = self.live[SCRIPT_PLUGIN].editor_action(owner, &body) {
+        if let Err(e) = self.live[SCRIPT_PLUGIN].editor_action(owner, body, history_edit) {
             host_log(format_args!(
                 "event=script_editor_failed owner={owner} step=send_action system_code={:?}",
                 e.raw_os_error()

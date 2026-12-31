@@ -1,6 +1,10 @@
 use super::{Catalog, CatalogResult, TargetId};
 use rusqlite::{Connection, TransactionBehavior, params};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+
+mod scenes;
+mod slots;
+pub(crate) use scenes::{DESKTOP_SCENE, TASKBAR_SCENE, WheelApp, WheelScene};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct WheelBinding {
@@ -9,11 +13,42 @@ pub(crate) struct WheelBinding {
     pub contract: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(crate) enum WheelIcon {
+    Builtin(String),
+    /// A bounded, normalized PNG owned by the profile, independent of the import path.
+    Uploaded(Arc<[u8]>),
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct WheelAppearance {
+    /// None follows the current action or named configuration title.
+    pub title: Option<String>,
+    pub icon: Option<WheelIcon>,
+    pub style: lesportal_ui::IconStyle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WheelSlot {
+    pub binding: WheelBinding,
+    pub appearance: WheelAppearance,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WheelSlotChange {
+    pub slot: u8,
+    /// None deletes the local record, including legacy suppression records.
+    pub value: Option<WheelSlot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct WheelLayout {
     pub revision: i64,
-    /// 空来源键为全局。应用没有该槽位表示继承，有该槽且值为空表示显式清空。
+    /// 场景按列表顺序保存。槽位使用稳定的场景 id，与名称或关联程序无关。
+    pub scenes: Vec<WheelScene>,
+    /// 空键为全局。场景没有该槽位表示继承，有该槽且值为空表示显式清空。
     pub slots: BTreeMap<String, BTreeMap<u8, Option<WheelBinding>>>,
+    appearances: BTreeMap<String, BTreeMap<u8, WheelAppearance>>,
 }
 
 #[derive(Debug)]
@@ -36,6 +71,24 @@ pub(crate) fn app_key(exe: &str) -> String {
 }
 
 impl WheelLayout {
+    // Mirror the committed cascade if a full reload failed. Only a database
+    // read can supply the new revision for optimistic editing.
+    pub(crate) fn forget_plugin(&mut self, id: &str) {
+        for (source, slots) in &mut self.slots {
+            slots.retain(|slot, binding| {
+                if binding.as_ref().is_some_and(|b| b.target.plugin == id) {
+                    if let Some(items) = self.appearances.get_mut(source) {
+                        items.remove(slot);
+                    }
+                    return false;
+                }
+                true
+            });
+        }
+        self.slots.retain(|_, slots| !slots.is_empty());
+        self.appearances.retain(|_, items| !items.is_empty());
+    }
+
     pub(crate) fn effective(&self, source: &str, slot: u8) -> (Option<&WheelBinding>, bool) {
         if !source.is_empty()
             && let Some(local) = self.slots.get(source).and_then(|slots| slots.get(&slot))
@@ -49,6 +102,31 @@ impl WheelLayout {
                 .and_then(Option::as_ref),
             false,
         )
+    }
+
+    // An inherited binding takes its appearance from the same global record.
+    // A local empty slot suppresses both, even if the global slot is bound.
+    pub(crate) fn effective_with_appearance(
+        &self,
+        source: &str,
+        slot: u8,
+    ) -> (Option<&WheelBinding>, bool, Option<&WheelAppearance>) {
+        let (binding, local) = self.effective(source, slot);
+        let appearance =
+            binding.and_then(|_| self.appearance(if local { source } else { "" }, slot));
+        (binding, local, appearance)
+    }
+
+    pub(crate) fn effective_slot(&self, source: &str, slot: u8) -> Option<WheelSlot> {
+        let (binding, _, appearance) = self.effective_with_appearance(source, slot);
+        Some(WheelSlot {
+            binding: binding?.clone(),
+            appearance: appearance.cloned().unwrap_or_default(),
+        })
+    }
+
+    fn appearance(&self, source: &str, slot: u8) -> Option<&WheelAppearance> {
+        self.appearances.get(source)?.get(&slot)
     }
 }
 
@@ -73,17 +151,28 @@ pub(super) fn migrate(db: &Connection) -> CatalogResult<()> {
     Ok(())
 }
 
+pub(super) use scenes::migrate_scenes;
+pub(super) use slots::migrate_appearance;
+
 impl Catalog {
     pub(crate) fn wheel_layout(&self) -> CatalogResult<WheelLayout> {
         let mut db = self.connection()?;
         let tx = db.transaction()?;
+        let layout = Self::read_wheel_layout(&tx)?;
+        tx.commit()?;
+        Ok(layout)
+    }
+
+    fn read_wheel_layout(tx: &Connection) -> CatalogResult<WheelLayout> {
         let mut layout = WheelLayout {
             revision: tx.query_row(
                 "SELECT revision FROM wheel_revision WHERE singleton=1",
                 [],
                 |r| r.get(0),
             )?,
-            ..Default::default()
+            scenes: scenes::load(tx)?,
+            slots: BTreeMap::new(),
+            appearances: slots::load_appearances(tx)?,
         };
         {
             let mut q = tx.prepare(
@@ -110,8 +199,36 @@ impl Catalog {
                     .insert(row.get(1)?, binding);
             }
         }
-        tx.commit()?;
         Ok(layout)
+    }
+
+    pub(super) fn clear_config_slots(
+        tx: &rusqlite::Transaction<'_>,
+        target: &TargetId,
+        expected_revision: i64,
+    ) -> CatalogResult<Option<WheelLayout>> {
+        let revision: i64 = tx.query_row(
+            "SELECT revision FROM wheel_revision WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        if revision != expected_revision {
+            return Err(WheelRevisionConflict.into());
+        }
+        // Clear explicit slots like a manual clear, including slot presentation.
+        // A later save to the legacy id must not reactivate deleted bindings.
+        let cleared = tx.execute(
+            "DELETE FROM wheel_slots WHERE plugin_id=?1 AND action_id=?2 AND config_id=?3",
+            params![target.plugin, target.action, target.config],
+        )?;
+        if cleared == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE wheel_revision SET revision=revision+1 WHERE singleton=1",
+            [],
+        )?;
+        Self::read_wheel_layout(tx).map(Some)
     }
 
     pub(crate) fn save_wheel(&self, layout: &WheelLayout) -> CatalogResult<i64> {
@@ -124,12 +241,13 @@ impl Catalog {
         {
             return Err(WheelRevisionConflict.into());
         }
+        scenes::save(&tx, layout)?;
         tx.execute("DELETE FROM wheel_slots", [])?;
         {
             let mut write = tx.prepare("INSERT INTO wheel_slots(source,slot,plugin_id,action_id,config_id,contract) VALUES(?1,?2,?3,?4,?5,?6)")?;
             for (source, slots) in &layout.slots {
-                if source != &app_key(source) || source.chars().any(char::is_control) {
-                    return Err("应用来源必须为规范的进程文件名。".into());
+                if layout.scene(source).is_none() {
+                    return Err("轮盘位置所属的场景已移除，请重新载入。".into());
                 }
                 for (&slot, binding) in slots {
                     let target = binding.as_ref().map(|b| &b.target);
@@ -141,6 +259,11 @@ impl Catalog {
                         target.and_then(|t| t.config.as_deref()),
                         binding.as_ref().map(|b| &b.contract)
                     ])?;
+                    if binding.is_some()
+                        && let Some(appearance) = layout.appearance(source, slot)
+                    {
+                        slots::write_appearance(&tx, source, slot, appearance)?;
+                    }
                 }
             }
         }

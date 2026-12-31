@@ -1,531 +1,445 @@
-use super::wheel_board::{
-    BoardEvent, DIRECTIONS, RINGS, SlotInfo, describe_slots, position, render_board, scope_name,
-};
+mod delete;
+mod drop_dialog;
+mod scenes;
+
+use super::wheel_board::{BoardEvent, SlotInfo, describe_slots, render_scene_board};
 use super::*;
+use crate::catalog::wheel::{DESKTOP_SCENE, TASKBAR_SCENE, WheelLayout, WheelScene};
+use crate::library::WheelCommand;
 use crate::main_style;
 use gpui_kit::{
-    Axis, Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle,
-    component::{
-        list::ListItem,
-        menu::{DropdownMenu, PopupMenuItem},
-    },
-    px,
+    ClickEvent, Div, Pixels, ScrollHandle, assets::IconName, component::input::InputEvent, relative,
 };
-use lesportal_ui::zh;
+use lesportal_ui::{design, zh};
 
-pub(super) fn wheel_button(
+const SCENE_LIST_SHARE: f32 = 0.28;
+
+#[derive(Clone, Copy, PartialEq)]
+struct PreviewArea {
+    stacked: bool,
+    width: Pixels,
+    height: Pixels,
+    text_scale: f32,
+    display_scale: f32,
+}
+
+impl PreviewArea {
+    fn diameter(self) -> f32 {
+        // Short windows scroll vertically, narrow ones scroll horizontally.
+        self.width
+            .as_f32()
+            .min(self.height.as_f32().max(self.minimum()))
+    }
+
+    fn minimum(self) -> f32 {
+        // Leave room for an icon and one title line on the smallest inner sectors.
+        380. * self.text_scale
+    }
+}
+
+fn wheel_button(
     id: impl Into<gpui_kit::ElementId>,
     label: impl Into<gpui_kit::SharedString>,
     scale: f32,
 ) -> Button {
     let label = label.into();
     main_style::button(id)
-        .h(main_style::CONTROL_HEIGHT * scale)
+        .h(lesportal_ui::CompactControlSize::new(scale).face_height())
+        .px(design::FIELD_GAP)
         .accessibility_label(label.clone())
         .child(
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(main_style::AUXILIARY * scale)
+                .map(|text| design::auxiliary(text, scale))
                 .child(label),
         )
 }
 
+// Only catalogue data is reusable. Focus, hover, selection, geometry and the
+// layout attached to a drag still come from the current render.
+struct ScenePreview {
+    scope: String,
+    slots: Vec<SlotInfo>,
+    no_candidates: bool,
+}
+
 pub(super) struct Overview {
-    width: Option<gpui_kit::Pixels>,
-    show_list: bool,
-    rings: [FocusHandle; 3],
-    rows: [FocusHandle; 8],
+    preview: Option<ScenePreview>,
+    filter: Entity<InputState>,
     scroll: Entity<ScrollHandle>,
+    measured_diameter: Option<(PreviewArea, f32)>,
+    saving: bool,
+    select_after_publish: Option<(i64, String)>,
 }
 
 impl Overview {
-    pub(super) fn new(cx: &mut Context<LibraryWindow>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<LibraryWindow>) -> Self {
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(zh!("host.wheelScene.search")));
+        cx.subscribe_in(
+            &filter,
+            window,
+            |view, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.select_visible_scene(cx);
+                    ScrollContainer::cancel(window, cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         Self {
-            width: None,
-            show_list: false,
-            rings: std::array::from_fn(|_| cx.focus_handle()),
-            rows: std::array::from_fn(|_| cx.focus_handle()),
+            preview: None,
+            filter,
             scroll: cx.new(|_| ScrollHandle::new()),
+            measured_diameter: None,
+            saving: false,
+            select_after_publish: None,
         }
+    }
+
+    pub(super) fn sync_preview(&mut self, previous: &LibraryState, next: &LibraryState) {
+        if self.preview.is_some()
+            && (!Arc::ptr_eq(&previous.icons, &next.icons) || next.wheel_entries_changed(previous))
+        {
+            self.preview = None;
+        }
+    }
+
+    fn preview(&mut self, state: &LibraryState, scope: &str) -> &ScenePreview {
+        if self.preview.as_ref().is_some_and(|p| p.scope != scope) {
+            self.preview = None;
+        }
+        self.preview.get_or_insert_with(|| {
+            let slots = describe_slots(state, &state.wheel, scope);
+            let no_candidates = !state.packages.is_empty()
+                && slots.iter().all(|s| !s.bound || s.unavailable.is_some())
+                && !state.has_entry_for(lesportal_protocol::ActionEntrypoint::Wheel);
+            ScenePreview {
+                scope: scope.to_owned(),
+                slots,
+                no_candidates,
+            }
+        })
+    }
+
+    fn query(&self, cx: &gpui_kit::App) -> String {
+        self.filter.read(cx).value().trim().to_lowercase()
+    }
+
+    fn visible_scenes<'a>(
+        &self,
+        layout: &'a WheelLayout,
+        cx: &gpui_kit::App,
+    ) -> Vec<&'a WheelScene> {
+        let query = self.query(cx);
+        layout
+            .scenes
+            .iter()
+            .filter(|scene| scenes::matches(scene, &query))
+            .collect()
     }
 }
 
 impl LibraryWindow {
-    fn select_preview_slot(&mut self, slot: u8, window: &Window, cx: &mut Context<Self>) {
-        self.preview_slot = slot;
-        ScrollContainer::cancel(window, cx);
-        self.wheel_overview
-            .scroll
-            .read(cx)
-            .scroll_to_item(usize::from(slot % 8));
-        cx.notify();
-    }
-
-    fn wheel_source_bar(&self, slots: &[SlotInfo], cx: &mut Context<Self>) -> Div {
-        let owner = cx.weak_entity();
-        let scope = self.preview_scope.clone();
-        let scopes: Vec<_> = std::iter::once(String::new())
-            .chain(
-                self.state
-                    .wheel
-                    .slots
-                    .keys()
-                    .filter(|s| !s.is_empty())
-                    .cloned(),
-            )
-            .collect();
-        let scale = self.manager.text_scale;
-        let muted = cx.theme().muted_foreground;
-        let mut counts = vec![format!(
-            zh!("wheel.overview.configured"),
-            slots.iter().filter(|s| s.binding.is_some()).count()
-        )];
-        let overrides = slots.iter().filter(|s| s.local).count();
-        if !scope.is_empty() && overrides > 0 {
-            counts.push(format!(zh!("wheel.overview.overrides"), overrides));
-        }
-        let unavailable = slots.iter().filter(|s| s.unavailable.is_some()).count();
-        if unavailable > 0 {
-            counts.push(format!(zh!("wheel.overview.unavailable"), unavailable));
-        }
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(Label::new(zh!("wheel.overview.source")).text_size(main_style::BODY * scale))
-            .child(
-                wheel_button("wheel-overview-scope", scope_name(&scope).to_owned(), scale)
-                    .outline()
-                    .dropdown_caret(true)
-                    .max_w(px(256.))
-                    .accessibility_label(format!(
-                        "{} · {}",
-                        zh!("wheel.overview.source"),
-                        scope_name(&scope)
-                    ))
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for key in &scopes {
-                            let view = owner.clone();
-                            let key = key.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(scope_name(&key).to_owned())
-                                    .checked(scope == key)
-                                    .on_click(move |_, _, app| {
-                                        let _ = view.update(app, |v, cx| {
-                                            v.preview_scope.clone_from(&key);
-                                            cx.notify();
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    }),
-            )
-            .child(
-                Label::new(counts.join(" · "))
-                    .text_size(main_style::AUXILIARY * scale)
-                    .text_color(muted),
-            )
-    }
-
-    fn preview_ring_bar(&self, same_origin: Option<&'static str>, cx: &mut Context<Self>) -> Div {
-        let ring = self.preview_slot / 8;
-        let scale = self.manager.text_scale;
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_1()
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, win, cx| {
-                if e.keystroke.modifiers != Default::default() {
-                    return;
-                }
-                let ring = v.preview_slot / 8;
-                let next = match e.keystroke.key.as_str() {
-                    "left" => (ring + 2) % 3,
-                    "right" => (ring + 1) % 3,
-                    _ => return,
-                };
-                v.select_preview_slot(next * 8 + v.preview_slot % 8, win, cx);
-                v.wheel_overview.rings[usize::from(next)].focus(win, cx);
-                win.prevent_default();
-                cx.stop_propagation();
-            }));
-        for (i, name) in RINGS.iter().enumerate() {
-            let active = usize::from(ring) == i;
-            let next_ring = i as u8;
-            bar = bar.child(
-                wheel_button(("preview-ring", i), *name, scale)
-                    .outline()
-                    .selected(active)
-                    .toggled(active)
-                    .track_focus(&self.wheel_overview.rings[i])
-                    .tab_stop(active)
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        v.select_preview_slot(next_ring * 8 + v.preview_slot % 8, w, cx);
-                    })),
-            );
-        }
-        bar.when_some(same_origin, |bar, origin| {
-            bar.child(
-                Label::new(origin)
-                    .text_size(main_style::AUXILIARY * scale)
-                    .text_color(cx.theme().muted_foreground),
-            )
-        })
-    }
-
-    fn preview_index(&self, slots: &[SlotInfo], cx: &mut Context<Self>) -> Div {
-        let scale = self.manager.text_scale;
-        let start = usize::from(self.preview_slot / 8) * 8;
-        let ring = &slots[start..start + 8];
-        let mut origins = ring
-            .iter()
-            .filter(|s| s.binding.is_some() || s.local)
-            .map(|s| s.local);
-        let first = origins.next();
-        let mixed = first.is_some_and(|source| origins.any(|local| local != source));
-        let common = if self.preview_scope.is_empty() || mixed {
-            None
+    fn select_visible_scene(&mut self, cx: &gpui_kit::App) {
+        let scenes = self.wheel_overview.visible_scenes(&self.state.wheel, cx);
+        let index = scenes.iter().position(|s| s.id == self.preview_scope);
+        if let Some(index) = index {
+            self.wheel_overview.scroll.read(cx).scroll_to_item(index);
         } else {
-            first.map(|local| {
-                if local {
-                    zh!("wheel.overview.allLocal")
-                } else {
-                    zh!("wheel.overview.allInherited")
-                }
-            })
-        };
-        let mut rows = div()
-            .id("preview-direction-rows")
-            .role(gpui_kit::Role::ListBox)
-            .aria_label(RINGS[usize::from(self.preview_slot / 8)])
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .max_h(px(288.) * scale)
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .track_scroll(self.wheel_overview.scroll.read(cx));
-        for info in ring {
-            let slot = info.slot;
-            let index = usize::from(slot % 8);
-            let chosen = slot == self.preview_slot;
-            let title = if info.unavailable.is_some() {
-                format!(zh!("wheel.unavailable"), info.title)
-            } else {
-                info.title.clone()
-            };
-            let mut text = div().min_w_0().flex_1().flex().flex_col().child(
-                Label::new(title.clone())
-                    .truncate()
-                    .text_size(main_style::BODY * scale)
-                    .when(chosen, |l| l.font_weight(FontWeight::SEMIBOLD))
-                    .when(info.unavailable.is_some(), |l| {
-                        l.text_color(cx.theme().danger)
-                    }),
-            );
-            if mixed && (info.binding.is_some() || info.local) {
-                text = text.child(
-                    Label::new(info.origin)
-                        .text_size(main_style::AUXILIARY * scale)
-                        .text_color(cx.theme().muted_foreground),
-                );
-            }
-            let row = ListItem::new(("preview-direction", index))
-                .min_w_0()
-                .w_full()
-                .flex_shrink_0()
-                .min_h(px(32.) * scale)
-                .px_1()
-                .py_0()
-                .rounded(main_style::CONTROL_RADIUS)
-                .border_2()
-                .border_color(cx.theme().transparent)
-                .track_focus(&self.wheel_overview.rows[index].clone().tab_stop(chosen))
-                .focus(|s| s.border_color(cx.theme().ring))
-                .role(gpui_kit::Role::ListBoxOption)
-                .aria_selected(chosen)
-                .selected(chosen)
-                .accessibility_label(format!(
-                    "{} · {} · {} · {}{}",
-                    scope_name(&self.preview_scope),
-                    position(slot),
-                    title,
-                    info.origin,
-                    info.unavailable
-                        .as_ref()
-                        .map_or(String::new(), |reason| format!(" · {reason}"))
-                ))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Label::new(DIRECTIONS[index])
-                                .w(px(54.) * scale)
-                                .flex_shrink_0()
-                                .text_size(main_style::AUXILIARY * scale),
-                        )
-                        .child(text)
-                        .when(chosen, |r| {
-                            r.child(
-                                gpui_kit::component::Icon::default()
-                                    .path("icons/check.svg")
-                                    .size_4()
-                                    .text_color(cx.theme().ring),
-                            )
-                        }),
-                )
-                .on_click(cx.listener(move |v, _, w, cx| {
-                    v.select_preview_slot(slot, w, cx);
-                    v.wheel_overview.rows[index].focus(w, cx);
-                }))
-                .on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
-                    if e.keystroke.modifiers != Default::default() {
-                        return;
-                    }
-                    let next = match e.keystroke.key.as_str() {
-                        "up" => slot / 8 * 8 + (slot % 8).saturating_sub(1),
-                        "down" => slot / 8 * 8 + (slot % 8 + 1).min(7),
-                        "enter" | "space" => slot,
-                        _ => return,
-                    };
-                    v.select_preview_slot(next, w, cx);
-                    v.wheel_overview.rows[usize::from(next % 8)].focus(w, cx);
-                    w.prevent_default();
-                    cx.stop_propagation();
-                }));
-            rows = rows.child(row);
+            self.preview_scope = scenes.first().map(|s| s.id.clone()).unwrap_or_default();
+            self.wheel_overview.scroll.read(cx).scroll_to_item(0);
         }
-        div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                Label::new(zh!("wheel.overview.commands"))
-                    .text_size(main_style::CARD_TITLE * scale),
-            )
-            .child(self.preview_ring_bar(common, cx))
-            .child(
-                ScrollContainer::tracked(
-                    "preview-direction-viewport",
-                    Axis::Vertical,
-                    &self.wheel_overview.scroll,
-                    rows.pr(SCROLLBAR_GUTTER),
-                )
-                .with_scrollbar(),
-            )
     }
 
-    fn preview_summary(&self, info: &SlotInfo, cx: &mut Context<Self>) -> Div {
-        let scale = self.manager.text_scale;
-        let mut body = div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                Label::new(position(info.slot))
-                    .text_size(main_style::BODY * scale)
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                Label::new(format!("{} · {}", info.title, info.origin))
-                    .text_size(main_style::AUXILIARY * scale)
-                    .text_color(cx.theme().muted_foreground),
-            );
-        if let Some(reason) = &info.unavailable {
-            body = body.child(
-                Label::new(reason.clone())
-                    .text_size(main_style::AUXILIARY * scale)
-                    .text_color(cx.theme().danger),
-            );
+    pub(super) fn sync_scene_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .wheel_overview
+            .select_after_publish
+            .as_ref()
+            .is_some_and(|(revision, _)| self.state.wheel.revision >= *revision)
+        {
+            let (_, selected) = self.wheel_overview.select_after_publish.take().unwrap();
+            self.wheel_overview.saving = false;
+            self.preview_scope = selected;
+            self.wheel_overview
+                .filter
+                .update(cx, |s, cx| s.set_value("", w, cx));
+            self.select_visible_scene(cx);
+            self.finish_scene_form(None, w, cx);
         }
-        div()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(body.flex_1().min_w(px(144.) * scale))
-            .child(
-                wheel_button("open-wheel-editor", zh!("wheel.overview.edit"), scale)
-                    .primary()
-                    .disabled(!self.state.writable || self.state.activity.closing)
-                    .on_click(cx.listener(|v, _, w, cx| v.open_wheel_editor(w, cx))),
-            )
+        if self.state.wheel.scene(&self.preview_scope).is_none() {
+            self.select_visible_scene(cx);
+        }
     }
 
-    fn preview_diagram(
-        &self,
-        slots: &[SlotInfo],
-        width: f32,
+    pub(super) fn persist_scene_layout(
+        &mut self,
+        draft: WheelLayout,
+        selected: String,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let owner = cx.weak_entity();
-        let scale = self.manager.text_scale;
-        let radius = ((width - 88.) / 2.).clamp(48., 145. * scale);
-        let diagram = render_board(
-            slots,
-            &self.preview_scope,
-            self.preview_slot,
-            radius,
-            self.surfaces.list,
-            false,
-            w,
-            cx,
-            move |event, w, app| {
-                if let BoardEvent::Select(slot) = event {
-                    let _ = owner.update(app, |v, cx| v.select_preview_slot(slot, w, cx));
-                }
-            },
-        );
-        div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                Label::new(zh!("wheel.overview.diagram")).text_size(main_style::CARD_TITLE * scale),
-            )
-            .child(div().w_full().flex().justify_center().child(diagram))
-            .child(
-                Label::new(zh!("wheel.overview.extensionHelp"))
-                    .text_size(main_style::AUXILIARY * scale)
-                    .text_color(cx.theme().muted_foreground),
-            )
+    ) {
+        if self.wheel_overview.saving {
+            return;
+        }
+        let (reply, rx) = async_channel::bounded(1);
+        if self
+            .commands
+            .send(Command::Wheel(WheelCommand::Save { draft, reply }))
+            .is_err()
+        {
+            crate::platform_log::record("wheel_scene_submit", None, None);
+            self.finish_scene_form(Some(zh!("wheel.ended").to_owned()), w, cx);
+            cx.notify();
+            return;
+        }
+        self.wheel_overview.saving = true;
+        cx.notify();
+        cx.spawn_in(w, async move |view, cx| {
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(zh!("wheel.ended").into()));
+            let _ = cx.update(|w, app| {
+                let _ = view.update(app, |v, cx| {
+                    match result {
+                        Ok(revision) => {
+                            v.local_error = None;
+                            v.wheel_overview.select_after_publish = Some((revision, selected));
+                            v.sync_scene_selection(w, cx);
+                        }
+                        Err(error) => {
+                            v.wheel_overview.saving = false;
+                            let reason = crate::library::public_error("wheel_command", &error);
+                            v.finish_scene_form(Some(reason), w, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
-    pub(super) fn wheel_preview(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let slots = describe_slots(&self.state, &self.state.wheel, &self.preview_scope);
+    fn delete_selected_scene(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.writable || self.state.activity.closing || self.wheel_overview.saving {
+            return;
+        }
+        let mut draft = (*self.state.wheel).clone();
+        match draft.remove_scene(&self.preview_scope) {
+            Ok(()) => self.persist_scene_layout(draft, String::new(), w, cx),
+            Err(error) => {
+                crate::platform_log::record("wheel_scene_remove", None, None);
+                self.local_error = Some(crate::library::public_error("wheel_command", &error));
+                cx.notify();
+            }
+        }
+    }
+
+    /// A search from the previous visit must not hide the scene we are opening.
+    pub(super) fn locate_catalog_slot(
+        &mut self,
+        scope: String,
+        slot: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_scope = scope;
+        self.preview_slot = slot.min(23);
+        self.wheel_overview.filter.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.select_visible_scene(cx);
+    }
+
+    fn preview_area(&self, w: &Window, cx: &gpui_kit::App) -> PreviewArea {
+        // Match the shell's fixed page and inset card before the first prepaint.
+        let size = w.viewport_size();
+        let padding = main_style::PAGE_PADDING * 2.;
+        let width = size.width - shell::sidebar_layout(w).1 - padding;
+        let inset = (design::LIST_INSET.pixels() + design::HAIRLINE.pixels()) * 2.;
         let scale = self.manager.text_scale;
-        let win_width = window.viewport_size().width;
-        let sidebar = if win_width < px(880.) { 64. } else { 216. };
-        let initial_width =
-            win_width - px(sidebar) - main_style::PAGE_PADDING * 2. - main_style::CARD_PADDING * 2.;
-        let width = self.wheel_overview.width.unwrap_or(initial_width);
-        let wide = width >= px(660.) * scale + px(16.);
-        let mut content = div().w_full().min_w_0().flex().flex_col().gap_3();
-        let info = &slots[usize::from(self.preview_slot)];
-        if wide {
-            let left_width = (f32::from(width) - 16.) * 0.53;
-            content = content.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_start()
-                    .gap_4()
-                    .child(
-                        self.preview_diagram(&slots, left_width, window, cx)
-                            .w(px(left_width)),
-                    )
-                    .child(
+        let mut height = size.height
+            - padding
+            - inset
+            - (design::CARD_TITLE_LINE_HEIGHT + design::AUXILIARY_LINE_HEIGHT * 2.) * scale
+            - design::FIELD_GAP.pixels() * 2.;
+        if let Some(error) = &self.local_error {
+            let error_height = design::wrapped_text_height(
+                &error.clone().into(),
+                (width * scale.recip()).max(design::HAIRLINE.pixels()),
+                design::TYPE_AUXILIARY,
+                w.text_system(),
+                cx,
+            );
+            height -= error_height * scale + design::CARD_GAP.pixels();
+        }
+        let width = width - inset;
+        let stacked = width < gpui_kit::px(620.) * scale;
+        let side = if stacked {
+            design::SCROLL_GUTTER.pixels()
+        } else {
+            width * SCENE_LIST_SHARE + design::ROW_GAP.pixels()
+        };
+        PreviewArea {
+            stacked,
+            width: width - side - design::SCROLL_GUTTER.pixels(),
+            height,
+            text_scale: scale,
+            display_scale: w.scale_factor(),
+        }
+    }
+
+    pub(super) fn wheel_preview(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let area = self.preview_area(w, cx);
+        let scale = area.text_scale;
+        let min_diameter = area.minimum();
+        let diameter = self
+            .wheel_overview
+            .measured_diameter
+            .filter(|(previous, _)| *previous == area)
+            .map_or_else(|| area.diameter(), |(_, measured)| measured);
+        let mut pane = design::field().min_h_0();
+        let mut footer = None;
+        let mut right = div()
+            .id("wheel-scene-board-scroll")
+            .size_full()
+            .pr(design::SCROLL_GUTTER);
+        let scenes = self.wheel_overview.visible_scenes(&self.state.wheel, cx);
+        if let Some(scene) = scenes.iter().find(|scene| scene.id == self.preview_scope) {
+            pane = pane.child(self.scene_header(scene, cx));
+            let preview = self.wheel_overview.preview(&self.state, &scene.id);
+            let owner = cx.weak_entity();
+            let scope = scene.id.clone();
+            let (board, summary) = render_scene_board(
+                &preview.slots,
+                scene,
+                self.state.wheel.clone(),
+                self.preview_slot,
+                self.state.writable && !self.state.activity.closing,
+                diameter.max(min_diameter),
+                scale,
+                self.surfaces.list,
+                w,
+                cx,
+                move |event, w, app| {
+                    let _ = owner.update(app, |v, cx| {
+                        if v.preview_scope != scope || v.state.activity.closing || !v.state.writable
+                        {
+                            return;
+                        }
+                        match event {
+                            BoardEvent::Select(slot, focus, at) => {
+                                v.preview_slot = slot;
+                                v.open_slot_editor(scope.clone(), slot, focus, at, w, cx);
+                            }
+                            BoardEvent::Drop {
+                                base,
+                                scope,
+                                from,
+                                to,
+                                at,
+                            } => {
+                                v.preview_slot = to;
+                                drop_dialog::open(v, base, scope, from, to, at, w, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                },
+            );
+            footer = Some(summary);
+            right = if diameter < min_diameter {
+                right.child(
+                    ScrollContainer::horizontal(
                         div()
-                            .flex_1()
+                            .id("wheel-scene-board-horizontal")
+                            .w_full()
                             .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap_3()
-                            .pl_3()
-                            .border_l_1()
-                            .border_color(cx.theme().border)
-                            .child(self.preview_index(&slots, cx))
-                            .child(self.preview_summary(info, cx)),
-                    ),
-            );
-        } else {
-            let mut tabs = div().flex().flex_wrap().gap_1();
-            for (show_list, label) in [
-                (false, zh!("wheel.overview.wheelView")),
-                (true, zh!("wheel.overview.listView")),
-            ] {
-                let active = self.wheel_overview.show_list == show_list;
-                tabs = tabs.child(
-                    wheel_button(("wheel-narrow-view", usize::from(show_list)), label, scale)
-                        .outline()
-                        .selected(active)
-                        .toggled(active)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.wheel_overview.show_list = show_list;
-                            cx.notify();
-                        })),
-                );
-            }
-            content = content
-                .child(tabs)
-                .child(if self.wheel_overview.show_list {
-                    self.preview_index(&slots, cx)
-                } else {
-                    self.preview_diagram(&slots, f32::from(width), window, cx)
-                })
-                .child(self.preview_summary(info, cx));
-        }
-        if self.state.packages.is_empty() {
-            content = content
-                .child(
-                    Label::new(zh!("wheel.overview.emptyLibrary"))
-                        .text_size(main_style::AUXILIARY * scale)
-                        .text_color(cx.theme().muted_foreground),
+                            .pb(design::SCROLL_GUTTER)
+                            .child(board),
+                    )
+                    .with_scrollbar(),
                 )
-                .child(
-                    div().child(
-                        wheel_button("wheel-settings-import", zh!("wheel.settingsImport"), scale)
-                            .outline()
-                            .disabled(
-                                !self.state.writable || self.pending.is_some() || self.picking,
-                            )
-                            .on_click(cx.listener(|v, _, win, cx| {
-                                v.pick_package_source(None, true, win, cx)
-                            })),
-                    ),
+            } else {
+                right.child(div().w_full().flex().justify_center().child(board))
+            };
+            if self.state.packages.is_empty() {
+                right = right.child(
+                    design::actions()
+                        .py(design::ROW_PADDING_Y)
+                        .child(design::muted(zh!("wheel.overview.emptyLibrary"), scale, cx))
+                        .child(
+                            wheel_button("wheel-settings-import", zh!("host.shell.manage"), scale)
+                                .outline()
+                                .disabled(
+                                    !self.state.writable || self.pending.is_some() || self.picking,
+                                )
+                                .on_click(
+                                    cx.listener(|v, _, _, cx| v.navigate(ShellPage::Manage, cx)),
+                                ),
+                        ),
                 );
-        } else if slots
-            .iter()
-            .all(|slot| slot.binding.is_none() || slot.unavailable.is_some())
-            && !self
-                .state
-                .has_entry_for(lesportal_protocol::ActionEntrypoint::Wheel)
-        {
-            content = content.child(
-                Label::new(zh!("wheel.overview.noCandidates"))
-                    .text_size(main_style::AUXILIARY * scale)
-                    .text_color(cx.theme().muted_foreground),
-            );
+            } else if preview.no_candidates {
+                right = right.child(design::muted(zh!("wheel.overview.noCandidates"), scale, cx));
+            }
+        } else {
+            right = right.child(self.empty_scenes(cx));
         }
         let owner = cx.weak_entity();
+        let viewport = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(ScrollContainer::vertical(right).with_scrollbar())
+            .on_children_prepainted(move |bounds, _, app| {
+                if let Some(bounds) = bounds.first() {
+                    let measured = PreviewArea {
+                        width: bounds.size.width - design::SCROLL_GUTTER.pixels(),
+                        height: bounds.size.height,
+                        ..area
+                    };
+                    let actual = measured.diameter();
+                    if actual > 0. && (actual - diameter).abs() > 0.5 {
+                        let owner = owner.clone();
+                        app.defer(move |app| {
+                            let _ = owner.update(app, |view, cx| {
+                                view.wheel_overview.measured_diameter = Some((area, actual));
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
+            });
         let card = self
             .surfaces
             .card(cx)
-            .child(content)
-            .on_children_prepainted(move |bounds, _, app| {
-                if let Some(actual) = bounds.first().map(|b| b.size.width)
-                    && (actual - width).abs() >= px(1.)
-                {
-                    let owner = owner.clone();
-                    app.defer(move |app| {
-                        let _ = owner.update(app, |v, cx| {
-                            v.wheel_overview.width = Some(actual);
-                            cx.notify();
-                        });
-                    });
-                }
-            });
-        div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.wheel_source_bar(&slots, cx))
-            .child(card)
+            .map(design::inset_list)
+            .flex_1()
+            .min_h_0()
+            .w_full();
+        let list = self.scene_list(scenes, area.stacked, cx);
+        let pane = pane.child(viewport).children(footer);
+        if area.stacked {
+            // At the minimum window size keep both the scene picker and the
+            // editor reachable. Only the disk itself needs horizontal scrolling.
+            let header = (design::CARD_TITLE_LINE_HEIGHT + design::AUXILIARY_LINE_HEIGHT * 2.)
+                * scale
+                + design::FIELD_GAP.pixels() * 2.;
+            let height =
+                gpui_kit::px(diameter.max(min_diameter)) + header + design::SCROLL_GUTTER.pixels();
+            let content = design::group()
+                .id("wheel-stacked")
+                .size_full()
+                .pr(design::SCROLL_GUTTER)
+                .child(list)
+                .child(pane.w_full().h(height).flex_shrink_0());
+            return card.child(ScrollContainer::vertical(content).with_scrollbar());
+        }
+        card.flex_row().child(list).child(pane.h_full().flex_1())
     }
 }

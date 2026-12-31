@@ -1,0 +1,19 @@
+[package]
+name = "lesportal-translation-preferences"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "../ui-lint/build/check.rs"
+
+[features]
+public-release = []
+
+[build-dependencies]
+lesportal-ui-lint = { path = "../ui-lint" }
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tempfile = "=3.27.0"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

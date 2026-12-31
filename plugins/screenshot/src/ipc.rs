@@ -9,7 +9,7 @@ use std::{
     env,
     io::{self, Error},
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -22,7 +22,8 @@ pub struct Ticket {
     pub phase: u8,
     pub foreground_handoff: bool,
     pub cancelled: Arc<AtomicBool>,
-    pub commit_gate: Arc<std::sync::Mutex<()>>,
+    pub commit_gate: Arc<Mutex<()>>,
+    recognition: Arc<Mutex<Weak<AtomicBool>>>,
     pub events: mpsc::Sender<Event>,
 }
 pub enum Event {
@@ -35,7 +36,11 @@ pub enum Event {
         code: &'static str,
         cause: Option<String>,
     },
-    Finished(String, Result<Option<(&'static str, u32, u32)>, String>),
+    Finished(
+        String,
+        Result<Option<(&'static str, u32, u32)>, String>,
+        bool,
+    ),
 }
 impl Ticket {
     fn presenting(&self, id: &str) -> bool {
@@ -60,9 +65,26 @@ impl Ticket {
         });
     }
 
+    // A new selection can supersede one recognition without cancelling the
+    // screenshot. Host cancellation still has to reach the current worker.
+    pub fn recognition_cancel_flag(&self) -> Arc<AtomicBool> {
+        let mut slot = self.recognition.lock().unwrap_or_else(|p| p.into_inner());
+        let flag = Arc::new(AtomicBool::new(self.cancelled.load(Ordering::Acquire)));
+        *slot = Arc::downgrade(&flag);
+        flag
+    }
+
     pub fn cancel(&self) {
         let _guard = self.commit_gate.lock().unwrap_or_else(|p| p.into_inner());
         self.cancelled.store(true, Ordering::Release);
+        if let Some(flag) = self
+            .recognition
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+        {
+            flag.store(true, Ordering::Release);
+        }
     }
     pub fn commit_if_active<T>(
         &self,
@@ -78,7 +100,14 @@ impl Ticket {
         let _ = self.events.send(Event::Release(self.id.clone()));
     }
     pub fn done(&self, r: Result<Option<(&'static str, u32, u32)>, String>) {
-        let _ = self.events.send(Event::Finished(self.id.clone(), r));
+        let _ = self.events.send(Event::Finished(self.id.clone(), r, false));
+    }
+    pub fn dismiss_recording_error(&self, stage: &'static str) {
+        let _ = self.events.send(Event::Finished(
+            self.id.clone(),
+            Err(stage.to_owned()),
+            true,
+        ));
     }
 }
 pub enum Ui {
@@ -150,7 +179,7 @@ fn diagnostics_extract_only_numeric_causes() {
 }
 // Only stable, content-free diagnostics may leave the plugin process.
 fn report(reason: &str) -> (&'static str, &'static str) {
-    match reason {
+    match reason.split_once(" · ").map_or(reason, |(step, _)| step) {
         "FOREGROUND_DENIED" => (
             "FOREGROUND_DENIED",
             "Windows 未允许截图取得前台，请重新呼出",
@@ -164,14 +193,15 @@ fn report(reason: &str) -> (&'static str, &'static str) {
         "INTERACTION_CLOSED" => ("INTERACTION_CLOSED", "交互会话已关闭"),
         "INTERACTION_UNAVAILABLE" => ("INTERACTION_UNAVAILABLE", "当前桌面不支持截图交互"),
         "没有可用显示器" => ("DISPLAY_UNAVAILABLE", "没有可用显示器"),
-        "无法截取该桌面区域" => ("CAPTURE_FAILED", "无法读取桌面像素"),
+        "无法读取当前桌面" | "无法截取该桌面区域" => {
+            ("CAPTURE_FAILED", "无法截取桌面，请重试")
+        }
+        "无法创建图像设备" => ("CAPTURE_DC_FAILED", "截图失败，请重试"),
+        "无法分配图像" => ("CAPTURE_BITMAP_FAILED", "无法创建截图，请重试"),
         "LONG_FIRST_FRAME_FAILED" => ("LONG_FIRST_FRAME_FAILED", "未能读取长截图的第一帧"),
-        "LONG_CAPTURE_FAILED" => ("LONG_CAPTURE_FAILED", "长截图采集失败，详情见插件运行日志"),
-        "LONG_PREVIEW_FAILED" => (
-            "LONG_PREVIEW_FAILED",
-            "未能打开长截图预览，详情见插件运行日志",
-        ),
-        "录屏准备失败" => ("RECORDING_START_FAILED", "录屏准备失败，详情见录屏提示"),
+        "LONG_CAPTURE_FAILED" => ("LONG_CAPTURE_FAILED", "长截图采集失败，请重新框选"),
+        "LONG_PREVIEW_FAILED" => ("LONG_PREVIEW_FAILED", "未能打开长截图预览，请重试"),
+        "录屏准备失败" => ("RECORDING_START_FAILED", "无法开始录屏，请重试"),
         "录屏采集失败" => ("RECORDING_CAPTURE_FAILED", "录屏采集失败，会话文件已保留"),
         "录屏预览失败" => (
             "RECORDING_PREVIEW_FAILED",
@@ -206,8 +236,15 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
     let supported_patch = env!("CARGO_PKG_VERSION_PATCH")
         .parse::<u64>()
         .map_err(Error::other)?;
-    let (series, _) = manifest
-        .version
+    // The development packager builds the complete edition and stamps its exact
+    // version into the binary. Production editions retain their phase/patch check.
+    let edition = if option_env!("LESPORTAL_DEV_PLUGIN_VERSION") == Some(manifest.version.as_str())
+    {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        &manifest.version
+    };
+    let (series, _) = edition
         .rsplit_once('.')
         .filter(|(_, patch)| patch.parse::<u64>().is_ok_and(|p| p <= supported_patch))
         .ok_or_else(|| Error::other("截图包补丁版本不匹配"))?;
@@ -285,6 +322,13 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
             }
             Ok::<(), io::Error>(())
         };
+    let ui_diagnostics = diagnostics
+        && matches!(
+            env::var("LESPORTAL_START_MODE").as_deref(),
+            Ok("normal" | "upgrade-standby")
+        );
+    // Result windows can keep rendering after their capture ticket is retired.
+    let mut ui_started = false;
     let mut opened = false;
     let mut foreground_settled = false;
     let mut completed = VecDeque::new();
@@ -330,7 +374,9 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                 Event::Release(id) if live.as_ref().is_some_and(|t| t.id == id) => {
                     send(&mut pipe, Message::EndInteraction { execution_id: id })?
                 }
-                Event::Finished(id, output) if live.as_ref().is_some_and(|t| t.id == id) => {
+                Event::Finished(id, output, acknowledged)
+                    if live.as_ref().is_some_and(|t| t.id == id) =>
+                {
                     let message = match output {
                         Ok(Some((outcome, width, height))) => Message::Result {
                             execution_id: id.clone(),
@@ -347,7 +393,13 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                             Message::Error {
                                 execution_id: id.clone(),
                                 namespace: format!("plugin:{plugin}"),
-                                code: code.into(),
+                                // This is still an ordinary plugin failure for older Hosts.
+                                // Keep the original diagnostic and send no path or UI text.
+                                code: if acknowledged {
+                                    format!("{code}_ACK")
+                                } else {
+                                    code.into()
+                                },
                                 message: Some(message.into()),
                             }
                         }
@@ -365,6 +417,18 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
             }
         }
         if !client_has_data(&pipe)? {
+            if ui_started && ui_diagnostics {
+                while let Some(code) = lesportal_ui::design::take_ui_diagnostic() {
+                    send(
+                        &mut pipe,
+                        Message::Diagnostic {
+                            level: "warn".into(),
+                            code,
+                            execution_id: None,
+                        },
+                    )?;
+                }
+            }
             thread::sleep(Duration::from_millis(12));
             continue;
         }
@@ -410,6 +474,7 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                     foreground_handoff: handoff,
                     cancelled: Arc::new(AtomicBool::new(false)),
                     commit_gate: Default::default(),
+                    recognition: Default::default(),
                     events: events.clone(),
                 };
                 crate::diagnostics::begin(&ticket.id);
@@ -490,6 +555,7 @@ pub fn run(gui: Sender<Ui>) -> io::Result<()> {
                         t.done(Err(error));
                     } else if !opened {
                         opened = true;
+                        ui_started = true;
                         gui.send_blocking(Ui::Start(t.clone()))
                             .map_err(Error::other)?;
                     }

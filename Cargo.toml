@@ -1,10 +1,10 @@
 [workspace]
-members = ["crates/host", "crates/protocol", "crates/ui", "crates/sdk", "plugins/screenshot", "plugins/clipboard", "plugins/ai-provider", "plugins/translation", "plugins/browser", "plugins/volume", "plugins/script-actions", "examples/process-plugin", "sdk/runtime", "sdk/examples/action", "sdk/examples/ai", "sdk/examples/background"]
+members = ["crates/catalog-signer", "crates/host", "crates/ui-lint", "crates/protocol", "crates/recording-tool", "crates/script-editor", "crates/translation-preferences", "crates/ui", "crates/sdk", "plugins/screenshot", "plugins/clipboard", "plugins/translation", "plugins/volume", "plugins/script-actions", "plugins/smart-search", "plugins/window-topmost", "plugins/quick-preview", "plugins/file-unlocker", "examples/process-plugin", "sdk/runtime", "sdk/examples/action", "sdk/examples/ai", "sdk/examples/background", "sdk/examples/minimal"]
 default-members = ["crates/host"]
 resolver = "3"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 publish = false

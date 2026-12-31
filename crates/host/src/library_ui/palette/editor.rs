@@ -1,5 +1,6 @@
 use super::*;
 use lesportal_protocol::{Schema, parse_json};
+use lesportal_ui::design;
 use serde_json::Map;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -54,15 +55,26 @@ pub(super) struct Editor {
     fields: Vec<Field>,
     base: Map<String, Value>,
     schema: Schema,
-    name: Entity<InputState>,
+    name: Option<Entity<InputState>>,
+    back_focus: gpui_kit::FocusHandle,
 }
 
 impl Editor {
+    fn name_input(&self) -> Option<&Entity<InputState>> {
+        // Keep the draft name while an optional private field is in use.
+        self.name.as_ref().filter(|_| {
+            self.fields
+                .iter()
+                .all(|f| f.mode == FieldMode::Omitted || f.schema.accepts_public_value())
+        })
+    }
+
     pub(super) fn inputs(&self) -> impl Iterator<Item = TextEntry> + '_ {
         self.fields
             .iter()
+            .filter(|f| f.mode == FieldMode::Value)
             .map(|f| f.input.clone())
-            .chain(std::iter::once(TextEntry::line(self.name.clone())))
+            .chain(self.name_input().cloned().map(TextEntry::line))
     }
 
     fn parameters(&self, run: bool, cx: &App) -> Result<Value, String> {
@@ -98,19 +110,17 @@ impl Editor {
         }
         Ok(value)
     }
-    pub(super) fn view(&self, busy: bool, cx: &mut Context<Palette>) -> ScrollContainer {
+    pub(super) fn heading(&self) -> String {
         let label = match self.mode {
             EditMode::Parameters => lesportal_ui::zh!("form.parameters"),
             EditMode::Rename => lesportal_ui::zh!("palette.rename"),
         };
-        let mut body = div()
-            .id("parameter-form")
-            .flex_grow(1.)
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(Label::new(format!("{label} · {}", self.title)).text_lg());
+        format!("{label} · {}", self.title)
+    }
+
+    pub(super) fn view(&self, busy: bool, cx: &mut Context<Palette>) -> ScrollContainer {
+        let mut body = design::field();
+        let name = self.name_input();
         if self.mode == EditMode::Parameters {
             for (idx, f) in self.fields.iter().enumerate() {
                 let requirement = if f.schema.required {
@@ -118,28 +128,24 @@ impl Editor {
                 } else {
                     lesportal_ui::zh!("form.optional")
                 };
-                let mut field = div()
-                    .id(("parameter-field", idx))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        Label::new(format!(
-                            "{} · {} · {requirement}",
-                            f.key,
-                            type_label(&f.schema)
-                        ))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                    );
+                let mut field = design::compact_field().id(("parameter-field", idx)).child(
+                    Label::new(format!(
+                        "{} · {} · {requirement}",
+                        f.key,
+                        type_label(&f.schema)
+                    ))
+                    .map(|text| design::caption(text, 1.)),
+                );
                 if f.contextual {
-                    field = field.child(
-                        Label::new(lesportal_ui::zh!("form.contextHint"))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    );
+                    let hint = if name.is_some() && f.schema.accepts_public_value() {
+                        lesportal_ui::zh!("form.contextHint")
+                    } else {
+                        lesportal_ui::zh!("form.runContextHint")
+                    };
+                    field = field.child(design::hint(hint, cx));
                 }
                 if f.schema.nullable() || !f.schema.required {
-                    let mut choices = div().flex().flex_wrap().gap_1();
+                    let mut choices = design::filters();
                     for (mode, label) in [
                         (FieldMode::Value, lesportal_ui::zh!("form.enter")),
                         (FieldMode::Omitted, lesportal_ui::zh!("form.omit")),
@@ -151,13 +157,15 @@ impl Editor {
                             continue;
                         }
                         choices = choices.child(
-                            Button::new(format!("field-mode-{idx}-{label}"))
-                                .ghost()
-                                .label(label)
-                                .selected(f.mode == mode)
-                                .toggled(f.mode == mode)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |p, _, w, cx| {
+                            design::option_button(
+                                format!("field-mode-{idx}-{label}"),
+                                f.mode == mode,
+                                cx,
+                            )
+                            .label(label)
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                move |p, _, w, cx| {
                                     if let Some(f) =
                                         p.editor.as_mut().and_then(|e| e.fields.get_mut(idx))
                                     {
@@ -167,65 +175,68 @@ impl Editor {
                                         }
                                     }
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         );
                     }
                     field = field.child(choices);
                 }
                 if f.mode == FieldMode::Value {
-                    field = field.child(f.input.control(f.key.clone(), true, busy, |input| input));
+                    field = field.child(f.input.control(f.key.clone(), true, busy, None));
                 }
                 body = body.child(field);
             }
-            if self.fields.is_empty() {
-                body = body.child(
-                    Label::new(lesportal_ui::zh!("form.noFields"))
-                        .text_size(lesportal_ui::SECONDARY_TEXT_SIZE),
-                );
-            }
         }
-        let name_label = match self.mode {
-            EditMode::Parameters => lesportal_ui::zh!("form.saveAsName"),
-            EditMode::Rename => lesportal_ui::zh!("form.name"),
-        };
-        body = body
-            .child(Label::new(name_label).text_size(lesportal_ui::SECONDARY_TEXT_SIZE))
-            .child(Input::new(&self.name).aria_label(name_label).disabled(busy));
-        let mut controls = div().flex().flex_wrap().gap_2();
+        let mut controls = design::actions();
         if self.mode == EditMode::Parameters {
             controls = controls.child(
-                Button::new("execute-fields")
+                lesportal_ui::design::window_button("execute-fields")
                     .primary()
                     .label(lesportal_ui::zh!("form.run"))
                     .disabled(busy)
                     .on_click(cx.listener(|p, _, w, cx| p.finish_editor(true, w, cx))),
             );
         }
+        if let Some(name) = name {
+            let name_label = match self.mode {
+                EditMode::Parameters => lesportal_ui::zh!("form.saveAsName"),
+                EditMode::Rename => lesportal_ui::zh!("form.name"),
+            };
+            body = body
+                .child(design::caption(Label::new(name_label), 1.))
+                .child(design::input(name).aria_label(name_label).disabled(busy));
+            controls = controls.child(
+                design::window_button("save-fields")
+                    .outline()
+                    .label(match self.mode {
+                        EditMode::Parameters => lesportal_ui::zh!("form.saveAs"),
+                        EditMode::Rename => lesportal_ui::zh!("form.saveName"),
+                    })
+                    .disabled(busy)
+                    .on_click(cx.listener(|p, _, w, cx| p.finish_editor(false, w, cx))),
+            );
+        }
         let body = body.child(
-            controls
-                .child(
-                    Button::new("save-fields")
-                        .outline()
-                        .label(match self.mode {
-                            EditMode::Parameters => lesportal_ui::zh!("form.saveAs"),
-                            EditMode::Rename => lesportal_ui::zh!("form.saveName"),
-                        })
-                        .disabled(busy)
-                        .on_click(cx.listener(|p, _, w, cx| p.finish_editor(false, w, cx))),
-                )
-                .child(
-                    Button::new("cancel-fields")
-                        .ghost()
-                        .label(lesportal_ui::zh!("form.back"))
-                        .disabled(busy)
-                        .on_click(cx.listener(|p, _, w, cx| {
-                            p.error = None;
-                            p.leave_editor(w, cx);
-                            cx.notify();
-                        })),
-                ),
+            controls.child(
+                design::window_button("cancel-fields")
+                    .track_focus(&self.back_focus)
+                    .text()
+                    .h(design::COMPACT_HEIGHT)
+                    .px(lesportal_ui::design::COMPACT_INSET)
+                    .icon(lesportal_ui::kit_icon(
+                        gpui_kit::assets::IconName::ArrowLeft,
+                    ))
+                    .label(lesportal_ui::zh!("form.back"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|p, _, w, cx| {
+                        p.error = None;
+                        p.leave_editor(w, cx);
+                        cx.notify();
+                    })),
+            ),
         );
-        ScrollContainer::vertical(body)
+        ScrollContainer::vertical(div().id("parameter-form").flex_1().min_h_0().child(body))
+            .with_subtle_scrollbar()
     }
 }
 
@@ -281,20 +292,20 @@ impl Palette {
             return;
         }
         let e = &c.entry;
-        let Some(action) = self
-            .state
-            .packages
-            .iter()
-            .find(|p| p.manifest.plugin_id == choice.id.plugin)
-            .and_then(|p| {
-                p.manifest
-                    .actions
-                    .iter()
-                    .find(|a| a.action_id == choice.id.action)
-            })
-        else {
+        let Some(action) = self.action_definition(&choice.id) else {
             self.stale(cx);
             return;
+        };
+        let show_name = match mode {
+            EditMode::Rename => true,
+            EditMode::Parameters => {
+                let Some(form) = ParameterForm::for_action(action).filter(|form| form.has_fields)
+                else {
+                    self.stale(cx);
+                    return;
+                };
+                form.can_save
+            }
         };
         let schema = action.input.clone();
         let mut fields = vec![];
@@ -308,15 +319,23 @@ impl Palette {
         {
             base.insert(
                 field.clone(),
-                Value::String(self.query.value(cx).to_string()),
+                Value::String(String::from(self.query.query_text(cx))),
             );
         }
         let title = c.row_title();
         if mode == EditMode::Parameters {
             for (key, property) in schema.properties() {
                 let value = base.remove(key);
+                let contextual = action.context_inputs.values().any(|f| f == key);
                 let field_mode = match &value {
                     Some(Value::Null) if property.nullable() => FieldMode::Null,
+                    // Empty contextual text is omitted on a one-off invocation.
+                    None if !show_name
+                        && contextual
+                        && e.palette_text_field.as_ref() == Some(key) =>
+                    {
+                        FieldMode::Value
+                    }
                     None if !property.required => FieldMode::Omitted,
                     _ => FieldMode::Value,
                 };
@@ -341,31 +360,24 @@ impl Palette {
                 };
                 fields.push(Field {
                     key: key.clone(),
-                    contextual: action.context_inputs.values().any(|f| f == key),
+                    contextual,
                     schema: property.clone(),
                     input,
                     mode: field_mode,
                 });
             }
         }
-        let initial = match mode {
-            EditMode::Rename => title.clone(),
-            EditMode::Parameters => String::new(),
-        };
-        let name = cx.new(|cx| {
-            InputState::new(w, cx)
-                .placeholder(lesportal_ui::zh!("form.namePlaceholder"))
-                .default_value(initial)
+        let name = show_name.then(|| {
+            cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder(lesportal_ui::zh!("form.namePlaceholder"))
+                    .default_value(match mode {
+                        EditMode::Rename => title.clone(),
+                        EditMode::Parameters => String::new(),
+                    })
+            })
         });
-        let focus = fields
-            .iter()
-            .find(|f| f.mode == FieldMode::Value)
-            .map(|f| f.input.focus_handle(cx))
-            .unwrap_or_else(|| name.read(cx).focus_handle(cx));
-        focus.focus(w, cx);
-        self.error = None;
-        self.menu = None;
-        self.editor = Some(Editor {
+        let editor = Editor {
             target: choice,
             title,
             mode,
@@ -373,7 +385,17 @@ impl Palette {
             base,
             schema,
             name,
-        });
+            back_focus: self.cancel_focus.clone(),
+        };
+        let focus = editor
+            .inputs()
+            .next()
+            .map(|input| input.focus_handle(cx))
+            .unwrap_or_else(|| self.cancel_focus.clone());
+        focus.focus(w, cx);
+        self.error = None;
+        self.menu = None;
+        self.editor = Some(editor);
         cx.notify();
     }
     fn finish_editor(&mut self, run: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -385,7 +407,14 @@ impl Palette {
             self.stale(cx);
             return;
         }
-        let name = e.name.read(cx).value().trim().to_owned();
+        let name = if run {
+            String::new()
+        } else {
+            let Some(name) = e.name_input() else {
+                return;
+            };
+            name.read(cx).value().trim().to_owned()
+        };
         let target = choice.id.clone();
         if !run && name.is_empty() {
             self.error = Some(lesportal_ui::zh!("form.missingName").into());
@@ -399,7 +428,6 @@ impl Palette {
                     name,
                     reply: Some(r),
                 },
-                lesportal_ui::zh!("form.renamed"),
                 w,
                 cx,
             );
@@ -415,7 +443,6 @@ impl Palette {
                     input,
                     reply: Some(r),
                 },
-                lesportal_ui::zh!("form.saved"),
                 w,
                 cx,
             ),

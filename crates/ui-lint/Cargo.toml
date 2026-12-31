@@ -1,0 +1,17 @@
+[package]
+name = "lesportal-ui-lint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+sha2 = "=0.10.9"
+
+[dependencies]
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
+syn = { version = "=2.0.119", features = ["full", "visit"] }
+toml = { version = "=0.8.23", default-features = false, features = ["parse"] }
+tempfile = "=3.27.0"

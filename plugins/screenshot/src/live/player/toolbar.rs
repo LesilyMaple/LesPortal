@@ -1,78 +1,43 @@
 use super::{Player, SPEEDS};
 use gpui_kit::{
-    component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
-        link::Link,
-        slider::Slider,
-    },
+    component::{ActiveTheme, Selectable, button::ButtonVariants},
     prelude::*,
     *,
 };
 
+use lesportal_ui::design::{self, Disableable};
+
 impl Player {
-    fn toolbar(&self, w: &Window, cx: &mut Context<Self>) -> Div {
-        let dark = cx.theme().mode.is_dark();
-        let (bar, face, ink, hover, pressed, border) = if dark {
-            (
-                rgba(0x101010e6),
-                rgb(0x50566a),
-                rgb(0xf0f6fa),
-                rgb(0x60687d),
-                rgb(0x707a8f),
-                rgb(0x60687d),
-            )
-        } else {
-            (
-                rgba(0xe1eaefe6),
-                rgb(0xf0f6fa),
-                rgb(0x303345),
-                rgb(0xc4d1d8),
-                rgb(0xa8b6c0),
-                rgb(0xa8b6c0),
-            )
-        };
+    fn toolbars(&self, w: &Window, cx: &mut Context<Self>) -> (Div, Div) {
         let button = |action: &'static str,
                       caption: String,
                       tip: &'static str,
                       enabled: bool,
                       cx: &mut Context<Self>| {
-            let bg = match action {
-                "保存" => rgba(0x2e9e5bff),
-                "循环" if self.repeat => rgba(0x3b9eff55),
-                _ => face,
-            };
-            let fg = if action == "保存" {
-                white()
-            } else {
-                ink.into()
-            };
-            let style = ButtonCustomVariant::new(cx)
-                .color(bg.into())
-                .foreground(fg)
-                .hover(hover.into())
-                .active(pressed.into());
-            Button::new(action)
-                .custom(style)
-                .small()
+            design::tool_button(action)
+                .map(|button| match action {
+                    "保存" => button.primary(),
+                    "丢弃" => button.danger().outline(),
+                    "循环" => button.ghost().selected(self.repeat).toggled(self.repeat),
+                    _ => button.secondary(),
+                })
                 .flex_none()
                 .w(px(52.))
-                .h(px(32.))
                 .p_0()
-                .rounded(px(4.))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
+                .tab_stop(true)
                 .disabled(self.busy || !enabled)
                 .label(caption)
                 .when(!tip.is_empty(), |b| b.tooltip(tip))
                 .on_click(cx.listener(move |v, _, w, cx| v.command(action, w, cx)))
         };
-        let left = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
+        // Playback stays with the timeline. Allow extra space for both hour fields.
+        let narrow = w.viewport_size().width < px(if self.duration >= 3600. { 620. } else { 570. });
+        let controls = || {
+            design::inline_row()
+                .flex_none()
+                .when(narrow, |row| row.gap(design::COMPACT_INSET))
+        };
+        let left = controls()
             .child(button(
                 "播放",
                 if self.playing { "暂停" } else { "播放" }.into(),
@@ -99,73 +64,135 @@ impl Player {
         } else {
             format!("{}x", SPEEDS[self.speed])
         };
-        let right = div()
-            .flex()
-            .flex_none()
-            .items_center()
+        let right = controls()
             .child(button("倍速", speed, "倍速（点击切换）", self.opened, cx))
-            .child(button("循环", "循环".into(), "循环播放（L）", true, cx).ml(px(6.)))
-            .child(div().w(px(1.)).h(px(24.)).mx(px(8.)).bg(border))
-            .child(button("保存", "保存".into(), "", true, cx).ml(px(8.)))
-            .child(button("丢弃", "丢弃".into(), "", true, cx).ml(px(6.)));
+            .child(button(
+                "循环",
+                "循环".into(),
+                if self.repeat {
+                    "已开启循环，按 L 关闭"
+                } else {
+                    "已关闭循环，按 L 开启"
+                },
+                true,
+                cx,
+            ));
+        // Keep the destructive action away from the close button, which retains the MP4.
+        let files_ready = self.pending_copy.is_none();
+        let slow_copy = self.pending_copy.as_ref().is_some_and(|copy| copy.slow);
+        let files = design::actions()
+            .child(button(
+                "丢弃",
+                "丢弃".into(),
+                if self.copied.is_some() {
+                    "直接丢弃原录像，保留已复制的副本"
+                } else {
+                    "直接丢弃原录像。按 Esc 关闭预览可保留录像"
+                },
+                files_ready,
+                cx,
+            ))
+            .child(design::media::divider(design::space::ZERO, cx).h(design::TOOLBAR_LABEL_HEIGHT))
+            .child(button(
+                "复制",
+                if slow_copy { "复制中" } else { "复制" }.into(),
+                "复制 MP4 文件（Ctrl+C）",
+                files_ready,
+                cx,
+            ))
+            .child(button(
+                "保存",
+                "保存".into(),
+                "另存完整的 MP4 录像",
+                files_ready,
+                cx,
+            ));
+        let header = crate::views::result_bar(
+            format!("录屏 · {} × {} px", self.area.w, self.area.h),
+            files,
+            "关闭预览并保留录像",
+            |v: &mut Self, w, cx| v.command("关闭", w, cx),
+            w,
+            cx,
+        );
+        // Match both clocks to the full duration so seeking across a minute
+        // or hour boundary never moves the slider under the pointer.
+        let duration = self.duration as u64;
         let stamp = |seconds: f64| {
-            let s = seconds as u64;
-            let text = if s >= 3600 {
-                format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+            let s = (seconds as u64).min(duration);
+            let text = if duration >= 3600 {
+                let width = (duration / 3600).ilog10() as usize + 1;
+                format!("{:0width$}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+            } else if duration >= 600 {
+                format!("{:02}:{:02}", s / 60, s % 60)
             } else {
                 format!("{}:{:02}", s / 60, s % 60)
             };
-            div().flex_none().font_family("Consolas").child(text)
+            design::monospaced(div()).flex_none().child(text)
         };
-        let progress = div()
-            .flex()
-            .items_center()
-            .min_w_0()
+        let progress = design::inline_row()
             .flex_1()
             .child(stamp(if self.dragging {
                 f64::from(self.slider.read(cx).value().end())
             } else {
                 self.at
             }))
-            .child(
-                div().flex_1().min_w_0().mx(px(8.)).child(
-                    Slider::new(&self.slider)
-                        .disabled(self.busy || !self.opened)
-                        .accessibility_label("视频进度"),
-                ),
-            )
-            .child(stamp(self.duration).ml(px(8.)));
-        let narrow = w.viewport_size().width < px(if self.duration >= 3600. { 740. } else { 690. });
-        let row = || div().flex().items_center().w_full();
+            .child(div().flex_1().min_w_0().child(design::slider_with_disabled(
+                &self.slider,
+                "视频进度",
+                self.busy || !self.opened,
+            )))
+            .child(stamp(self.duration));
+        let row = || design::inline_row().gap(design::GROUP_GAP).w_full();
         let layout = if narrow {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .child(row().justify_between().child(left).child(right))
+            design::compact_field()
+                .child(
+                    design::filters()
+                        .w_full()
+                        .justify_between()
+                        .child(left)
+                        .child(right),
+                )
                 .child(row().child(progress))
         } else {
-            row().child(left).child(progress.mx(px(12.))).child(right)
+            row().child(left).child(progress).child(right)
         };
-        div()
+        let playback = div()
             .flex_none()
             .w_full()
-            .px(px(10.))
-            .py(px(6.))
-            .bg(bar)
-            .text_size(px(13.))
-            .text_color(ink)
+            .p(design::FIELD_GAP)
+            .bg(cx.theme().popover)
+            .map(|d| design::caption(d, 1.))
+            .text_color(cx.theme().popover_foreground)
             .child(layout)
-            .when(!self.notice.is_empty(), |panel| {
-                let dir = self.dir.clone();
-                panel.child(
-                    div().mt(px(4.)).child(self.notice.clone()).child(
-                        Link::new("preview-recovery")
-                            .child("打开恢复目录")
-                            .on_click(move |_, _, cx| cx.reveal_path(&dir)),
-                    ),
-                )
-            })
+            .when(
+                !self.notice.is_empty() || !self.copy_error.is_empty(),
+                |panel| {
+                    let dir = self.dir.clone();
+                    panel.child(
+                        design::actions()
+                            .mt(design::COMPACT_INSET)
+                            .child(
+                                design::compact_field()
+                                    .flex_1()
+                                    .min_w(px(200.))
+                                    .max_w_full()
+                                    .children(
+                                        [&self.notice, &self.copy_error]
+                                            .into_iter()
+                                            .filter(|message| !message.is_empty())
+                                            .map(|message| design::error(message.clone(), 1., cx)),
+                                    ),
+                            )
+                            .child(
+                                design::link("preview-recovery")
+                                    .child("打开恢复目录")
+                                    .on_click(move |_, _, cx| cx.reveal_path(&dir)),
+                            ),
+                    )
+                },
+            );
+        (header, playback)
     }
 }
 
@@ -176,55 +203,48 @@ impl Render for Player {
             .w_full()
             .flex_1()
             .min_h_0()
-            .bg(black())
+            .bg(design::media::CANVAS_BACKGROUND)
             .flex()
             .items_center()
             .justify_center()
             .on_mouse_down(MouseButton::Left, |event, w, cx| {
                 if event.click_count == 2 {
-                    // GPUI's Windows zoom() only maximizes. Match the native
-                    // title bar and post restore on the second double-click.
-                    if w.is_maximized() {
-                        use windows_sys::Win32::UI::WindowsAndMessaging::{
-                            SW_RESTORE, ShowWindowAsync,
-                        };
-                        unsafe {
-                            ShowWindowAsync(crate::native::hwnd(w), SW_RESTORE);
-                        }
-                    } else {
-                        w.zoom_window();
-                    }
+                    lesportal_ui::toggle_maximized(w);
                     cx.stop_propagation();
                 }
             })
             .when_some(self.image.as_ref(), |screen, image| {
-                screen.child(
-                    img(image.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
+                screen.child(design::capture_image(
+                    image.clone(),
+                    design::CapturePlacement::Player,
+                ))
             });
+        let (header, playback) = self.toolbars(w, cx);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(black())
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+            // Let the slider handle its own arrow keys and Kit activate focused buttons.
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                let modifiers = e.keystroke.modifiers;
                 let action = match e.keystroke.key.as_str() {
-                    "space" => "播放",
+                    "c" | "C" if modifiers == Modifiers::control() && !e.is_held => "复制",
+                    _ if modifiers.modified() => return,
+                    "space" | " " if v.focus.is_focused(w) && !e.is_held => "播放",
                     "left" => "快退",
                     "right" => "快进",
                     "," => "前一帧",
                     "." => "后一帧",
-                    "l" | "L" => "循环",
-                    "escape" => "关闭",
+                    "l" | "L" if !e.is_held => "循环",
+                    "escape" if !e.is_held => "关闭",
                     _ => return,
                 };
                 v.command(action, w, cx);
                 cx.stop_propagation();
             }))
+            .child(header)
             .child(screen)
-            .child(self.toolbar(w, cx))
+            .child(playback)
     }
 }

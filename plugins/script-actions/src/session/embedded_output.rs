@@ -1,11 +1,13 @@
 use super::Event;
 use crate::ui::Entry;
 use lesportal_protocol::script_editor::{MAX_DOCUMENT, OVERSIZED, Outbox, Part};
+use lesportal_script_editor::IconHistoryDraft;
+use lesportal_ui::IconHistory;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, io};
 
 enum Document {
-    Single(Value),
+    Single(Value, Option<IconHistory>),
     Library {
         header: Option<Value>,
         entries: std::vec::IntoIter<Entry>,
@@ -17,6 +19,8 @@ pub(super) struct Output {
     wire: Outbox,
     waiting: bool,
     docs: VecDeque<Document>,
+    in_flight: Option<IconHistory>,
+    credited: Option<IconHistory>,
     pub(super) oversized: std::collections::HashMap<String, u64>,
 }
 
@@ -32,6 +36,10 @@ impl io::Write for Size {
 }
 
 impl Output {
+    pub(super) fn history_edit(&self, target: &IconHistory) -> Option<IconHistoryDraft> {
+        IconHistoryDraft::from_save(self.credited.as_ref()?, target)
+    }
+
     pub fn enqueue(&mut self, event: &Event) -> io::Result<Option<Part>> {
         let document = match event {
             Event::Library {
@@ -57,7 +65,10 @@ impl Output {
                 ),
                 entries: entries.clone().into_iter(),
             },
-            other => Document::Single(serde_json::to_value(other)?),
+            Event::Icons { snapshot, .. } => {
+                Document::Single(serde_json::to_value(event)?, Some(snapshot.history.clone()))
+            }
+            other => Document::Single(serde_json::to_value(other)?, None),
         };
         self.docs.push_back(document);
         if self.waiting { Ok(None) } else { self.next() }
@@ -67,12 +78,19 @@ impl Output {
         if let Some(part) = self.wire.next() {
             return Ok(Some(part));
         }
+        // Only the credit for the final part advances the page's baseline.
+        // A queued event or a partially delivered event cannot do so.
+        if let Some(history) = self.in_flight.take() {
+            self.credited = Some(history);
+        }
         let Some(doc) = self.docs.front_mut() else {
             self.waiting = false;
             return Ok(None);
         };
+        let mut history = None;
         let value = match doc {
-            Document::Single(v) => {
+            Document::Single(v, snapshot) => {
+                history = snapshot.take();
                 let value = std::mem::take(v);
                 self.docs.pop_front();
                 value
@@ -118,7 +136,9 @@ impl Output {
                 }
             }
         };
+        let part = self.wire.enqueue(&value)?;
+        self.in_flight = history;
         self.waiting = true;
-        self.wire.enqueue(&value)
+        Ok(part)
     }
 }

@@ -1,0 +1,25 @@
+[package]
+build = "../../crates/ui-lint/build/check.rs"
+name = "lesportal-smart-search"
+version = "0.1.20"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+lesportal-ui-lint = { path = "../../crates/ui-lint" }
+
+[dependencies]
+async-channel = "=2.5.0"
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+lesportal-protocol = { path = "../../crates/protocol" }
+lesportal-ui = { path = "../../crates/ui" }
+regex = "=1.13.2"
+serde_json = "=1.0.154"
+url = "=2.5.8"
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com",
+    "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole",
+    "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,14 +1,22 @@
+mod cache;
 mod labels;
+mod motion;
+mod prewarm;
 mod raster;
 
-use super::geometry::Geometry;
+use super::{
+    geometry::{Geometry, Hover},
+    renderer::Opening,
+    shell::ShellMonitor,
+};
+use crate::wheel_icons::NativeIcon;
 use lesportal_ui::{
     Appearance, LayeredBitmap, MaterialStatus, WheelBackdrop, frosted_tint, gaussian_edge_tint, zh,
 };
 use std::{
-    cell::{Cell, RefCell},
+    collections::BTreeMap,
     ptr::{null, null_mut},
-    rc::Rc,
+    sync::{Arc, atomic::Ordering::Relaxed},
 };
 use windows_sys::{
     Win32::{
@@ -19,8 +27,9 @@ use windows_sys::{
 };
 
 const MATERIAL_TIMER: usize = 1;
+const MARKER_TIMER: usize = 2;
 const RESET_MATERIAL: u32 = WM_APP + 75;
-const RESUME_PREWARM: u32 = WM_APP + 76;
+pub(super) const CLOSE_RELAY: u32 = WM_APP + 76;
 
 fn argb(color: gpui_kit::Hsla) -> u32 {
     let c = color.to_rgb();
@@ -32,37 +41,65 @@ pub(super) struct Colors {
     bg: u32,
     fg: u32,
     border: u32,
-    muted: u32,
     active: u32,
-    active_fg: u32,
+    empty: u32,
+    marker: u32,
     dark: bool,
 }
 impl Colors {
     pub fn from_theme(t: &gpui_kit::component::Theme) -> Self {
+        let wheel = lesportal_ui::design::WheelColors::from_theme(t);
         Self {
-            bg: argb(t.background.alpha(1.0)),
+            bg: argb(wheel.background.color()),
             fg: argb(t.foreground),
             border: argb(t.border),
-            muted: argb(t.muted_foreground),
-            active: argb(t.primary),
-            active_fg: argb(t.primary_foreground),
+            active: argb(wheel.active.color()),
+            empty: argb(wheel.empty.color()),
+            marker: argb(t.primary),
             dark: t.mode.is_dark(),
         }
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct SlotIcon {
+    pub image: Arc<NativeIcon>,
+    pub appearance: lesportal_ui::IconAppearance,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct SlotFace {
+    pub title: String,
+    pub icon: Option<SlotIcon>,
+}
+
 #[derive(Clone)]
 pub(super) struct Frame {
+    pub generation: u64,
+    pub source_id: String,
+    pub sample: Option<Arc<super::performance::Sample>>,
     pub gesture_id: usize,
     pub geometry: Geometry,
-    pub labels: [String; 24],
-    pub source: String,
-    pub selected: Option<u8>,
+    pub faces: Arc<[Option<SlotFace>; 24]>,
+    pub hover: Hover,
     pub colors: Colors,
     pub appearance: Appearance,
 }
 
 impl Frame {
+    fn selected_sector(&self) -> Option<(u8, bool)> {
+        let slot = self.hover.slot?;
+        Some((slot, self.faces[usize::from(slot)].is_some()))
+    }
+
+    pub fn update_hover(&mut self, hover: Hover) -> bool {
+        let previous = std::mem::replace(&mut self.hover, hover);
+        // Empty sectors have only a tint. Radial movement there needs no upload.
+        previous.slot != hover.slot
+            || (previous.progress != hover.progress
+                && matches!(self.selected_sector(), Some((_, true))))
+    }
+
     fn material(&self) -> Material {
         Material {
             geometry: self.geometry,
@@ -114,13 +151,24 @@ impl Background {
     }
 }
 #[derive(Default)]
-struct Surface {
-    // With a frame but no background the first frame is still being prepared, hidden.
-    frame: Option<Rc<Frame>>,
-    background: Option<Background>,
-    selection_pending: bool,
-    warm: Option<Material>,
-    warm_pending: bool,
+struct Display {
+    backdrop: WheelBackdrop,
+    buffers: Option<Buffers>,
+    prepared: Option<Background>,
+    uploaded: bool,
+}
+
+impl Display {
+    fn buffers(&mut self, radius: i32) -> Result<&mut Buffers, String> {
+        if self.buffers.is_none() {
+            let side = 2 * radius + 1;
+            self.buffers = Some(Buffers {
+                image: LayeredBitmap::new(side).map_err(|_| zh!("wheel.runtime.paint"))?,
+                text_mask: LayeredBitmap::new(side).map_err(|_| zh!("wheel.runtime.paint"))?,
+            });
+        }
+        Ok(self.buffers.as_mut().unwrap())
+    }
 }
 
 struct Buffers {
@@ -128,13 +176,7 @@ struct Buffers {
     text_mask: LayeredBitmap,
 }
 
-thread_local! {
-    static SURFACE: RefCell<Surface> = RefCell::default();
-    static BACKDROP: RefCell<WheelBackdrop> = RefCell::default();
-    static BUFFERS: Cell<Option<Buffers>> = const { Cell::new(None) };
-}
-
-pub(super) fn create() -> Result<HWND, String> {
+fn create_window() -> Result<HWND, String> {
     let name = w!("LesPortal.MouseWheel.M4");
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -169,108 +211,337 @@ pub(super) fn create() -> Result<HWND, String> {
     }
 }
 
-pub(super) fn show(hwnd: HWND, frame: Frame) -> Result<bool, String> {
-    if !super::opening_current(frame.gesture_id) {
-        return Ok(false);
-    }
-    if let Some(previous) = SURFACE.with_borrow(|s| s.frame.as_ref().map(|f| f.gesture_id))
-        && previous != frame.gesture_id
-    {
-        hide_gesture(hwnd, previous);
-    }
-    let frame = Rc::new(frame);
-    SURFACE.with_borrow_mut(|s| {
-        s.frame = Some(frame.clone());
-        s.background = None;
-        s.selection_pending = false;
-    });
-    open_when_ready(hwnd, &frame)
+enum Reset {
+    Material,
+    Settings,
 }
 
-fn open_when_ready(hwnd: HWND, frame: &Frame) -> Result<bool, String> {
-    if !super::opening_current(frame.gesture_id) {
-        hide_gesture(hwnd, frame.gesture_id);
-        return Ok(false);
-    }
-    let (status, pending) = update_material(hwnd, frame.material());
-    if pending {
-        // This includes changing a previously committed Gaussian to the new requested sigma.
-        return Ok(false);
-    }
-    let mut background = Background::for_frame(frame, status);
-    present(hwnd, frame, background)?;
-    if !super::can_present(frame.gesture_id)? {
-        hide_gesture(hwnd, frame.gesture_id);
-        return Ok(false);
-    }
-    // Both HWNDs are hidden, at their final size, with the foreground bitmap uploaded.
-    if !BACKDROP.with_borrow_mut(|backdrop| backdrop.show_with_foreground(hwnd)) {
-        background = Background::for_frame(frame, MaterialStatus::FallbackSolid);
-        present(hwnd, frame, background)?;
-        if !super::opening_current(frame.gesture_id) {
-            hide_gesture(hwnd, frame.gesture_id);
-            return Ok(false);
+struct Shown {
+    display: (i32, u32),
+    background: Background,
+    reset: Option<Reset>,
+}
+
+pub(super) struct Canvas {
+    hwnd: HWND,
+    probe: HWND,
+    displays: BTreeMap<(i32, u32), Display>,
+    cache: cache::Cache,
+    marker: motion::MarkerMotion,
+    shown: Option<Shown>,
+    warm: prewarm::Warmup,
+}
+
+impl Canvas {
+    pub fn create() -> Result<Self, String> {
+        let hwnd = create_window()?;
+        let probe = super::dpi_probe();
+        if probe.is_null() {
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            return Err(zh!("wheel.runtime.probe").into());
         }
-        if unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-        } == 0
+        Ok(Self {
+            hwnd,
+            probe,
+            displays: BTreeMap::new(),
+            cache: cache::Cache::default(),
+            marker: motion::MarkerMotion::default(),
+            shown: None,
+            warm: prewarm::Warmup::default(),
+        })
+    }
+
+    pub(super) fn handle(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn visible(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    pub fn open(
+        &mut self,
+        opening: &mut Opening,
+        shell: &ShellMonitor,
+    ) -> Result<Option<bool>, String> {
+        let hwnd = self.hwnd;
+        let frame = &mut opening.frame;
+        if let Some(s) = &frame.sample
+            && !s.pending.load(Relaxed)
         {
+            s.mark(&s.render);
+        }
+        let (status, pending) = self.update_material(frame.material());
+        if let Some(s) = &frame.sample {
+            if pending {
+                s.pending.store(true, Relaxed);
+            } else {
+                s.mark(&s.material);
+            }
+        }
+        if pending {
+            return Ok(None);
+        }
+        let mut background = Background::for_frame(frame, status);
+        frame.hover = opening.pointer.latest();
+        self.present(frame, background)?;
+        if !opening.pointer.current()
+            || !shell.request(opening.tray_point).allowed()
+            || !opening.target.valid()
+            || opening.target.blacklisted()
+        {
+            return Ok(Some(false));
+        }
+        if let Some(s) = &frame.sample {
+            s.mark(&s.checked);
+        }
+        if !opening.pointer.current() {
+            return Ok(Some(false));
+        }
+        // Never reuse a canvas whose activation style could not be restored.
+        if !self.set_no_activate(true) {
             return Err(zh!("wheel.runtime.show").into());
         }
-    }
-    SURFACE.with_borrow_mut(|s| s.background = Some(background));
-    confirm_visible(hwnd)?;
-    Ok(true)
-}
-
-pub(super) fn prewarm(hwnd: HWND, geometry: Geometry, appearance: Appearance, colors: Colors) {
-    SURFACE.with_borrow_mut(|s| {
-        s.warm = Some(Material {
-            geometry,
-            appearance,
-            dark: colors.dark,
-        });
-        s.warm_pending = true;
-    });
-    warm_if_idle(hwnd);
-}
-
-fn warm_if_idle(hwnd: HWND) {
-    let request = SURFACE.with_borrow(|s| {
-        if s.frame.is_none() && s.warm_pending {
-            s.warm
-        } else {
-            None
+        // Both windows are still hidden. Only a matching live request may reveal them.
+        if frame.update_hover(opening.pointer.latest()) {
+            self.present(frame, background)?;
+            if !opening.pointer.current() {
+                return Ok(Some(false));
+            }
         }
-    });
-    if let Some(request) = request {
-        let (_, pending) = update_material(hwnd, request);
-        SURFACE.with_borrow_mut(|s| s.warm_pending = pending);
+        let key = (frame.geometry.radius, frame.geometry.dpi);
+        if !self
+            .displays
+            .get_mut(&key)
+            .unwrap()
+            .backdrop
+            .show_with_foreground(hwnd)
+        {
+            background = Background::for_frame(frame, MaterialStatus::FallbackSolid);
+            self.present(frame, background)?;
+            if !opening.pointer.current() {
+                return Ok(Some(false));
+            }
+            if unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            } == 0
+            {
+                return Err(zh!("wheel.runtime.show").into());
+            }
+        }
+        self.shown = Some(Shown {
+            display: key,
+            background,
+            reset: None,
+        });
+        if let Some(s) = &frame.sample {
+            s.mark(&s.shown);
+        }
+        confirm_visible(hwnd)?;
+        if let Some(s) = &frame.sample {
+            s.mark(&s.flushed);
+        }
+        frame.sample = None;
+        Ok(Some(opening.pointer.current()))
+    }
+
+    pub fn switch(&mut self, frame: &Frame) -> Result<(), String> {
+        self.marker.reset(self.hwnd);
+        self.repaint(frame)?;
+        confirm_visible(self.hwnd)
+    }
+
+    pub fn repaint(&mut self, frame: &Frame) -> Result<(), String> {
+        let shown = self.shown.as_ref().ok_or(zh!("wheel.runtime.paint"))?;
+        self.present(frame, shown.background)
+    }
+
+    // Dragging never enables activation. The hook checks the actual hit before
+    // releasing a native UP, even if a style update failed or ran late.
+    pub fn accept_release(&self, enabled: bool) {
+        unsafe {
+            let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            if enabled == (style & WS_EX_TRANSPARENT != 0) {
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, (style ^ WS_EX_TRANSPARENT) as i32);
+            }
+        }
+    }
+
+    // Changing the activation style must not itself activate, move or raise the
+    // canvas. Keep WM_MOUSEACTIVATE disabled even during the explicit claim.
+    pub(super) fn set_no_activate(&self, enabled: bool) -> bool {
+        unsafe {
+            let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            if style == 0 || (!enabled && style & WS_EX_TRANSPARENT == 0) {
+                return false;
+            }
+            if (style & WS_EX_NOACTIVATE != 0) == enabled {
+                return true;
+            }
+            let updated = style ^ WS_EX_NOACTIVATE;
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, updated as i32) != 0
+                && SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                ) != 0
+                && GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 == updated
+        }
+    }
+
+    pub fn hide(&mut self) {
+        self.accept_release(false);
+        unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) };
+        self.marker.reset(self.hwnd);
+        let shown = self.shown.take();
+        if let Some(display) = shown
+            .as_ref()
+            .and_then(|s| self.displays.get_mut(&s.display))
+        {
+            display.backdrop.hide_with_foreground(self.hwnd);
+        } else {
+            // A cancelled opening may still be preparing a hidden disk.
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        }
+        if let Some(reset) = shown.and_then(|s| s.reset) {
+            self.reset_material(reset);
+            return;
+        }
+        unsafe { KillTimer(self.hwnd, MATERIAL_TIMER) };
+        for d in self.displays.values_mut() {
+            d.backdrop.hide();
+        }
+        self.resume();
+    }
+
+    fn reset_material(&mut self, reset: Reset) {
+        // Discard any wakeup for a previous prewarm job. The next pending
+        // material will arm its own timer.
+        unsafe { KillTimer(self.hwnd, MATERIAL_TIMER) };
+        self.displays.clear();
+        if matches!(reset, Reset::Settings) {
+            self.cache = cache::Cache::default();
+        }
+        self.reset_jobs();
+    }
+
+    fn update_material(&mut self, material: Material) -> (MaterialStatus, bool) {
+        let g = material.geometry;
+        let display = self.displays.entry((g.radius, g.dpi)).or_default();
+        let (status, pending) = display.backdrop.update(
+            self.hwnd,
+            origin(g),
+            g.radius,
+            g.dpi,
+            material.appearance,
+            material.dark,
+        );
+        if pending {
+            if unsafe { SetTimer(self.hwnd, MATERIAL_TIMER, 16, None) } == 0 {
+                display.backdrop = WheelBackdrop::default();
+                return (MaterialStatus::FallbackSolid, false);
+            }
+        } else {
+            unsafe { KillTimer(self.hwnd, MATERIAL_TIMER) };
+        }
+        (status, pending)
+    }
+
+    pub fn marker_message(&self, msg: &MSG) -> bool {
+        msg.hwnd == self.hwnd
+            && msg.message == WM_TIMER
+            && msg.wParam == MARKER_TIMER
+            && self.marker.running()
+    }
+
+    pub fn refresh_message(&mut self, msg: &MSG) -> bool {
+        if msg.hwnd != self.hwnd {
+            return false;
+        }
+        match msg.message {
+            WM_TIMER if msg.wParam == MATERIAL_TIMER => true,
+            RESET_MATERIAL => {
+                let reset = if msg.wParam == WM_SETTINGCHANGE as usize {
+                    self.marker.update_preference();
+                    Reset::Settings
+                } else {
+                    Reset::Material
+                };
+                // Preserve the displayed disk and its matching foreground
+                // throughout this gesture. Rebuild only while hidden.
+                if let Some(shown) = &mut self.shown {
+                    if !matches!(shown.reset, Some(Reset::Settings)) {
+                        shown.reset = Some(reset);
+                    }
+                } else {
+                    self.reset_material(reset);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn present(&mut self, f: &Frame, background: Background) -> Result<(), String> {
+        // A final hidden refresh must not overwrite cold buffer/cache measurements.
+        let sample = f
+            .sample
+            .as_deref()
+            .filter(|s| s.uploaded.load(Relaxed) == 0);
+        let g = f.geometry;
+        let display = self.displays.entry((g.radius, g.dpi)).or_default();
+        if let Some(s) = sample {
+            s.reused.store(display.buffers.is_some(), Relaxed);
+            s.cached.store(self.cache.contains(f, background), Relaxed);
+        }
+        let buffers = display.buffers(g.radius)?;
+        self.cache.prepare(f, background, &mut buffers.text_mask)?;
+        if !self.cache.copy(f, background, buffers.image.pixels_mut()) {
+            return Err(zh!("wheel.runtime.paint").into());
+        }
+        if let Some((slot, progress)) = self.marker.sample(self.hwnd, f) {
+            raster::paint_marker(buffers.image.pixels_mut(), f, slot, progress);
+        }
+        if let Some(s) = sample {
+            s.mark(&s.drawn);
+        }
+        let result = buffers.image.upload(self.hwnd, origin(g));
+        if let Some(s) = sample {
+            s.mark(&s.uploaded);
+        }
+        display.uploaded |= result.is_ok();
+        result.map_err(|error| {
+            crate::platform_log::record("wheel_bitmap_upload", None, Some(error.code().0));
+            zh!("wheel.runtime.paint").into()
+        })
     }
 }
 
-pub(super) fn set_source(hwnd: HWND, source: String, labels: [String; 24]) -> Result<(), String> {
-    let (frame, background) = SURFACE
-        .with_borrow_mut(|s| {
-            s.selection_pending = false;
-            let frame = s.frame.as_mut()?;
-            let f = Rc::make_mut(frame);
-            f.labels = labels;
-            f.source = source;
-            f.selected = None;
-            Some((frame.clone(), s.background?))
-        })
-        .ok_or(zh!("wheel.runtime.paint"))?;
-    present(hwnd, &frame, background)?;
-    confirm_visible(hwnd)
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        if self.visible() {
+            self.hide();
+        }
+        self.displays.clear();
+        unsafe {
+            DestroyWindow(self.probe);
+            DestroyWindow(self.hwnd);
+        }
+    }
 }
 
 fn confirm_visible(hwnd: HWND) -> Result<(), String> {
@@ -280,164 +551,30 @@ fn confirm_visible(hwnd: HWND) -> Result<(), String> {
     Ok(())
 }
 
-// The input hook only updates the selection and queues one paint for the latest position.
-pub(super) fn select(selected: Option<u8>) -> bool {
-    SURFACE.with_borrow_mut(|s| {
-        let Some(f) = &mut s.frame else { return false };
-        if f.selected == selected {
-            return false;
-        }
-        Rc::make_mut(f).selected = selected;
-        !std::mem::replace(&mut s.selection_pending, true)
-    })
-}
-
-pub(super) fn repaint_selection(hwnd: HWND) -> Result<(), String> {
-    let frame = SURFACE.with_borrow_mut(|s| {
-        if std::mem::take(&mut s.selection_pending) {
-            s.frame.clone().zip(s.background)
-        } else {
-            None
-        }
-    });
-    if let Some((frame, background)) = frame {
-        present(hwnd, &frame, background)?;
-    }
-    Ok(())
-}
-
-pub(super) fn hide_current(hwnd: HWND) {
-    if let Some(id) = SURFACE.with_borrow(|s| s.frame.as_ref().map(|f| f.gesture_id)) {
-        hide_gesture(hwnd, id);
-    }
-}
-
-pub(super) fn hide_gesture(hwnd: HWND, id: usize) {
-    if SURFACE.with_borrow(|s| s.frame.as_ref().is_none_or(|frame| frame.gesture_id != id)) {
-        return;
-    }
-    let resume = SURFACE.with_borrow_mut(|s| {
-        s.frame = None;
-        s.background = None;
-        s.selection_pending = false;
-        s.warm_pending
-    });
-    unsafe { KillTimer(hwnd, MATERIAL_TIMER) };
-    BACKDROP.with_borrow_mut(WheelBackdrop::hide);
-    unsafe { ShowWindow(hwnd, SW_HIDE) };
-    if resume {
-        unsafe { PostMessageW(hwnd, RESUME_PREWARM, 0, 0) };
-    }
-}
-
-fn update_material(hwnd: HWND, material: Material) -> (MaterialStatus, bool) {
-    let g = material.geometry;
-    let (status, pending) = BACKDROP.with_borrow_mut(|backdrop| {
-        backdrop.update(
-            hwnd,
-            origin(g),
-            g.radius,
-            g.dpi,
-            material.appearance,
-            material.dark,
-        )
-    });
-    // Drive compositor setup from the window message loop, even with a stationary pointer.
-    // Each tick checks the commit once; pointer hooks stay free to select or cancel.
-    if pending {
-        if unsafe { SetTimer(hwnd, MATERIAL_TIMER, 16, None) } == 0 {
-            drop(BACKDROP.take());
-            return (MaterialStatus::FallbackSolid, false);
-        }
-    } else {
-        unsafe { KillTimer(hwnd, MATERIAL_TIMER) };
-    }
-    (status, pending)
-}
-
-fn refresh_material(hwnd: HWND) {
-    let (frame, opening) = SURFACE.with_borrow(|s| (s.frame.clone(), s.background.is_none()));
-    let Some(frame) = frame else {
-        warm_if_idle(hwnd);
-        return;
-    };
-    if opening {
-        match open_when_ready(hwnd, &frame) {
-            Ok(false) => {}
-            result => {
-                super::finish_open(frame.gesture_id, hwnd, frame.geometry, result.map(|_| ()))
-            }
-        }
-        return;
-    }
-    let (status, _) = update_material(hwnd, frame.material());
-    let background = Background::for_frame(&frame, status);
-    // Native calls during setup can dispatch input. Paint the latest selection and
-    // only while this foreground still belongs to the original gesture.
-    let repaint = SURFACE.with_borrow_mut(|surface| {
-        let current = surface.frame.as_ref()?;
-        if current.gesture_id == frame.gesture_id
-            && surface.background.replace(background) != Some(background)
-        {
-            Some(current.clone())
-        } else {
-            None
-        }
-    });
-    if let Some(current) = repaint
-        && let Err(reason) = present(hwnd, &current, background)
-    {
-        super::cancel_paint(current.gesture_id, hwnd, reason);
-    }
-}
-
-fn present(hwnd: HWND, f: &Frame, background: Background) -> Result<(), String> {
-    let g = f.geometry;
-    let side = 2 * g.radius + 1;
-    let mut buffers = match BUFFERS.take() {
-        Some(buffers) if buffers.image.side() == side => buffers,
-        _ => Buffers {
-            image: LayeredBitmap::new(side).map_err(|_| zh!("wheel.runtime.paint"))?,
-            text_mask: LayeredBitmap::new(side).map_err(|_| zh!("wheel.runtime.paint"))?,
-        },
-    };
-    let pixels = buffers.image.pixels_mut();
-    raster::paint(pixels, f, background);
-    if !labels::paint(pixels, &mut buffers.text_mask, f) {
-        return Err(zh!("wheel.runtime.paint").into());
-    }
-    let result = buffers.image.upload(hwnd, origin(g));
-    BUFFERS.set(Some(buffers));
-    result.map_err(|_| zh!("wheel.runtime.paint").into())
-}
-
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER if w == MATERIAL_TIMER => {
-            refresh_material(hwnd);
-            0
-        }
         WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            // Native operations may synchronously send messages while the backdrop is borrowed.
-            unsafe { PostMessageW(hwnd, RESET_MATERIAL, 0, 0) };
+            // Defer until the outer loop. Native calls may send these messages synchronously.
+            unsafe { PostMessageW(hwnd, RESET_MATERIAL, msg as usize, 0) };
             unsafe { DefWindowProcW(hwnd, msg, w, l) }
         }
-        RESET_MATERIAL => {
-            drop(BACKDROP.take());
-            SURFACE.with_borrow_mut(|s| s.warm_pending = s.warm.is_some());
-            refresh_material(hwnd);
+        // Alt+F4 during the relay cancels only this gesture. The renderer
+        // owns the reusable HWND and destroys it on thread shutdown.
+        WM_CLOSE => {
+            let id = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize;
+            if id != 0 {
+                unsafe { PostMessageW(hwnd, CLOSE_RELAY, id, 0) };
+            }
             0
-        }
-        RESUME_PREWARM => {
-            warm_if_idle(hwnd);
-            0
-        }
-        WM_NCDESTROY => {
-            drop(BACKDROP.take());
-            unsafe { DefWindowProcW(hwnd, msg, w, l) }
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_NCHITTEST
+            if unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TRANSPARENT == 0 =>
+        {
+            HTCLIENT as LRESULT
+        }
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_RBUTTONUP | WM_CONTEXTMENU => 0,
         _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
 }

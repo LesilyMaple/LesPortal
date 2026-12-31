@@ -1,9 +1,11 @@
-use super::parse_chord;
+use super::{KeyUse, hotkey::FallbackHook, parse_key};
 use async_channel::{Receiver, Sender};
 use lesportal_ui::zh;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    rc::{Rc, Weak},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -35,11 +37,18 @@ struct CancelledKey {
 
 struct Session {
     owner: usize,
-    app_chord: bool,
+    mode: CaptureMode,
     started: u64,
     reply: Sender<Outcome>,
     held: BTreeSet<u32>,
     outcome: Option<Outcome>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Trigger(KeyUse),
+    Application,
+    ApplicationWithSystemKeys,
 }
 
 impl State {
@@ -69,22 +78,52 @@ impl State {
     }
 }
 
-pub(crate) struct ShortcutCapture(Sender<Outcome>);
+pub(crate) struct ShortcutCapture {
+    reply: Sender<Outcome>,
+    // Fields drop after ShortcutCapture::drop releases STATE. Uninstalling the
+    // hook drops its KeyboardObserver, which also locks STATE.
+    _trace_hook: Option<Rc<FallbackHook>>,
+}
 
 impl ShortcutCapture {
-    pub(crate) fn start(window: &gpui_kit::Window) -> Result<(Self, Receiver<Outcome>), String> {
-        Self::start_capture(window, false)
+    fn trace_hook() -> Result<Rc<FallbackHook>, String> {
+        thread_local! {
+            // Two controls can hand off recording before the previous guard
+            // drops. Only the UI guards keep the shared hook alive.
+            static HOOK: RefCell<Weak<FallbackHook>> = const { RefCell::new(Weak::new()) };
+        }
+        if let Some(hook) = HOOK.with_borrow(Weak::upgrade) {
+            return Ok(hook);
+        }
+        let hook = Rc::new(
+            FallbackHook::install().ok_or_else(|| zh!("keys.captureUnavailable").to_owned())?,
+        );
+        HOOK.set(Rc::downgrade(&hook));
+        Ok(hook)
+    }
+
+    pub(crate) fn start(
+        window: &gpui_kit::Window,
+        usage: KeyUse,
+    ) -> Result<(Self, Receiver<Outcome>), String> {
+        Self::start_capture(window, CaptureMode::Trigger(usage))
     }
 
     pub(crate) fn start_app_chord(
         window: &gpui_kit::Window,
+        supports_system_keys: bool,
     ) -> Result<(Self, Receiver<Outcome>), String> {
-        Self::start_capture(window, true)
+        let mode = if supports_system_keys {
+            CaptureMode::ApplicationWithSystemKeys
+        } else {
+            CaptureMode::Application
+        };
+        Self::start_capture(window, mode)
     }
 
     fn start_capture(
         window: &gpui_kit::Window,
-        app_chord: bool,
+        mode: CaptureMode,
     ) -> Result<(Self, Receiver<Outcome>), String> {
         let Ok(RawWindowHandle::Win32(native)) =
             HasWindowHandle::window_handle(window).map(|h| h.as_raw())
@@ -92,6 +131,16 @@ impl ShortcutCapture {
             return Err(zh!("keys.captureInactive").into());
         };
         let owner = native.hwnd.get() as usize;
+        // Installation also locks STATE. Acquire the guard first and recheck
+        // the foreground below before admitting the new session.
+        let trace_hook = if crate::installation::tracing_import() {
+            if unsafe { GetForegroundWindow() } as usize != owner {
+                return Err(zh!("keys.captureInactive").into());
+            }
+            Some(Self::trace_hook()?)
+        } else {
+            None
+        };
         let mut state = STATE.lock().unwrap();
         if state.observers == 0 {
             return Err(zh!("keys.captureUnavailable").into());
@@ -103,14 +152,20 @@ impl ShortcutCapture {
         let (reply, received) = async_channel::bounded(1);
         state.session = Some(Session {
             owner,
-            app_chord,
+            mode,
             started: unsafe { GetTickCount64() },
             reply: reply.clone(),
             held: BTreeSet::new(),
             outcome: None,
         });
         state.update_watch();
-        Ok((Self(reply), received))
+        Ok((
+            Self {
+                reply,
+                _trace_hook: trace_hook,
+            },
+            received,
+        ))
     }
 }
 
@@ -120,7 +175,7 @@ impl Drop for ShortcutCapture {
         if state
             .session
             .as_ref()
-            .is_some_and(|s| s.reply.same_channel(&self.0))
+            .is_some_and(|s| s.reply.same_channel(&self.reply))
         {
             state.finish(Ok(None));
         }
@@ -153,7 +208,7 @@ fn pressed(key: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
 }
 
-fn physical_chord(vk: u32, ctrl: bool, alt: bool, shift: bool) -> Outcome {
+fn physical_chord(vk: u32, ctrl: bool, alt: bool, shift: bool, usage: KeyUse) -> Outcome {
     let key = match u16::try_from(vk).ok() {
         Some(key @ (VK_0..=VK_9 | VK_A..=VK_Z)) => char::from(key as u8).to_string(),
         Some(key @ VK_F1..=VK_F11) => format!("F{}", key - VK_F1 + 1),
@@ -173,7 +228,7 @@ fn physical_chord(vk: u32, ctrl: bool, alt: bool, shift: bool) -> Outcome {
         }
     }
     parts.push(&key);
-    parse_chord(&parts.join("+")).map(|(name, _, _)| Some(name))
+    parse_key(&parts.join("+"), usage).map(|(name, _, _)| Some(name))
 }
 
 fn event_tick(time: u32) -> u64 {
@@ -238,6 +293,9 @@ pub(super) fn key_event(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
     let Some(session) = state.session.as_mut() else {
         return false;
     };
+    let system_keys = session.mode == CaptureMode::ApplicationWithSystemKeys;
+    let holding_win =
+        session.held.contains(&u32::from(VK_LWIN)) || session.held.contains(&u32::from(VK_RWIN));
     if matches!(
         vk as u16,
         VK_SHIFT
@@ -249,9 +307,13 @@ pub(super) fn key_event(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
             | VK_MENU
             | VK_LMENU
             | VK_RMENU
-            | VK_LWIN
-            | VK_RWIN
     ) {
+        if holding_win && down {
+            session.outcome = Some(Err("Win 只支持单独发送。".into()));
+        }
+        return false;
+    }
+    if matches!(vk as u16, VK_LWIN | VK_RWIN) && !system_keys {
         return false;
     }
     if !down {
@@ -264,11 +326,15 @@ pub(super) fn key_event(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
         }
         return true;
     }
-    // Let Windows switch windows and handle its own shortcuts even mid-chord.
-    if (vk == u32::from(VK_TAB) && (!session.app_chord || pressed(VK_MENU)))
-        || pressed(VK_LWIN)
-        || pressed(VK_RWIN)
-    {
+    let ctrl = pressed(VK_CONTROL);
+    let alt = pressed(VK_MENU);
+    let shift = pressed(VK_SHIFT);
+    // Keep navigation available in trigger and older plugin recorders. A Win press
+    // captured by this session must stay paired with its physical release.
+    let forward_tab = vk == u32::from(VK_TAB)
+        && (matches!(session.mode, CaptureMode::Trigger(_))
+            || (alt && (!system_keys || ctrl || shift)));
+    if !holding_win && (forward_tab || pressed(VK_LWIN) || pressed(VK_RWIN)) {
         state.finish(Ok(None));
         return false;
     }
@@ -282,16 +348,13 @@ pub(super) fn key_event(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
     if pressed(vk as u16) {
         return true;
     }
-    let ctrl = pressed(VK_CONTROL);
-    let alt = pressed(VK_MENU);
-    let shift = pressed(VK_SHIFT);
     session.outcome = Some(if vk == u32::from(VK_ESCAPE) && !ctrl && !alt && !shift {
         Ok(None)
-    } else if session.app_chord {
+    } else if let CaptureMode::Trigger(usage) = session.mode {
+        physical_chord(vk, ctrl, alt, shift, usage)
+    } else {
         lesportal_protocol::AppChord::new(vk as u16, ctrl, alt, shift)
             .map(|chord| Some(chord.to_string()))
-    } else {
-        physical_chord(vk, ctrl, alt, shift)
     });
     session.held.insert(vk);
     true

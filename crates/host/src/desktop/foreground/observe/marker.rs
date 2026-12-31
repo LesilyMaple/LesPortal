@@ -133,7 +133,7 @@ pub(super) fn acknowledge(hook: HWINEVENTHOOK, event: u32, hwnd: HWND, token: i3
     }
 }
 
-pub(crate) fn sync_chord_history() -> Result<(), Failure> {
+pub(crate) fn sync_chord_history(limit: Duration) -> Result<(), Failure> {
     let (ack, receipt) = mpsc::sync_channel(1);
     let (token, event) = {
         let mut state = MARKER.lock().unwrap();
@@ -150,7 +150,7 @@ pub(crate) fn sync_chord_history() -> Result<(), Failure> {
         marker.pending = Some((token, ack));
         (token, marker.event)
     };
-    let result = receipt.recv_timeout(TIMEOUT);
+    let result = receipt.recv_timeout(TIMEOUT.min(limit));
     if result.is_err()
         && let Ok(marker) = MARKER.lock().unwrap().as_mut()
         && marker.event == event

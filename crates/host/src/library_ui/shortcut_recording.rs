@@ -1,5 +1,5 @@
 use super::*;
-use crate::desktop::ShortcutCapture;
+use crate::desktop::{KeyUse, ShortcutCapture};
 use gpui_kit::{FocusHandle, Subscription, Task};
 
 /// One explicitly focused button owns the hook capture and its result subscription.
@@ -16,7 +16,7 @@ impl ShortcutRecording {
         window: &mut Window,
         cx: &mut Context<V>,
         focus: &FocusHandle,
-        commands: Sender<Command>,
+        commands: CommandSender,
         plugin: String,
         cancel: fn(&mut V, &mut Window, &mut Context<V>),
         finish: impl FnOnce(&mut V, Result<Option<String>, String>, &mut Window, &mut Context<V>)
@@ -29,9 +29,30 @@ impl ShortcutRecording {
                 },
             ));
         };
+        Self::start_with_report(
+            window,
+            cx,
+            focus,
+            KeyUse::Action,
+            report_failure,
+            cancel,
+            finish,
+        )
+    }
+
+    pub(super) fn start_with_report<V: 'static>(
+        window: &mut Window,
+        cx: &mut Context<V>,
+        focus: &FocusHandle,
+        usage: KeyUse,
+        report_failure: impl Fn() + 'static,
+        cancel: fn(&mut V, &mut Window, &mut Context<V>),
+        finish: impl FnOnce(&mut V, Result<Option<String>, String>, &mut Window, &mut Context<V>)
+        + 'static,
+    ) -> Result<Self, String> {
         focus.focus(window, cx);
         let (capture, receiver) =
-            ShortcutCapture::start(window).inspect_err(|_| report_failure())?;
+            ShortcutCapture::start(window, usage).inspect_err(|_| report_failure())?;
         let blur = cx.on_blur(focus, window, cancel);
         let activation = cx.observe_window_activation(window, move |view, window, cx| {
             if !window.is_window_active() {

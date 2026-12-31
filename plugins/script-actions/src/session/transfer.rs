@@ -37,11 +37,12 @@ impl WorkKind {
 pub(super) enum Outcome {
     Preview(ImportPlan),
     Imported(Store, ImportSummary),
-    Exported(String),
+    Exported,
     Edit {
         store: Store,
         saved: Option<(String, u64)>,
         deleted: Option<String>,
+        history: Option<lesportal_script_editor::IconHistoryDraft>,
         run: bool,
     },
 }
@@ -137,13 +138,29 @@ impl Session<'_> {
         if !self.edit_owner(&owner) {
             return Ok(());
         }
-        let message = match kind {
-            WorkKind::Preview => format!("读取导入文件失败。{error}"),
-            WorkKind::Apply => format!("导入失败。{error}"),
-            WorkKind::Export => format!("导出失败。{error}"),
-            WorkKind::Save => format!("保存失败。{error}"),
-            WorkKind::Delete => format!("删除失败。{error}"),
-        };
+        // Keep actionable validation hints, never display an arbitrary I/O or parser error.
+        let reason = error.to_string();
+        let message = match (kind, error.kind()) {
+            (_, io::ErrorKind::PermissionDenied) => "无法访问文件，请检查读写权限。",
+            (_, io::ErrorKind::NotFound) => "找不到文件或目录，请重新选择。",
+            (_, io::ErrorKind::AlreadyExists) => "文件已存在，请更换名称。",
+            (_, _) if reason.contains("图标同步数据超过") => "图标数据过多，请分批导入。",
+            (_, _) if reason.contains("超过") || reason.contains("最多可保存") => {
+                "文件过大或动作数量过多，请减少内容后重试。"
+            }
+            (_, _) if reason.contains("已修改") || reason.contains("预览已关闭") => {
+                "动作已变化，请重新选择。"
+            }
+            (WorkKind::Export, _) if reason.contains("插件私有数据目录") => {
+                "请选择插件数据目录以外的位置。"
+            }
+            (WorkKind::Preview, _) => "无法读取导入文件，请检查文件格式和版本。",
+            (WorkKind::Apply, _) => "导入失败，请重新预览并检查所选动作。",
+            (WorkKind::Export, _) => "导出失败，请检查源文件和保存位置。",
+            (WorkKind::Save, _) => "保存失败，请检查脚本设置后重试。",
+            (WorkKind::Delete, _) => "删除失败，请重新选择动作后重试。",
+        }
+        .to_owned();
         if matches!(kind, WorkKind::Save | WorkKind::Delete) {
             self.ui_to(&owner, Event::EditFailed(message))
         } else {
@@ -282,11 +299,7 @@ impl Session<'_> {
             } else {
                 exchange::write_package(&destination, &payload)?;
             }
-            Ok(Outcome::Exported(format!(
-                "已导出 {} 个动作到 {}。",
-                payload.len(),
-                destination.display()
-            )))
+            Ok(Outcome::Exported)
         })
     }
 
@@ -316,11 +329,12 @@ impl Session<'_> {
                     .insert(owner.clone(), (token.clone(), Arc::new(plan)));
                 self.ui(Event::ImportPreview { owner, token, rows })
             }
-            Outcome::Exported(message) if self.edit_owner(&owner) => {
-                self.ui(Event::Exported { owner, message })
-            }
+            Outcome::Exported if self.edit_owner(&owner) => self.ui(Event::Exported {
+                owner,
+                message: String::new(),
+            }),
             Outcome::Imported(store, counts) => {
-                self.store = Ok(store);
+                self.replace_store(store);
                 self.schedule_cleanup(Some(&owner));
                 self.transfer.preview.remove(&owner);
                 let summary = format!(
@@ -337,9 +351,15 @@ impl Session<'_> {
                 store,
                 saved,
                 deleted,
+                history,
                 run,
             } => {
-                self.store = Ok(store);
+                self.replace_store(store);
+                if let Some(draft) = history
+                    && let Ok(store) = &self.store
+                {
+                    self.icon_sync.saved(draft, &store.icons.history);
+                }
                 self.schedule_cleanup(Some(&owner));
                 if let Some(id) = deleted {
                     self.previews.retain(|p| p.script_id != id);

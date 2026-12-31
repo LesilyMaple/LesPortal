@@ -2,8 +2,10 @@ mod native;
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::Path,
     ptr::null,
+    rc::Rc,
+    sync::Arc,
 };
 use windows::{
     Win32::{
@@ -33,14 +35,18 @@ enum Group {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    pub target: Target,
+    pub target: Rc<Target>,
     pub name: String,
-    pub exe_path: Option<PathBuf>,
+    pub exe_path: Option<Arc<Path>>,
     pub system: bool,
     pub volume: u8,
     pub muted: bool,
     pub volume_writable: bool,
     pub mute_writable: bool,
+    // A group's displayed level and mute icon are summaries. They can only
+    // confirm a previous write if every live session agrees.
+    pub volume_consistent: bool,
+    pub mute_consistent: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,9 +96,10 @@ impl Diagnostics {
 #[derive(Default)]
 pub struct AudioMixer {
     diagnostics: Diagnostics,
+    // Names live for one mixer window. Session order can change on every poll.
+    unknown_labels: HashMap<u32, usize>,
     // Keys are scoped to the current endpoint and pruned when a session exits.
     failed_volumes: HashSet<String>,
-    paths: HashMap<Target, Option<PathBuf>>,
     last_device: Option<String>,
     enumerator: Option<IMMDeviceEnumerator>,
     // Drop the enumerator before releasing our reference to the apartment.
@@ -135,10 +142,9 @@ impl AudioMixer {
         Some((id, device))
     }
 
-    pub fn refresh(&mut self) -> Snapshot {
+    pub fn refresh(&mut self, execution: &str, previous: &Snapshot) -> Snapshot {
         let Some((id, device)) = self.default_device() else {
             self.failed_volumes.clear();
-            self.paths.clear();
             self.last_device = None;
             return Snapshot {
                 device_name: "无可用输出设备".into(),
@@ -147,7 +153,6 @@ impl AudioMixer {
         };
         if self.last_device.as_ref() != Some(&id) {
             self.failed_volumes.clear();
-            self.paths.clear();
             self.last_device = Some(id.clone());
         }
         let device_name = self
@@ -155,26 +160,35 @@ impl AudioMixer {
             .read("read_endpoint_name", native::friendly_name(&device))
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "默认输出设备".into());
-        let master = self.master(&id, &device);
+        let master = self.master(&id, &device, previous.master.as_ref());
         let groups = native::active_sessions(&device, None, &mut self.diagnostics);
         let sessions_available = groups.is_some();
-        let mut apps = Vec::new();
-        let mut active = HashSet::new();
-        let mut paths = HashMap::new();
+        // Match the whole endpoint and sorted session list before reusing a
+        // target. A reused PID alone must never carry over a path or control.
+        let previous: HashMap<_, _> = previous
+            .apps
+            .iter()
+            .map(|row| (row.target.group, row))
+            .collect();
+        let mut apps = Vec::with_capacity(groups.as_ref().map_or(0, HashMap::len));
         for (group, mut sessions) in groups.into_iter().flatten() {
             sessions.sort_by(|a, b| a.id.cmp(&b.id));
-            let instances: Vec<_> = sessions.iter().map(|session| session.id.clone()).collect();
-            active.extend(instances.iter().cloned());
-            let target = Target {
-                device: id.clone(),
-                group,
-                instances,
-            };
+            let cached = previous.get(&group).filter(|row| {
+                row.target.device == id
+                    && row
+                        .target
+                        .instances
+                        .iter()
+                        .eq(sessions.iter().map(|s| &s.id))
+            });
             let exe_path = match group {
-                Group::Process(pid) => self.paths.remove(&target).unwrap_or_else(|| {
-                    self.diagnostics
-                        .read("query_audio_process_path", native::process_path(pid))
-                }),
+                Group::Process(pid) => {
+                    cached.map(|row| row.exe_path.clone()).unwrap_or_else(|| {
+                        self.diagnostics
+                            .read("query_audio_process_path", native::process_path(pid))
+                            .map(Arc::from)
+                    })
+                }
                 _ => None,
             };
             let name = match group {
@@ -183,41 +197,72 @@ impl AudioMixer {
                     .and_then(|p| p.file_stem())
                     .map(|name| name.to_string_lossy().into_owned())
                     .or_else(|| sessions.iter().find_map(|session| session.display_name()))
-                    .unwrap_or_else(|| format!("进程 {pid}")),
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let next = self.unknown_labels.len() + 1;
+                        let number = self.unknown_labels.entry(pid).or_insert_with(|| {
+                            crate::diagnostics::unknown_app(execution, pid, next);
+                            next
+                        });
+                        format!("未知应用 {number}")
+                    }),
                 _ => "系统声音".into(),
             };
-            let mut volume = None;
+            let mut observed_volume = None;
+            let mut writable_volume = None;
             let mut mute = None;
+            let mut volume_consistent = true;
+            let mut mute_consistent = true;
             for session in &sessions {
-                if !self.failed_volumes.contains(&session.id) {
-                    let level = self.diagnostics.read("read_session_volume", unsafe {
+                // A failed write excludes this stream from further writes, not
+                // from confirming a later change made by the application itself.
+                let level = self
+                    .diagnostics
+                    .read("read_session_volume", unsafe {
                         session.volume.GetMasterVolume()
-                    });
-                    if volume.is_none() {
-                        volume = level;
-                    }
+                    })
+                    .map(percent);
+                volume_consistent &=
+                    level.is_some() && observed_volume.is_none_or(|v| Some(v) == level);
+                observed_volume = observed_volume.or(level);
+                if !self.failed_volumes.contains(&session.id) {
+                    writable_volume = writable_volume.or(level);
                 }
                 if let Some(value) = self
                     .diagnostics
                     .read("read_session_mute", unsafe { session.volume.GetMute() })
                 {
+                    mute_consistent &= mute.is_none_or(|m| m == value.as_bool());
                     mute = Some(mute.unwrap_or(true) && value.as_bool());
+                } else {
+                    mute_consistent = false;
                 }
             }
-            paths.insert(target.clone(), exe_path.clone());
+            let target = match cached {
+                Some(row) => row.target.clone(),
+                None => Rc::new(Target {
+                    device: id.clone(),
+                    group,
+                    instances: sessions.into_iter().map(|session| session.id).collect(),
+                }),
+            };
             apps.push(Row {
                 target,
                 name,
                 exe_path,
                 system: group == Group::System,
-                volume: percent(volume.unwrap_or_default()),
+                volume: writable_volume.or(observed_volume).unwrap_or_default(),
                 muted: mute.unwrap_or_default(),
-                volume_writable: volume.is_some(),
+                volume_writable: writable_volume.is_some(),
                 mute_writable: mute.is_some(),
+                volume_consistent,
+                mute_consistent,
             });
         }
-        self.paths = paths;
-        self.failed_volumes.retain(|id| active.contains(id));
+        if !self.failed_volumes.is_empty() {
+            let active: HashSet<_> = apps.iter().flat_map(|row| &row.target.instances).collect();
+            self.failed_volumes.retain(|id| active.contains(id));
+        }
         apps.sort_by_cached_key(|row| (!row.system, row.name.to_lowercase(), row.target.group));
         Snapshot {
             device_name,
@@ -227,7 +272,7 @@ impl AudioMixer {
         }
     }
 
-    fn master(&mut self, id: &str, device: &IMMDevice) -> Option<Row> {
+    fn master(&mut self, id: &str, device: &IMMDevice, previous: Option<&Row>) -> Option<Row> {
         let endpoint = self.endpoint(device)?;
         let volume = self.diagnostics.read("read_endpoint_volume", unsafe {
             endpoint.GetMasterVolumeLevelScalar()
@@ -236,11 +281,16 @@ impl AudioMixer {
             .diagnostics
             .read("read_endpoint_mute", unsafe { endpoint.GetMute() });
         Some(Row {
-            target: Target {
-                device: id.to_owned(),
-                group: Group::Master,
-                instances: vec![],
-            },
+            target: previous
+                .filter(|row| row.target.device == id)
+                .map(|row| row.target.clone())
+                .unwrap_or_else(|| {
+                    Rc::new(Target {
+                        device: id.to_owned(),
+                        group: Group::Master,
+                        instances: vec![],
+                    })
+                }),
             name: "主音量".into(),
             exe_path: None,
             system: false,
@@ -248,6 +298,8 @@ impl AudioMixer {
             muted: mute.is_some_and(|v| v.as_bool()),
             volume_writable: volume.is_some(),
             mute_writable: mute.is_some(),
+            volume_consistent: volume.is_some(),
+            mute_consistent: mute.is_some(),
         })
     }
 
@@ -305,15 +357,16 @@ impl AudioMixer {
                 {
                     return false;
                 }
-                let mut any = false;
+                let mut complete = true;
                 for session in sessions {
                     if !self.still_default(target) {
-                        break;
+                        return false;
                     }
                     let state = self.diagnostics.read("recheck_session_state", unsafe {
                         session.control.GetState()
                     });
                     if state != Some(AudioSessionStateActive) {
+                        complete = false;
                         continue;
                     }
                     match change {
@@ -323,16 +376,15 @@ impl AudioMixer {
                                 .read("set_session_volume", unsafe {
                                     session.volume.SetMasterVolume(scalar(level), null())
                                 })
-                                .is_some()
+                                .is_none()
                             {
-                                any = true;
-                            } else {
+                                complete = false;
                                 self.failed_volumes.insert(session.id);
                             }
                         }
-                        Change::Volume(_) => {}
+                        Change::Volume(_) => complete = false,
                         Change::Mute(value) => {
-                            any |= self
+                            complete &= self
                                 .diagnostics
                                 .read("set_session_mute", unsafe {
                                     session.volume.SetMute(value, null())
@@ -341,7 +393,7 @@ impl AudioMixer {
                         }
                     }
                 }
-                any
+                complete
             }
         }
     }

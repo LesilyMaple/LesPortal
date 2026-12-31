@@ -14,23 +14,28 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
 };
 
-/// Owns a square 32-bit DIB and its memory DC on the creating thread.
+/// Owns a top-down 32-bit DIB and its memory DC on the creating thread.
 pub struct LayeredBitmap {
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
     bits: *mut u32,
-    side: i32,
+    size: SIZE,
+    source_alpha: u8,
     len: usize,
 }
 
 impl LayeredBitmap {
     /// Allocate a transparent surface in physical pixels.
     pub fn new(side: i32) -> Result<Self> {
+        Self::rectangular(side, side)
+    }
+
+    pub(crate) fn rectangular(width: i32, height: i32) -> Result<Self> {
         // The DIB byte size is a DWORD; the Rust slice size must also fit isize.
-        let bytes = u32::try_from(side)
+        let bytes = u32::try_from(width)
             .ok()
-            .and_then(|s| s.checked_mul(s))
+            .and_then(|w| w.checked_mul(u32::try_from(height).ok()?))
             .and_then(|pixels| pixels.checked_mul(size_of::<u32>() as u32))
             .filter(|&n| n > 0 && n as usize <= isize::MAX as usize)
             .ok_or_else(|| Error::from(E_INVALIDARG))?;
@@ -43,14 +48,18 @@ impl LayeredBitmap {
             bitmap: null_mut(),
             previous: null_mut(),
             bits: null_mut(),
-            side,
+            size: SIZE {
+                cx: width,
+                cy: height,
+            },
+            source_alpha: u8::MAX,
             len: bytes as usize / size_of::<u32>(),
         };
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: side,
-                biHeight: -side,
+                biWidth: width,
+                biHeight: -height,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
@@ -76,12 +85,22 @@ impl LayeredBitmap {
     }
 
     pub fn side(&self) -> i32 {
-        self.side
+        debug_assert_eq!(self.size.cx, self.size.cy);
+        self.size.cx
+    }
+
+    pub(crate) fn size(&self) -> SIZE {
+        self.size
+    }
+
+    /// Modulate the whole premultiplied surface without rasterizing it again.
+    pub(crate) fn set_source_alpha(&mut self, alpha: u8) {
+        self.source_alpha = alpha;
     }
 
     /// Borrow the memory DC for GDI calls. Keep its DIB selected, end all pixel
     /// borrows before drawing and flush the thread's GDI batch before accessing pixels.
-    pub fn dc(&self) -> HDC {
+    pub(crate) fn dc(&self) -> HDC {
         self.dc
     }
 
@@ -93,14 +112,10 @@ impl LayeredBitmap {
 
     /// Present the complete surface at a physical screen position.
     pub fn upload(&self, hwnd: HWND, dest: POINT) -> Result<()> {
-        let size = SIZE {
-            cx: self.side,
-            cy: self.side,
-        };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: self.source_alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         if unsafe {
@@ -108,7 +123,7 @@ impl LayeredBitmap {
                 hwnd,
                 null_mut(),
                 &dest,
-                &size,
+                &self.size,
                 self.dc,
                 &POINT::default(),
                 0,

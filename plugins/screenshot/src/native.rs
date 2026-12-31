@@ -1,4 +1,6 @@
+mod clipboard;
 mod size_limit;
+pub use clipboard::{ClipboardImage, copy_file, copy_text};
 pub use size_limit::limit_window_height;
 
 use crate::geometry::{Area, Pt};
@@ -16,16 +18,12 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     System::{
         Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
-        DataExchange::*,
-        Memory::*,
-        Ole::{CF_DIB, CF_UNICODETEXT},
         Threading::GetCurrentThreadId,
     },
     UI::{Controls::Dialogs::*, HiDpi::*, WindowsAndMessaging::*},
@@ -195,10 +193,24 @@ fn place_popup(h: HWND, r: Area, activate: bool) -> Result<(), String> {
             return Err("无法在指定显示器上定位截图窗口".into());
         }
         if activate {
-            SetForegroundWindow(h);
+            activate_popup(h);
         }
     }
     Ok(())
+}
+// A masked popup may have no invalid pixels. Ask Windows for an internal
+// paint too, on the HWND's thread and outside any GPUI update.
+pub fn redraw_popup(h: HWND) -> Result<(), String> {
+    let flags = RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_UPDATENOW | RDW_NOERASE;
+    if h.is_null() || unsafe { RedrawWindow(h, null(), null_mut(), flags) } == 0 {
+        return Err("无法绘制截图窗口".into());
+    }
+    Ok(())
+}
+pub fn activate_popup(h: HWND) {
+    unsafe {
+        SetForegroundWindow(h);
+    }
 }
 pub fn flush() {
     unsafe {
@@ -210,26 +222,54 @@ pub fn hide(h: HWND) {
         ShowWindow(h, SW_HIDE);
     }
 }
-pub fn position(h: HWND, r: Area) {
-    unsafe {
-        let before = GetDpiForWindow(h);
-        let move_to = || {
+pub fn pin_bounds(h: HWND) -> Option<Area> {
+    let mut actual = RECT::default();
+    if h.is_null()
+        || unsafe {
+            IsWindowVisible(h) == 0 || IsIconic(h) != 0 || GetWindowRect(h, &mut actual) == 0
+        }
+    {
+        return None;
+    }
+    let bounds = area(actual);
+    (bounds.w > 2 && bounds.h > 2).then_some(bounds)
+}
+
+// Only the initial popup may show or promote a pin. A failed move reports
+// the OS bounds so the next gesture can start from what was actually shown.
+pub fn position(h: HWND, r: Area) -> Result<(), Option<Area>> {
+    let Some(current) = pin_bounds(h) else {
+        return Err(None);
+    };
+    if current == r {
+        return Ok(());
+    }
+    let dpi = unsafe { GetDpiForWindow(h) };
+    let mut retried = false;
+    loop {
+        let moved = unsafe {
             SetWindowPos(
                 h,
-                HWND_TOPMOST,
+                null_mut(),
                 r.x,
                 r.y,
                 r.w,
                 r.h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
             )
         };
-        if move_to() != 0 && GetDpiForWindow(h) != before {
-            let mut actual = RECT::default();
-            if GetWindowRect(h, &mut actual) != 0 && area(actual) != r {
-                move_to();
-            }
+        let actual = pin_bounds(h);
+        if moved == 0 || actual.is_none() {
+            return Err(actual);
         }
+        if actual == Some(r) {
+            return Ok(());
+        }
+        // Fast can apply a DPI-suggested rectangle during SetWindowPos.
+        if retried || unsafe { GetDpiForWindow(h) } == dpi {
+            return Err(actual);
+        }
+        retried = true;
     }
 }
 pub fn protect(h: HWND) {
@@ -245,6 +285,16 @@ pub fn capture_mouse(h: HWND) {
 pub fn release_mouse() {
     unsafe {
         windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+    }
+}
+
+// Capture the system error before cleanup. Only a numeric cause is passed to Host diagnostics.
+fn capture_error(step: &str) -> String {
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error().is_some_and(|code| code != 0) {
+        format!("{step} · {error}")
+    } else {
+        step.to_owned()
     }
 }
 
@@ -274,15 +324,18 @@ impl Dib {
             ..Default::default()
         };
         unsafe {
+            SetLastError(0);
             let dc = CreateCompatibleDC(null_mut());
             if dc.is_null() {
-                return Err("无法创建图像设备".into());
+                return Err(capture_error("无法创建图像设备"));
             }
             let mut bits = null_mut();
+            SetLastError(0);
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if bitmap.is_null() {
+                let reason = capture_error("无法分配图像");
                 DeleteDC(dc);
-                return Err("无法分配图像".into());
+                return Err(reason);
             }
             let previous = SelectObject(dc, bitmap);
             Ok(Self {
@@ -329,128 +382,20 @@ impl Drop for Dib {
 pub fn capture(r: Area) -> Result<RgbaImage, String> {
     let d = Dib::new(r.w as u32, r.h as u32)?;
     unsafe {
+        SetLastError(0);
         let screen = GetDC(null_mut());
         if screen.is_null() {
-            return Err("无法读取当前桌面".into());
+            return Err(capture_error("无法读取当前桌面"));
         }
+        SetLastError(0);
         let ok = BitBlt(d.dc, 0, 0, r.w, r.h, screen, r.x, r.y, SRCCOPY | CAPTUREBLT);
+        let error = (ok == 0).then(|| capture_error("无法截取该桌面区域"));
         ReleaseDC(null_mut(), screen);
-        if ok == 0 {
-            return Err("无法截取该桌面区域".into());
+        if let Some(error) = error {
+            return Err(error);
         }
     }
     Ok(d.image())
-}
-pub fn copy_image(h: HWND, img: &RgbaImage, ticket: &crate::ipc::Ticket) -> Result<(), String> {
-    let (w, ht) = img.dimensions();
-    let header = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w as i32,
-        biHeight: -(ht as i32),
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
-        ..Default::default()
-    };
-    unsafe {
-        let bytes = header.biSize as usize + img.as_raw().len();
-        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if handle.is_null() {
-            return Err("无法分配剪贴板图像".into());
-        }
-        let data = GlobalLock(handle).cast::<u8>();
-        if data.is_null() {
-            GlobalFree(handle);
-            return Err("无法锁定剪贴板图像".into());
-        }
-        std::ptr::copy_nonoverlapping(
-            (&raw const header).cast::<u8>(),
-            data,
-            header.biSize as usize,
-        );
-        let pixels =
-            std::slice::from_raw_parts_mut(data.add(header.biSize as usize), img.as_raw().len());
-        for (p, c) in pixels.chunks_exact_mut(4).zip(img.pixels()) {
-            p.copy_from_slice(&[c[2], c[1], c[0], 255])
-        }
-        GlobalUnlock(handle);
-        publish_clipboard(h, handle, CF_DIB, Some(ticket))
-    }
-}
-
-pub fn copy_text(window: &Window, text: &str) -> Result<(), String> {
-    if text.contains('\0') {
-        return Err("文字包含无法写入剪贴板的空字符".into());
-    }
-    let wide: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(wide.as_slice()));
-        if memory.is_null() {
-            return Err(format!(
-                "无法分配剪贴板文字 · {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let data = GlobalLock(memory).cast::<u16>();
-        if data.is_null() {
-            let e = std::io::Error::last_os_error();
-            GlobalFree(memory);
-            return Err(format!("无法锁定剪贴板文字 · {e}"));
-        }
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), data, wide.len());
-        GlobalUnlock(memory);
-        publish_clipboard(hwnd(window), memory, CF_UNICODETEXT, None)
-    }
-}
-
-// SetClipboardData takes ownership of the allocation only on success.
-fn publish_clipboard(
-    owner: HWND,
-    memory: HGLOBAL,
-    format: u16,
-    ticket: Option<&crate::ipc::Ticket>,
-) -> Result<(), String> {
-    let open = || unsafe {
-        if owner.is_null() {
-            return Err("无法取得剪贴板所属窗口".into());
-        }
-        let mut attempts = 0;
-        while OpenClipboard(owner) == 0 {
-            attempts += 1;
-            if attempts >= 5 {
-                return Err(format!(
-                    "剪贴板正被占用，请重试 · {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(12));
-        }
-        Ok(())
-    };
-    let result = open().and_then(|()| unsafe {
-        let write = || {
-            if EmptyClipboard() != 0 && !SetClipboardData(format.into(), memory).is_null() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "写入剪贴板失败 · {}",
-                    std::io::Error::last_os_error()
-                ))
-            }
-        };
-        let result = match ticket {
-            Some(ticket) => ticket.commit_if_active(write),
-            None => write(),
-        };
-        CloseClipboard();
-        result
-    });
-    if result.is_err() {
-        unsafe {
-            GlobalFree(memory);
-        }
-    }
-    result
 }
 
 pub fn open_http_url(url: &url::Url) -> Result<(), String> {
@@ -503,6 +448,7 @@ pub enum SaveFormat {
     Image,
     LongPng,
     Mp4,
+    FfmpegProgram,
 }
 
 pub struct SaveDialog {
@@ -533,13 +479,13 @@ pub fn open_save_dialog(
     // The owner is kept alive by Run until this thread leaves the native modal loop.
     let owner = owner as isize;
     std::thread::Builder::new()
-        .name("screenshot-save-dialog".into())
+        .name("screenshot-file-dialog".into())
         .spawn(move || {
             let picked = show_save_dialog(owner as HWND, format, cancelled, stopping);
             drop(alive);
             let _ = result.try_send(picked);
         })
-        .map_err(|e| format!("无法启动保存对话框 · {e}"))?;
+        .map_err(|e| format!("无法启动文件对话框 · {e}"))?;
     Ok((SaveDialog { stop, finished }, choice))
 }
 
@@ -587,7 +533,7 @@ fn show_save_dialog(
     }
     let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
     if hr < 0 {
-        return Err(format!("初始化保存对话框失败 · HRESULT 0x{hr:08X}"));
+        return Err(format!("初始化文件对话框失败 · HRESULT 0x{hr:08X}"));
     }
     let timer = unsafe { SetTimer(null_mut(), 0, 100, Some(cancel_save_dialog)) };
     if timer == 0 {
@@ -595,7 +541,7 @@ fn show_save_dialog(
         unsafe {
             CoUninitialize();
         }
-        return Err(format!("无法监听保存对话框取消 · {error}"));
+        return Err(format!("无法监听文件对话框取消 · {error}"));
     }
     DIALOG_CANCEL.with(|slot| slot.replace(Some((cancelled.clone(), stop.clone()))));
     let picked = if cancelled.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
@@ -637,6 +583,30 @@ fn default_save_directory(video: bool) -> Option<Vec<u16>> {
 }
 
 fn choose_path(owner: HWND, format: SaveFormat) -> SaveChoice {
+    if format == SaveFormat::FfmpegProgram {
+        let mut buf = vec![0u16; 32768];
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: owner,
+            lpstrTitle: windows_sys::w!("选择可信的 ffmpeg.exe，打开后将运行检测"),
+            lpstrFilter: windows_sys::w!("FFmpeg 程序\0ffmpeg.exe\0"),
+            nFilterIndex: 1,
+            lpstrFile: buf.as_mut_ptr(),
+            nMaxFile: buf.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+            ..Default::default()
+        };
+        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+            let error = unsafe { CommDlgExtendedError() };
+            return if error == 0 {
+                Ok(None)
+            } else {
+                Err(format!("选择文件失败 (CommDlgExtendedError 0x{error:04X})"))
+            };
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        return Ok(Some(PathBuf::from(OsString::from_wide(&buf[..len]))));
+    }
     let video = format == SaveFormat::Mp4;
     let long = format == SaveFormat::LongPng;
     let filters = if video {
@@ -653,6 +623,7 @@ fn choose_path(owner: HWND, format: SaveFormat) -> SaveChoice {
         SaveFormat::Image => (windows_sys::w!("保存截图"), "screenshot", ""),
         SaveFormat::LongPng => (windows_sys::w!("保存长截图"), "longshot", ".png"),
         SaveFormat::Mp4 => (windows_sys::w!("保存录屏"), "record", ".mp4"),
+        SaveFormat::FfmpegProgram => unreachable!(),
     };
     let mut now = SYSTEMTIME::default();
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };

@@ -1,0 +1,26 @@
+[package]
+name = "lesportal-script-editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "../ui-lint/build/check.rs"
+
+[build-dependencies]
+lesportal-ui-lint = { path = "../ui-lint" }
+
+[dependencies]
+async-channel = "=2.5.0"
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+lesportal-protocol = { path = "../protocol" }
+lesportal-ui = { path = "../ui" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+uuid = { version = "=1.29.3", features = ["v4"] }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,38 @@
+#!/bin/sh
+# Git passes the commit's index in GIT_INDEX_FILE, including for commit --only.
+set -eu
+root=$(git rev-parse --show-toplevel)
+# Installed hook keeps the verifier outside the candidate checkout. The
+# index may differ from the working tree (including git commit --only).
+trusted=$(git rev-parse --absolute-git-dir)/lesportal-ui-trust
+if [ -f "$trusted/Trust.ps1" ]; then
+    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -aw "$trusted/Trust.ps1")" -Root "$(cygpath -aw "$root")" -Tool "$(cygpath -aw "$trusted/lesportal-ui-lint.exe")"
+    exec "$trusted/lesportal-ui-lint.exe" reviewed-staged "$root"
+fi
+driver="$root/.cargo/lesportal-ui-driver.exe"
+if ! [ -x "$driver" ] || ! powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -aw "$root/crates/ui-lint/driver/Trust.ps1")" -Root "$(cygpath -aw "$root")" -CheckDriver; then
+    echo "UI015 · 请在工作区根目录执行 crates/ui-lint/driver/Prepare.ps1 后重试。" >&2
+    exit 1
+fi
+
+# An include! can load Rust from any path, so always check the complete index.
+# Only an absent or obsolete tool may fall through to the next candidate.
+use_current_checker() {
+    if [ -x "$1" ] && powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -aw "$root/crates/ui-lint/driver/Trust.ps1")" -Root "$(cygpath -aw "$root")" -Tool "$(cygpath -aw "$1")" 2>/dev/null && marker=$("$1" verify-staged "$root" 2>/dev/null) &&
+            [ "$marker" = "lesportal-ui-lint-current-v1" ]; then
+        exec "$1" staged "$root"
+    fi
+}
+
+# Never build during a commit or require a development toolchain on PATH.
+for dir in target/m4-build/cargo/x86_64-pc-windows-msvc/release \
+           target/x86_64-pc-windows-msvc/release target/release; do
+    for tool in lesportal-ui-lint.exe lesportal-ui-lint; do
+        use_current_checker "$root/$dir/$tool"
+    done
+done
+if tool=$(command -v lesportal-ui-lint 2>/dev/null); then
+    use_current_checker "$tool"
+fi
+echo "无法核对暂存区的 UI 规则。请确认规则文件已完整暂存，将匹配的 Release 版 lesportal-ui-lint 放入 PATH 或仓库的 target/release 后重试。" >&2
+exit 1

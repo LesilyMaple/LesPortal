@@ -8,8 +8,25 @@ use std::{
 
 static LOG: Mutex<()> = Mutex::new(());
 
-/// Keep only Host execution IDs, stable step names and numeric native errors.
 pub(crate) fn record(execution: Option<&str>, step: &str, system_code: Option<u32>) {
+    write_event(execution, step, system_code, None);
+}
+
+pub(crate) fn unknown_app(execution: &str, pid: u32, number: usize) {
+    write_event(
+        Some(execution),
+        "UNKNOWN_AUDIO_APP",
+        None,
+        Some((pid, number)),
+    );
+}
+
+fn write_event(
+    execution: Option<&str>,
+    step: &str,
+    system_code: Option<u32>,
+    unknown: Option<(u32, usize)>,
+) {
     let Some(cache) = std::env::var_os("LESPORTAL_PLUGIN_CACHE_DIR") else {
         return;
     };
@@ -27,12 +44,16 @@ pub(crate) fn record(execution: Option<&str>, step: &str, system_code: Option<u3
                 _ => b.is_ascii_hexdigit(),
             })
     });
-    let event = serde_json::json!({
+    let mut event = serde_json::json!({
         "unixMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "execution": execution,
         "step": step,
         "systemCode": system_code,
     });
+    if let Some((pid, number)) = unknown {
+        event["pid"] = pid.into();
+        event["appNumber"] = number.into();
+    }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{event}");
     }

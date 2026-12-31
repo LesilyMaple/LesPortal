@@ -1,14 +1,6 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RowAction {
-    Disable,
-    Enable,
-    Inspect,
-    Details,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Availability {
     Available,
     Partial,
@@ -17,9 +9,9 @@ enum Availability {
 
 pub(in crate::library_ui) struct Summary {
     availability: Availability,
-    pub(in crate::library_ui) session_state: &'static str,
+    session_state: Option<&'static str>,
     pub(in crate::library_ui) operation: Option<String>,
-    pub(super) action: RowAction,
+    pub(in crate::library_ui) attention: bool,
     note: Option<&'static str>,
 }
 
@@ -32,37 +24,39 @@ impl Summary {
         }
     }
 
-    pub(super) fn row_text(&self, enabled: bool) -> String {
-        let enabled_state = if enabled {
-            zh!("detail.enabled")
-        } else {
+    pub(in crate::library_ui) fn availability_issue(&self) -> Option<&'static str> {
+        (self.availability != Availability::Available).then(|| self.availability_label())
+    }
+
+    pub(in crate::library_ui) fn row_text(&self, enabled: bool) -> String {
+        if let Some(operation) = &self.operation {
+            return operation.clone();
+        }
+        let status = if !enabled {
             zh!("manager.disabled")
+        } else if let Some(status) = self.session_state {
+            status
+        } else if let Some(issue) = self.availability_issue() {
+            issue
+        } else {
+            zh!("detail.enabled")
         };
-        let mut fields = Vec::new();
-        if let Some(operation) = self.operation.as_deref() {
-            // The lifecycle message may already name the state printed in the next field.
-            let progress = operation
-                .strip_prefix(enabled_state)
-                .and_then(|rest| rest.strip_prefix(" · "))
-                .unwrap_or(operation);
-            fields.push(progress);
-        }
-        fields.push(enabled_state);
-        if enabled || self.operation.is_some() {
-            fields.extend([self.availability_label(), self.session_state]);
-        }
-        fields.extend(self.note);
-        fields.join(" · ")
+        self.note
+            .map_or_else(|| status.into(), |note| format!("{status} · {note}"))
+    }
+
+    // The switch already communicates the user's choice. Reserve extra text
+    // for changes in availability, background activity and operations.
+    pub(super) fn show_status(&self, enabled: bool) -> bool {
+        self.attention || self.operation.is_some() || (enabled && self.session_state.is_some())
     }
 }
 
 impl LibraryWindow {
-    pub(in crate::library_ui) fn plugin_settings_status(
-        &self,
-        package: &InstalledPackage,
-    ) -> String {
+    pub(in crate::library_ui) fn plugin_settings_status(&self, index: usize) -> String {
+        let package = &self.state.packages[index];
         let id = &package.manifest.plugin_id;
-        let summary = self.manager_summary(package);
+        let summary = self.installed_summary(index);
         if let Some(operation) = summary.operation.as_deref() {
             if !self.state.pending_uninstalls.contains_key(id)
                 && package.pending_uninstall.is_none()
@@ -83,13 +77,8 @@ impl LibraryWindow {
         if !package.enabled {
             return zh!("manager.disabled").into();
         }
-        if self
-            .state
-            .sessions
-            .get(id)
-            .is_some_and(|s| matches!(s.phase, SessionPhase::Failed(_)))
-        {
-            return summary.session_state.into();
+        if let Some(status) = summary.session_state {
+            return status.into();
         }
         if summary.availability == Availability::Available
             && let Some(note) = summary.note
@@ -104,6 +93,7 @@ impl LibraryWindow {
         let session = self.state.sessions.get(id);
         let mut issues = Vec::new();
         let mut push = |reason: String| {
+            let reason = crate::library::public_error("plugin_runtime", &reason);
             if !issues.contains(&reason) {
                 issues.push(reason);
             }
@@ -139,81 +129,98 @@ impl LibraryWindow {
         issues
     }
 
+    // Indices refer to the current published package list, never the sorted
+    // view. Detail dialogs own a separate snapshot and use manager_summary.
+    pub(in crate::library_ui) fn installed_summary(&self, index: usize) -> &Summary {
+        let packages = &self.state.packages;
+        let summaries = self
+            .manager
+            .summaries
+            .get_or_init(|| packages.iter().map(|_| OnceCell::new()).collect());
+        summaries[index].get_or_init(|| self.manager_summary(&packages[index]))
+    }
+
+    pub(super) fn manager_attention(&self, index: usize) -> bool {
+        let id = &self.state.packages[index].manifest.plugin_id;
+        self.installed_summary(index).attention || self.state.official.update_error(id).is_some()
+    }
+
+    pub(super) fn manager_stop_pending(&self, package: &InstalledPackage) -> bool {
+        let id = &package.manifest.plugin_id;
+        package.pending_uninstall.is_some()
+            || self.state.pending_disables.contains(id)
+            || self.state.pending_uninstalls.contains_key(id)
+    }
+
     pub(in crate::library_ui) fn manager_summary(&self, package: &InstalledPackage) -> Summary {
         let manifest = &package.manifest;
         let id = &manifest.plugin_id;
         let session = self.state.sessions.get(id);
         let phase = session.map(|s| &s.phase);
-        let issue = self.state.issues.contains_key(id);
+        let issue = self.state.issues.contains_key(id)
+            || session.is_some_and(|s| {
+                s.health.is_some()
+                    || s.unresolved_process_alive
+                    || matches!(s.force_stop, Some(ForceStopState::Failed(_)))
+            });
         let repair_settings =
             !package.unavailable_settings.is_empty() || !package.unavailable_configs.is_empty();
         let whole_dependency = self.state.dependency_issue(id).is_some();
-        let unavailable_actions = manifest
-            .actions
-            .iter()
-            .filter(|a| {
+        let availability = if !self.state.runtime_discoverable(id) || whole_dependency {
+            Availability::Unavailable
+        } else if manifest.dependencies.is_empty() {
+            Availability::Available
+        } else {
+            // Row status only distinguishes none, some and all. The details
+            // page still enumerates every issue in package_issues.
+            let mut blocked = manifest.actions.iter().map(|a| {
                 self.state
                     .action_dependency_issue(id, &a.action_id)
                     .is_some()
-            })
-            .count();
-        let dependencies = whole_dependency || unavailable_actions > 0;
-        let (availability, availability_action) = if !self.state.runtime_discoverable(id)
-            || whole_dependency
-            || unavailable_actions > 0 && unavailable_actions == manifest.actions.len()
-        {
-            (Availability::Unavailable, RowAction::Inspect)
-        } else if unavailable_actions > 0 {
-            (Availability::Partial, RowAction::Inspect)
-        } else {
-            (Availability::Available, RowAction::Disable)
+            });
+            match blocked.next() {
+                Some(first) if blocked.any(|value| value != first) => Availability::Partial,
+                Some(true) => Availability::Unavailable,
+                Some(false) | None => Availability::Available,
+            }
         };
         let session_state = match phase {
-            Some(SessionPhase::Starting) => zh!("manager.processStarting"),
-            Some(SessionPhase::Handshaking { .. }) => zh!("manager.starting"),
-            Some(SessionPhase::Ready { .. }) if session.is_some_and(|s| s.background) => {
-                zh!("manager.backgroundRunning")
+            Some(SessionPhase::Starting) => Some(zh!("manager.processStarting")),
+            Some(SessionPhase::Handshaking { .. }) => Some(zh!("manager.starting")),
+            Some(SessionPhase::Ready { .. })
+                if availability == Availability::Available
+                    && session.is_some_and(|s| s.background) =>
+            {
+                Some(zh!("manager.backgroundRunning"))
             }
-            Some(SessionPhase::Ready { .. }) => zh!("manager.ready"),
-            Some(SessionPhase::Failed(_)) => zh!("manager.sessionFailed"),
-            Some(SessionPhase::Exited { .. }) => zh!("manager.exited"),
-            None if self.state.pending_disables.contains(id) && issue => {
-                zh!("manager.unknownSession")
-            }
-            None => zh!("manager.notLoaded"),
+            Some(SessionPhase::Failed(_)) => Some(zh!("manager.sessionFailed")),
+            _ => None,
         };
         let upgrade = self.state.upgrades.get(id).map(|p| p.phase);
-        let stopping = self.state.pending_disables.contains(id)
-            || self.state.pending_uninstalls.contains_key(id);
-        let interrupted =
-            package.pending_uninstall.is_some() || upgrade == Some(UpgradePhase::RecoveryFailed);
-        let (operation, action) = if interrupted {
-            (Some(self.package_status(package)), RowAction::Inspect)
-        } else if stopping || upgrade.is_some_and(UpgradePhase::blocks) {
-            (Some(self.package_status(package)), RowAction::Details)
-        } else if matches!(
-            upgrade,
-            Some(UpgradePhase::Inspecting | UpgradePhase::Preview)
-        ) {
-            (
-                Some(zh!("manager.upgradeReview").into()),
-                RowAction::Details,
-            )
-        } else if !package.enabled {
-            (None, RowAction::Enable)
-        } else if matches!(
-            phase,
-            Some(SessionPhase::Starting | SessionPhase::Handshaking { .. })
-        ) {
-            (None, RowAction::Details)
+        let operation = if self.manager_stop_pending(package) {
+            Some(self.package_status(package))
         } else {
-            (None, availability_action)
+            upgrade
+                .filter(|p| !matches!(p, UpgradePhase::Completed | UpgradePhase::RolledBack))
+                .map(|phase| self.upgrade_phase_title(id, phase).into())
         };
+        // A disabled plugin, a session still connecting and a planned stop all
+        // reject calls by design. Only unexpected unavailability needs action.
+        let interrupted = (package.pending_uninstall.is_some()
+            && !self.state.pending_uninstalls.contains_key(id))
+            || upgrade == Some(UpgradePhase::RecoveryFailed);
+        let unavailable = package.enabled
+            && operation.is_none()
+            && !matches!(
+                phase,
+                Some(SessionPhase::Starting | SessionPhase::Handshaking { .. })
+            )
+            && availability != Availability::Available;
         let note = if repair_settings {
             Some(zh!("manager.repairConfiguration"))
-        } else if issue {
+        } else if issue && (!package.enabled || !matches!(phase, Some(SessionPhase::Failed(_)))) {
             Some(zh!("manager.hostIssue"))
-        } else if dependencies && action != RowAction::Inspect {
+        } else if unavailable && (whole_dependency || availability == Availability::Partial) {
             Some(zh!("manager.dependencyIssue"))
         } else {
             None
@@ -222,11 +229,7 @@ impl LibraryWindow {
             availability,
             session_state,
             operation,
-            action: if note.is_some() {
-                RowAction::Inspect
-            } else {
-                action
-            },
+            attention: interrupted || unavailable || issue || repair_settings,
             note,
         }
     }

@@ -1,5 +1,4 @@
 use super::*;
-use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{GetLastError, GlobalFree, HWND},
     System::{
@@ -7,7 +6,6 @@ use windows_sys::Win32::{
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         Ole::CF_UNICODETEXT,
     },
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
 
 struct Failure {
@@ -40,14 +38,11 @@ fn copy_text(window: &Window, text: &str) -> Result<(), Failure> {
     unsafe {
         let allocation = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(wide.as_slice()));
         if allocation.is_null() {
-            return Err(Failure::windows(
-                "COPY_ALLOC_FAILED",
-                "剪贴板内存分配失败，请重试。",
-            ));
+            return Err(Failure::windows("COPY_ALLOC_FAILED", "复制失败，请重试。"));
         }
         let dst = GlobalLock(allocation).cast::<u16>();
         if dst.is_null() {
-            let error = Failure::windows("COPY_LOCK_FAILED", "无法写入剪贴板内存，请重试。");
+            let error = Failure::windows("COPY_LOCK_FAILED", "复制失败，请重试。");
             GlobalFree(allocation);
             return Err(error);
         }
@@ -85,55 +80,6 @@ fn copy_text(window: &Window, text: &str) -> Result<(), Failure> {
     }
 }
 
-fn open_website() -> Result<(), Failure> {
-    let url: Vec<_> = crate::youdao::WEBSITE
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let status = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            windows_sys::w!("open"),
-            url.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    if status <= 32 {
-        return Err(Failure {
-            step: "YOUDAO_BROWSER_OPEN_FAILED",
-            message: "原文已复制。打开有道原站失败，请检查默认浏览器后重试。",
-            code: Some(status as u32),
-        });
-    }
-    Ok(())
-}
-
-fn entry_text(entry: &Entry) -> String {
-    let mut lines = vec![entry.headword.clone()];
-    lines.extend(entry.uk_phonetic.iter().map(|s| format!("英 {s}")));
-    lines.extend(entry.us_phonetic.iter().map(|s| format!("美 {s}")));
-    if entry.uk_phonetic.is_none() && entry.us_phonetic.is_none() {
-        lines.extend(entry.phonetic.iter().cloned());
-    }
-    lines.extend(
-        entry
-            .meanings
-            .iter()
-            .map(|meaning| match &meaning.part_of_speech {
-                Some(pos) => format!("{pos}  {}", meaning.text),
-                None => meaning.text.clone(),
-            }),
-    );
-    for example in &entry.examples {
-        lines.push(example.text.clone());
-        lines.extend(example.translation.iter().cloned());
-    }
-    lines.retain(|line| !line.is_empty());
-    lines.join("\r\n")
-}
-
 impl TranslationWindow {
     pub(super) fn same_result(
         &mut self,
@@ -141,6 +87,7 @@ impl TranslationWindow {
         sequence: u64,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.refresh_sources(cx);
         if self.sync_source(cx) {
             cx.notify();
             return false;
@@ -152,118 +99,67 @@ impl TranslationWindow {
         &mut self,
         provider: Source,
         result: Result<(), Failure>,
-        success: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let notice = match result {
-            Ok(()) => OperationNotice {
-                message: success,
-                failed: false,
-            },
-            Err(f) => {
-                let _ = self.tx.send(UiAction::Report {
-                    execution: self.execution.clone(),
-                    step: f.step,
-                    system_code: f.code,
-                });
-                OperationNotice {
-                    message: f.message,
-                    failed: true,
-                }
-            }
-        };
-        self.panel_mut(provider).notice = Some(notice);
+        let notice = result.err().map(|f| {
+            self.report(&self.execution, f.step, f.code);
+            f.message
+        });
+        self.panel_mut(provider).notice = notice;
         cx.notify();
     }
 
-    pub(super) fn copy_ai(&mut self, request: u64, window: &Window, cx: &mut Context<Self>) {
-        if !self.same_result(Source::Ai, request, cx) {
-            return;
-        }
-        let ResultView::Ready(translation) = &self.ai.result else {
-            return;
-        };
-        let parts: Vec<&str> = match translation {
-            Translation::EnglishToChinese { meanings, .. } => {
-                meanings.iter().map(|row| row.text.as_str()).collect()
-            }
-            Translation::ChineseToEnglish { alternatives } => {
-                alternatives.iter().map(|row| row.text.as_str()).collect()
-            }
-        };
-        self.show_operation(
-            Source::Ai,
-            copy_text(window, &parts.join("\r\n")),
-            "AI 译文已复制。",
-            cx,
-        );
-    }
-
-    pub(super) fn copy_entry(
+    pub(super) fn copy_result(
         &mut self,
-        sequence: u64,
-        sentence: bool,
+        provider: Source,
+        request: u64,
+        index: Option<usize>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.same_result(Source::Youdao, sequence, cx) {
+        if !self.same_result(provider, request, cx) {
             return;
         }
-        let ResultView::Entry(entry) = &self.youdao.result else {
-            return;
-        };
-        let copied = if sentence {
-            let Some(text) = &entry.translation else {
-                return;
-            };
-            copy_text(window, text)
-        } else {
-            copy_text(window, &entry_text(entry))
-        };
-        self.show_operation(
-            Source::Youdao,
-            copied,
-            if sentence {
-                "译文已复制。"
-            } else {
-                "词条已复制。"
-            },
-            cx,
-        );
-    }
-
-    pub(super) fn copy_and_open(&mut self, sequence: u64, window: &Window, cx: &mut Context<Self>) {
-        if !self.same_result(Source::Youdao, sequence, cx) || !self.can_retry(Source::Youdao) {
-            return;
-        }
-        if let Err(failure) = copy_text(window, self.source.as_ref()) {
-            self.show_operation(Source::Youdao, Err(failure), "", cx);
-            return;
-        }
-        let owner = self.execution.clone();
-        let task = cx.background_executor().spawn(async { open_website() });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |v, cx| {
-                if v.execution == owner
-                    && v.youdao.request == sequence
-                    && v.can_retry(Source::Youdao)
-                {
-                    v.show_operation(
-                        Source::Youdao,
-                        result,
-                        "已复制原文并打开有道翻译，可在网页中粘贴。",
-                        cx,
-                    );
-                } else if let Err(f) = result {
-                    let _ = v.tx.send(UiAction::Report {
-                        execution: owner,
-                        step: f.step,
-                        system_code: f.code,
-                    });
+        let result = match &self.panel(provider).result {
+            ResultView::Text(text) if index.is_none() => copy_text(window, text),
+            ResultView::Ready(translation) => {
+                // Use the same content for a single row and for the whole
+                // result. Context notes, parts of speech and examples stay in the UI.
+                let parts: Vec<&str> = match translation {
+                    Translation::EnglishToChinese { meanings, .. } => {
+                        meanings.iter().map(|row| row.text.as_str()).collect()
+                    }
+                    Translation::ChineseToEnglish { alternatives } => {
+                        alternatives.iter().map(|row| row.text.as_str()).collect()
+                    }
+                };
+                if let Some(index) = index {
+                    let Some(text) = parts.get(index) else {
+                        return;
+                    };
+                    copy_text(window, text)
+                } else {
+                    copy_text(window, &parts.join("\r\n"))
                 }
-            });
-        })
-        .detach();
+            }
+            _ => return,
+        };
+        self.copied = result.is_ok().then(|| {
+            let delay = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(2));
+            CopyFeedback {
+                provider,
+                index,
+                _clear: cx.spawn(async move |view, cx| {
+                    delay.await;
+                    let _ = view.update(cx, |v, cx| {
+                        v.copied = None;
+                        cx.notify();
+                    });
+                }),
+            }
+        });
+        self.show_operation(provider, result, cx);
     }
 }

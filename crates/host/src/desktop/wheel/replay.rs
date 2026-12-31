@@ -1,5 +1,4 @@
 use super::{
-    diagnostics::Reporter,
     geometry::Point,
     target::{Target, TargetError},
     timing,
@@ -41,7 +40,7 @@ pub(super) struct ReplayFailure {
 #[derive(Default)]
 struct ButtonStream {
     generation: usize,
-    physical_down: bool,
+    trigger_down: bool,
     forwarded_down: bool,
     tags: Tags,
 }
@@ -87,8 +86,22 @@ pub(super) fn allow_tagged_move(extra: usize, time: u32) -> bool {
     })
 }
 
+// The Host and helper have separate token tables. Mark native submissions
+// for the other hook too. Only the issuer validates the token and timestamp.
+const REPLAY_MARKER: usize = 0x4c50_5752_0000_0000;
+
+pub(super) fn external_input(info: &MSLLHOOKSTRUCT) -> bool {
+    // Never turn a lower-integrity injection into a click at our own level.
+    info.flags & LLMHF_LOWER_IL_INJECTED == 0 && info.dwExtraInfo >> 32 != REPLAY_MARKER >> 32
+}
+
 pub(super) fn tagged(extra: usize, time: u32) -> Option<usize> {
-    let token = u32::try_from(extra).ok()?;
+    // Keep recognizing our low 32-bit token if the marker was truncated.
+    let token = if extra >> 32 == REPLAY_MARKER >> 32 {
+        extra as u32
+    } else {
+        u32::try_from(extra).ok()?
+    };
     RIGHT.with(|right| right.lock().unwrap().tags.trace_id(token, time))
 }
 
@@ -143,13 +156,13 @@ fn forward(route: ButtonRoute, report: impl FnOnce(&ReplayFailure)) -> bool {
     }
 }
 
-pub(super) fn note_physical_right(down: bool) {
+pub(super) fn note_trigger_right(down: bool) {
     RIGHT.with(|right| {
         let mut state = right.lock().unwrap();
         if down {
             state.generation = state.generation.wrapping_add(1);
         }
-        state.physical_down = down;
+        state.trigger_down = down;
     });
 }
 
@@ -167,7 +180,7 @@ fn mouse_input(flags: u32, token: u32) -> INPUT {
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dwFlags: flags,
-                dwExtraInfo: token as usize,
+                dwExtraInfo: REPLAY_MARKER | token as usize,
                 ..Default::default()
             },
         },
@@ -219,7 +232,7 @@ impl Endpoint {
 }
 
 pub(super) struct Click {
-    target: Target,
+    target: Arc<Target>,
     down: Endpoint,
     up: Endpoint,
     id: usize,
@@ -232,7 +245,7 @@ pub(super) struct Click {
 
 impl Click {
     pub(super) fn new(
-        target: Target,
+        target: Arc<Target>,
         down: Endpoint,
         up: Endpoint,
         id: usize,
@@ -280,7 +293,9 @@ impl Click {
     }
 
     fn current(&self, foreground: usize, stopping: &AtomicBool) -> bool {
-        self.input_current(stopping) && foreground == unsafe { GetForegroundWindow() } as usize
+        self.input_current(stopping)
+            && foreground == unsafe { GetForegroundWindow() } as usize
+            && !self.target.blacklisted()
     }
 
     pub(super) fn queue(self, worker: &mpsc::Sender<Click>) {
@@ -306,6 +321,9 @@ impl Click {
         let eligible = self.target.native_surface(at, stationary)
             && (stationary || self.target.still_at(self.down.point));
         timing::mark(self.trace, "target_checked");
+        if self.target.assisted && (!eligible || !self.target.valid()) {
+            return Err(self.failure("helper_target_changed", true));
+        }
         if stationary && !eligible {
             return Err(self.failure("release_target_changed", true));
         }
@@ -315,6 +333,11 @@ impl Click {
             && let Some(events) = Self::native_events(self.down.point, self.up.point, 0)
         {
             return self.submit_native(right, stopping, events);
+        }
+        // An elevated replay is limited to a local short click. Never send
+        // directed messages or activate another window from the helper.
+        if self.target.assisted {
+            return Err(self.failure("helper_input_changed", true));
         }
         timing::mark(self.trace, "direct_queued");
         directed
@@ -336,7 +359,7 @@ impl Click {
             let mut state = right.lock().unwrap();
             if !self.input_current(stopping)
                 || state.generation != self.generation
-                || state.physical_down
+                || state.trigger_down
                 || state.forwarded_down
             {
                 return Err(self.failure("native_superseded", true));
@@ -349,7 +372,7 @@ impl Click {
                     .normal(self.id, self.trace, generation, self.activity, now);
             for event in &mut events {
                 let mut mouse = unsafe { event.Anonymous.mi };
-                mouse.dwExtraInfo = token as usize;
+                mouse.dwExtraInfo = REPLAY_MARKER | token as usize;
                 mouse.time = time;
                 event.Anonymous.mi = mouse;
             }
@@ -500,7 +523,7 @@ fn post_directed(
         let mut state = right.lock().unwrap();
         if !current()
             || state.generation != generation
-            || state.physical_down
+            || state.trigger_down
             || state.forwarded_down
         {
             return Err(stale("direct_superseded"));
@@ -580,7 +603,7 @@ fn submit_pair(
             let mut release = mouse_input(MOUSEEVENTF_RIGHTUP, repair);
             if activity.is_some() {
                 let mut mouse = unsafe { events[1].Anonymous.mi };
-                mouse.dwExtraInfo = repair as usize;
+                mouse.dwExtraInfo = REPLAY_MARKER | repair as usize;
                 release.Anonymous.mi = mouse;
             }
             let (sent, repair_error) = send(&[release]);
@@ -597,7 +620,7 @@ fn submit_pair(
 }
 
 pub(super) fn start(
-    reporter: Reporter,
+    reporter: impl Fn(&ReplayFailure) + Clone + Send + 'static,
     stopping: Arc<AtomicBool>,
 ) -> Result<(mpsc::Sender<Click>, [JoinHandle<()>; 2]), String> {
     let right = RIGHT.with(Arc::clone);
@@ -623,7 +646,7 @@ pub(super) fn start(
 
 fn start_worker(
     name: &'static str,
-    reporter: Reporter,
+    reporter: impl Fn(&ReplayFailure) + Send + 'static,
     process: impl Fn(Click) -> Result<(), ReplayFailure> + Send + 'static,
 ) -> Result<(mpsc::Sender<Click>, JoinHandle<()>), String> {
     let (send, clicks) = mpsc::channel::<Click>();
@@ -651,7 +674,7 @@ fn start_worker(
                             "replay_failed"
                         },
                     );
-                    reporter.report(&failure);
+                    reporter(&failure);
                 }
             }
         })

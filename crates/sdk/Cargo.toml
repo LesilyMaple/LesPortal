@@ -7,9 +7,13 @@ publish.workspace = true
 
 [dependencies]
 lesportal-protocol = { path = "../protocol" }
+lesportal-ui-lint = { path = "../ui-lint" }
 serde_json = "=1.0.154"
 tempfile = "=3.27.0"
 uuid = { version = "=1.29.3", features = ["v4"] }
+
+[build-dependencies]
+lesportal-ui-lint = { path = "../ui-lint" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

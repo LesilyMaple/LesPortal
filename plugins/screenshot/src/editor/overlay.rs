@@ -1,24 +1,6 @@
 //! Per-monitor selection surface. Coordinates are converted to DIPs only at paint time.
 use super::*;
-
-// These overlays need the height of the complete, wrapped content in the current
-// frame. Prepaint at the final origin so button hitboxes and pixels move together.
-pub(super) fn placed(
-    mut content: AnyElement,
-    origin: impl FnOnce(Size<Pixels>, Size<Pixels>) -> Point<Pixels> + 'static,
-) -> Canvas<AnyElement> {
-    canvas(
-        move |_, window, cx| {
-            let natural = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
-            let measured = content.layout_as_root(natural, window, cx);
-            let _ = content.prepaint_at(origin(measured, window.viewport_size()), window, cx);
-            content
-        },
-        |_, mut content, window, cx| content.paint(window, cx),
-    )
-    .absolute()
-    .inset_0()
-}
+use lesportal_ui::design;
 
 fn block(x: f32, y: f32, w: f32, h: f32) -> Div {
     div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h))
@@ -63,13 +45,11 @@ impl Render for Overlay {
             .relative()
             .overflow_hidden()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, c| v.key(&e.keystroke, w, c)))
-            .child(
-                img(self.bg.clone())
-                    .absolute()
-                    .size_full()
-                    .object_fit(ObjectFit::Fill),
-            );
+            .on_key_down(cx.listener(Self::key))
+            .child(design::capture_image(
+                self.bg.clone(),
+                design::CapturePlacement::Desktop,
+            ));
         if !m.run.input_ready() {
             return view;
         }
@@ -84,10 +64,8 @@ impl Render for Overlay {
             if let Some((_, _, old)) = self.paint.take() {
                 let _ = w.drop_image(old);
             }
-            if let Some((bounds, pixels)) = m.annotation_preview()
-                && let Some(clip) = bounds.intersect(screen)
-            {
-                self.paint = Some((revision, clip, texture(crop(pixels, clip, *bounds))));
+            if let Some((clip, pixels)) = m.annotation_preview(screen) {
+                self.paint = Some((revision, clip, design::capture_texture(pixels)));
             }
         }
         let show_toolbar_here = m
@@ -109,79 +87,79 @@ impl Render for Overlay {
                     (rr, t, screen_w - rr, b - t),
                 ] {
                     if bw > 0. && bh > 0. {
-                        view = view.child(block(ax, ay, bw, bh).bg(rgba(0x00000096)));
+                        view =
+                            view.child(block(ax, ay, bw, bh).bg(design::media::selection_mask()));
                     }
                 }
                 if let Some((_, clip, pixels)) = &self.paint {
                     view = view.child(
-                        block(dx(clip.x), dy(clip.y), clip.w as f32 / s, clip.h as f32 / s)
-                            .child(img(pixels.clone()).size_full().object_fit(ObjectFit::Fill)),
+                        block(dx(clip.x), dy(clip.y), clip.w as f32 / s, clip.h as f32 / s).child(
+                            design::capture_image(
+                                pixels.clone(),
+                                design::CapturePlacement::Selection,
+                            ),
+                        ),
                     );
                 }
                 view = view.child(
                     block(x, y, rw, rh)
-                        .border_1()
-                        .border_color(rgb(if hovering { 0xff9800 } else { 0x3b9eff })),
+                        .border(design::HAIRLINE.pixels())
+                        .border_color(design::media::selection_border(hovering)),
                 );
                 if (hovering && screen.has(m.pointer)) || show_toolbar_here {
                     let label = div()
-                        .px(px(6.))
-                        .py(px(3.))
-                        .rounded(px(2.))
-                        .font_family("Consolas")
-                        .text_size(px(12.))
-                        .bg(rgba(0x101010e6))
-                        .text_color(white())
+                        .px(design::FIELD_GAP)
+                        .py(design::space::XXS)
+                        .rounded(design::BADGE_RADIUS)
+                        .map(design::monospaced)
+                        .map(design::toolbar_text)
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
                         .child(format!("{} × {}", r.w, r.h));
-                    view = view.child(placed(label.into_any_element(), move |tip, viewport| {
-                        let x = px(l).clamp(px(0.), (viewport.width - tip.width).max(px(0.)));
-                        let above = px(t) - px(4.) - tip.height;
-                        let y = if above >= px(0.) {
-                            above
-                        } else {
-                            (px(b) + px(4.)).min((viewport.height - tip.height).max(px(0.)))
-                        };
-                        point(x, y)
-                    }));
+                    view = view.child(design::placed_overlay(
+                        label.into_any_element(),
+                        move |tip, viewport| {
+                            let x = px(l).clamp(px(0.), (viewport.width - tip.width).max(px(0.)));
+                            let above = px(t) - design::COMPACT_INSET.pixels() - tip.height;
+                            let y = if above >= px(0.) {
+                                above
+                            } else {
+                                (px(b) + design::COMPACT_INSET.pixels())
+                                    .min((viewport.height - tip.height).max(px(0.)))
+                            };
+                            point(x, y)
+                        },
+                    ));
                 }
                 if m.selected.is_some()
                     && m.tool == Tool::Select
-                    && !matches!(m.gesture, Some(Gesture::New(_)))
+                    && !matches!(m.gesture, Some(Gesture::New { .. }))
                 {
                     for (pt, _, _) in r.handles() {
                         view = view.child(
                             block(dx(pt.x) - 3.5, dy(pt.y) - 3.5, 7., 7.)
-                                .bg(white())
-                                .border_1()
-                                .border_color(rgb(0x222222)),
+                                .map(design::media::resize_handle),
                         );
                     }
                 }
             } else {
-                view = view.child(block(0., 0., screen_w, screen_h).bg(rgba(0x00000096)));
+                view = view
+                    .child(block(0., 0., screen_w, screen_h).bg(design::media::selection_mask()));
             }
         } else {
-            view = view.child(block(0., 0., screen_w, screen_h).bg(rgba(0x00000096)));
+            view =
+                view.child(block(0., 0., screen_w, screen_h).bg(design::media::selection_mask()));
         }
         // Capture routes Win32 movement to the originating HWND even after the
         // pointer leaves its GPUI hitbox on a second monitor.
         let drag = self.model.clone();
-        view = view.child(
-            canvas(
-                |_, _, _| (),
-                move |_, (), window, _| {
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture && drag.borrow().gesture.is_some() {
-                            drag.borrow_mut()
-                                .motion(native::event_point(window, event.position));
-                            cx.refresh_windows();
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .inset_0(),
-        );
+        view = view.child(design::capture_drag(move |event, window, cx| {
+            if drag.borrow().gesture.is_some() {
+                drag.borrow_mut()
+                    .motion(native::event_point(window, event.position));
+                cx.refresh_windows();
+            }
+        }));
         let area_hit = div()
             .id("screen-input")
             .absolute()
@@ -199,12 +177,15 @@ impl Render for Overlay {
                         }
                         m.commit_text(c);
                         m.thickness = thickness;
-                        if m.tool == Tool::Text
-                            && let Some(r) = m.selected.filter(|r| r.has(p))
-                        {
+                        if m.tool == Tool::Text && m.selected.is_some_and(|r| r.has(p)) {
+                            m.recognizing = None;
                             v.input.update(c, |i, c| i.set_value("", w, c));
-                            let mark =
-                                Mark::new(Tool::Text, p.relative(r), COLORS[m.color], thickness);
+                            let mark = Mark::new(
+                                Tool::Text,
+                                p.relative(m.bounds),
+                                COLORS[m.color],
+                                thickness,
+                            );
                             m.typing = Some(InlineText {
                                 editor: v.input.clone(),
                                 monitor: v.monitor,
@@ -253,19 +234,23 @@ impl Render for Overlay {
             );
         view = view.child(area_hit);
         if m.shows_loupe() && screen.has(m.pointer) {
-            if !m.notice.is_empty() {
+            if m.color_copy_failed || !m.notice.is_empty() {
                 view = view.child(
                     div()
                         .absolute()
-                        .left(px(12.))
-                        .bottom(px(12.))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
+                        .left(design::COMPACT_PADDING)
+                        .bottom(design::COMPACT_PADDING)
+                        .px(design::FIELD_GAP)
+                        .py(design::COMPACT_INSET)
+                        .rounded(design::CONTROL_RADIUS)
                         .bg(cx.theme().background)
                         .text_color(cx.theme().foreground)
-                        .text_sm()
-                        .child(m.notice.clone()),
+                        .map(|d| design::auxiliary(d, 1.))
+                        .child(if m.color_copy_failed {
+                            "颜色复制失败，请重试".to_owned()
+                        } else {
+                            m.notice.clone()
+                        }),
                 );
             }
             let p = m.bounds.clamp(m.pointer).relative(m.bounds);
@@ -281,15 +266,14 @@ impl Render for Overlay {
                         as u32,
                     w0,
                     h0,
-                )
-                .to_image();
+                );
                 if let Some((_, old)) = self.loupe.take() {
                     let _ = w.drop_image(old);
                 }
                 self.loupe = Some((
                     p,
-                    texture(image::imageops::resize(
-                        &sample,
+                    design::capture_texture(image::imageops::resize(
+                        &*sample,
                         81,
                         81,
                         image::imageops::FilterType::Nearest,
@@ -301,59 +285,41 @@ impl Render for Overlay {
                 color[0], color[1], color[2], color[0], color[1], color[2]
             );
             let pointer = point(px(dx(m.pointer.x)), px(dy(m.pointer.y)));
-            let loupe = div()
-                .p(px(4.))
-                .rounded(px(4.))
-                .bg(rgba(0x101010e6))
-                .text_color(white())
-                .flex()
+            let loupe = design::floating_toolbar(div(), cx)
                 .flex_col()
-                .child(
-                    img(self.loupe.as_ref().unwrap().1.clone())
-                        .w(px(81.))
-                        .h(px(81.)),
-                )
-                .child(
-                    div()
-                        .mt(px(4.))
-                        .px(px(4.))
-                        .py(px(2.))
-                        .rounded(px(2.))
-                        .bg(rgba(0x00000033))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().size(px(12.)).bg(rgb((u32::from(color[0]) << 16)
-                            | (u32::from(color[1]) << 8)
-                            | u32::from(color[2]))))
-                        .child(
-                            div()
-                                .font_family("Consolas")
-                                .text_size(px(11.))
-                                .child(label),
-                        ),
-                );
-            view = view.child(placed(loupe.into_any_element(), move |body, viewport| {
-                let flip = |p: Pixels, extent: Pixels, limit: Pixels| {
-                    let after = p + px(18.);
-                    if after + extent <= limit {
-                        after
-                    } else {
-                        (p - px(18.) - extent).max(px(0.))
-                    }
-                };
-                point(
-                    flip(pointer.x, body.width, viewport.width),
-                    flip(pointer.y, body.height, viewport.height),
-                )
-            }));
+                .child(design::capture_image(
+                    self.loupe.as_ref().unwrap().1.clone(),
+                    design::CapturePlacement::Loupe,
+                ))
+                .child(design::media::color_sample(
+                    [color[0], color[1], color[2]],
+                    label,
+                    cx,
+                ));
+            view = view.child(design::placed_overlay(
+                loupe.into_any_element(),
+                move |body, viewport| {
+                    let flip = |p: Pixels, extent: Pixels, limit: Pixels| {
+                        let after = p + px(18.);
+                        if after + extent <= limit {
+                            after
+                        } else {
+                            (p - px(18.) - extent).max(px(0.))
+                        }
+                    };
+                    point(
+                        flip(pointer.x, body.width, viewport.width),
+                        flip(pointer.y, body.height, viewport.height),
+                    )
+                },
+            ));
         }
         if let (Some(typing), Some(r)) = (&m.typing, m.selected)
             && typing.monitor == screen
         {
             let at = typing.mark.points[0];
-            let x = dx(r.x + at.x);
-            let y = dy(r.y + at.y);
+            let x = dx(m.bounds.x + at.x);
+            let y = dy(m.bounds.y + at.y);
             let font = (12. + typing.mark.thickness * 3.) / s;
             let text = typing.editor.read(cx).value();
             let width = (text.chars().count() as f32 * font + font)
@@ -364,17 +330,11 @@ impl Render for Overlay {
                 block(x, y, width, height)
                     .occlude()
                     .overflow_hidden()
-                    .child(
-                        gpui_kit::component::input::Input::new(&typing.editor)
-                            .aria_label("标注文字")
-                            .appearance(false)
-                            .bordered(false)
-                            .p_0()
-                            .size_full()
-                            .font_family("Microsoft YaHei UI")
-                            .text_size(px(font))
-                            .text_color(rgb(typing.mark.color)),
-                    ),
+                    .child(design::media::annotation_input(
+                        &typing.editor,
+                        px(font),
+                        typing.mark.color,
+                    )),
             );
         }
         if let Some(r) = m.selected
@@ -386,7 +346,7 @@ impl Render for Overlay {
                 point(px(dx(visible.x)), px(dy(visible.y))),
                 point(px(dx(visible.right())), px(dy(visible.bottom()))),
             );
-            let available = (w.viewport_size().width - px(8.)).max(px(1.));
+            let available = (w.viewport_size().width - design::COMPACT_INSET * 2.).max(px(1.));
             view = view.child(self.toolbar(&m, selection, available, cx));
         }
         view

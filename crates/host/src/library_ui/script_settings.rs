@@ -2,21 +2,22 @@ use super::*;
 use crate::library::RuntimeCommand;
 use crate::main_style;
 use gpui_kit::{Div, Subscription};
-use lesportal_protocol::{SCRIPT_PLUGIN, SCRIPT_RUN, script_editor};
-use lesportal_script_actions::ui::{Action, EmbeddedEditor, EmbeddedHooks, EmbeddedSignal, Event};
+use lesportal_protocol::{SCRIPT_PLUGIN, script_editor};
+use lesportal_script_editor::ui::{Action, EmbeddedEditor, EmbeddedHooks, EmbeddedSignal, Event};
+use lesportal_ui::design;
 use std::rc::Rc;
 
 pub(super) enum Leave {
     Page(ShellPage),
     Import(std::path::PathBuf),
-    Imported(String),
+    Manage(String, Option<super::detail::InfoTab>),
     Exit,
 }
 
 pub(super) struct Mount {
     owner: String,
     editor: Entity<EmbeddedEditor>,
-    commands: Sender<Command>,
+    commands: CommandSender,
     disconnected: bool,
     leaving_after_save: bool,
     _saved: Subscription,
@@ -32,38 +33,69 @@ impl Drop for Mount {
     }
 }
 
+// The shell reserves a fixed-height area for the editor. Wrapped confirmation
+// buttons and offline instructions must stay reachable in that same viewport.
+fn script_notice(id: &'static str, content: impl IntoElement) -> Div {
+    design::group().flex_1().min_h_0().child(
+        ScrollContainer::vertical(
+            div()
+                .id(id)
+                .size_full()
+                .pr(design::SCROLL_GUTTER)
+                .child(content),
+        )
+        .with_scrollbar(),
+    )
+}
+
 impl LibraryWindow {
-    fn mount_script_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn mount_script_editor(
+        &mut self,
+        supports_icons: bool,
+        supports_icon_style: bool,
+        supports_chords: bool,
+        supports_system_keys: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let owner = uuid::Uuid::new_v4().to_string();
         let commands = self.commands.clone();
         let action_owner = owner.clone();
-        let send = Rc::new(move |action: Action| {
+        let send = Rc::new(move |mut action: Action| {
             if let Action::Report(_, step, code) = &action {
                 crate::plugin_process::host_log(format_args!(
                     "event=script_editor_failed editor_id={action_owner} step={step} system_code={code:?}"
                 ));
                 return true;
             }
+            let history_edit = match &mut action {
+                Action::Save { history_edit, .. } => history_edit.take(),
+                _ => None,
+            };
             serde_json::to_value(action).is_ok_and(|action| {
                 commands
                     .send(Command::Runtime(RuntimeCommand::ScriptEditorAction {
                         owner: action_owner.clone(),
                         action,
+                        history_edit,
                     }))
                     .is_ok()
             })
         });
         let commands = self.commands.clone();
         let run_owner = owner.clone();
-        let view = cx.weak_entity();
         let hooks = EmbeddedHooks {
-            supports_chords: self
-                .state
-                .packages
-                .iter()
-                .any(|package| package.manifest.supports_script_chords()),
-            record_chord: Rc::new(|window| {
-                crate::desktop::ShortcutCapture::start_app_chord(window)
+            supports_icons,
+            supports_icon_style,
+            supports_chords,
+            supports_system_keys,
+            content_width: |w| {
+                w.viewport_size().width
+                    - super::shell::sidebar_layout(w).1
+                    - main_style::PAGE_PADDING * 2.
+            },
+            record_chord: Rc::new(move |window| {
+                crate::desktop::ShortcutCapture::start_app_chord(window, supports_system_keys)
                     .map(|(guard, events)| (Box::new(guard) as Box<dyn std::any::Any>, events))
             }),
             run: Rc::new(move |id, revision, _, _| {
@@ -72,10 +104,6 @@ impl LibraryWindow {
                     id: id.to_owned(),
                     revision,
                 }));
-            }),
-            shortcut: Rc::new(move |id, revision, name, w, app| {
-                view.update(app, |v, cx| v.script_shortcut(id, revision, name, w, cx))
-                    .unwrap_or_else(|_| div().into_any_element())
             }),
         };
         let editor = cx.new(|cx| EmbeddedEditor::embedded(owner.clone(), send, hooks, window, cx));
@@ -87,6 +115,9 @@ impl LibraryWindow {
                 if *event == EmbeddedSignal::DraftSaved {
                     v.finish_script_leave(destination, w, cx);
                 } else {
+                    if matches!(destination, Leave::Exit) {
+                        v.cancel_platform_restart();
+                    }
                     cx.notify();
                 }
             }
@@ -164,6 +195,10 @@ impl LibraryWindow {
             .update(cx, |editor, cx| editor.cancel_chord_recording(cx));
         let editor = mount.editor.read(cx);
         if editor.has_unsaved(cx) || editor.is_busy() {
+            if matches!(self.script_leave, Some(Leave::Exit)) && !matches!(destination, Leave::Exit)
+            {
+                self.cancel_platform_restart();
+            }
             self.script_leave = Some(destination);
             cx.notify();
             true
@@ -178,6 +213,12 @@ impl LibraryWindow {
             .is_some_and(|m| m.editor.read(cx).has_unsaved(cx))
     }
 
+    pub(super) fn cancel_script_leave(&mut self) {
+        if matches!(self.script_leave.take(), Some(Leave::Exit)) {
+            self.cancel_platform_restart();
+        }
+    }
+
     fn finish_script_leave(&mut self, destination: Leave, w: &mut Window, cx: &mut Context<Self>) {
         self.script_editor = None;
         self.script_leave = None;
@@ -187,41 +228,25 @@ impl LibraryWindow {
                 self.navigate(ShellPage::Manage, cx);
                 self.send(Command::Import(path), cx);
             }
-            Leave::Imported(id) => self.show_imported_plugin(id, w, cx),
+            Leave::Manage(id, tab) => self.open_manager_target(&id, tab, w, cx),
             Leave::Exit => self.request_exit(cx),
         }
     }
 
-    pub(super) fn show_imported_plugin(
-        &mut self,
-        id: String,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.guard_script_leave(Leave::Imported(id.clone()), cx) {
-            return;
-        }
-        self.navigate(ShellPage::Manage, cx);
-        self.select(id.clone(), w, cx);
-        self.clear_manager_search(w, cx);
-        self.manager_focus_after_import = Some(id);
-    }
-
     fn script_leave_prompt(&self, cx: &mut Context<Self>) -> Div {
         let mount = self.script_editor.as_ref().expect("mounted editor");
-        let busy = mount.editor.read(cx).is_busy();
-        let dirty = mount.editor.read(cx).has_unsaved(cx);
-        let can_save = !mount.disconnected && dirty && !busy;
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
+        let editor = mount.editor.read(cx);
+        let busy = editor.is_busy();
+        let importing = editor.has_import_draft(cx);
+        let dirty = importing || editor.has_unsaved(cx);
+        let can_save = !mount.disconnected && dirty && !busy && !importing;
+        let actions = design::actions()
             .child(
                 main_style::button("script-continue")
                     .outline()
                     .label("继续编辑")
                     .on_click(cx.listener(|v, _, _, cx| {
-                        v.script_leave = None;
+                        v.cancel_script_leave();
                         if let Some(m) = &mut v.script_editor {
                             m.leaving_after_save = false;
                         }
@@ -243,34 +268,41 @@ impl LibraryWindow {
                         }
                     })),
             )
-            .child(
-                main_style::button("script-save-leave")
-                    .primary()
-                    .label("保存并离开")
-                    .disabled(!can_save)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(m) = &mut v.script_editor {
-                            m.leaving_after_save = true;
-                            m.editor.update(cx, |e, cx| e.save_draft(cx));
-                            // Validation and focus feedback are displayed in the editor.
-                            if !m.editor.read(cx).is_busy() {
-                                m.leaving_after_save = false;
-                                v.script_leave = None;
+            .when(!importing, |row| {
+                row.child(
+                    main_style::button("script-save-leave")
+                        .primary()
+                        .label("保存并离开")
+                        .disabled(!can_save)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(m) = &mut v.script_editor {
+                                m.leaving_after_save = true;
+                                m.editor.update(cx, |e, cx| e.save_draft(cx));
+                                // Validation and focus feedback are displayed in the editor.
+                                if !m.editor.read(cx).is_busy() {
+                                    m.leaving_after_save = false;
+                                    v.cancel_script_leave();
+                                }
                             }
-                        }
-                        cx.notify();
-                    })),
-            );
-        self.surfaces
+                            cx.notify();
+                        })),
+                )
+            });
+        let message = if busy {
+            "正在处理脚本操作，请稍候。"
+        } else if importing {
+            "离开导入预览将放弃本次导入配置的修改。"
+        } else if dirty {
+            "离开前要保存对脚本的修改吗？"
+        } else {
+            "脚本操作已完成，可以离开此页。"
+        };
+        let prompt = self
+            .surfaces
             .card(cx)
-            .child(Label::new(if busy {
-                "正在处理脚本操作，请稍候。"
-            } else if dirty {
-                "离开前要保存对脚本的修改吗？"
-            } else {
-                "脚本操作已完成，可以离开此页。"
-            }))
-            .child(actions)
+            .child(design::body(Label::new(message), self.manager.text_scale).whitespace_normal())
+            .child(actions);
+        script_notice("scripts-leave", prompt)
     }
 
     pub(super) fn script_settings_page(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -284,9 +316,7 @@ impl LibraryWindow {
             .find(|p| p.manifest.plugin_id == SCRIPT_PLUGIN)
         else {
             return match &self.script_editor {
-                Some(mount) => div()
-                    .flex()
-                    .flex_col()
+                Some(mount) => design::field()
                     .flex_1()
                     .min_h_0()
                     .child(mount.editor.clone()),
@@ -312,45 +342,26 @@ impl LibraryWindow {
             && !self.has_script_draft(cx)
         {
             self.script_editor = None;
-            let scroll = div()
-                .id("scripts-offline-list")
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(Label::new(reason))
-                .when(!supported && self.state.writable, |d| {
-                    d.child(
-                        main_style::button("scripts-upgrade")
-                            .outline()
-                            .label("选择升级包…")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.open_manager_detail(SCRIPT_PLUGIN.into(), w, cx);
-                                v.pick_package_source(Some(SCRIPT_PLUGIN.into()), true, w, cx);
-                            })),
-                    )
-                })
-                .child(self.indexed_scripts(package, w, cx));
-            return div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .child(ScrollContainer::vertical(scroll).with_scrollbar());
+            return script_notice(
+                "scripts-offline-list",
+                design::muted(reason, self.manager.text_scale, cx),
+            );
         }
         if self.script_editor.is_none() {
-            self.mount_script_editor(w, cx);
+            self.mount_script_editor(
+                package.manifest.supports_script_icons(),
+                package.manifest.supports_script_icon_style(),
+                package.manifest.supports_script_chords(),
+                package.manifest.supports_script_system_keys(),
+                w,
+                cx,
+            );
         }
         let mount = self.script_editor.as_ref().expect("mounted editor");
         let editor = mount.editor.clone();
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
+        design::field()
             .flex_1()
             .min_h_0()
-            .gap_2()
             .when(mount.disconnected && reason.is_none(), |v| {
                 let dirty = editor.read(cx).has_unsaved(cx);
                 v.child(
@@ -373,57 +384,5 @@ impl LibraryWindow {
                 )
             })
             .child(editor)
-    }
-
-    fn indexed_scripts(
-        &self,
-        package: &InstalledPackage,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let scripts: Vec<_> = package
-            .named_configs
-            .iter()
-            .filter(|c| c.action == SCRIPT_RUN)
-            .collect();
-        let (range, pages) = config_shortcuts::named_config_page(
-            self.config_page,
-            scripts.len(),
-            ["scripts-prev", "scripts-next"],
-            |view, page| view.config_page = page,
-            cx,
-        );
-        let mut list = self
-            .surfaces
-            .card(cx)
-            .child(
-                Label::new(format!("我的脚本（{}）", scripts.len()))
-                    .text_size(main_style::CARD_TITLE),
-            )
-            .children(pages);
-        for config in &scripts[range] {
-            let revision = config
-                .parameters
-                .as_ref()
-                .ok()
-                .and_then(|p| p.get("revision"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        Label::new(config.name.clone())
-                            .min_w_0()
-                            .whitespace_normal(),
-                    )
-                    .child(self.script_shortcut(&config.id, revision, &config.name, w, cx)),
-            );
-        }
-        list
     }
 }

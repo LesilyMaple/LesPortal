@@ -1,0 +1,41 @@
+name: Reviewed UI policy
+
+# Only the trusted base verifier runs. Never run a candidate action, compiler,
+# Cargo build script or code from the PR in this workflow.
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+  workflow_dispatch:
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  policy:
+    runs-on: windows-latest
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+          persist-credentials: false
+          path: trusted
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+          path: candidate
+      - name: Check candidate against the base authority
+        run: ./trusted/crates/ui-lint/driver/Trust.ps1 -Root ./candidate
+      - name: Report the status on the exact candidate commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          if ($env:HEAD_SHA -cnotmatch '^[0-9a-f]{40}$') { exit 1 }
+          $state = if ($env:RESULT -eq 'success') { 'success' } else { 'failure' }
+          gh api --method POST "repos/$env:GITHUB_REPOSITORY/statuses/$env:HEAD_SHA" -f "state=$state" -f context=lesportal/ui-policy

@@ -212,12 +212,15 @@ fn v10_risk_migration_keeps_restrictions_and_defaults_allow_after_upgrade() -> C
                  ALTER TABLE activity_preferences ADD COLUMN risk TEXT NOT NULL DEFAULT 'confirm';
                  ALTER TABLE activity_preferences ADD COLUMN risk_hash TEXT;
                  ALTER TABLE activity_preferences ADD COLUMN risk_source TEXT;
-                 DROP TRIGGER ai_forget_provider;
+                 DROP TABLE ai_service;
                  DROP TRIGGER ai_revoke_after_replace;
                  DROP TABLE ai_background;
                  DROP TABLE ai_connections;
                  DROP TABLE ai_setup_failures;
                  DROP TABLE disabled_action_entrypoints;
+                 DROP TABLE wheel_slot_appearance;
+                 DROP TABLE wheel_scene_apps;
+                 DROP TABLE wheel_scenes;
                  PRAGMA user_version=10;",
             )?;
             db.execute(
@@ -237,7 +240,7 @@ fn v10_risk_migration_keeps_restrictions_and_defaults_allow_after_upgrade() -> C
             let version: i64 = catalog
                 .connection()?
                 .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 14);
+            assert_eq!(version, 17);
         }
     }
     Ok(())
@@ -253,6 +256,9 @@ fn v12_plugin_notifications_require_opt_in_after_upgrade() -> CatalogResult<()> 
             "ALTER TABLE activity_preferences DROP COLUMN notify;
              ALTER TABLE activity_preferences ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
              DROP TABLE disabled_action_entrypoints;
+             DROP TABLE wheel_slot_appearance;
+             DROP TABLE wheel_scene_apps;
+             DROP TABLE wheel_scenes;
              PRAGMA user_version=12;",
         )?;
         db.execute(
@@ -392,7 +398,7 @@ fn m3_panel_v5_records_remain_editable_and_keep_the_original_contract() -> Catal
     assert!(old.config.is_none() && old.use_saved);
     let mut legacy = TargetId::action(PLUGIN, "echo");
     legacy.config = Some("saved".into());
-    catalog.rename_config(&legacy, "旧配置")?;
+    catalog.rename_config(&pkg, &legacy, "旧配置")?;
     let contract = catalog.list()?[0].action_contract("echo").unwrap();
     catalog.save_config(PLUGIN, "echo", &contract, &json!({"text":"更新"}))?;
     let package = catalog.list()?.pop().unwrap();

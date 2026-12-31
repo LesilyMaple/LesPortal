@@ -62,7 +62,7 @@ impl Drop for Session<'_> {
 
 impl<'a> Session<'a> {
     fn connect(events: &'a Sender<Event>) -> io::Result<Self> {
-        let manifest = Manifest::parse(include_bytes!("../package/manifest.json"))?;
+        let manifest = Manifest::parse_embedded(include_bytes!("../package/manifest.json"))?;
         let host_pid = env_value("LESPORTAL_HOST_PID")?
             .parse()
             .map_err(io::Error::other)?;
@@ -236,6 +236,7 @@ impl<'a> Session<'a> {
     fn serve(&mut self, responses: mpsc::Receiver<Reply>) -> io::Result<()> {
         let mode = env_value("LESPORTAL_START_MODE")?;
         let mut enabled = mode == "normal";
+        let diagnostics = self.features.iter().any(|f| f == "diagnostics.events");
         loop {
             // Hidden and idle sessions block on the pipe until Host calls again.
             let mut idle = self.active.is_empty();
@@ -302,6 +303,15 @@ impl<'a> Session<'a> {
             }
             while let Ok(reply) = responses.try_recv() {
                 self.response(reply)?;
+            }
+            if enabled && diagnostics {
+                while let Some(code) = lesportal_ui::design::take_ui_diagnostic() {
+                    self.send(Message::Diagnostic {
+                        level: "warn".into(),
+                        code,
+                        execution_id: None,
+                    })?;
+                }
             }
             if !self.active.is_empty() {
                 std::thread::sleep(Duration::from_millis(8));

@@ -1,12 +1,15 @@
 mod child;
+mod clipboard;
 mod dispatch;
 mod force_stop;
 mod foreground;
 mod receipts;
 mod script_editor;
+mod script_icons;
 #[cfg(test)]
 mod tests;
 use child::Child;
+pub(crate) use clipboard::ClipboardReply;
 pub(crate) use dispatch::PublicCall;
 use force_stop::ForceProcess;
 pub(crate) use force_stop::ForceStopState;
@@ -36,6 +39,7 @@ use uuid::Uuid;
 
 use crate::{
     catalog::{ProcessIdentity, RuntimePackage},
+    performance::{CallTiming, Stage},
     plugin_process::host_log,
 };
 
@@ -69,6 +73,7 @@ pub(crate) enum ExecutionState {
         namespace: String,
         code: String,
         message: String,
+        acknowledged: bool,
     },
     Interrupted,
     ForceStopped,
@@ -106,6 +111,7 @@ impl ExecutionState {
             namespace: "platform".into(),
             code: code.into(),
             message: message.into(),
+            acknowledged: false,
         }
     }
 }
@@ -184,6 +190,17 @@ impl SessionSnapshot {
 
     pub(crate) fn ready_for_calls(&self) -> bool {
         matches!(self.phase, SessionPhase::Ready { .. }) && !self.write_closed
+    }
+
+    pub(crate) fn ready_for_runtime(&self, runtime: &str) -> bool {
+        self.runtime_id == runtime && self.ready_for_calls()
+    }
+
+    pub(crate) fn running_action(&self, execution: &str) -> Option<&str> {
+        self.executions
+            .iter()
+            .find(|e| e.id == execution && e.state == ExecutionState::Running)
+            .map(|e| e.action_id.as_str())
     }
 
     pub(crate) fn confirmed_force_for(&self, id: &str) -> bool {
@@ -282,22 +299,72 @@ impl ExitContext {
     }
 }
 
+// These queues are always taken in full. Each cross-thread enqueue contributes
+// one timestamp, even when the same batch also contains worker-local replies.
+struct TransferQueue<T> {
+    items: VecDeque<T>,
+    queued_at: Vec<Instant>,
+}
+
+impl<T> Default for TransferQueue<T> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            queued_at: Vec::new(),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for TransferQueue<T> {
+    type Target = VecDeque<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl<T> TransferQueue<T> {
+    fn enqueue(&mut self, message: T) {
+        self.queued_at.push(Instant::now());
+        self.items.push_back(message);
+    }
+
+    fn take(queue: &Mutex<Self>, stage: Stage) -> Vec<T> {
+        let (batch, taken) = {
+            let mut queue = queue.lock().unwrap();
+            if queue.is_empty() {
+                return Vec::new();
+            }
+            (std::mem::take(&mut *queue), Instant::now())
+        };
+        // All items left the queue together. Neither the metrics lock nor any
+        // later processing or IPC work contributes to their wait.
+        stage.record_batch(&batch.queued_at, taken);
+        batch.items.into()
+    }
+}
+
+pub(crate) type ManagerWake = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct StopSignal {
+    manager_wake: Option<ManagerWake>,
     // Keep a disconnected process available for review only while a user cancellation
     // still lacks a terminal receipt. Each execution releases its own hold.
     pending_cancellations: Mutex<std::collections::BTreeSet<String>>,
     risk: Mutex<DispatchRisk>,
     desired_background: AtomicBool,
-    public_calls: Mutex<VecDeque<PublicCall>>,
-    ai_requests: Mutex<VecDeque<Message>>,
-    script_requests: Mutex<VecDeque<Message>>,
+    clipboard: Mutex<Option<clipboard::Pending>>,
+    public_calls: Mutex<TransferQueue<PublicCall>>,
+    ai_requests: Mutex<TransferQueue<Message>>,
+    script_requests: Mutex<TransferQueue<Message>>,
+    script_icons: Mutex<script_icons::Transfer>,
     editor_ready: AtomicBool,
     editor: Mutex<Option<script_editor::EditorStream>>,
-    capability_queries: Mutex<VecDeque<(String, String)>>,
+    capability_queries: Mutex<TransferQueue<(String, String)>>,
     diagnostics: Mutex<VecDeque<(String, String, Option<String>)>>,
     process_exit: Mutex<Option<ProcessExitDiagnostic>>,
-    public_replies: Mutex<VecDeque<Message>>,
+    public_replies: Mutex<TransferQueue<Message>>,
     probe_succeeded: AtomicBool,
     published: AtomicBool,
     requested: AtomicBool,
@@ -305,6 +372,24 @@ struct StopSignal {
     app_draining: AtomicBool,
     unreaped: Mutex<Option<(Child, ExitContext)>>,
     force_process: Mutex<Option<ForceProcess>>,
+}
+
+impl StopSignal {
+    fn enqueue_for_manager<T>(
+        &self,
+        mut queue: std::sync::MutexGuard<'_, TransferQueue<T>>,
+        message: T,
+    ) {
+        queue.enqueue(message);
+        drop(queue);
+        if let Some(wake) = &self.manager_wake {
+            wake();
+        }
+    }
+
+    fn reply_local(&self, message: Message) {
+        self.public_replies.lock().unwrap().items.push_back(message);
+    }
 }
 
 #[derive(Clone)]
@@ -316,7 +401,10 @@ pub(crate) struct ScriptChordGrant {
 
 #[derive(Default)]
 pub(crate) struct InvocationOrigin {
-    pub chord: Option<crate::desktop::foreground::ChordOrigin>,
+    // A read-only inspector can carry a policy snapshot for later user
+    // decisions. This never grants privileged Host capabilities.
+    pub policy_bound: bool,
+    pub foreground_target: Option<crate::desktop::foreground::ForegroundTarget>,
     pub script_chord: Option<ScriptChordGrant>,
     pub surface: std::sync::Weak<crate::desktop::interaction::Origin>,
     pub paste: Option<crate::desktop::paste::Target>,
@@ -325,32 +413,16 @@ pub(crate) struct InvocationOrigin {
 
 // Chunks from separate requests can interleave on one pipe. A control message
 // is a fence: never move text before an authorization, cancellation or result.
-fn merge_ai_delta(queue: &mut VecDeque<Message>, incoming: &Message) -> bool {
+fn merge_ai_delta(queue: &mut VecDeque<Message>, request_id: &str, text: &str) -> bool {
     for queued in queue.iter_mut().rev() {
-        let (previous, buffer, current, text) = match (queued, incoming) {
-            (
-                Message::AiProviderDelta {
-                    execution_id: previous,
-                    text: buffer,
-                },
-                Message::AiProviderDelta {
-                    execution_id: current,
-                    text,
-                },
-            ) => (previous, buffer, current, text),
-            (
-                Message::AiChatDelta {
-                    request_id: previous,
-                    text: buffer,
-                },
-                Message::AiChatDelta {
-                    request_id: current,
-                    text,
-                },
-            ) => (previous, buffer, current, text),
-            _ => break,
+        let Message::AiChatDelta {
+            request_id: previous,
+            text: buffer,
+        } = queued
+        else {
+            break;
         };
-        if previous != current {
+        if previous.as_str() != request_id {
             continue;
         }
         if buffer.len() + text.len() > 128 * 1024 {
@@ -363,6 +435,7 @@ fn merge_ai_delta(queue: &mut VecDeque<Message>, incoming: &Message) -> bool {
 }
 
 struct Invocation {
+    timing: CallTiming,
     origin: InvocationOrigin,
     foreground: Option<foreground::Launch>,
     id: String,
@@ -418,12 +491,18 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn enable(package: RuntimePackage) -> io::Result<Self> {
-        Self::start(package, None, false)
+    pub(crate) fn enable(
+        package: RuntimePackage,
+        manager_wake: Option<ManagerWake>,
+    ) -> io::Result<Self> {
+        Self::start(package, None, false, manager_wake)
     }
 
-    pub(crate) fn standby(package: RuntimePackage) -> io::Result<Self> {
-        Self::start(package, None, true)
+    pub(crate) fn standby(
+        package: RuntimePackage,
+        manager_wake: Option<ManagerWake>,
+    ) -> io::Result<Self> {
+        Self::start(package, None, true, manager_wake)
     }
 
     pub(crate) fn publish(&self) {
@@ -431,7 +510,7 @@ impl Session {
     }
 
     pub(crate) fn probe(package: RuntimePackage, from_schema: u32) -> io::Result<Self> {
-        Self::start(package, Some(from_schema), false)
+        Self::start(package, Some(from_schema), false, None)
     }
 
     pub(crate) fn probe_succeeded(&self) -> bool {
@@ -442,6 +521,7 @@ impl Session {
         mut package: RuntimePackage,
         probe_from: Option<u32>,
         standby: bool,
+        manager_wake: Option<ManagerWake>,
     ) -> io::Result<Self> {
         let instance = Instance {
             probe_from,
@@ -452,7 +532,10 @@ impl Session {
         };
         let state = Arc::new(Mutex::new(SessionSnapshot::starting(&instance)));
         let (requests, receiver) = mpsc::sync_channel(64);
-        let stop = Arc::new(StopSignal::default());
+        let stop = Arc::new(StopSignal {
+            manager_wake,
+            ..Default::default()
+        });
         let actions = package.manifest.actions.clone();
         let modern = package.manifest.runtime.is_some();
         let worker_state = Arc::clone(&state);
@@ -462,12 +545,16 @@ impl Session {
             .spawn(move || {
                 // The guarded entrypoint stays pinned through process exit. Hash it on this
                 // session's thread before any process can start or receive an invocation.
+                let checking = Instant::now();
                 if let Err(error) = package.verify_entrypoint() {
                     let mut snapshot = worker_state.lock().unwrap();
                     snapshot.entrypoint_rejected = true;
                     snapshot.set_phase(SessionPhase::Failed(error.to_string()));
                     end_active(&mut snapshot, ExecutionState::Interrupted);
                     return Ok(());
+                }
+                if instance.probe_from.is_none() && !instance.standby {
+                    Stage::EntrypointCheck.record(checking);
                 }
                 let result =
                     run_worker(&package, &instance, &receiver, &worker_state, &worker_stop);
@@ -500,6 +587,16 @@ impl Session {
         self.state.lock().unwrap().clone()
     }
 
+    // Only project data from this revision. No I/O, other locks, callbacks
+    // into the session or process polling while its state lock is held.
+    pub(crate) fn inspect<T>(&self, read: impl FnOnce(&SessionSnapshot) -> T) -> T {
+        read(&self.state.lock().unwrap())
+    }
+
+    pub(crate) fn runtime_id(&self) -> String {
+        self.inspect(|s| s.runtime_id.clone())
+    }
+
     pub(crate) fn has_active_execution(&self) -> bool {
         self.state
             .lock()
@@ -507,6 +604,7 @@ impl Session {
             .executions
             .iter()
             .any(|entry| entry.state.active())
+            || self.stopping.clipboard.lock().unwrap().is_some()
     }
     pub(crate) fn queued_count(&self) -> usize {
         self.state
@@ -573,8 +671,16 @@ impl Session {
         read(&snapshot)
     }
 
+    // The queue and shared state are authoritative. Wakeups can coalesce.
+    fn wake_worker(&self) {
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
     pub(crate) fn request_stop(&self) {
         self.stopping.requested.store(true, Ordering::Release);
+        self.wake_worker();
     }
 
     pub(crate) fn request_force_stop(
@@ -816,7 +922,9 @@ impl Session {
         // All submissions use the manager's exclusive Session reference. Only the
         // IPC worker can advance existing executions while the database is busy.
         drop(snapshot);
+        let saving = Instant::now();
         let (receipt, result) = persist(action, &input)?;
+        Stage::TaskPersist.record(saving);
         let risk = matches!(action.risk.as_str(), "privileged" | "destructive").then(|| {
             self.stopping
                 .risk
@@ -830,6 +938,7 @@ impl Session {
         }
         self.requests
             .try_send(Invocation {
+                timing: CallTiming::queued(snapshot.ready_for_calls()),
                 origin,
                 foreground,
                 id: id.into(),
@@ -838,7 +947,11 @@ impl Session {
                 limit,
                 risk,
             })
-            .map_err(|_| "ACTION_UNAVAILABLE · 运行环境无法接受请求".to_owned())?;
+            .map_err(|error| {
+                let (mpsc::TrySendError::Full(request) | mpsc::TrySendError::Disconnected(request)) = error;
+                request.timing.retract();
+                "ACTION_UNAVAILABLE · 运行环境无法接受请求".to_owned()
+            })?;
         if policy == "safeReplace" {
             for e in snapshot
                 .executions
@@ -857,6 +970,8 @@ impl Session {
             },
             awaiting_feedback,
         );
+        drop(snapshot);
+        self.wake_worker();
         Ok(receipt)
     }
 
@@ -875,6 +990,33 @@ impl Session {
             },
             awaiting_feedback,
         );
+    }
+
+    /// Called under the dispatch policy lock, after a successful commit.
+    /// Mark every affected call in one snapshot, including Pending calls
+    /// that have left the queue but have not yet written an invocation.
+    pub(crate) fn revoke_action(&self, action: &str) {
+        if !find_action(&self.actions, action).is_some_and(|a| a.cancellation == "cooperative") {
+            return;
+        }
+        let mut snapshot = self.state.lock().unwrap();
+        let mut changed = false;
+        for entry in &mut snapshot.executions {
+            if entry.action_id == action
+                && matches!(
+                    entry.state,
+                    ExecutionState::Queued | ExecutionState::Pending | ExecutionState::Running
+                )
+            {
+                entry.request_cancellation(&self.stopping);
+                changed = true;
+            }
+        }
+        if changed {
+            snapshot.revision += 1;
+            drop(snapshot);
+            self.wake_worker();
+        }
     }
 
     pub(crate) fn cancel(&self, id: &str) -> Result<(), String> {
@@ -907,6 +1049,8 @@ impl Session {
         }
         e.request_cancellation(&self.stopping);
         snapshot.revision += 1;
+        drop(snapshot);
+        self.wake_worker();
         Ok(())
     }
 
@@ -917,37 +1061,17 @@ impl Session {
         );
     }
     pub(crate) fn take_public_calls(&self) -> Vec<PublicCall> {
-        self.stopping
-            .public_calls
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect()
+        TransferQueue::take(&self.stopping.public_calls, Stage::SessionToManager)
     }
     pub(crate) fn take_script_requests(&self) -> Vec<Message> {
-        self.stopping
-            .script_requests
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect()
+        TransferQueue::take(&self.stopping.script_requests, Stage::SessionToManager)
     }
 
     pub(crate) fn take_ai_requests(&self) -> Vec<Message> {
-        self.stopping
-            .ai_requests
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect()
+        TransferQueue::take(&self.stopping.ai_requests, Stage::SessionToManager)
     }
     pub(crate) fn take_queries(&self) -> Vec<(String, String)> {
-        self.stopping
-            .capability_queries
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect()
+        TransferQueue::take(&self.stopping.capability_queries, Stage::SessionToManager)
     }
     pub(crate) fn take_diagnostics(&self, limit: usize) -> Vec<(String, String, Option<String>)> {
         let mut queue = self.stopping.diagnostics.lock().unwrap();
@@ -958,25 +1082,24 @@ impl Session {
         self.stopping.process_exit.lock().unwrap().take()
     }
     pub(crate) fn reply_public(&self, reply: Message) {
-        self.stopping
-            .public_replies
-            .lock()
-            .unwrap()
-            .push_back(reply);
+        self.stopping.public_replies.lock().unwrap().enqueue(reply);
+        self.wake_worker();
     }
     pub(crate) fn send_ai_delta(&self, request_id: &str, text: String) -> bool {
         let mut replies = self.stopping.public_replies.lock().unwrap();
-        let incoming = Message::AiChatDelta {
-            request_id: request_id.into(),
-            text,
-        };
-        if merge_ai_delta(&mut replies, &incoming) {
+        // A merged delta retains the first chunk's place and enqueue time.
+        if merge_ai_delta(&mut replies.items, request_id, &text) {
             return true;
         }
         if replies.len() >= 32 {
             return false;
         }
-        replies.push_back(incoming);
+        replies.enqueue(Message::AiChatDelta {
+            request_id: request_id.into(),
+            text,
+        });
+        drop(replies);
+        self.wake_worker();
         true
     }
 
@@ -1097,6 +1220,7 @@ fn run_worker(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
+    let started = Instant::now();
     let prepared = Server::create(&pipe_name)
         .and_then(|pipe| spawn_plugin(package, identity, &pipe_name).map(|child| (pipe, child)));
     let (pipe, mut child) = match prepared {
@@ -1136,7 +1260,7 @@ fn run_worker(
     // All paths after spawn converge here. The validated RuntimePackage and the
     // Child handle remain owned until the process has actually stopped.
     let outcome = serve(
-        package, identity, &pipe, &mut child, requests, state, stopping,
+        package, identity, &pipe, &mut child, requests, state, stopping, started,
     );
     let closing = stop.load(Ordering::Acquire);
     let (phase_at_disconnect, can_send_stop) = {
@@ -1299,10 +1423,7 @@ fn spawn_plugin(
             "包入口不是绝对路径",
         ));
     }
-    let appearance = std::env::current_exe()?
-        .with_file_name("data")
-        .join("platform")
-        .join("appearance.json");
+    let appearance = crate::installation::appearance_file()?;
     let host_pid = process::id().to_string();
     let generation = identity.generation.to_string();
     let mut env = vec![
@@ -1337,7 +1458,12 @@ fn spawn_plugin(
     {
         env.push(("LESPORTAL_PLUGIN_HISTORY_DIR", history.as_os_str()));
     }
-    Child::spawn(exe, &env)
+    let spawning = Instant::now();
+    let child = Child::spawn(exe, &env)?;
+    if identity.probe_from.is_none() && !identity.standby {
+        Stage::SessionSpawn.record(spawning);
+    }
+    Ok(child)
 }
 
 fn end_active(snapshot: &mut SessionSnapshot, terminal: ExecutionState) {
@@ -1435,10 +1561,12 @@ fn serve(
     requests: &Receiver<Invocation>,
     state: &Shared,
     stopping: &StopSignal,
+    started: Instant,
 ) -> io::Result<()> {
     let manifest = &package.manifest;
     let stop = &stopping.requested;
-    let deadline = Instant::now() + HANDSHAKE;
+    let connecting = Instant::now();
+    let deadline = connecting + HANDSHAKE;
     while !pipe.connected_to(child.id())? {
         if stop.load(Ordering::Acquire) || child.try_wait()?.is_some() {
             return Ok(());
@@ -1451,6 +1579,11 @@ fn serve(
         }
         thread::sleep(POLL);
     }
+    let normal = identity.probe_from.is_none() && !identity.standby;
+    if normal {
+        Stage::PipeConnect.record(connecting);
+    }
+    let registering = Instant::now();
     let hello = Message::Hello {
         host_api: HOST_API.into(),
         features: FEATURES.iter().map(|s| (*s).into()).collect(),
@@ -1514,6 +1647,10 @@ fn serve(
         Ordering::Release,
     );
     state.lock().unwrap().set_phase(SessionPhase::Ready { pid });
+    if normal {
+        Stage::SessionStart.record(started);
+        Stage::SessionRegister.record(registering);
+    }
     host_log(format_args!(
         "event={} runtime_id={} plugin_pid={pid} actions={}",
         if identity.probe_from.is_some() || identity.standby {

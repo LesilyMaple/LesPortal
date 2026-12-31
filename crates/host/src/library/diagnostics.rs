@@ -188,11 +188,12 @@ mod tests {
             ("host", "error", "PLUGIN_EXIT_ERROR_0xC0000409")
         );
         library.diagnostics.host(id, "PLUGIN_READY");
+        library.state.writable = true;
+        library.state.packages = catalog.list().unwrap();
+        library.state.activity.filter = Some(id.into());
+        let target = library.state.history_clear_target().unwrap();
         library
-            .apply(
-                Command::Activity(ActivityCommand::Clear(id.into())),
-                &catalog,
-            )
+            .apply(Command::Activity(ActivityCommand::Clear(target)), &catalog)
             .unwrap();
         assert!(library.diagnostics.events.is_empty());
         assert!(

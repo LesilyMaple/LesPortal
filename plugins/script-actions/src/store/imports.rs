@@ -3,6 +3,7 @@ use crate::{
     exchange::{self, Attachment, Candidate, ExportItem},
     model::{Interpreter, Source},
 };
+use lesportal_ui::IconChoice;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -95,10 +96,7 @@ fn file_preview(file: &Attachment) -> String {
                 String::from_utf8_lossy(&sample[..e.valid_up_to()]).into_owned()
             }
             _ => {
-                return format!(
-                    "无法按 UTF-8 或带 BOM 的 UTF-16、UTF-32 预览。将原样导入 {} 字节。",
-                    bytes.len()
-                );
+                return format!("无法预览此文件，将原样导入 {} 字节。", bytes.len());
             }
         }
     };
@@ -217,6 +215,8 @@ impl Store {
                 && stored.is_some_and(|e| e.script.source == Source::File)
                 && origin.is_none_or(|o| o.managed.is_none());
             rows.push(ImportRow {
+                local_icon: stored.map(|e| self.icon(&e.id)).unwrap_or_default(),
+                package_icon: c.icon.clone(),
                 can_adopt_attachment,
                 incoming: c.script.clone(),
                 proposed,
@@ -272,9 +272,10 @@ impl Store {
                         ImportDisposition::Update | ImportDisposition::Copy
                     )
                     | (ImportKind::Identical, ImportDisposition::Copy)
-            ) && !(row.kind == ImportKind::Identical
-                && row.can_adopt_attachment
-                && op == ImportDisposition::Update)
+            ) && !(op == ImportDisposition::IconOnly && row.different_icon())
+                && !(row.kind == ImportKind::Identical
+                    && row.can_adopt_attachment
+                    && op == ImportDisposition::Update)
             {
                 return Err(io::Error::other("本行导入操作不适用，请重新预览。"));
             }
@@ -283,6 +284,14 @@ impl Store {
                 != row.existing.as_ref().map(|e| (&e.id, e.revision))
             {
                 return Err(io::Error::other("预览中的动作已修改或删除，请重新预览。"));
+            }
+            if op == ImportDisposition::IconOnly {
+                let local = current.ok_or_else(|| io::Error::other("更新目标已不存在。"))?;
+                let id = &local.id;
+                self.stage_icon(&mut next, id, row.icon_change(&choice, &local.script))?;
+                summary.updated += 1;
+                summary.selected.get_or_insert_with(|| id.clone());
+                continue;
             }
             let (id, revision) = if op == ImportDisposition::Update {
                 let local = current.ok_or_else(|| io::Error::other("更新目标已不存在。"))?;
@@ -341,6 +350,7 @@ impl Store {
                 target_unset,
                 &approved_paths,
             );
+            self.stage_icon(&mut next, &id, row.icon_change(&choice, &script))?;
             let entry = Entry {
                 id: id.clone(),
                 revision,
@@ -476,7 +486,13 @@ impl Store {
             }
         }
         let source_id = origin.map_or(id, |o| o.portable_id.as_str()).to_owned();
+        let mut icon = self.icon(id);
+        if script.source != Source::Program {
+            icon.automatic = None;
+        }
         Ok(ExportItem {
+            icon: (icon.effective() != IconChoice::Default || !icon.style.is_default())
+                .then_some(icon),
             shell_unset: origin.is_some_and(|o| o.shell_unset),
             source_id,
             script,

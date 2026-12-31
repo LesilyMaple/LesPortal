@@ -217,25 +217,87 @@ impl<'a> ActionContext<'a> {
         if status == "sent" {
             return Ok(());
         }
+        Err(self
+            .foreground_error(
+                id,
+                format!("CHORD_{step}"),
+                system_code,
+                status == "cancelled",
+            )
+            .map_err(request_failed)?)
+    }
+
+    /// Toggle the topmost state of the external window captured by this invocation.
+    /// Returns the resulting state after Host reads it back from Windows.
+    pub fn toggle_foreground_topmost(&mut self) -> Result<bool, ActionError> {
+        let id = self
+            .execution
+            .ok_or(ActionError::new("TOPMOST_NO_EXECUTION"))?;
+        if !self.wire.feature(lesportal_protocol::FOREGROUND_TOPMOST) {
+            return Err(ActionError::new("TOPMOST_NOT_DECLARED"));
+        }
+        let request_failed = |_| ActionError::new("TOPMOST_REQUEST_FAILED");
+        self.wire
+            .send(Message::ForegroundTopmostRequest {
+                execution_id: id.to_owned(),
+            })
+            .map_err(request_failed)?;
+        let reply = self
+            .wire
+            .reply(|message| {
+                matches!(message,
+                    Message::ForegroundTopmostResult { execution_id, .. } if execution_id == id
+                )
+            })
+            .map_err(request_failed)?;
+        let Message::ForegroundTopmostResult {
+            status,
+            step,
+            system_code,
+            ..
+        } = reply
+        else {
+            unreachable!()
+        };
+        match status.as_str() {
+            "pinned" => Ok(true),
+            "unpinned" => Ok(false),
+            "failed" | "cancelled" => Err(self
+                .foreground_error(
+                    id,
+                    format!("TOPMOST_{step}"),
+                    system_code,
+                    status == "cancelled",
+                )
+                .map_err(request_failed)?),
+            _ => Err(ActionError::new("TOPMOST_INVALID_REPLY")),
+        }
+    }
+
+    fn foreground_error(
+        &mut self,
+        id: &str,
+        code: String,
+        system_code: Option<u32>,
+        cancelled: bool,
+    ) -> io::Result<ActionError> {
         // Only Host operation names and numeric Win32 errors enter local diagnostics.
         if self.wire.feature("diagnostics.events") {
             let mut report = |code: String| {
-                self.wire
-                    .send(Message::Diagnostic {
-                        execution_id: Some(id.to_owned()),
-                        level: "warn".into(),
-                        code,
-                    })
-                    .map_err(request_failed)
+                self.wire.send(Message::Diagnostic {
+                    execution_id: Some(id.to_owned()),
+                    level: "warn".into(),
+                    code,
+                })
             };
-            report(format!("CHORD_{step}"))?;
+            report(code.clone())?;
             if let Some(code) = system_code {
                 report(format!("WIN32_{code:08X}"))?;
             }
         }
-        self.cancelled = status == "cancelled";
-        Err(ActionError {
-            code: Cow::Owned(format!("CHORD_{step}")),
+        self.cancelled = cancelled;
+        Ok(ActionError {
+            code: Cow::Owned(code),
             execution_id: Some(id.to_owned()),
         })
     }
@@ -318,7 +380,7 @@ impl<'a> ActionContext<'a> {
 }
 
 pub fn serve(bytes: &[u8], mut plugin: impl Plugin) -> io::Result<()> {
-    let manifest = Manifest::parse(bytes)?;
+    let manifest = Manifest::parse_embedded(bytes)?;
     let host = env_value("LESPORTAL_HOST_PID")?
         .parse()
         .map_err(|_| invalid("Host PID 无效"))?;

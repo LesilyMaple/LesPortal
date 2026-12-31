@@ -1,8 +1,7 @@
 #![windows_subsystem = "windows"]
 
-mod diagnostics;
 mod exchange;
-use lesportal_script_actions::{filenames, interpreters, local_path, model, ui};
+use lesportal_script_editor::{diagnostics, filenames, interpreters, local_path, model, ui};
 mod runner;
 mod session;
 mod store;

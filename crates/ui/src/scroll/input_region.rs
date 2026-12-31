@@ -1,18 +1,21 @@
 use std::panic::Location;
 
 use gpui_kit::{
-    AnyElement, App, Axis, Bounds, DispatchPhase, Element, ElementId, Entity, GlobalElementId,
-    HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId, MouseDownEvent, Pixels,
-    ScrollEvent, Window,
+    Along, AnyElement, App, Axis, Bounds, DispatchPhase, Element, ElementId, Entity,
+    GlobalElementId, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId,
+    MouseDownEvent, Pixels, ScrollEvent, Window,
 };
 
-use super::{WheelState, container::MountedViewport};
+use super::{
+    WheelState,
+    container::{MountedViewport, ThumbStyle},
+};
 
 pub(super) struct InputRegion {
     id: ElementId,
     axis: Axis,
     map_vertical: bool,
-    show_scrollbar: bool,
+    scrollbar: Option<ThumbStyle>,
     viewport: Entity<MountedViewport>,
     child: AnyElement,
 }
@@ -22,7 +25,7 @@ impl InputRegion {
         id: ElementId,
         axis: Axis,
         map_vertical: bool,
-        show_scrollbar: bool,
+        scrollbar: Option<ThumbStyle>,
         viewport: Entity<MountedViewport>,
         child: AnyElement,
     ) -> Self {
@@ -30,18 +33,10 @@ impl InputRegion {
             id,
             axis,
             map_vertical,
-            show_scrollbar,
+            scrollbar,
             viewport,
             child,
         }
-    }
-}
-
-impl IntoElement for InputRegion {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -64,6 +59,7 @@ impl Element for InputRegion {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        crate::design::runtime::check_window_rem(window, cx);
         (self.child.request_layout(window, cx), ())
     }
 
@@ -78,13 +74,23 @@ impl Element for InputRegion {
     ) -> Self::PrepaintState {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.child.prepaint(window, cx);
-        // Lay out the overlay against the finished viewport. The child keeps its own
-        // flex sizing, scroll origin, and (for virtual lists) measured content extent.
-        let scrollbar = self.show_scrollbar.then(|| {
+        self.viewport.read(cx).observe_uniform_height(window, cx);
+        // Single-axis lists reserve the rail inside their own padding.
+        // Canvases reserve both rails outside. Extend only across the
+        // scrolling direction so the two tracks never share a hit target.
+        let scrollbar = self.scrollbar.map(|style| {
+            let mut bounds = bounds;
+            if matches!(style, ThumbStyle::Canvas) {
+                let gutter = crate::design::SCROLL_GUTTER.pixels();
+                match self.axis {
+                    Axis::Vertical => bounds.size.width += gutter,
+                    Axis::Horizontal => bounds.size.height += gutter,
+                }
+            }
             let mut bar = self
                 .viewport
                 .read(cx)
-                .scrollbar(self.axis, cx)
+                .scrollbar(self.axis, bounds.size.along(self.axis), style, window, cx)
                 .id(ElementId::View(self.viewport.entity_id()))
                 .viewport_bounds(bounds)
                 .into_any_element();

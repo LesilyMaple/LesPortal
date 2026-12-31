@@ -20,6 +20,39 @@ struct ScriptConfirmation {
     manager: String,
 }
 
+impl LibraryState {
+    // Only references actually deleted by the transaction are affected.
+    // A wheel slot keeps its original target even after the script is gone.
+    fn forget_script_references(&mut self, removed: &BTreeSet<String>) {
+        if removed.is_empty() {
+            return;
+        }
+        let gone = |target: &TargetId| {
+            target.is_script()
+                && target
+                    .config
+                    .as_ref()
+                    .is_some_and(|id| removed.contains(id))
+        };
+        if self.favorites.iter().any(gone) {
+            Arc::make_mut(&mut self.favorites).retain(|target| !gone(target));
+        }
+        if self.entrypoint_preferences.keys().any(gone) {
+            Arc::make_mut(&mut self.entrypoint_preferences).retain(|target, _| !gone(target));
+        }
+        let mut bindings = self.activity.bindings.as_ref().clone();
+        bindings.retain(|binding| {
+            binding.plugin != SCRIPT_PLUGIN
+                || binding.action != SCRIPT_RUN
+                || !binding
+                    .config
+                    .as_ref()
+                    .is_some_and(|id| removed.contains(id))
+        });
+        self.activity.set_bindings(bindings);
+    }
+}
+
 impl Library {
     pub(super) fn request_saved_script(
         &mut self,
@@ -67,14 +100,10 @@ impl Library {
 
     fn script_manager_open(&self, runtime: &str, manager: &str) -> bool {
         self.live.get(SCRIPT_PLUGIN).is_some_and(|s| {
-            let snap = s.snapshot();
-            snap.runtime_id == runtime
-                && snap.ready_for_calls()
-                && snap.executions.iter().any(|e| {
-                    e.id == manager
-                        && e.action_id == SCRIPT_MANAGE
-                        && e.state == ExecutionState::Running
-                })
+            s.inspect(|snap| {
+                snap.ready_for_runtime(runtime)
+                    && snap.running_action(manager) == Some(SCRIPT_MANAGE)
+            })
         })
     }
 
@@ -109,7 +138,7 @@ impl Library {
         }
         let route = self.runtime.scripts.confirmation.take().unwrap();
         if let Some(session) = self.live.get(SCRIPT_PLUGIN)
-            && session.snapshot().runtime_id == route.runtime
+            && session.inspect(|s| s.runtime_id == route.runtime)
         {
             let (status, execution_id, error) = match result {
                 Ok(PanelReceipt::Submitted(id)) => ("submitted", Some(id.clone()), None),
@@ -124,18 +153,68 @@ impl Library {
         }
     }
 
+    fn script_icon_snapshot(&self) -> Option<lesportal_ui::ScriptIconSnapshot> {
+        let package = self.state.packages.iter().find(|p| {
+            p.manifest.plugin_id == SCRIPT_PLUGIN && p.enabled && p.manifest.supports_script_icons()
+        })?;
+        let styled = package.manifest.supports_script_icon_style();
+        let mut parent = lesportal_ui::IconAppearance::default();
+        let icons = self
+            .state
+            .icons
+            .iter()
+            .filter_map(|(target, icon)| {
+                if target.plugin != SCRIPT_PLUGIN || target.action != SCRIPT_RUN {
+                    return None;
+                }
+                let Some(id) = &target.config else {
+                    if styled {
+                        parent = icon.manual();
+                    }
+                    return None;
+                };
+                // The plugin already has the source type. Keep this Host hint
+                // out of before/after comparisons and out of 1.5.0's wire schema.
+                let mut item = icon.clone();
+                item.source_icon = None;
+                if !styled {
+                    item.style = Default::default();
+                }
+                (item != lesportal_ui::ScriptIcon::default()).then(|| (id.clone(), item))
+            })
+            .collect();
+        Some(lesportal_ui::ScriptIconSnapshot {
+            parent,
+            icons,
+            history: (*self.state.icon_history).clone(),
+        })
+    }
+
+    pub(crate) fn push_script_icons(&self) {
+        if let Some(session) = self.live.get(SCRIPT_PLUGIN)
+            && session.inspect(SessionSnapshot::ready_for_calls)
+            && let Some(snapshot) = self.script_icon_snapshot()
+            && session.send_script_icons(snapshot, None).is_err()
+        {
+            crate::platform_log::record("SCRIPT_ICON_SNAPSHOT", None, None);
+        }
+    }
+
     fn sync_script_index(
         &mut self,
         catalog: &Catalog,
         items: &[ScriptCatalogItem],
-        request_id: &str,
+        update: Option<crate::catalog::ScriptIconEdits>,
     ) -> Result<(), String> {
         let package = self
             .state
             .packages
-            .iter()
+            .iter_mut()
             .find(|p| p.manifest.plugin_id == SCRIPT_PLUGIN && p.enabled)
-            .ok_or("SCRIPT_CATALOG_UNAVAILABLE")?;
+            .ok_or_else(|| {
+                crate::platform_log::record("script_catalog_unavailable", None, None);
+                "SCRIPT_CATALOG_UNAVAILABLE"
+            })?;
         // A send already in progress finishes under its original revision. Once
         // the replacement index commits, queued requests for that revision lose
         // the permission, even if the plugin still has an old execution ID.
@@ -151,25 +230,37 @@ impl Library {
                 superseded.push(grant.current.lock().unwrap());
             }
         }
-        catalog.sync_script_configs(package, items).map_err(|error| {
-            let os_code = error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error);
-            let sqlite = error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error())
-                .map(|e| e.extended_code);
-            host_log(format_args!("event=script_catalog_failed request_id={request_id} step=sync_index system_code={os_code:?} sqlite_code={sqlite:?}"));
-            error.to_string()
-        })?;
+        let commit = catalog
+            .sync_script_catalog(package, items, update)
+            .map_err(|error| error.to_string())?;
         for mut valid in superseded {
             *valid = false;
         }
-        // Publish the same committed snapshot to the three existing trigger surfaces.
-        let packages = catalog.list()?;
-        let favorites = catalog.favorites().map_err(|e| e.to_string())?;
-        let entrypoints = catalog.entrypoint_preferences().map_err(|e| e.to_string())?;
-        let bindings = catalog.bindings().map_err(|e| e.to_string())?;
-        self.state.packages = packages;
-        self.state.favorites = Arc::new(favorites);
-        self.state.entrypoint_preferences = Arc::new(entrypoints);
-        self.state.activity.set_bindings(bindings);
+        let crate::catalog::ScriptCatalogCommit {
+            configs,
+            removed,
+            icons,
+            history,
+        } = commit;
+        configs.apply_to(package);
+        self.state.forget_script_references(&removed);
+        let named = |target: &TargetId| target.is_script() && target.config.is_some();
+        if self
+            .state
+            .icons
+            .iter()
+            .filter(|(target, _)| named(target))
+            .ne(icons.iter())
+        {
+            let current = Arc::make_mut(&mut self.state.icons);
+            current.retain(|target, _| !named(target));
+            current.extend(icons);
+        }
+        if let Some(history) = history
+            && history != *self.state.icon_history
+        {
+            self.state.icon_history = Arc::new(history);
+        }
         Ok(())
     }
 
@@ -219,7 +310,7 @@ impl Library {
         if requests.is_empty() {
             return changed;
         }
-        let runtime = session.snapshot().runtime_id;
+        let runtime = session.runtime_id();
         for message in requests {
             if let Message::ScriptEditorSavedRun {
                 owner,
@@ -245,14 +336,29 @@ impl Library {
                 && self
                     .live
                     .get(SCRIPT_PLUGIN)
-                    .is_some_and(|s| s.snapshot().ready_for_calls());
+                    .is_some_and(|s| s.inspect(SessionSnapshot::ready_for_calls));
             let (request_id, result) = match message {
                 Message::ScriptCatalogSync { request_id, items } => {
-                    let r = if available {
-                        self.sync_script_index(catalog, &items, &request_id)
-                            .map(|_| ("synced", None))
-                    } else {
-                        Err("SCRIPT_CATALOG_UNAVAILABLE".into())
+                    let update = self
+                        .live
+                        .get(SCRIPT_PLUGIN)
+                        .map_or(Ok(None), |s| s.take_icon_update(&request_id));
+                    let r = match update {
+                        _ if !available => {
+                            crate::platform_log::record("script_catalog_unavailable", None, None);
+                            Err("SCRIPT_CATALOG_UNAVAILABLE".into())
+                        }
+                        Err(code) => {
+                            crate::platform_log::record(
+                                "script_history_base_unavailable",
+                                None,
+                                None,
+                            );
+                            Err(code.into())
+                        }
+                        Ok(update) => self
+                            .sync_script_index(catalog, &items, update)
+                            .map(|_| ("synced", None)),
                     };
                     (request_id, r)
                 }
@@ -298,33 +404,44 @@ impl Library {
             let (status, execution_id, error) = match result {
                 Ok((status, id)) => (status, id, None),
                 Err(error) => {
-                    let step = if manager.is_some() {
-                        "submit_script"
-                    } else {
-                        "publish_catalog"
-                    };
-                    let code = error
-                        .split_whitespace()
-                        .next()
-                        .filter(|s| {
-                            s.len() <= 64 && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
-                        })
-                        .unwrap_or("SCRIPT_REQUEST_FAILED");
-                    host_log(format_args!(
-                        "event=script_request_failed request_id={request_id} management_execution_id={manager:?} step={step} code={code}"
-                    ));
+                    if manager.is_some() {
+                        crate::platform_log::record_failure("submit_script", &error);
+                    }
                     self.diagnostics
                         .host(SCRIPT_PLUGIN, "SCRIPT_REQUEST_FAILED");
                     ("failed", None, Some(error))
                 }
             };
             if let Some(session) = self.live.get(SCRIPT_PLUGIN) {
-                session.reply_public(Message::ScriptHostResult {
-                    request_id,
+                let reply = Message::ScriptHostResult {
+                    request_id: request_id.clone(),
                     status: status.into(),
                     execution_id,
                     error,
-                });
+                };
+                if manager.is_none()
+                    && available
+                    && let Some(snapshot) = self.script_icon_snapshot()
+                {
+                    if let Err(error) = session.send_script_icons(snapshot, Some(reply)) {
+                        // A failed transfer does not undo a committed index. Never
+                        // acknowledge "synced" before the snapshot is delivered.
+                        let step = if status == "synced" {
+                            "script_catalog_committed_icon_delivery"
+                        } else {
+                            "script_catalog_rejected_icon_delivery"
+                        };
+                        crate::platform_log::record(step, None, error.raw_os_error());
+                        session.reply_public(Message::ScriptHostResult {
+                            request_id,
+                            status: "failed".into(),
+                            execution_id: None,
+                            error: Some("SCRIPT_ICON_TRANSFER_FAILED".into()),
+                        });
+                    }
+                } else {
+                    session.reply_public(reply);
+                }
             }
             changed = true;
         }

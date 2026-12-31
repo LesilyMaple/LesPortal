@@ -22,6 +22,7 @@ fn import_file(
     let filename = original.file_name().unwrap().to_str().unwrap();
     let plan = store.plan_import(vec![Candidate {
         source_id: Some(source.to_owned()),
+        icon: None,
         shell_unset: false,
         script: Script {
             name: filename.into(),
@@ -133,6 +134,8 @@ fn referenced_modified_external_and_unregistered_files_are_preserved() -> io::Re
             ..Script::default()
         },
         false,
+        None,
+        None,
         None,
     )?;
     let edited = import_file(

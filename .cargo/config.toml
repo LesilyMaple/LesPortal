@@ -1,0 +1,2 @@
+[build]
+rustc-workspace-wrapper = ".cargo/lesportal-ui-driver.exe"

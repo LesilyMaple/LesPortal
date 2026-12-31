@@ -6,6 +6,7 @@ mod native;
 
 use crate::model::Script;
 use lesportal_protocol::MAX_SCRIPT_ITEMS;
+use lesportal_ui::{MAX_ICON_BYTES, ScriptIcon};
 use std::os::windows::fs::OpenOptionsExt;
 use std::{
     collections::HashSet,
@@ -33,6 +34,7 @@ pub struct Attachment {
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub source_id: Option<String>,
+    pub icon: Option<ScriptIcon>,
     pub shell_unset: bool,
     pub script: Script,
     pub attachment: Option<Attachment>,
@@ -41,6 +43,7 @@ pub struct Candidate {
 #[derive(Clone, Debug)]
 pub struct ExportItem {
     pub source_id: String,
+    pub icon: Option<ScriptIcon>,
     pub shell_unset: bool,
     pub script: Script,
     pub attachment: Option<Attachment>,

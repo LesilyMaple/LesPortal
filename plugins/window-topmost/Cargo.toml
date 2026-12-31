@@ -1,0 +1,14 @@
+[package]
+build = "../../crates/ui-lint/build/check.rs"
+name = "lesportal-window-topmost"
+version = "1.0.2"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+lesportal-ui-lint = { path = "../../crates/ui-lint" }
+
+[dependencies]
+lesportal-sdk-runtime = { path = "../../sdk/runtime" }
+serde_json = "=1.0.154"

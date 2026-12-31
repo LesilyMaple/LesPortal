@@ -1,11 +1,12 @@
 use super::{
-    context,
+    BLOCKED_GENERATION, blacklist, context,
     geometry::{Geometry, Point, dip},
     replay::Endpoint,
 };
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::null_mut,
+    sync::atomic::Ordering,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -15,7 +16,7 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
-fn integrity(process: HANDLE) -> Option<u32> {
+pub(super) fn integrity(process: HANDLE) -> Option<u32> {
     unsafe {
         let mut token = null_mut();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
@@ -63,7 +64,7 @@ pub(super) struct TargetError {
 }
 
 impl TargetError {
-    fn failure(stage: &'static str) -> Self {
+    pub(super) fn failure(stage: &'static str) -> Self {
         Self {
             stage,
             win32: None,
@@ -122,16 +123,21 @@ fn window_pid(hwnd: HWND) -> Option<u32> {
     (unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } != 0).then_some(pid)
 }
 
-fn permitted_process(pid: u32, ceiling: u32) -> Result<OwnedHandle, String> {
+fn permitted_process(pid: u32, ceiling: u32) -> Result<OwnedHandle, TargetError> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
-        return Err(lesportal_ui::zh!("wheel.runtime.noRights").into());
+        return Err(TargetError::os("wheel_passthrough_process"));
     }
     let handle = unsafe { OwnedHandle::from_raw_handle(process) };
     if !integrity(process).is_some_and(|level| level <= ceiling) {
-        return Err(lesportal_ui::zh!("wheel.runtime.privileged").into());
+        return Err(TargetError::failure("wheel_passthrough_integrity"));
     }
     Ok(handle)
+}
+
+pub(in crate::desktop) fn copy_allowed(window: usize, pid: u32) -> bool {
+    !display_protected(window as HWND)
+        && host_integrity().is_some_and(|level| permitted_process(pid, level).is_ok())
 }
 
 fn display_protected(root: HWND) -> bool {
@@ -142,21 +148,24 @@ fn display_protected(root: HWND) -> bool {
 pub(super) struct Target {
     pub pid: u32,
     pub application: String,
+    pub(super) shell: Option<crate::desktop::file_preview::Focus>,
+    blocked_generation: usize,
     receiver: MouseRecipient,
     root_process: OwnedHandle,
     child_process: Option<OwnedHandle>,
     capture_hit: Option<HitSurface>,
     ceiling: u32,
+    pub(super) assisted: bool,
 }
 
 // An open menu can own capture while the pointer is over an unrelated
 // application. Keep the exact surface hit at DOWN and pin its additional PIDs.
 struct HitSurface {
     receiver: MouseRecipient,
+    application: Option<String>,
     _processes: Vec<OwnedHandle>,
 }
 impl Target {
-    #[cfg(test)]
     pub(super) fn receiver(&self) -> MouseRecipient {
         self.receiver
     }
@@ -165,11 +174,29 @@ impl Target {
         self.receiver.root as HWND
     }
 
-    pub fn at(p: Point, ceiling: u32, trace_id: usize) -> Result<Self, String> {
+    pub(super) fn blacklisted(&self) -> bool {
+        self.blacklisted_during(None)
+    }
+
+    pub(super) fn blacklisted_during(&self, relay: Option<&super::Relay>) -> bool {
+        let canvas = relay
+            .filter(|r| r.live() && r.native.get().is_some())
+            .and_then(|r| r.hwnd.get().copied());
+        self.blocked_generation != BLOCKED_GENERATION.load(Ordering::Acquire)
+            || blacklist::wheel_blocked_during(Some(self.pid), canvas)
+            || blacklist::blocks_wheel_for(&self.application)
+            || self
+                .capture_hit
+                .as_ref()
+                .and_then(|hit| hit.application.as_deref())
+                .is_some_and(blacklist::blocks_wheel_for)
+    }
+
+    pub fn at(p: Point, ceiling: u32, trace_id: usize) -> Result<Self, TargetError> {
         let capture = Self::capture_window();
         let hit = Self::window_at(p);
         let receiver = MouseRecipient::from_window(capture.unwrap_or(hit))
-            .ok_or(lesportal_ui::zh!("wheel.runtime.noTarget"))?;
+            .ok_or_else(|| TargetError::failure("wheel_passthrough_no_target"))?;
         let mut target = Self::pin(receiver, ceiling, trace_id)?;
         if capture.is_some_and(|window| window != hit)
             && let Some(under_pointer) = MouseRecipient::from_window(hit)
@@ -179,7 +206,22 @@ impl Target {
         Ok(target)
     }
 
-    fn pin(receiver: MouseRecipient, ceiling: u32, trace_id: usize) -> Result<Self, String> {
+    // The helper and Host independently pin the same foreground surface. Never
+    // extend the normal hook's ceiling, or admit a menu capturing another window.
+    pub(super) fn assisted_at(p: Point) -> Result<Self, TargetError> {
+        let mut target = Self::at(p, 0x3000, 0)?;
+        if target.hwnd() != unsafe { GetForegroundWindow() }
+            || Self::window_at(p) != target.receiver.child as HWND
+            || integrity(target.root_process.as_raw_handle()) != Some(0x3000)
+        {
+            return Err(TargetError::failure("wheel_helper_target_changed"));
+        }
+        target.assisted = true;
+        Ok(target)
+    }
+
+    fn pin(receiver: MouseRecipient, ceiling: u32, trace_id: usize) -> Result<Self, TargetError> {
+        let blocked_generation = BLOCKED_GENERATION.load(Ordering::Acquire);
         super::timing::mark(trace_id, "press_window_found");
         let root_process = permitted_process(receiver.root_pid, ceiling)?;
         // A hosted child can belong to another process. Pin each distinct process
@@ -189,22 +231,25 @@ impl Target {
             .transpose()?;
         super::timing::mark(trace_id, "press_integrity_checked");
         if display_protected(receiver.root as HWND) {
-            return Err(lesportal_ui::zh!("wheel.runtime.protected").into());
+            return Err(TargetError::failure("wheel_passthrough_protected"));
         }
         super::timing::mark(trace_id, "press_affinity_checked");
         let application = context::process_name_from_handle(root_process.as_raw_handle())
-            .ok_or(lesportal_ui::zh!("wheel.runtime.unknownApp"))?;
+            .ok_or_else(|| TargetError::failure("wheel_passthrough_unknown_app"))?;
         let target = Self {
             pid: receiver.root_pid,
             application,
+            shell: None,
+            blocked_generation,
             receiver,
             root_process,
             child_process,
             capture_hit: None,
             ceiling,
+            assisted: false,
         };
         if !target.same_recipient() {
-            return Err(lesportal_ui::zh!("wheel.runtime.noTarget").into());
+            return Err(TargetError::failure("wheel_passthrough_target_changed"));
         }
         Ok(target)
     }
@@ -214,9 +259,16 @@ impl Target {
         }
         let pinned = |pid| pid == self.receiver.root_pid || pid == self.receiver.child_pid;
         let mut processes = Vec::new();
-        if !pinned(hit.root_pid) {
-            processes.push(permitted_process(hit.root_pid, self.ceiling).ok()?);
-        }
+        let application = if hit.root_pid == self.pid {
+            None
+        } else if hit.root_pid == self.receiver.child_pid {
+            context::process_name_from_handle(self.child_process.as_ref()?.as_raw_handle())
+        } else {
+            let process = permitted_process(hit.root_pid, self.ceiling).ok()?;
+            let name = context::process_name_from_handle(process.as_raw_handle());
+            processes.push(process);
+            name
+        };
         if hit.child_pid != hit.root_pid && !pinned(hit.child_pid) {
             processes.push(permitted_process(hit.child_pid, self.ceiling).ok()?);
         }
@@ -225,6 +277,7 @@ impl Target {
         }
         Some(HitSurface {
             receiver: hit,
+            application,
             _processes: processes,
         })
     }
@@ -240,6 +293,39 @@ impl Target {
         }
     }
 
+    // Do not leak a right-button release to an active menu or capturing app.
+    pub(super) fn check_canvas_hit(p: Point, canvas: usize) -> Result<(), &'static str> {
+        let hwnd = canvas as HWND;
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if GetGUIThreadInfo(0, &mut info) == 0 {
+                return Err("gui_unavailable");
+            }
+            if !info.hwndCapture.is_null() {
+                return Err("mouse_capture");
+            }
+            if !info.hwndMenuOwner.is_null() {
+                return Err("active_menu");
+            }
+            if IsWindowVisible(hwnd) == 0 {
+                return Err("canvas_hidden");
+            }
+            if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0 {
+                return Err("canvas_transparent");
+            }
+            if window_pid(hwnd) != Some(std::process::id()) {
+                return Err("canvas_owner");
+            }
+            if Self::window_at(p) != hwnd {
+                return Err("canvas_miss");
+            }
+        }
+        Ok(())
+    }
+
     fn window_at(p: Point) -> HWND {
         unsafe { WindowFromPoint(POINT { x: p.0, y: p.1 }) }
     }
@@ -251,6 +337,7 @@ impl Target {
             integrity(handle.as_raw_handle()).is_some_and(|level| level <= self.ceiling)
         };
         window_pid(self.hwnd()) == Some(self.pid)
+            && (!self.assisted || self.hwnd() == unsafe { GetForegroundWindow() })
             && !display_protected(self.hwnd())
             && permitted(&self.root_process)
             && self.child_process.as_ref().is_none_or(permitted)
@@ -473,22 +560,49 @@ pub(super) fn screen(p: Point, custom: Option<u16>, probe: HWND) -> Option<(Geom
     }
 }
 
-/// Desktop and folder windows share Explorer's PID with its notification area.
-/// Unknown Shell surfaces still need the exact icon rectangle (including overflow).
-pub(super) fn tray_surface(root: HWND, pid: u32) -> bool {
-    unsafe {
-        let shell = GetShellWindow();
-        let mut shell_pid = 0;
-        if root == shell || GetWindowThreadProcessId(shell, &mut shell_pid) == 0 || pid != shell_pid
-        {
-            return false;
+pub(super) enum ShellSurface {
+    Application,
+    Desktop,
+    Taskbar,
+    OtherShell,
+}
+
+impl ShellSurface {
+    pub(super) fn scene(&self) -> Option<&'static str> {
+        use crate::catalog::wheel::{DESKTOP_SCENE, TASKBAR_SCENE};
+        match self {
+            Self::Desktop => Some(DESKTOP_SCENE),
+            Self::Taskbar => Some(TASKBAR_SCENE),
+            _ => None,
         }
-        let mut class = [0u16; 64];
-        let len = GetClassNameW(root, class.as_mut_ptr(), class.len() as i32);
-        let class = &class[..len as usize];
-        !["Progman", "WorkerW", "CabinetWClass", "ExploreWClass"]
-            .iter()
-            .any(|name| class.iter().copied().eq(name.encode_utf16()))
+    }
+
+    // Unknown Shell surfaces can host an overflow icon. The existing tray
+    // policy still checks the actual icon rectangle before taking input.
+    pub(super) fn may_contain_tray(&self) -> bool {
+        matches!(self, Self::Taskbar | Self::OtherShell)
+    }
+}
+
+pub(super) fn shell_surface(root: HWND, pid: u32) -> ShellSurface {
+    let shell = unsafe { GetShellWindow() };
+    if shell.is_null() || window_pid(shell) != Some(pid) {
+        return ShellSurface::Application;
+    }
+    if root == shell {
+        return ShellSurface::Desktop;
+    }
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(root, class.as_mut_ptr(), class.len() as i32) };
+    let is = |s: &str| class[..len as usize].iter().copied().eq(s.encode_utf16());
+    if is("Shell_TrayWnd") || is("Shell_SecondaryTrayWnd") {
+        ShellSurface::Taskbar
+    } else if is("Progman") || is("WorkerW") {
+        ShellSurface::Desktop
+    } else if is("CabinetWClass") || is("ExploreWClass") {
+        ShellSurface::Application
+    } else {
+        ShellSurface::OtherShell
     }
 }
 

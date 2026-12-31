@@ -27,7 +27,7 @@ impl Gate {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SelectionPermit(Arc<Gate>);
 
 impl SelectionPermit {

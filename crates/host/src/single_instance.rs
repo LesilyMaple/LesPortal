@@ -21,12 +21,14 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::{BOOL, PCWSTR, w};
 
+use crate::installation::Edition;
+
 const WINDOW_PROPERTY: PCWSTR = w!("LesPortal.Host.ActivationMessage");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Local names are scoped to the Windows session. Include the account SID so that
 // Run As users on the same desktop can each own their Host.
-fn instance_name() -> io::Result<Vec<u16>> {
+pub(crate) fn instance_name() -> io::Result<Vec<u16>> {
     let mut token = null_mut();
     unsafe {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -49,7 +51,12 @@ fn instance_name() -> io::Result<Vec<u16>> {
         let sid = (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         let bytes = std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize);
         let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok(format!(r"Local\LesPortal.Host.{suffix}")
+        let variant = if crate::installation::tracing_import() {
+            ".ImportTrace"
+        } else {
+            ""
+        };
+        Ok(format!(r"Local\LesPortal.Host.{suffix}{variant}")
             .encode_utf16()
             .chain(Some(0))
             .collect())
@@ -68,12 +75,29 @@ impl Drop for Primary {
     }
 }
 
-pub(crate) fn acquire_or_activate() -> io::Result<Option<Primary>> {
+pub(crate) fn acquire_or_activate(edition: Edition) -> io::Result<Option<Primary>> {
     let name = instance_name()?;
-    let message = unsafe { RegisterWindowMessageW(name.as_ptr()) };
-    if message == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    // All editions that own global shortcuts and the wheel share one mutex.
+    // Keep activation distinct so switching between Fast and the daily
+    // profile never opens the other library.
+    let register = |suffix: &str| -> io::Result<u32> {
+        let mut key = name[..name.len() - 1].to_vec();
+        key.extend(suffix.encode_utf16().chain(Some(0)));
+        let id = unsafe { RegisterWindowMessageW(key.as_ptr()) };
+        if id == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(id)
+    };
+    let portable = register("")?;
+    let debug = register(".DebugPortable")?;
+    let fast = register(".Fast")?;
+    let fast_profile = crate::installation::is_fast() && !crate::installation::tracing_import();
+    let message = match edition {
+        Edition::Portable if fast_profile => fast,
+        Edition::Portable => portable,
+        Edition::DebugPortable => debug,
+    };
     let raw = unsafe {
         CreateMutexExW(
             null(),
@@ -96,14 +120,23 @@ pub(crate) fn acquire_or_activate() -> io::Result<Option<Primary>> {
                     activation_message: message,
                 }));
             }
+            // An unattended restart must not bring an existing instance forward.
+            WAIT_TIMEOUT if crate::background_start() => return Ok(None),
             WAIT_TIMEOUT => {}
             _ => return Err(io::Error::last_os_error()),
         }
         let mut search = MainWindowSearch {
             message,
+            known_messages: [portable, debug, fast],
+            other_running: false,
             hwnd: null_mut(),
         };
         unsafe { EnumWindows(Some(find_main_window), ptr::from_mut(&mut search) as LPARAM) };
+        if search.other_running {
+            return Err(io::Error::other(lesportal_ui::zh!(
+                "host.instance.switchEdition"
+            )));
+        }
         if !search.hwnd.is_null() {
             match activate(search.hwnd, message) {
                 Ok(()) => return Ok(None),
@@ -125,19 +158,30 @@ pub(crate) fn acquire_or_activate() -> io::Result<Option<Primary>> {
 
 struct MainWindowSearch {
     message: u32,
+    known_messages: [u32; 3],
+    other_running: bool,
     hwnd: HWND,
 }
 
 unsafe extern "system" fn find_main_window(hwnd: HWND, data: LPARAM) -> BOOL {
     let search = unsafe { &mut *(data as *mut MainWindowSearch) };
-    if is_main_window(hwnd, search.message) {
+    let message = unsafe { GetPropW(hwnd, WINDOW_PROPERTY) } as usize;
+    if message == search.message as usize {
         search.hwnd = hwnd;
+        return 0;
+    }
+    if search
+        .known_messages
+        .iter()
+        .any(|&id| message == id as usize)
+    {
+        search.other_running = true;
         return 0;
     }
     1
 }
 
-fn is_main_window(hwnd: HWND, message: u32) -> bool {
+pub(crate) fn is_main_window(hwnd: HWND, message: u32) -> bool {
     unsafe { GetPropW(hwnd, WINDOW_PROPERTY) as usize == message as usize }
 }
 
@@ -166,7 +210,7 @@ fn activate(hwnd: HWND, message: u32) -> io::Result<()> {
     Err(io::Error::other(lesportal_ui::zh!("host.instance.noReply")))
 }
 
-pub(crate) fn attach(window: &gpui_kit::Window, message: u32) -> io::Result<()> {
+pub(crate) fn attach(window: &gpui_kit::Window, message: u32) -> io::Result<HWND> {
     let handle = HasWindowHandle::window_handle(window)
         .map_err(|error| io::Error::other(format!("无法读取 LesPortal 主窗口句柄：{error}")))?;
     let RawWindowHandle::Win32(native) = handle.as_raw() else {
@@ -183,7 +227,7 @@ pub(crate) fn attach(window: &gpui_kit::Window, message: u32) -> io::Result<()> 
             return Err(error);
         }
     }
-    Ok(())
+    Ok(hwnd)
 }
 
 unsafe extern "system" fn window_proc(

@@ -37,7 +37,7 @@ pub(super) struct Stamp {
 impl Stamp {
     pub(super) fn now() -> Self {
         Self {
-            sequence: SEQUENCE.load(Ordering::Acquire),
+            sequence: sequence(),
             time: unsafe { GetTickCount() },
         }
     }
@@ -50,6 +50,10 @@ pub(super) struct Event {
     stamp: Stamp,
 }
 impl Event {
+    pub(super) fn covers(self, earlier: Self) -> bool {
+        self.hwnd == earlier.hwnd && earlier.stamp.sequence <= self.stamp.sequence
+    }
+
     pub(super) fn follows(self, stamp: Stamp) -> bool {
         self.stamp.sequence > stamp.sequence && self.stamp.time.wrapping_sub(stamp.time) as i32 >= 0
     }
@@ -91,6 +95,10 @@ impl Drop for Observer {
         EVENTS.lock().unwrap().clear();
     }
 }
+pub(super) fn sequence() -> u64 {
+    SEQUENCE.load(Ordering::Acquire)
+}
+
 pub(super) fn installed() -> bool {
     INSTALLED.load(Ordering::Acquire)
 }
@@ -128,6 +136,8 @@ unsafe extern "system" fn changed(
         stamp: Stamp { sequence, time },
     });
     SEQUENCE.store(sequence, Ordering::Release);
+    drop(events);
+    crate::desktop::blacklist::notify(hwnd as usize);
 }
 
 pub(super) fn all_since(start: Stamp, mut allowed: impl FnMut(Event) -> bool) -> bool {
@@ -141,6 +151,20 @@ pub(super) fn all_since(start: Stamp, mut allowed: impl FnMut(Event) -> bool) ->
         .filter(|event| event.follows(start))
         .all(&mut allowed)
 }
+
+// A keyboard hook cannot wait for the WinEvent callback. If there is any
+// doubt about the original focus, pass the key through to the current app.
+pub(super) fn unchanged_at_key(start: Stamp, hwnd: usize, key_time: u32) -> bool {
+    let Ok(events) = EVENTS.try_lock() else {
+        return false;
+    };
+    key_time.wrapping_sub(start.time) <= MAX_AGE_MS
+        && retained(&events, start)
+        && events
+            .iter()
+            .all(|event| !event.follows(start) || event.hwnd == hwnd)
+}
+
 pub(super) fn observable(start: Stamp) -> bool {
     retained(&EVENTS.lock().unwrap(), start)
 }

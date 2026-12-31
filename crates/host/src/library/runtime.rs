@@ -1,4 +1,6 @@
 mod ai;
+mod recovery;
+pub(super) use recovery::RecoveryState;
 mod script_editor;
 mod scripts;
 #[cfg(test)]
@@ -6,7 +8,6 @@ mod tests;
 
 use super::*;
 use lesportal_protocol::Message;
-use std::{collections::VecDeque, time::Instant};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +27,7 @@ pub(crate) enum RuntimeCommand {
     ScriptEditorAction {
         owner: String,
         action: Value,
+        history_edit: Option<Box<lesportal_script_editor::IconHistoryDraft>>,
     },
     ScriptEditorRun {
         owner: String,
@@ -63,26 +65,6 @@ pub(crate) struct RuntimeState {
 }
 
 impl LibraryState {
-    pub(crate) fn runtime_discoverable(&self, id: &str) -> bool {
-        self.packages
-            .iter()
-            .find(|p| p.manifest.plugin_id == id)
-            .is_some_and(|p| self.package_discoverable(p))
-    }
-
-    pub(super) fn package_discoverable(&self, package: &InstalledPackage) -> bool {
-        let id = &package.manifest.plugin_id;
-        package.enabled
-            && package.pending_uninstall.is_none()
-            && !self.upgrade_blocks(id)
-            && !self.pending_disables.contains(id)
-            && !self.runtime.blocked.contains(id)
-            && match self.sessions.get(id) {
-                Some(session) => session.ready_for_calls(),
-                None => package.manifest.runtime.is_some(),
-            }
-    }
-
     pub(crate) fn task_force_target(&self, id: &str) -> Option<TaskForceTarget> {
         self.snapshot_force_target(id, self.sessions.get(id)?)
     }
@@ -141,62 +123,12 @@ struct Link {
 pub(super) struct Coordinator {
     ai: ai::Routes,
     scripts: scripts::ScriptRoutes,
-    attempts: BTreeMap<String, VecDeque<Instant>>,
-    recovery_retries: BTreeMap<String, RecoveryRetry>,
     links: Vec<Link>,
     // Only active calls need ancestry for child admission. Durable history is held by Catalog.
     ancestry: BTreeMap<String, (String, Vec<String>, bool)>,
 }
 
-struct RecoveryRetry {
-    generation: u64,
-    at: Instant,
-    pause: bool,
-}
-
-impl Coordinator {
-    pub(super) fn recovery_deadlines(&self) -> impl Iterator<Item = &Instant> {
-        self.recovery_retries.values().map(|retry| &retry.at)
-    }
-}
-
 impl Library {
-    pub(super) fn start_on_enable(&self, id: &str) -> bool {
-        !self.state.runtime.blocked.contains(id)
-            && self
-                .state
-                .packages
-                .iter()
-                .find(|p| p.manifest.plugin_id == id)
-                .is_some_and(|p| {
-                    p.manifest.runtime.is_none()
-                        || self
-                            .state
-                            .runtime
-                            .choices
-                            .get(&(id.into(), "background".into()))
-                            .is_some_and(|v| v == "true")
-                })
-    }
-    pub(super) fn reset_runtime_failures(
-        &mut self,
-        catalog: &Catalog,
-        id: &str,
-    ) -> Result<(), String> {
-        if self.state.runtime.blocked.contains(id) {
-            catalog.set_runtime_choice(id, "recoveryPaused", "false")?;
-            self.state
-                .runtime
-                .choices
-                .remove(&(id.into(), "recoveryPaused".into()));
-        }
-        self.runtime.attempts.remove(id);
-        self.runtime.recovery_retries.remove(id);
-        self.state.runtime.blocked.remove(id);
-        self.state.issues.remove(id);
-        self.state.runtime.force_review.remove(id);
-        Ok(())
-    }
     pub(super) fn invoke_runtime(
         &mut self,
         catalog: &Catalog,
@@ -206,11 +138,6 @@ impl Library {
         config: Option<&str>,
         windows: crate::desktop::WindowTargets,
     ) -> Result<String, String> {
-        if id == lesportal_protocol::AI_PROVIDER {
-            return Err(
-                "AI_CONNECTION_REQUIRED · 请从 AI 服务设置或已授权的 AI 动作发起调用。".into(),
-            );
-        }
         self.invoke_traced(catalog, id, action, input, None, config, windows)
     }
     pub(super) fn invoke_traced(
@@ -235,7 +162,7 @@ impl Library {
             let (pkg, def, saved) = self.state.resolve_target(&target)?;
             match crate::catalog::script_chord(&pkg.manifest, &def.action_id, saved)? {
                 Some(chord) => {
-                    if windows.chord.is_none() {
+                    if windows.foreground.is_none() {
                         return Err("NO_TRIGGER_TARGET · 请从目标应用重新触发。".into());
                     }
                     Some(crate::session::ScriptChordGrant {
@@ -249,22 +176,18 @@ impl Library {
         } else {
             None
         };
-        if self.state.upgrade_blocks(id)
-            || self.state.pending_disables.contains(id)
-            || self.state.pending_uninstalls.contains_key(id)
-            || self.state.runtime.blocked.contains(id)
-        {
-            return Err("ACTION_UNAVAILABLE · 插件正在停止或需要手动恢复".into());
-        }
-        if let Some(reason) = self.state.action_dependency_issue(id, action) {
-            return Err(reason);
-        }
         let pkg = self
             .state
             .packages
             .iter()
             .find(|p| p.manifest.plugin_id == id && p.enabled && p.pending_uninstall.is_none())
             .ok_or("ACTION_UNAVAILABLE · 插件尚未启用")?;
+        if !self.state.accepts_runtime(pkg) {
+            return Err("ACTION_UNAVAILABLE · 插件正在停止或需要手动恢复".into());
+        }
+        if let Some(reason) = self.state.action_dependency_issue(id, action) {
+            return Err(reason);
+        }
         let def = pkg
             .manifest
             .actions
@@ -290,7 +213,7 @@ impl Library {
             return Err("DEPENDENCY_UNAVAILABLE · 跨插件调用链成环或过深".into());
         }
         path.push(id.into());
-        if self.awaiting_feedback.len() + self.state.activity.feedback.len() >= 256 {
+        if self.completion.at_capacity(&self.state.activity) {
             return Err("QUEUE_FULL · 前一批任务结果仍待交付，请稍后重试。".into());
         }
         let foreground = self
@@ -299,8 +222,20 @@ impl Library {
             .filter(|_| parent.is_none() && pkg.manifest.foreground_window(action).is_some())
             .cloned();
         let execution = Uuid::new_v4().to_string();
+        let (input, policy_bound) =
+            if id == file_unlocker::PLUGIN && action == file_unlocker::ACTION {
+                // A child invocation has no foreground source and cannot supply
+                // its own selection or authority to act on files and processes.
+                let grant = foreground.as_deref().and_then(|source| {
+                    file_unlocker::input(&self.state, def, &execution, source, &windows)
+                });
+                let bound = grant.is_some();
+                (grant.unwrap_or_else(|| serde_json::json!({})), bound)
+            } else {
+                (input, false)
+            };
         if let Some(source) = &foreground {
-            source.enroll(id, pkg.manifest.action_title(def), &execution);
+            source.enroll(id, &execution);
         }
         let root = parent
             .as_ref()
@@ -320,14 +255,15 @@ impl Library {
             &policy,
             individually_confirmed,
             crate::session::InvocationOrigin {
+                policy_bound,
                 foreground,
                 surface: self.entry_surface.clone(),
                 paste: windows.paste,
-                chord: windows.chord,
+                foreground_target: windows.foreground,
                 script_chord: script_chord.clone(),
             },
             queued,
-            &self.awaiting_feedback,
+            self.completion.pinned(),
             |definition, input| {
                 let receipt = catalog.record_submission(
                     &mut self.submission_db,
@@ -346,14 +282,15 @@ impl Library {
         let rowid = match result {
             Ok(receipt) => receipt,
             Err(error) => {
+                crate::performance::submit_rejected();
                 if persisted
                     && let Err(write_error) =
                         catalog.submission_failed(&mut self.submission_db, &execution)
                 {
                     // Keep the known non-dispatch in the session snapshot: the normal
                     // terminal-state writer retries it independently from the original command.
-                    session.record_dispatch_failure(&execution, action, &self.awaiting_feedback);
-                    self.awaiting_feedback.insert(execution.clone());
+                    session.record_dispatch_failure(&execution, action, self.completion.pinned());
+                    self.completion.track(execution);
                     return Err(format!("{error}；任务状态等待写回：{write_error}"));
                 }
                 return Err(error);
@@ -368,7 +305,7 @@ impl Library {
                 },
             );
         }
-        self.awaiting_feedback.insert(execution.clone());
+        self.completion.track(execution.clone());
         let usage = Arc::make_mut(&mut self.state.usage);
         let target = TargetId {
             plugin: id.into(),
@@ -396,8 +333,12 @@ impl Library {
                 }
                 Ok(String::new())
             }
-            RuntimeCommand::ScriptEditorAction { owner, action } => {
-                self.editor_action(&owner, action);
+            RuntimeCommand::ScriptEditorAction {
+                owner,
+                action,
+                history_edit,
+            } => {
+                self.editor_action(&owner, action, history_edit);
                 Ok(String::new())
             }
             RuntimeCommand::ScriptEditorRun {
@@ -413,11 +354,13 @@ impl Library {
                 Ok(String::new())
             }
             RuntimeCommand::Resync => {
-                self.loaded_tasks = Default::default();
-                self.loaded_events = Default::default();
+                self.history.invalidate_reads();
                 Ok("已重新读取权威执行与运行状态。".into())
             }
             RuntimeCommand::Cancel { plugin, execution } => {
+                if plugin == crate::catalog::ai::AI_SERVICE {
+                    return self.cancel_ai_task(&execution);
+                }
                 let s = self.live.get(&plugin).ok_or("该运行实例已结束")?;
                 let snapshot = s.snapshot();
                 if !snapshot
@@ -499,21 +442,21 @@ impl Library {
                             && p.content_hash == hash
                             && p.source == source
                     })
-                    .ok_or("插件授权或来源已改变，请重新查看当前安装。")?;
+                    .ok_or("插件状态或来源已改变，请重新查看当前安装。")?;
                 if !pkg.manifest.roles.iter().any(|r| r == "backgroundServices")
                     || pkg.manifest.runtime.is_none()
                 {
-                    return Err("插件未声明可授权后台服务".into());
+                    return Err("插件未声明后台服务".into());
                 }
-                if self.state.upgrade_blocks(&plugin)
-                    || self.state.pending_disables.contains(&plugin)
-                    || self.state.runtime.blocked.contains(&plugin)
-                {
+                if !self.state.maintains_runtime(pkg) {
                     return Err("插件当前不可启动后台服务".into());
                 }
                 let value = enabled.to_string();
                 if enabled && let Some(reason) = self.state.dependency_issue(&plugin) {
                     return Err(reason);
+                }
+                if enabled && self.state.draining_dependencies(&plugin) {
+                    return Err("插件当前不可启动后台服务".into());
                 }
                 catalog.set_runtime_choice(&plugin, "background", &value)?;
                 self.state
@@ -526,7 +469,12 @@ impl Library {
                 if let Some(s) = self.live.get(&plugin) {
                     s.set_background(enabled);
                 }
-                Ok("已保存独立后台授权，实际服务状态以插件应答为准。".into())
+                Ok(if enabled {
+                    "已开启后台运行。"
+                } else {
+                    "已关闭后台运行。"
+                }
+                .into())
             }
         }
     }
@@ -541,47 +489,32 @@ impl Library {
             self.diagnostics.collect(id, s, 16);
             // An accepted action can still need its existing grants while draining.
             // New child submissions are rejected separately by the admission check below.
-            let managed = (!self.state.activity.closing
-                || self.state.activity.choosing_exit
-                || s.has_active_execution())
-                && self
-                    .state
-                    .packages
-                    .iter()
-                    .any(|p| p.manifest.plugin_id == *id && p.enabled)
-                && !self.state.upgrade_blocks(id)
-                && !self.state.pending_disables.contains(id)
-                && !self.state.pending_uninstalls.contains_key(id);
-            let grant = managed
-                && self
-                    .state
-                    .runtime
-                    .choices
-                    .get(&(id.clone(), "background".into()))
-                    .is_some_and(|v| v == "true");
+            let managed = self
+                .state
+                .packages
+                .iter()
+                .find(|p| p.manifest.plugin_id == *id)
+                .filter(|p| self.state.maintains_runtime(p))
+                .filter(|_| !self.exit.is_draining() || s.has_active_execution());
+            let available = managed.filter(|_| !self.state.draining_dependencies(id));
+            let background = available.is_some_and(|p| self.state.runtime.background_enabled(p));
             s.set_background(
-                grant
+                background
                     && !blocked_plugins
                         .get_or_insert_with(|| self.state.blocked_plugins())
                         .contains(id),
             );
             for (request_id, capability) in s.take_queries() {
-                let allowed = self
-                    .state
-                    .packages
-                    .iter()
-                    .find(|p| &p.manifest.plugin_id == id && p.enabled)
-                    .is_some_and(|p| {
-                        managed
-                            && p.manifest
-                                .requested_permissions
-                                .iter()
-                                .any(|f| f == "capability.query")
-                            && p.manifest
-                                .dependencies
-                                .iter()
-                                .any(|d| d.kind == "capability" && d.target_id == capability)
-                    });
+                let allowed = managed.is_some_and(|p| {
+                    p.manifest
+                        .requested_permissions
+                        .iter()
+                        .any(|f| f == "capability.query")
+                        && p.manifest
+                            .dependencies
+                            .iter()
+                            .any(|d| d.kind == "capability" && d.target_id == capability)
+                });
                 let providers = if allowed {
                     self.state.compatible_providers(id, &capability)
                 } else {
@@ -592,24 +525,43 @@ impl Library {
                     providers,
                 });
             }
-            for call in s.take_public_calls() {
-                calls.push((id.clone(), s.snapshot().runtime_id, call));
+            let pending = s.take_public_calls();
+            if !pending.is_empty() {
+                let runtime = s.runtime_id();
+                calls.extend(
+                    pending
+                        .into_iter()
+                        .map(|call| (id.clone(), runtime.clone(), call)),
+                );
             }
-            if managed
-                && !self.state.activity.closing
+            if let Some(package) = managed
+                && !self.exit.is_closing()
                 && s.is_finished()
-                && !self.state.runtime.blocked.contains(id)
-                && !blocked_plugins
-                    .get_or_insert_with(|| self.state.blocked_plugins())
-                    .contains(id)
             {
-                failed.push(id.clone());
+                let restart_allowed = available.is_some()
+                    && !blocked_plugins
+                        .get_or_insert_with(|| self.state.blocked_plugins())
+                        .contains(id);
+                // A pending pause must be able to finish even if its dependency
+                // is offline. No ordinary restart is allowed through this gate.
+                if restart_allowed
+                    || s.inspect_exit(|snapshot| {
+                        snapshot.entrypoint_rejected
+                            || self.recovery.pending_pause(
+                                id,
+                                &package.content_hash,
+                                snapshot.generation,
+                            )
+                    })
+                {
+                    failed.push((id.clone(), package.content_hash.clone()));
+                }
             }
         }
         changed |= !calls.is_empty();
         for (caller, runtime, call) in calls {
             let result = (|| {
-                if self.state.activity.closing {
+                if self.exit.is_closing() {
                     return Err("ACTION_UNAVAILABLE · Host 正在退出，拒绝创建新子任务".into());
                 }
                 let p = self
@@ -623,28 +575,21 @@ impl Library {
                     .requested_permissions
                     .iter()
                     .any(|r| r == "publicAction.invoke")
-                    || self.state.upgrade_blocks(&caller)
-                    || self.state.pending_disables.contains(&caller)
-                    || self.state.pending_uninstalls.contains_key(&caller)
+                    || !self.state.maintains_runtime(p)
                 {
                     return Err("PERMISSION_DENIED · 调用方未授权或正停止接单".into());
                 }
-                let parent = self.live[&caller].snapshot();
-                if !parent.ready_for_calls() {
-                    return Err("ACTION_UNAVAILABLE · 调用方无法接收子任务回执".into());
-                }
-                let parent_execution = parent
-                    .executions
-                    .iter()
-                    .find(|e| e.id == call.parent && e.state == ExecutionState::Running)
-                    .ok_or("父执行已结束或正在取消")?;
-                if call.plugin == lesportal_protocol::AI_PROVIDER {
-                    return Err("PERMISSION_DENIED · AI 提供者只接受通过能力接口调度的请求".into());
-                }
+                let parent_action = self.live[&caller].inspect(|parent| {
+                    if !parent.ready_for_runtime(&runtime) {
+                        return Err("ACTION_UNAVAILABLE · 调用方无法接收子任务回执");
+                    }
+                    parent
+                        .running_action(&call.parent)
+                        .map(str::to_owned)
+                        .ok_or("父执行已结束或正在取消")
+                })?;
                 if self.state.action_uses_ai(&call.plugin, &call.action)
-                    && !self
-                        .state
-                        .action_uses_ai(&caller, &parent_execution.action_id)
+                    && !self.state.action_uses_ai(&caller, &parent_action)
                 {
                     return Err("PERMISSION_DENIED · 调用方动作未声明该 AI 依赖".into());
                 }
@@ -698,7 +643,9 @@ impl Library {
                     child,
                 }),
                 Err(e) => {
-                    if let Some(s) = self.live.get(&caller) {
+                    if let Some(s) = self.live.get(&caller)
+                        && s.inspect(|state| state.runtime_id == runtime)
+                    {
                         s.reply_public(Message::PublicResult {
                             request_id: call.request_id,
                             parent: call.parent,
@@ -722,8 +669,13 @@ impl Library {
             let Some(parent) = self.live.get(&link.plugin) else {
                 return false;
             };
-            let caller = parent.snapshot();
-            if caller.runtime_id != link.runtime || !caller.ready_for_calls() {
+            if !parent.inspect(|caller| {
+                caller.ready_for_runtime(&link.runtime)
+                    && caller
+                        .executions
+                        .iter()
+                        .any(|e| e.id == link.parent && e.state.active())
+            }) {
                 return false;
             }
             let result = self
@@ -738,13 +690,15 @@ impl Library {
                         .find(|e| e.id == link.child)
                         .map(|e| e.state.clone())
                 });
-            let Some(terminal) = result.filter(|s| !s.active()) else {
-                return true;
-            };
-            let (output, error) = match terminal {
-                ExecutionState::Succeeded(v) => (Some(Arc::unwrap_or_clone(v)), None),
-                ExecutionState::Failed { code, .. } => (None, Some(code)),
-                s => (None, Some(s.label())),
+            // submit registers the execution before creating a link. Active
+            // executions cannot be evicted. A missing result (e.g. uninstall
+            // with data removal) will never arrive from a later generation.
+            let (output, error) = match result {
+                Some(state) if state.active() => return true,
+                Some(ExecutionState::Succeeded(v)) => (Some(Arc::unwrap_or_clone(v)), None),
+                Some(ExecutionState::Failed { code, .. }) => (None, Some(code)),
+                Some(state) => (None, Some(state.label())),
+                None => (None, Some("RESULT_UNAVAILABLE".into())),
             };
             parent.reply_public(Message::PublicResult {
                 request_id: link.request_id.clone(),
@@ -759,95 +713,7 @@ impl Library {
         self.runtime
             .ancestry
             .retain(|id, _| self.live.values().any(|s| s.has_execution(id)));
-        // Discard retries for sessions that have since been disabled, removed or superseded.
-        let mut retries = std::mem::take(&mut self.runtime.recovery_retries);
-        for id in failed {
-            changed |= self.recover_runtime(catalog, &id, retries.remove(&id), Instant::now());
-        }
+        changed |= self.advance_recovery(catalog, failed);
         changed
-    }
-
-    fn recover_runtime(
-        &mut self,
-        catalog: &Catalog,
-        id: &str,
-        previous: Option<RecoveryRetry>,
-        now: Instant,
-    ) -> bool {
-        if let Some(error) = self.live[id].inspect_exit(|s| match &s.phase {
-            SessionPhase::Failed(reason) if s.entrypoint_rejected => Some(reason.clone()),
-            _ => None,
-        }) {
-            self.state.runtime.blocked.insert(id.into());
-            self.state.issues.insert(id.into(), error);
-            return true;
-        }
-        let (generation, forced) =
-            self.live[id].inspect_exit(|s| (s.generation, s.force_stop.is_some()));
-        let pending_pause = match previous.filter(|retry| retry.generation == generation) {
-            Some(retry) if retry.at > now => {
-                self.runtime.recovery_retries.insert(id.into(), retry);
-                return false;
-            }
-            Some(retry) => retry.pause,
-            None => false,
-        };
-        let attempts = self.runtime.attempts.entry(id.into()).or_default();
-        attempts.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(60));
-        let pause = pending_pause || attempts.len() >= 2 || forced;
-        let result = if pause {
-            catalog
-                .set_runtime_choice_with_timeout(id, "recoveryPaused", "true", Duration::ZERO)
-                .map(|()| {
-                    self.state.runtime.blocked.insert(id.into());
-                    self.state
-                        .runtime
-                        .choices
-                        .insert((id.into(), "recoveryPaused".into()), "true".into());
-                    self.state.issues.insert(
-                        id.into(),
-                        "运行实例已停止，自动恢复已暂停。可重新启用以人工恢复。".into(),
-                    );
-                })
-        } else {
-            self.restart_after_archive(catalog, id, now)
-        };
-        if let Err(error) = result {
-            if crate::catalog::storage_busy(error.as_ref()) {
-                self.runtime.recovery_retries.insert(
-                    id.into(),
-                    RecoveryRetry {
-                        at: now + Duration::from_secs(1),
-                        generation,
-                        pause,
-                    },
-                );
-                return false;
-            }
-            self.state.runtime.blocked.insert(id.into());
-            self.state.issues.insert(id.into(), error.to_string());
-        }
-        true
-    }
-
-    fn restart_after_archive(
-        &mut self,
-        catalog: &Catalog,
-        id: &str,
-        now: Instant,
-    ) -> crate::catalog::CatalogResult<()> {
-        if let Some(issue) = self.state.dependency_issue(id) {
-            return Err(issue.into());
-        }
-        // Complete both fallible storage operations before retiring the session or spending a restart.
-        let package = self.archive_preparing(id, || catalog.prepare_session(id, Duration::ZERO))?;
-        let attempts = self.runtime.attempts.entry(id.into()).or_default();
-        attempts.push_back(now);
-        host_log(format_args!(
-            "event=runtime_restart plugin_id={id} attempt={}",
-            attempts.len()
-        ));
-        self.start_session(id, package)?;
-        Ok(())
     }
 }

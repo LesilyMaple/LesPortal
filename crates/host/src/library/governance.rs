@@ -1,24 +1,20 @@
 use super::{Command, Library, LibraryState};
-use crate::catalog::{Catalog, InstallPreview};
-use lesportal_protocol::{Dependency, FEATURES, HOST_API, Manifest};
+use crate::catalog::Catalog;
+use lesportal_protocol::{AI_CAPABILITY, Dependency, FEATURES, HOST_API, Manifest};
+use lesportal_translation_preferences::{ReadingPalette, Source, Sources};
 use std::{
     collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
-#[derive(Clone)]
-pub(crate) struct InstallReview {
-    pub token: String,
-    pub package: InstallPreview,
+pub(crate) enum TranslationReadingChange {
+    Palette(ReadingPalette),
+    Focus(bool),
 }
+
 pub(crate) enum GovernanceCommand {
-    Confirm {
-        token: String,
-        enable: bool,
-    },
-    Dismiss(String),
-    Trust {
+    Enable {
         plugin: String,
         hash: String,
         source: String,
@@ -30,6 +26,34 @@ pub(crate) enum GovernanceCommand {
         key: String,
         value: serde_json::Value,
     },
+    SaveTranslationSource {
+        hash: String,
+        source: String,
+        provider: Source,
+        enabled: bool,
+    },
+    SaveTranslationReading {
+        hash: String,
+        source: String,
+        change: TranslationReadingChange,
+    },
+    SaveRecordingTool {
+        hash: String,
+        source: String,
+        tool: lesportal_recording_tool::Ffmpeg,
+    },
+}
+
+const AI_VERSION: &str = "1.0.0";
+
+pub(super) fn accepts_ai(dep: &Dependency) -> bool {
+    dep.kind == "capability"
+        && dep.target_id == AI_CAPABILITY
+        && dep.accepts(AI_VERSION)
+        && dep
+            .required_features
+            .iter()
+            .all(|f| matches!(f.as_str(), "text" | "stream"))
 }
 
 type Node = (String, String);
@@ -147,57 +171,18 @@ impl<'a> Resolved<'a> {
         result
     }
     fn candidates(&self, dep: &Dependency) -> Vec<Node> {
-        let mut out = Vec::new();
-        for p in &self.state.packages {
-            let m = &p.manifest;
-            if dep.kind == "publicAction" {
-                if let Some((owner, id)) = dep.target_id.split_once('/')
-                    && owner == m.plugin_id
-                    && m.actions.iter().any(|a| {
-                        a.action_id == id
-                            && a.visibility == "public"
-                            && dep.accepts(&a.contract_version)
-                    })
-                    && dep.required_features.iter().all(|f| {
-                        FEATURES.contains(&f.as_str())
-                            && (m.required_features.contains(f) || m.optional_features.contains(f))
-                    })
-                {
-                    out.push((owner.into(), id.into()));
-                }
-            } else if dep.kind == "capability" {
-                if dep.target_id == lesportal_protocol::AI_CAPABILITY
-                    && (m.plugin_id != lesportal_protocol::AI_PROVIDER || !self.state.ai_ready())
-                {
-                    continue;
-                }
-                for cap in &m.capabilities {
-                    if cap.capability_id == dep.target_id
-                        && dep.accepts(&cap.version)
-                        && dep
-                            .required_features
-                            .iter()
-                            .all(|f| cap.features.contains(f))
-                    {
-                        out.push((m.plugin_id.clone(), cap.action_id.clone()));
-                    }
-                }
-            }
-        }
-        out
+        provider_nodes(dep, self.state.packages.iter().map(|p| &p.manifest))
     }
+
     fn satisfied(&self, d: &Dependency) -> bool {
-        if d.kind == "hostApi" {
-            return d.target_id == "host"
-                && d.accepts(HOST_API)
-                && d.required_features
-                    .iter()
-                    .all(|f| FEATURES.contains(&f.as_str()));
-        }
-        self.candidates(d)
-            .iter()
-            .any(|node| self.available.contains(node))
+        dependency_satisfied(
+            d,
+            || self.state.ai_ready(),
+            &self.available,
+            self.state.packages.iter().map(|p| &p.manifest),
+        )
     }
+
     fn reason(&self, owner: &str, action: Option<&str>, d: &Dependency) -> String {
         let candidates = self.candidates(d);
         let mut stack = candidates.clone();
@@ -232,7 +217,11 @@ impl<'a> Resolved<'a> {
         } else if d.kind == "hostApi" {
             "当前平台版本或特性不满足"
         } else if d.kind == "capability" && d.target_id == lesportal_protocol::AI_CAPABILITY {
-            "请检查 AI 服务的默认连接、模型、密钥及兼容提供者"
+            if accepts_ai(d) {
+                "请在「平台设置 → AI 服务」启用服务并设置默认连接、模型和密钥"
+            } else {
+                "当前平台 AI 版本或特性不满足"
+            }
         } else if candidates.is_empty() {
             "没有兼容提供者，可导入本地依赖包"
         } else {
@@ -257,18 +246,149 @@ impl<'a> Resolved<'a> {
         )
     }
 }
+
+fn provider_nodes<'a>(
+    dep: &Dependency,
+    manifests: impl Iterator<Item = &'a Manifest>,
+) -> Vec<Node> {
+    let mut out = Vec::new();
+    if dep.kind == "capability" && dep.target_id == AI_CAPABILITY {
+        // Only the platform can satisfy this dependency. Never expose a plugin action.
+        return out;
+    }
+    for m in manifests {
+        if dep.kind == "publicAction" {
+            if let Some((owner, id)) = dep.target_id.split_once('/')
+                && owner == m.plugin_id
+                && m.actions.iter().any(|a| {
+                    a.action_id == id
+                        && a.visibility == "public"
+                        && dep.accepts(&a.contract_version)
+                })
+                && dep.required_features.iter().all(|f| {
+                    FEATURES.contains(&f.as_str())
+                        && (m.required_features.contains(f) || m.optional_features.contains(f))
+                })
+            {
+                out.push((owner.into(), id.into()));
+            }
+        } else if dep.kind == "capability" {
+            for cap in &m.capabilities {
+                if cap.capability_id == dep.target_id
+                    && dep.accepts(&cap.version)
+                    && dep
+                        .required_features
+                        .iter()
+                        .all(|f| cap.features.contains(f))
+                {
+                    out.push((m.plugin_id.clone(), cap.action_id.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dependency_satisfied<'a>(
+    d: &Dependency,
+    ai_ready: impl FnOnce() -> bool,
+    available: &BTreeSet<Node>,
+    manifests: impl Iterator<Item = &'a Manifest>,
+) -> bool {
+    if d.kind == "hostApi" {
+        return d.target_id == "host"
+            && d.accepts(HOST_API)
+            && d.required_features
+                .iter()
+                .all(|f| FEATURES.contains(&f.as_str()));
+    }
+    if d.kind == "capability" && d.target_id == AI_CAPABILITY {
+        return ai_ready() && accepts_ai(d);
+    }
+    provider_nodes(d, manifests)
+        .iter()
+        .any(|node| available.contains(node))
+}
+
+// The network worker only needs the provider contracts and their availability.
+// Keep user settings, task results, grants and sessions out of this snapshot.
+pub(super) struct UpdateDependencies {
+    manifests: Vec<Manifest>,
+    available: Arc<BTreeSet<Node>>,
+    ai_ready: bool,
+}
+
+impl UpdateDependencies {
+    pub(super) fn capture(state: &LibraryState) -> Self {
+        Self {
+            manifests: state.packages.iter().map(|p| p.manifest.clone()).collect(),
+            available: state.published_actions(),
+            ai_ready: state.ai_ready(),
+        }
+    }
+
+    pub(super) fn supports(&self, candidate: &Manifest) -> bool {
+        candidate.platform_issue().is_none()
+            && candidate
+                .dependencies
+                .iter()
+                .filter(|d| affects(d, None))
+                .all(|d| {
+                    dependency_satisfied(
+                        d,
+                        || self.ai_ready,
+                        &self.available,
+                        self.manifests.iter(),
+                    )
+                })
+    }
+}
+
 fn affects(d: &Dependency, action: Option<&str>) -> bool {
     (d.required && d.affected_action_ids.is_empty())
         || action.is_some_and(|a| d.affected_action_ids.iter().any(|id| id == a))
 }
+#[derive(Clone)]
+pub(crate) enum ImportIssue {
+    Preferences,
+    Enable,
+    Refresh,
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct ImportNotice {
+    hash: String,
+    source: String,
+    pub issue: ImportIssue,
+}
+
 impl LibraryState {
+    pub(super) fn reconcile_imports(&mut self, refresh: Option<&BTreeSet<String>>) {
+        self.import_issues.retain(|id, notice| {
+            let Some(package) = self.packages.iter().find(|p| {
+                p.manifest.plugin_id == *id
+                    && p.content_hash == notice.hash
+                    && p.source == notice.source
+            }) else {
+                return false;
+            };
+            if matches!(notice.issue, ImportIssue::Refresh) {
+                return refresh.is_none();
+            }
+            if refresh.is_some_and(|missing| !missing.contains(id))
+                && matches!(notice.issue, ImportIssue::Preferences)
+            {
+                notice.issue = ImportIssue::Enable;
+            }
+            !package.enabled
+        });
+    }
+
     pub(super) fn action_uses_ai(&self, owner: &str, action: &str) -> bool {
         let mut stack = vec![(owner.to_owned(), action.to_owned())];
         let mut visited = BTreeSet::new();
         while let Some(node) = stack.pop() {
-            if node.0 == lesportal_protocol::AI_PROVIDER {
-                return true;
-            }
             if !visited.insert(node.clone()) {
                 continue;
             }
@@ -301,18 +421,11 @@ impl LibraryState {
         false
     }
     pub(super) fn ai_ready(&self) -> bool {
-        self.ai.default_connection().is_some_and(|connection| {
-            connection.key_ready
-                && !connection.model.is_empty()
-                && connection.provider.as_ref().is_some_and(|identity| {
-                    self.packages.iter().any(|p| {
-                        p.manifest.plugin_id == lesportal_protocol::AI_PROVIDER
-                            && p.enabled
-                            && p.content_hash == identity.hash
-                            && p.source == identity.source
-                    })
-                })
-        })
+        self.ai.enabled
+            && self
+                .ai
+                .default_connection()
+                .is_some_and(|connection| connection.key_ready && !connection.model.is_empty())
     }
     fn manifest(&self, id: &str) -> Option<&Manifest> {
         self.packages
@@ -408,14 +521,22 @@ impl LibraryState {
         &self,
         capability_id: &str,
     ) -> Vec<(String, String, String)> {
+        if capability_id == AI_CAPABILITY {
+            return self
+                .ai_ready()
+                .then(|| {
+                    (
+                        crate::catalog::ai::AI_SERVICE.into(),
+                        AI_VERSION.into(),
+                        AI_CAPABILITY.into(),
+                    )
+                })
+                .into_iter()
+                .collect();
+        }
         let r = Resolved::new(self);
         let mut out = Vec::new();
         for p in &self.packages {
-            if capability_id == lesportal_protocol::AI_CAPABILITY
-                && (p.manifest.plugin_id != lesportal_protocol::AI_PROVIDER || !self.ai_ready())
-            {
-                continue;
-            }
             for c in &p.manifest.capabilities {
                 if c.capability_id == capability_id
                     && r.available
@@ -447,6 +568,9 @@ impl LibraryState {
         self.capability_providers(capability_id)
             .into_iter()
             .filter(|(plugin, version, action)| {
+                if capability_id == AI_CAPABILITY {
+                    return deps.iter().any(|d| accepts_ai(d));
+                }
                 self.manifest(plugin).is_some_and(|p| {
                     p.capabilities.iter().any(|c| {
                         c.capability_id == capability_id
@@ -494,17 +618,34 @@ impl Library {
             })
             .map(|p| p.manifest.plugin_id.clone())
             .collect();
-        self.waiting_dependencies.retain(|id| ids.contains(id));
+        let waiting = &mut self.state.waiting_dependencies;
+        let count = waiting.len();
+        waiting.retain(|id| ids.contains(id));
+        changed |= count != waiting.len();
         let mut index = None;
         for id in ids {
+            let was_draining = self.state.draining_dependencies(&id);
             let blocked = index
                 .get_or_insert_with(|| self.state.blocked_plugins())
                 .contains(&id);
             if blocked {
-                if self.waiting_dependencies.insert(id.clone()) {
+                // A worker can publish a failure before its thread returns. Do
+                // not turn a pre-existing failure into an intentional drain.
+                if !was_draining
+                    && let Some(session) = self.live.get(&id)
+                    && !session.is_finished()
+                    && session.inspect_exit(|snapshot| {
+                        self.recovery
+                            .defer_for_recovery(&self.state, &id, snapshot, false, false)
+                    })
+                {
+                    continue;
+                }
+                if self.state.waiting_dependencies.insert(id.clone()) {
+                    index = None;
                     changed = true
                 }
-            } else if !self.waiting_dependencies.contains(&id) {
+            } else if !self.state.waiting_dependencies.contains(&id) {
                 continue;
             }
             if let Some(session) = self.live.get(&id) {
@@ -515,10 +656,19 @@ impl Library {
                     }
                     continue;
                 }
+                if session.inspect_exit(|snapshot| {
+                    self.recovery
+                        .defer_for_recovery(&self.state, &id, snapshot, true, was_draining)
+                }) {
+                    continue;
+                }
                 match self.background_archive(&id) {
                     Ok(false) => continue,
                     Err(e) => {
-                        self.state.issues.insert(id.clone(), e);
+                        if self.state.issues.get(&id) != Some(&e) {
+                            self.state.issues.insert(id.clone(), e);
+                            changed = true;
+                        }
                         continue;
                     }
                     Ok(true) => {}
@@ -539,7 +689,7 @@ impl Library {
                         Ok(true) => {}
                     }
                 }
-                self.waiting_dependencies.remove(&id);
+                self.state.waiting_dependencies.remove(&id);
                 index = None;
                 changed = true;
             }
@@ -550,26 +700,68 @@ impl Library {
         &mut self,
         catalog: &Catalog,
         path: PathBuf,
-    ) -> Result<String, String> {
-        self.state.install_review = None;
+    ) -> Result<Option<String>, String> {
+        use crate::platform_log::import_step;
         let (id, version) = catalog.inspect_plugin(&path)?;
-        if self.state.upgrade_blocks(&id) {
-            return Err("请先完成当前升级或恢复".into());
+        import_step("manifest_identified");
+        if self.state.upgrade_pending(&id) {
+            return Err("该插件已有升级任务，请等待结束或先取消升级。".into());
         }
-        if self
+        let existing = self
             .state
             .packages
             .iter()
-            .any(|p| p.manifest.plugin_id == id && p.manifest.version != version)
-        {
-            return self.preview_upgrade(catalog, id, path);
+            .find(|p| p.manifest.plugin_id == id);
+        if existing.is_some_and(|p| p.manifest.version != version) {
+            import_step("version_change");
+            return self.preview_upgrade(catalog, id, path).map(|_| None);
         }
-        let package = catalog.preview_install(&path)?;
-        self.state.install_review = Some(InstallReview {
-            token: uuid::Uuid::new_v4().to_string(),
-            package,
+        import_step(if existing.is_none() {
+            "new_install"
+        } else {
+            "repeat_install"
         });
-        Ok("请核对安装来源、权限与依赖。".into())
+        let staged = catalog.stage_install(&path)?;
+        import_step("staging_closed");
+        if staged.manifest.plugin_id != id || staged.manifest.version != version {
+            return Err("读取期间插件 ID 或版本发生变化，请重新选择插件包。".into());
+        }
+        let (package, installed) = catalog
+            .import_staged(staged)
+            .map_err(|e| format!("安装失败：{e}"))?;
+        import_step("installation_returned");
+        self.state.imported = Some((self.state.completed, id.clone()));
+        let enable = installed && !package.enabled;
+        let notice = ImportNotice {
+            hash: package.content_hash.clone(),
+            source: package.source.clone(),
+            issue: if enable {
+                ImportIssue::Preferences
+            } else {
+                ImportIssue::Refresh
+            },
+        };
+        if !self.refresh_import(catalog, package, installed) {
+            if installed {
+                self.state.import_issues.insert(id, notice);
+            } else {
+                self.state.import_issues.entry(id).or_insert(notice);
+            }
+            return Ok(None);
+        }
+        import_step("library_refreshed");
+        if enable && let Err(error) = self.apply(Command::Enable(id.clone()), catalog) {
+            let reason = format!("插件已安装，启用未完成：{error}");
+            self.state.import_issues.insert(
+                id,
+                ImportNotice {
+                    issue: ImportIssue::Failed(super::public_error("import_enable", &reason)),
+                    ..notice
+                },
+            );
+            return Err(reason);
+        }
+        Ok(None)
     }
     pub(super) fn governance_command(
         &mut self,
@@ -577,44 +769,7 @@ impl Library {
         cmd: GovernanceCommand,
     ) -> Result<Option<String>, String> {
         match cmd {
-            GovernanceCommand::Confirm { token, enable } => {
-                let review = self
-                    .state
-                    .install_review
-                    .as_ref()
-                    .filter(|r| r.token == token)
-                    .ok_or("安装预览已改变，请重新选择")?
-                    .clone();
-                let package = catalog.import_confirmed(&review.package)?;
-                let id = package.manifest.plugin_id;
-                self.state.install_review = None;
-                self.refresh(catalog)?;
-                self.state.imported = Some((self.state.completed, id.clone()));
-                if enable && !package.enabled {
-                    self.apply(Command::Enable(id), catalog)
-                        .map(|_| "已安装并确认信任、启用此插件。".into())
-                        .map_err(|e| format!("插件已安装，启用未完成：{e}"))
-                } else {
-                    Ok(if package.enabled {
-                        "此包已安装并启用。"
-                    } else {
-                        "插件已安装，当前未启用。"
-                    }
-                    .into())
-                }
-            }
-            GovernanceCommand::Dismiss(token) => {
-                if self
-                    .state
-                    .install_review
-                    .as_ref()
-                    .is_some_and(|r| r.token == token)
-                {
-                    self.state.install_review = None;
-                }
-                Ok("已关闭安装预览。".into())
-            }
-            GovernanceCommand::Trust {
+            GovernanceCommand::Enable {
                 plugin,
                 hash,
                 source,
@@ -622,9 +777,93 @@ impl Library {
                 if !self.state.packages.iter().any(|p| {
                     p.manifest.plugin_id == plugin && p.content_hash == hash && p.source == source
                 }) {
-                    return Err("授权目标发生变化，请核对当前版本和来源".into());
+                    return Err("插件已更换，请重新启用当前版本。".into());
                 }
                 return self.apply(Command::Enable(plugin), catalog);
+            }
+            GovernanceCommand::SaveTranslationSource {
+                hash,
+                source,
+                provider,
+                enabled,
+            } => {
+                let id = lesportal_protocol::TRANSLATION_PLUGIN;
+                if !self.state.writable || self.state.activity.closing {
+                    return Err("当前无法修改翻译来源。".into());
+                }
+                let package = self.state.packages.iter().find(|p| {
+                    p.supports_translation_settings()
+                        && p.content_hash == hash
+                        && p.source == source
+                        && p.pending_uninstall.is_none()
+                        && p.translation_providers().any(|item| item == provider)
+                });
+                let package = package.filter(|_| {
+                    !self.state.pending_disables.contains(id)
+                        && !self.state.pending_uninstalls.contains_key(id)
+                        && !self.state.upgrade_blocks(id)
+                });
+                let (Some(package), Some(current)) = (package, &self.state.translation_sources)
+                else {
+                    return Err("翻译插件状态已改变，请重新选择来源。".into());
+                };
+                // Apply toggles in order. A new selection can repair unreadable settings.
+                let mut sources = current.as_ref().copied().unwrap_or(Sources::NONE);
+                sources.set(provider, enabled);
+                catalog.save_translation_sources(package, sources)?;
+                self.state.translation_sources = Some(Ok(sources));
+                Ok("已保存翻译来源。".into())
+            }
+            GovernanceCommand::SaveTranslationReading {
+                hash,
+                source,
+                change,
+            } => {
+                if !self.state.writable || self.state.activity.closing {
+                    return Err("当前无法修改翻译阅读设置。".into());
+                }
+                let package = self.state.packages.iter().find(|p| {
+                    let id = &p.manifest.plugin_id;
+                    p.supports_translation_reading()
+                        && p.content_hash == hash
+                        && p.source == source
+                        && p.pending_uninstall.is_none()
+                        && !self.state.pending_disables.contains(id)
+                        && !self.state.pending_uninstalls.contains_key(id)
+                        && !self.state.upgrade_blocks(id)
+                });
+                let (Some(package), Some(current)) = (package, &self.state.translation_reading)
+                else {
+                    return Err("翻译插件状态已改变，请重新选择阅读设置。".into());
+                };
+                let mut preferences = current.as_ref().copied().unwrap_or_default();
+                match change {
+                    TranslationReadingChange::Palette(palette) => preferences.palette = palette,
+                    TranslationReadingChange::Focus(focus) => preferences.focus = focus,
+                }
+                catalog.save_translation_reading(package, preferences)?;
+                self.state.translation_reading = Some(Ok(preferences));
+                Ok("已保存翻译阅读设置。".into())
+            }
+            GovernanceCommand::SaveRecordingTool { hash, source, tool } => {
+                if !self.state.writable || self.state.activity.closing {
+                    return Err("当前无法修改录屏设置。".into());
+                }
+                let Some(package) = self.state.packages.iter().find(|p| {
+                    let id = &p.manifest.plugin_id;
+                    p.supports_recording_settings()
+                        && p.content_hash == hash
+                        && p.source == source
+                        && p.pending_uninstall.is_none()
+                        && !self.state.pending_disables.contains(id)
+                        && !self.state.pending_uninstalls.contains_key(id)
+                        && !self.state.upgrade_pending(id)
+                }) else {
+                    return Err("截图插件状态已改变，请重新选择 FFmpeg。".into());
+                };
+                catalog.save_recording_tool(package, &tool)?;
+                self.state.recording_tool = Some(Ok(Arc::new(tool.settings().clone())));
+                Ok("已保存录屏设置。".into())
             }
             GovernanceCommand::SaveSetting {
                 plugin,
@@ -633,9 +872,16 @@ impl Library {
                 key,
                 value,
             } => {
-                catalog.save_setting(&plugin, &hash, &source, &key, &value)?;
-                self.refresh(catalog)?;
-                Ok("已保存此设置，下次启动插件时生效。".into())
+                let package = self.state.package_mut(&plugin)?;
+                if package.content_hash != hash || package.source != source {
+                    return Err("插件已更换，请重新查看当前设置。".into());
+                }
+                (
+                    package.settings,
+                    package.unavailable_settings,
+                    package.saved_secrets,
+                ) = catalog.save_setting(&plugin, &hash, &source, &key, &value)?;
+                return Ok(None);
             }
         }
         .map(Some)

@@ -1,6 +1,7 @@
 //! Correlate a registered WM_HOTKEY with the foreground observed before that key was routed.
 use super::selection::{self, Stamp};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     sync::Mutex,
     time::Instant,
@@ -43,24 +44,24 @@ struct Press {
     registration: i32,
     time: u32,
     target: Option<Target>,
-    chord: Option<super::foreground::ChordOrigin>,
+    foreground: Option<super::foreground::ForegroundTarget>,
     previous: super::foreground::Previous,
 }
 
 struct Registered {
     chords: BTreeMap<(u32, u32), i32>,
-    chord_targets: BTreeSet<i32>,
+    foreground_targets: BTreeSet<i32>,
     last: Option<Press>,
 }
 
 static REGISTERED: Mutex<Registered> = Mutex::new(Registered {
     chords: BTreeMap::new(),
-    chord_targets: BTreeSet::new(),
+    foreground_targets: BTreeSet::new(),
     last: None,
 });
 
-pub(super) fn set_chord_targets(ids: BTreeSet<i32>) {
-    REGISTERED.lock().unwrap().chord_targets = ids;
+pub(super) fn set_foreground_targets(ids: BTreeSet<i32>) {
+    REGISTERED.lock().unwrap().foreground_targets = ids;
 }
 
 pub(super) fn registered_chord(modifiers: u32, vk: u16) -> bool {
@@ -92,17 +93,82 @@ pub(super) fn unregister(ids: &BTreeSet<i32>) {
     }
 }
 
+thread_local! {
+    static LAUNCH_ESCAPE_DOWN: Cell<bool> = const { Cell::new(false) };
+}
+
 pub(super) fn key_event(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
+    if super::paste::chord::copy_event(info) {
+        return false;
+    }
+    // If the launch was cancelled, consume only repeats and the matching
+    // physical release, even if the plugin has since closed.
+    if info.vkCode == u32::from(VK_ESCAPE)
+        && info.flags & LLKHF_INJECTED == 0
+        && LAUNCH_ESCAPE_DOWN.get()
+    {
+        if matches!(message, WM_KEYUP | WM_SYSKEYUP) {
+            LAUNCH_ESCAPE_DOWN.set(false);
+        }
+        return true;
+    }
     if super::shortcut_capture::key_event(message, info) {
         if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
             selection::note_input();
         }
         return true;
     }
+    if info.vkCode == u32::from(VK_SPACE)
+        && let Some(consume) = super::file_preview::space(message, info)
+    {
+        return consume;
+    }
     if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
         key_down(info);
+        // A registered shortcut has already pinned its target. Ordinary
+        // keystrokes may clear a selection or change documents in one HWND.
+        if !matches!(
+            info.vkCode as u16,
+            VK_CONTROL
+                | VK_LCONTROL
+                | VK_RCONTROL
+                | VK_MENU
+                | VK_LMENU
+                | VK_RMENU
+                | VK_SHIFT
+                | VK_LSHIFT
+                | VK_RSHIFT
+                | VK_LWIN
+                | VK_RWIN
+        ) {
+            selection::clear_drag();
+        }
+        if info.vkCode == u32::from(VK_SPACE) {
+            // A transient loss of focus can clear the cached view. A later
+            // press must be able to recover even without another focus event.
+            super::file_preview::refresh(false);
+        } else {
+            super::file_preview::refresh_if_active();
+        }
     }
     false
+}
+
+// Give shortcut capture and a live wheel gesture priority over a pending
+// launch. Do not capture a modifier chord, injected input or an existing hold.
+pub(super) fn launch_escape(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
+    if message != WM_KEYDOWN
+        || info.vkCode != u32::from(VK_ESCAPE)
+        || info.flags & LLKHF_INJECTED != 0
+        || [VK_ESCAPE, VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+            .into_iter()
+            .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 })
+        || !super::foreground::cancel_cold_start(info.time)
+    {
+        return false;
+    }
+    LAUNCH_ESCAPE_DOWN.set(true);
+    true
 }
 
 fn key_down(info: &KBDLLHOOKSTRUCT) {
@@ -134,8 +200,8 @@ fn key_down(info: &KBDLLHOOKSTRUCT) {
         .as_ref()
         .is_some_and(|p| p.registration == registration && p.time == info.time);
     let previous = super::foreground::Previous::current();
-    let chord = (!ambiguous && keys.chord_targets.contains(&registration))
-        .then(|| super::foreground::ChordOrigin::for_hotkey(vk as u16));
+    let foreground = (!ambiguous && keys.foreground_targets.contains(&registration))
+        .then(|| super::foreground::ForegroundTarget::for_hotkey(vk as u16));
     let target = if ambiguous {
         None
     } else {
@@ -150,26 +216,22 @@ fn key_down(info: &KBDLLHOOKSTRUCT) {
         registration,
         time: info.time,
         target,
-        chord,
+        foreground,
         previous,
     });
 }
 
-pub(super) fn take(id: i32, time: u32) -> (Option<Target>, Option<super::foreground::ChordOrigin>) {
-    take_press(id, time).map_or((None, None), |press| (press.target, press.chord))
-}
-
-pub(super) fn take_panel(
+pub(super) fn take(
     id: i32,
     time: u32,
 ) -> (
     Option<Target>,
-    Option<super::foreground::ChordOrigin>,
+    Option<super::foreground::ForegroundTarget>,
     super::foreground::Previous,
 ) {
     take_press(id, time).map_or_else(
         || (None, None, super::foreground::Previous::current()),
-        |press| (press.target, press.chord, press.previous),
+        |press| (press.target, press.foreground, press.previous),
     )
 }
 
@@ -217,11 +279,11 @@ impl Drop for FallbackHook {
 }
 
 unsafe extern "system" fn observe_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32
-        && l != 0
-        && key_event(w as u32, unsafe { &*(l as *const KBDLLHOOKSTRUCT) })
-    {
-        return 1;
+    if code == HC_ACTION as i32 && l != 0 {
+        let info = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
+        if key_event(w as u32, info) || launch_escape(w as u32, info) {
+            return 1;
+        }
     }
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
 }

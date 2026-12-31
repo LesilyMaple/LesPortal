@@ -1,3 +1,4 @@
+use crate::design::window_tokens;
 use gpui_kit::{App, Hsla, Window, component::ActiveTheme};
 
 /// A reading area painted directly over the window material.
@@ -5,33 +6,36 @@ use gpui_kit::{App, Hsla, Window, component::ActiveTheme};
 pub enum ReadingSurface {
     Group,
     List,
+    /// Single continuous fill shared by the command window and its home preview.
+    CommandPanel,
     Text,
 }
 
 impl ReadingSurface {
     /// Includes the opaque theme fallback when this window has no active backdrop.
     pub fn color(self, window: &Window, cx: &App) -> Hsla {
-        self.glass_color(window, cx).unwrap_or_else(|| {
-            let theme = cx.theme();
-            match self {
-                Self::List => theme.colors.list,
+        self.resolve(crate::window_backdrop_tint(window, cx), cx)
+    }
+
+    /// Resolve several surfaces from one window material snapshot.
+    pub(crate) fn resolve(self, tint: Option<Hsla>, cx: &App) -> Hsla {
+        let theme = cx.theme();
+        let Some(tint) = tint else {
+            return match self {
+                Self::List | Self::CommandPanel => theme.colors.list,
                 Self::Group | Self::Text => theme.popover,
-            }
-        })
+            };
+        };
+        let base = match self {
+            Self::Group | Self::Text => theme.background,
+            Self::List | Self::CommandPanel => theme.colors.list,
+        };
+        base.alpha(window_tokens::reading_alpha(self, theme.is_dark(), tint.a))
     }
 
     /// Returns the local fill for callers that also style borders and nested rows for glass.
     pub fn glass_color(self, window: &Window, cx: &App) -> Option<Hsla> {
         let tint = crate::window_backdrop_tint(window, cx)?;
-        let theme = cx.theme();
-        let (base, light, dark) = match self {
-            Self::Group => (theme.background, 0.90, 0.81),
-            Self::List => (theme.colors.list, 0.90, 0.84),
-            Self::Text => (theme.background, 0.95, 0.90),
-        };
-        // Target the combined coverage. A thinner window tint needs more local fill.
-        let coverage = if theme.is_dark() { dark } else { light };
-        let alpha = ((coverage - tint.a) / (1. - tint.a)).clamp(0.28, 0.94);
-        Some(base.alpha(alpha))
+        Some(self.resolve(Some(tint), cx))
     }
 }

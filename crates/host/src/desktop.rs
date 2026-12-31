@@ -1,5 +1,7 @@
+mod blacklist;
 mod clipboard;
 mod context;
+pub(crate) mod file_preview;
 pub(crate) mod foreground;
 mod hotkey;
 pub(crate) mod interaction;
@@ -10,13 +12,16 @@ mod selection;
 mod shortcut_capture;
 mod wheel;
 use crate::catalog::activity::Binding;
-use crate::library::{ActivityCommand, Command, ContextFields, LibraryState, SelectionTrigger};
+use crate::library::{
+    ActivityCommand, Command, CommandSender, ContextFields, LibraryState, SelectionTrigger,
+};
 pub(crate) use clipboard::{CopyError, copy_result};
+pub(crate) use context::copy::history as copy_history;
 pub(crate) use context::{PanelRequest, TargetContext, WindowTargets};
 pub(crate) use panel_activation::{PanelActivation, PanelActivationError};
 pub(crate) use preferences::{
-    Change, CloseMode, HomeOrder, Navigation, Preferences, load_preferences, migrate,
-    probe_system_chord, save_change,
+    AppRule, BlacklistChange, BlacklistField, BlockedEntries, Change, CloseMode, HomeOrder,
+    Navigation, Preferences, load_preferences, migrate, probe_system_chord, save_change,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub(crate) use shortcut_capture::ShortcutCapture;
@@ -24,18 +29,25 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::mpsc::Sender,
 };
+pub(crate) use wheel::elevated::wheel_helper;
 pub(crate) use wheel::geometry::{Geometry as WheelGeometry, Point as WheelPoint};
 use windows_sys::Win32::{
     Foundation::*,
-    System::SystemInformation::GetTickCount64,
-    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
+    UI::{
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        Input::KeyboardAndMouse::*,
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 const CALLBACK: u32 = WM_APP + 51;
+const HOST_ICON: windows_sys::core::PCWSTR = std::ptr::without_provenance(1);
 const TRAY_ICON_ID: u32 = 1;
 const OPEN_TRAY_MENU: u32 = WM_APP + 52;
+const OPEN_FILE_PREVIEW: u32 = WM_APP + 53;
 const TRAY_LIBRARY: usize = 1;
 const TRAY_QUIT: usize = 2;
 const TRAY_PANEL: usize = 3;
@@ -72,22 +84,42 @@ pub(crate) enum TrayCommand {
     Quit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelFailure {
+    Platform,
+    Elevated,
+    Replay,
+    TargetBlocked,
+    ContextPending,
+    ContextInterrupted,
+    InvalidSlot,
+    Submit(crate::library::SubmissionFailure),
+}
+
 pub(crate) struct WheelNotice {
-    pub plugin: Option<String>,
+    /// Internal identity for notification consent and grouping only.
+    pub plugin: Option<crate::catalog::TargetId>,
+    pub kind: WheelFailure,
     pub reason: String,
 }
 
 impl WheelNotice {
     fn platform(reason: impl Into<String>) -> Self {
+        Self::system(WheelFailure::Platform, reason)
+    }
+
+    fn system(kind: WheelFailure, reason: impl Into<String>) -> Self {
         Self {
             plugin: None,
+            kind,
             reason: reason.into(),
         }
     }
 
-    fn plugin(plugin: String, reason: String) -> Self {
+    fn plugin(target: crate::catalog::TargetId, kind: WheelFailure, reason: String) -> Self {
         Self {
-            plugin: Some(plugin),
+            plugin: Some(target),
+            kind,
             reason,
         }
     }
@@ -98,8 +130,10 @@ struct Registration {
     open_panel: async_channel::Sender<PanelRequest>,
     prefs: Preferences,
     missing_keys: BTreeMap<String, Destination>,
+    paused_keys: BTreeMap<String, Destination>,
+    registration_failures: BTreeMap<String, Option<i32>>,
     key_errors: Vec<String>,
-    commands: Sender<Command>,
+    commands: CommandSender,
     tray_commands: async_channel::Sender<TrayCommand>,
     keys: BTreeMap<i32, RegisteredKey>,
     icon: bool,
@@ -141,15 +175,14 @@ impl TrayGesture {
 
 thread_local! { static WINDOWS:RefCell<BTreeMap<usize,Registration>>=const {RefCell::new(BTreeMap::new())}; }
 
-pub(crate) fn parse_chord(value: &str) -> Result<(String, u32, u32), String> {
-    let (name, mods, key) = parse_key(value)?;
-    if mods & (MOD_CONTROL | MOD_ALT) == 0 {
-        return Err(lesportal_ui::zh!("keys.modifierRequired").into());
-    }
-    Ok((name, mods, key))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyUse {
+    Panel,
+    Action,
+    Navigation,
 }
 
-fn parse_key(value: &str) -> Result<(String, u32, u32), String> {
+pub(crate) fn parse_key(value: &str, usage: KeyUse) -> Result<(String, u32, u32), String> {
     let mut modifiers = 0;
     let mut key = None;
     let mut name = String::new();
@@ -207,10 +240,15 @@ fn parse_key(value: &str) -> Result<(String, u32, u32), String> {
         .into();
     }
     let key = key.ok_or(lesportal_ui::zh!("keys.missingKey"))?;
-    if (modifiers == MOD_ALT && (key == u32::from(VK_F4) || key == u32::from(VK_SPACE)))
+    // Only an explicit panel binding may replace the active window's Alt+Space menu.
+    if (modifiers == MOD_ALT
+        && (key == u32::from(VK_F4) || (key == u32::from(VK_SPACE) && usage != KeyUse::Panel)))
         || (modifiers == MOD_CONTROL && key == u32::from(VK_ESCAPE))
     {
         return Err(lesportal_ui::zh!("keys.reservedKey").into());
+    }
+    if usage != KeyUse::Navigation && modifiers & (MOD_CONTROL | MOD_ALT) == 0 {
+        return Err(lesportal_ui::zh!("keys.modifierRequired").into());
     }
     let mut parts = Vec::new();
     for (flag, s) in [
@@ -253,7 +291,7 @@ impl PromptWindow {
 }
 
 pub(crate) struct PromptPresentation {
-    chord: Option<foreground::ChordOrigin>,
+    target: Option<foreground::ForegroundTarget>,
     previous: PromptWindow,
     above: PromptWindow,
     hidden: bool,
@@ -271,12 +309,15 @@ pub(crate) struct Desktop {
     window: usize,
     wheel: Option<wheel::Driver>,
     _hotkey_fallback: Option<hotkey::FallbackHook>,
+    foreground_observer: Option<foreground::Observer>,
+    foreground_changes: (async_channel::Sender<usize>, async_channel::Receiver<usize>),
+    blocked: std::cell::Cell<BlockedEntries>,
     selection_events: RefCell<Option<selection::Observer>>,
 }
 impl Desktop {
     pub(crate) fn install(
         window: &gpui_kit::Window,
-        commands: Sender<Command>,
+        commands: CommandSender,
         tray_commands: async_channel::Sender<TrayCommand>,
         open_panel: async_channel::Sender<PanelRequest>,
         wheel_notices: async_channel::Sender<WheelNotice>,
@@ -290,20 +331,34 @@ impl Desktop {
         if unsafe { SetWindowSubclass(hwnd, Some(window_proc), SUBCLASS, 0) } == 0 {
             return None;
         }
+        queue_window_icons(hwnd, unsafe { GetDpiForWindow(hwnd) });
+        let observer = foreground::Observer::start(hwnd as usize);
+        if observer.is_none() {
+            let code = std::io::Error::last_os_error().raw_os_error();
+            crate::plugin_process::host_log(format_args!(
+                "event=foreground_observer_install_failed system_error={code:?}"
+            ));
+            crate::platform_log::record("foreground_observer_install_failed", None, code);
+        }
         let msg: Vec<_> = "TaskbarCreated\0".encode_utf16().collect();
-        let wheel = match wheel::Driver::start(
-            hwnd as usize,
-            commands.clone(),
-            wheel_notices.clone(),
-            platform_dir,
-        ) {
-            Ok(driver) => Some(driver),
-            Err(reason) => {
-                let _ = wheel_notices.try_send(WheelNotice::platform(format!(
-                    lesportal_ui::zh!("wheel.runtime.unavailable"),
-                    reason
-                )));
-                None
+        let trace = crate::installation::tracing_import();
+        let wheel = if trace {
+            None
+        } else {
+            match wheel::Driver::start(
+                hwnd as usize,
+                commands.clone(),
+                wheel_notices.clone(),
+                platform_dir,
+            ) {
+                Ok(driver) => Some(driver),
+                Err(reason) => {
+                    let _ = wheel_notices.try_send(WheelNotice::platform(format!(
+                        lesportal_ui::zh!("wheel.runtime.unavailable"),
+                        reason
+                    )));
+                    None
+                }
             }
         };
         let reg = Registration {
@@ -313,6 +368,8 @@ impl Desktop {
             open_panel,
             prefs: Preferences::default(),
             missing_keys: BTreeMap::new(),
+            paused_keys: BTreeMap::new(),
+            registration_failures: BTreeMap::new(),
             key_errors: Vec::new(),
             keys: BTreeMap::new(),
             icon: add_icon(hwnd),
@@ -322,12 +379,15 @@ impl Desktop {
         interaction::set_desktop(true);
         Some(Self {
             window: hwnd as usize,
-            _hotkey_fallback: if wheel.is_none() {
+            _hotkey_fallback: if !trace && wheel.is_none() {
                 hotkey::FallbackHook::install()
             } else {
                 None
             },
             wheel,
+            foreground_observer: observer,
+            foreground_changes: async_channel::bounded(128),
+            blocked: std::cell::Cell::default(),
             selection_events: RefCell::new(None),
         })
     }
@@ -343,7 +403,20 @@ impl Desktop {
         previous: &LibraryState,
         theme: &gpui_kit::component::Theme,
     ) -> Option<Vec<String>> {
+        let blacklist_changed = previous.revision == 0
+            || state.activity.desktop.app_blacklist != previous.activity.desktop.app_blacklist;
+        if blacklist_changed {
+            let blocked = blacklist::configure(
+                &state.activity.desktop.app_blacklist,
+                &self.foreground_changes.0,
+            );
+            self.blocked.set(blocked);
+            if let Some(wheel) = &self.wheel {
+                wheel.blacklist_changed(blocked.wheel);
+            }
+        }
         let catalog_changed = previous.revision == 0 || state.panel_index_changed(previous);
+        let artwork_changed = !std::sync::Arc::ptr_eq(&previous.icons, &state.icons);
         let routes_changed = catalog_changed
             || !std::sync::Arc::ptr_eq(&previous.activity.prefs, &state.activity.prefs);
         if routes_changed {
@@ -352,14 +425,21 @@ impl Desktop {
         }
         if let Some(wheel) = &self.wheel
             && (routes_changed
+                || artwork_changed
                 || !std::sync::Arc::ptr_eq(&previous.wheel, &state.wheel)
                 || previous.writable != state.writable
+                || previous.activity.closing != state.activity.closing
+                || previous.activity.desktop.elevated_wheel
+                    != state.activity.desktop.elevated_wheel
+                || previous.activity.desktop.wheel_skip_injected
+                    != state.activity.desktop.wheel_skip_injected
                 || previous.activity.desktop.wheel_threshold
                     != state.activity.desktop.wheel_threshold)
         {
-            wheel.update(state, routes_changed, theme);
+            wheel.update(state, routes_changed || artwork_changed, theme);
         }
         let prefs = &state.activity.desktop;
+        context::copy::configure(self.window, prefs.selection_copy);
         if previous.revision == 0 || prefs != &previous.activity.desktop {
             WINDOWS.with_borrow_mut(|map| {
                 if let Some(r) = map.get_mut(&self.window) {
@@ -368,12 +448,18 @@ impl Desktop {
             });
         }
         let key_errors = (routes_changed
+            || blacklist_changed
             || prefs.panel_key != previous.activity.desktop.panel_key
             || !std::sync::Arc::ptr_eq(&state.activity.bindings, &previous.activity.bindings))
         .then(|| self.sync_keys(state));
         // Wheel-only and shortcut-only actions still need selection identity
         // tracking. The palette's own capture fields remain limited to its entries.
-        let needs_selection = context::needs_selection()
+        let preview = crate::library::quick_preview::enabled(state).filter(|_| {
+            self.foreground_observer.is_some()
+                && (self.wheel.is_some() || self._hotkey_fallback.is_some())
+        });
+        let needs_selection = preview.is_some()
+            || context::needs_selection()
             || self
                 .wheel
                 .as_ref()
@@ -391,7 +477,39 @@ impl Desktop {
         } else {
             events.take();
         }
+        file_preview::configure(
+            self.window,
+            preview.filter(|_| events.is_some()),
+            blacklist_changed,
+        );
         key_errors
+    }
+
+    pub(crate) fn foreground_events(&self) -> Option<async_channel::Receiver<usize>> {
+        self.foreground_observer
+            .as_ref()
+            .map(|_| self.foreground_changes.1.clone())
+    }
+
+    pub(crate) fn foreground_changed(
+        &self,
+        state: &LibraryState,
+        hwnd: usize,
+    ) -> Option<Vec<String>> {
+        let (blocked, entered) = blacklist::refresh(&state.activity.desktop.app_blacklist, hwnd)?;
+        let previous = self.blocked.replace(blocked);
+        if entered && let Some(wheel) = &self.wheel {
+            wheel.blacklist_changed(true);
+        }
+        (blocked.shortcuts != previous.shortcuts || blocked.panel != previous.panel)
+            .then(|| self.sync_keys(state))
+    }
+
+    pub(crate) fn key_paused(&self, chord: &str) -> bool {
+        WINDOWS.with_borrow(|m| {
+            m.get(&self.window)
+                .is_some_and(|r| r.paused_keys.contains_key(chord))
+        })
     }
 
     pub(crate) fn apply_close_policy(&self) -> bool {
@@ -441,15 +559,15 @@ impl Desktop {
     }
     pub(crate) fn before_prompt(
         &self,
-        chord: Option<foreground::ChordOrigin>,
+        target: Option<foreground::ForegroundTarget>,
     ) -> PromptPresentation {
         let hwnd = self.window as HWND;
-        if let Some(chord) = &chord {
-            chord.present(self.window);
+        if let Some(target) = &target {
+            target.present(self.window);
         }
         unsafe {
             PromptPresentation {
-                chord,
+                target,
                 previous: PromptWindow::capture(GetForegroundWindow()),
                 above: PromptWindow::capture(GetWindow(hwnd, GW_HWNDPREV)),
                 hidden: IsWindowVisible(hwnd) == 0,
@@ -460,8 +578,8 @@ impl Desktop {
 
     pub(crate) fn dismiss_prompt(&self, previous: PromptPresentation) {
         let hwnd = self.window as HWND;
-        if let Some(chord) = &previous.chord {
-            chord.release(self.window);
+        if let Some(target) = &previous.target {
+            target.release(self.window);
         }
         unsafe {
             let owns_focus = GetForegroundWindow() == hwnd;
@@ -495,8 +613,8 @@ impl Desktop {
                 SetForegroundWindow(before);
             }
         }
-        if let Some(chord) = &previous.chord {
-            chord.retire();
+        if let Some(target) = &previous.target {
+            target.retire();
         }
     }
 
@@ -504,6 +622,9 @@ impl Desktop {
         show(self.window as HWND);
     }
     fn sync_keys(&self, state: &LibraryState) -> Vec<String> {
+        if crate::installation::tracing_import() {
+            return Vec::new();
+        }
         WINDOWS.with_borrow_mut(|m| {
             let Some(r) = m.get_mut(&self.window) else {
                 return Vec::new();
@@ -531,6 +652,15 @@ impl Desktop {
             } else {
                 wanted.insert(r.prefs.panel_key.clone(), Destination::Panel);
             }
+            // Keep disabled routes out of automatic registration retries. A
+            // foreground switch never changes bindings or conflict ownership.
+            let blocked = self.blocked.get();
+            r.paused_keys = wanted
+                .extract_if(.., |_, destination| match destination {
+                    Destination::Panel => blocked.panel,
+                    Destination::Action(..) => blocked.shortcuts,
+                })
+                .collect();
             let mut removed = BTreeSet::new();
             r.keys.retain(|id, registration| {
                 let same_owner_thread = wanted.get(&registration.chord).is_some_and(|next| {
@@ -578,13 +708,20 @@ impl Registration {
             .values()
             .map(|key| &key.destination)
             .chain(self.missing_keys.values())
-            .any(|destination| matches!(destination, Destination::Action(_, _, fields) if fields.selection))
+            .chain(self.paused_keys.values())
+            .any(|destination| matches!(destination, Destination::Action(_, _, fields) if fields.needs_selection()))
     }
 
     fn register_missing(&mut self, hwnd: HWND) -> Vec<String> {
         let mut transient_errors = Vec::new();
+        // Automatic retries should only add a diagnostic when the failure changes.
+        let previous_failures = std::mem::take(&mut self.registration_failures);
         for (key, binding) in std::mem::take(&mut self.missing_keys) {
-            let (_, mods, vk) = match parse_chord(&key) {
+            let usage = match binding {
+                Destination::Panel => KeyUse::Panel,
+                Destination::Action(..) => KeyUse::Action,
+            };
+            let (_, mods, vk) = match parse_key(&key, usage) {
                 Ok(k) => k,
                 Err(e) => {
                     self.key_errors.push(format!("{key} · {e}"));
@@ -594,7 +731,7 @@ impl Registration {
             // The supported modifiers occupy three bits (Alt, Ctrl, Shift).
             // Each supported VK therefore has its own stable ID below 0xc000.
             let id = ((vk << 3) | mods) as i32;
-            let registered = if binding == Destination::Panel {
+            let registered = if usage == KeyUse::Panel {
                 panel_activation::PanelHotkey::register(
                     id,
                     mods,
@@ -609,11 +746,12 @@ impl Registration {
                 Ok(None)
             };
             if let Err(error) = registered {
-                transient_errors.push(format!(
-                    lesportal_ui::zh!("keys.osRejected"),
-                    error,
-                    key = key
-                ));
+                let code = error.raw_os_error();
+                if previous_failures.get(&key) != Some(&code) {
+                    crate::platform_log::record("shortcut_registration_failed", None, code);
+                }
+                self.registration_failures.insert(key.clone(), code);
+                transient_errors.push(format!(lesportal_ui::zh!("keys.osRejected"), key = key));
                 self.missing_keys.insert(key, binding);
             } else {
                 hotkey::register(id, mods, vk);
@@ -628,13 +766,13 @@ impl Registration {
                 );
             }
         }
-        hotkey::set_chord_targets(
+        hotkey::set_foreground_targets(
             self.keys
                 .iter()
                 .filter_map(|(id, key)| {
                     let required = match &key.destination {
-                        Destination::Panel => context::needs_chord(),
-                        Destination::Action(_, _, fields) => fields.chord,
+                        Destination::Panel => context::needs_foreground_target(),
+                        Destination::Action(_, _, fields) => fields.foreground_target,
                     };
                     required.then_some(*id)
                 })
@@ -645,6 +783,34 @@ impl Registration {
         errors
     }
 }
+
+fn queue_window_icons(hwnd: HWND, dpi: u32) {
+    // GPUI sets only the class icon. Give the taskbar explicit window icons
+    // after GPUI releases the window borrow. The module owns both shared handles.
+    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    for (kind, x, y) in [
+        (ICON_BIG, SM_CXICON, SM_CYICON),
+        (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+    ] {
+        let icon = unsafe {
+            LoadImageW(
+                module,
+                HOST_ICON,
+                IMAGE_ICON,
+                GetSystemMetricsForDpi(x, dpi),
+                GetSystemMetricsForDpi(y, dpi),
+                LR_SHARED,
+            )
+        };
+        if icon.is_null()
+            || unsafe { PostMessageW(hwnd, WM_SETICON, kind as WPARAM, icon as LPARAM) } == 0
+        {
+            let code = std::io::Error::last_os_error().raw_os_error();
+            crate::platform_log::record("main_window_icon_failed", None, code);
+        }
+    }
+}
+
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -657,8 +823,16 @@ fn add_icon(hwnd: HWND) -> bool {
     let mut data = icon_data(hwnd);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = CALLBACK;
-    data.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
-    let tip: Vec<_> = lesportal_ui::zh!("keys.trayTitle").encode_utf16().collect();
+    data.hIcon = unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), HOST_ICON) };
+    if data.hIcon.is_null() {
+        data.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+    }
+    let title = if crate::installation::is_fast() {
+        crate::fast_title()
+    } else {
+        lesportal_ui::zh!("keys.trayTitle")
+    };
+    let tip: Vec<_> = title.encode_utf16().collect();
     data.szTip[..tip.len()].copy_from_slice(&tip);
     unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 }
 }
@@ -719,6 +893,9 @@ unsafe extern "system" fn window_proc(
     _: usize,
 ) -> LRESULT {
     let key = hwnd as usize;
+    if msg == WM_DPICHANGED {
+        queue_window_icons(hwnd, (w & 0xffff) as u32);
+    }
     if msg == WM_QUERYENDSESSION {
         return 1;
     }
@@ -798,6 +975,22 @@ unsafe extern "system" fn window_proc(
         }
         return 0;
     }
+    if matches!(msg, WM_HOTKEY | WM_TIMER)
+        && file_preview::native_message(hwnd, msg, w, l, unsafe { GetMessageTime() } as u32)
+    {
+        return 0;
+    }
+    if msg == OPEN_FILE_PREVIEW {
+        let commands = WINDOWS.with_borrow(|m| m.get(&key).map(|r| r.commands.clone()));
+        if let Some(commands) = commands
+            && let Some(request) = file_preview::take(key, w)
+        {
+            let source = request.source.clone();
+            let command = Command::Activity(ActivityCommand::QuickPreview(request));
+            let _ = commands.send(Command::from_desktop(Some(source), command));
+        }
+        return 0;
+    }
     if msg == WM_HOTKEY {
         // Release the callback registry borrow before asking an external window for context.
         let time = unsafe { GetMessageTime() } as u32;
@@ -813,13 +1006,13 @@ unsafe extern "system" fn window_proc(
                 .then(|| (route.destination.clone(), r.commands.clone()))
         });
         if let Some((route, commands)) = route {
-            let (target, chord) = hotkey::take(w as i32, time);
+            let (target, foreground, previous) = hotkey::take(w as i32, time);
+            if !blacklist::allows_hotkey(previous, false) {
+                return 0;
+            }
             match route {
                 Destination::Panel => {}
                 Destination::Action(binding, contract, mut fields) => {
-                    let previous = target.map_or_else(foreground::Previous::current, |t| {
-                        foreground::Previous::from_hwnd(t.window)
-                    });
                     let host_page = crate::catalog::TargetId::is_script_settings(
                         &binding.plugin,
                         &binding.action,
@@ -827,8 +1020,8 @@ unsafe extern "system" fn window_proc(
                     );
                     let mut pinned = None;
                     // Acquire the registered hotkey's foreground right on its own message thread.
-                    // Snapshot a paste destination before a cold-start window can change focus.
-                    let immediate = if fields.handoff && !fields.selection {
+                    // Pin the paste destination before the plugin can take focus.
+                    let immediate = if fields.handoff && !fields.needs_selection() {
                         if fields.paste {
                             pinned = target
                                 .filter(|t| t.captured.elapsed() < context::CAPTURE_BUDGET)
@@ -849,12 +1042,14 @@ unsafe extern "system" fn window_proc(
                         SelectionTrigger::Hotkey(binding.clone(), contract.clone()),
                     );
                     TargetContext::at_trigger(fields, target, authority, move |mut target| {
-                        target.windows.chord = chord.filter(|_| fields.chord);
+                        if !blacklist::allows_hotkey(previous, false) {
+                            return;
+                        }
+                        target.windows.foreground = foreground.filter(|_| fields.foreground_target);
                         if pinned.is_some() {
                             target.windows.paste = pinned;
                         }
-                        // Actions that also request selection must finish reading the original
-                        // control before any cold-start UI changes its accessibility focus.
+                        // Selection is read from the original control before granting focus.
                         let src = immediate.or_else(|| {
                             fields.handoff.then(|| {
                                 foreground::Source::direct(
@@ -870,10 +1065,7 @@ unsafe extern "system" fn window_proc(
                             contract,
                             target.into(),
                         ));
-                        let _ = commands.send(match src {
-                            Some(s) => Command::FromForeground(s, Box::new(command)),
-                            None => command,
-                        });
+                        let _ = commands.send(Command::from_desktop(src, command));
                     });
                 }
             }
@@ -888,7 +1080,9 @@ unsafe extern "system" fn window_proc(
         });
     }
     if msg == WM_NCDESTROY {
+        file_preview::configure(key, None, false);
         interaction::set_desktop(false);
+        blacklist::clear();
         WINDOWS.with_borrow_mut(|m| {
             if let Some(r) = m.remove(&key) {
                 hotkey::unregister(&r.keys.keys().copied().collect());

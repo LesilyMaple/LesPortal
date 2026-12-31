@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::wheel::WheelLayout;
+use crate::catalog::wheel::{WheelLayout, WheelScene};
 use serde_json::json;
 use std::time::Instant;
 
@@ -14,6 +14,7 @@ fn wheel_save_conflict_publishes_committed_layout_for_discard() {
     library.refresh(&catalog).unwrap();
     let mut draft = library.state.wheel.as_ref().clone();
     let mut external = draft.clone();
+    external.scenes.push(WheelScene::legacy_app(APP));
     external
         .slots
         .entry(APP.into())
@@ -150,6 +151,7 @@ fn wheel_request(
     (
         Command::Wheel(WheelCommand::Submit {
             trigger: WheelTrigger {
+                wheel_revision: state.wheel.revision,
                 source: source.into(),
                 slot: 0,
                 binding,
@@ -283,13 +285,13 @@ fn check_fixture_path(entry: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-fn check_installed_fixture(root: &std::path::Path, preview: &crate::catalog::InstallPreview) {
+fn check_installed_fixture(root: &std::path::Path, staged: &crate::catalog::StagedPackage) {
     let entry = root
         .canonicalize()
         .unwrap()
         .join("plugins")
-        .join(&preview.content_hash)
-        .join(&preview.manifest.entrypoint);
+        .join(&staged.hash)
+        .join(&staged.manifest.entrypoint);
     check_fixture_path(&entry).unwrap();
 }
 
@@ -312,21 +314,15 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
     let zip = PathBuf::from(std::env::var_os("LESPORTAL_M4_EXAMPLE_ZIP").unwrap());
     let root = isolated_case_directory("e-");
     println!("case={} zip={}", root.display(), zip.display());
+    let catalog = Catalog::open(&root).unwrap();
+    check_installed_fixture(&root, &catalog.stage_install(&zip).unwrap());
+    drop(catalog);
     let (service, conn) = LibraryService::open(root.clone()).unwrap();
     let empty = wait_state(&conn, |s| s.writable);
     assert!(empty.wheel.slots.is_empty() && empty.panel_entries().is_empty());
     conn.commands.send(Command::Import(zip.clone())).unwrap();
-    let preview = wait_state(&conn, |s| s.install_review.is_some());
-    let review = preview.install_review.as_ref().unwrap();
-    check_installed_fixture(&root, &review.package);
-    let token = review.token.clone();
-    conn.commands
-        .send(Command::Governance(GovernanceCommand::Confirm {
-            token,
-            enable: true,
-        }))
-        .unwrap();
     let state = wait_state(&conn, |s| s.runtime_discoverable(PLUGIN));
+    assert!(state.packages[0].enabled);
     let original = state
         .panel_entries()
         .into_iter()
@@ -367,6 +363,7 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
     let b = entry("回显乙");
     assert_ne!(a.target, b.target);
     let mut draft = state.wheel.as_ref().clone();
+    draft.scenes.push(WheelScene::legacy_app(APP));
     draft
         .slots
         .entry(String::new())
@@ -501,8 +498,8 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
         c.wheel_layout().unwrap().effective(APP, 0).0,
         Some(&a.wheel_binding())
     );
-    let preview = c.preview_install(&zip).unwrap();
-    let restored = c.import_confirmed(&preview).unwrap();
+    let staged = c.stage_install(&zip).unwrap();
+    let restored = c.install_staged(staged).unwrap();
     assert!(!restored.enabled);
     assert!(
         restored
@@ -512,10 +509,13 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
     );
     drop(c);
     let (service, conn) = LibraryService::open(root.clone()).unwrap();
-    let untrusted = wait_state(&conn, |s| s.writable);
-    assert!(untrusted.wheel_entry(&a.wheel_binding()).is_err());
+    let disabled = wait_state(&conn, |s| s.writable);
+    assert!(disabled.wheel_entry(&a.wheel_binding()).is_err());
+    conn.commands.send(Command::Import(zip)).unwrap();
+    let unchanged = wait_state(&conn, |s| s.imported.is_some());
+    assert!(!unchanged.packages[0].enabled);
     conn.commands
-        .send(Command::Governance(GovernanceCommand::Trust {
+        .send(Command::Governance(GovernanceCommand::Enable {
             plugin: PLUGIN.into(),
             hash: restored.content_hash,
             source: restored.source,
@@ -546,6 +546,7 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
     conn.commands
         .send(Command::Wheel(WheelCommand::Submit {
             trigger: WheelTrigger {
+                wheel_revision: state.wheel.revision,
                 source: String::new(),
                 slot: 1,
                 contract: state.wheel_entry(&pinned).unwrap().contract,
@@ -586,7 +587,7 @@ fn m4_release_echo_wheel_identity_and_lifecycle() {
     assert!(c.task_rows(None).unwrap().is_empty());
     assert!(c.bindings().unwrap().is_empty());
     println!(
-        "disabled_count_after=5 retained_wheel=restored reinstall_enabled=false explicit_trust=true permanently_removed=plugin_slots,history,hotkeys"
+        "disabled_count_after=5 retained_wheel=restored repeat_import_enabled=false direct_enable=true permanently_removed=plugin_slots,history,hotkeys"
     );
 }
 
@@ -596,9 +597,9 @@ fn release_manager_handles_cancel_exit_and_terminal_history_under_a_writer_lock(
     let root = isolated_case_directory("m-");
     let zip = PathBuf::from(std::env::var_os("LESPORTAL_M4_EXAMPLE_ZIP").unwrap());
     let catalog = Catalog::open(&root).unwrap();
-    let preview = catalog.preview_install(&zip).unwrap();
-    check_installed_fixture(&root, &preview);
-    let package = catalog.import_confirmed(&preview).unwrap();
+    let staged = catalog.stage_install(&zip).unwrap();
+    check_installed_fixture(&root, &staged);
+    let package = catalog.install_staged(staged).unwrap();
     catalog
         .set_enabled(&package.manifest.plugin_id, true)
         .unwrap();

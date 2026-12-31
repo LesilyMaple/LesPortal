@@ -1,15 +1,15 @@
 use super::{Catalog, CatalogResult, InstalledPackage};
-use lesportal_protocol::{AI_CAPABILITY, AI_PROVIDER};
+use lesportal_protocol::AI_CAPABILITY;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct AiProviderIdentity {
+pub(crate) struct AiPluginIdentity {
     pub hash: String,
     pub source: String,
 }
 
-impl From<&InstalledPackage> for AiProviderIdentity {
+impl From<&InstalledPackage> for AiPluginIdentity {
     fn from(package: &InstalledPackage) -> Self {
         Self {
             hash: package.content_hash.clone(),
@@ -28,11 +28,12 @@ pub(crate) struct AiConnection {
     pub is_default: bool,
     pub has_key: bool,
     pub key_ready: bool,
-    pub provider: Option<AiProviderIdentity>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct AiSettings {
+    pub enabled: bool,
+    pub confirm: bool,
     pub connections: Vec<AiConnection>,
     pub background: BTreeMap<String, (String, String)>,
     pub recent_failure: Option<String>,
@@ -57,7 +58,25 @@ pub(crate) struct AiEdit {
     pub model: String,
     pub key: String,
     pub clear_key: bool,
-    pub provider: Option<AiProviderIdentity>,
+}
+
+impl AiEdit {
+    pub(crate) fn valid_name(&self) -> bool {
+        text_field(self.name.trim(), 256)
+    }
+
+    pub(crate) fn valid_model(&self) -> bool {
+        let model = self.model.trim();
+        model.len() <= 512 && !model.chars().any(char::is_control)
+    }
+
+    pub(crate) fn valid_endpoint(&self) -> bool {
+        endpoint(&self.endpoint).is_ok()
+    }
+
+    pub(crate) fn valid_key(&self) -> bool {
+        self.clear_key || (self.key.len() <= 8192 && self.key.bytes().all(|c| c.is_ascii_graphic()))
+    }
 }
 
 pub(super) fn migrate(db: &Connection) -> CatalogResult<()> {
@@ -88,22 +107,43 @@ pub(super) fn migrate(db: &Connection) -> CatalogResult<()> {
     Ok(())
 }
 
-fn current_provider(db: &Connection) -> rusqlite::Result<Option<AiProviderIdentity>> {
-    db.query_row(
-        "SELECT content_hash,source FROM installations
-                  WHERE plugin_id=?1 AND enabled=1 AND state='installed'",
-        [AI_PROVIDER],
-        |r| {
-            Ok(AiProviderIdentity {
-                hash: r.get(0)?,
-                source: r.get(1)?,
-            })
-        },
-    )
-    .optional()
+pub(crate) const AI_SERVICE: &str = "host.ai";
+
+// Detach AI receipts before removing the old installation. A NULL owner marks
+// a Host task. Tasks with plugin owners still cascade on plugin uninstall.
+pub(super) fn migrate_service(db: &Connection) -> CatalogResult<()> {
+    db.execute_batch(
+        "CREATE TABLE ai_service(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+            confirm INTEGER NOT NULL CHECK(confirm IN (0,1)));
+         INSERT INTO ai_service
+            SELECT 1, EXISTS(SELECT 1 FROM installations i LEFT JOIN activity_preferences p USING(plugin_id)
+                WHERE i.plugin_id='lesportal.ai.provider' AND i.enabled AND i.state='installed'
+                AND p.risk_override IS NOT 'deny'),
+                EXISTS(SELECT 1 FROM activity_preferences
+                    WHERE plugin_id='lesportal.ai.provider' AND risk_override='confirm');
+         DROP TRIGGER ai_forget_provider;
+         DROP TRIGGER ai_revoke_after_replace;
+         CREATE TRIGGER ai_revoke_after_replace AFTER UPDATE OF content_hash,source,state ON installations
+            WHEN OLD.content_hash!=NEW.content_hash OR OLD.source!=NEW.source OR NEW.state!='installed'
+            BEGIN DELETE FROM ai_background WHERE plugin_id=OLD.plugin_id; END;
+         ALTER TABLE ai_connections DROP COLUMN provider_hash;
+         ALTER TABLE ai_connections DROP COLUMN provider_source;
+         ALTER TABLE task_history ALTER COLUMN plugin_id DROP NOT NULL;
+         ALTER TABLE diagnostic_events ALTER COLUMN plugin_id DROP NOT NULL;
+         UPDATE task_history SET plugin_id=NULL,action_id=replace(action_id,'ai.provider.','ai.')
+            WHERE plugin_id='lesportal.ai.provider';
+         UPDATE diagnostic_events SET plugin_id=NULL WHERE plugin_id='lesportal.ai.provider';
+         DELETE FROM action_configs WHERE plugin_id='lesportal.ai.provider';
+         DELETE FROM uninstall_processes WHERE plugin_id='lesportal.ai.provider';
+         DELETE FROM installations WHERE plugin_id='lesportal.ai.provider';
+         PRAGMA user_version=17;",
+    )?;
+    Ok(())
 }
 
-fn endpoint(value: &str) -> CatalogResult<String> {
+pub(crate) fn endpoint(value: &str) -> CatalogResult<String> {
     let value = value.trim();
     let error = lesportal_ui::zh!("host.ai.endpointInvalid");
     if value.len() > 2048
@@ -137,22 +177,23 @@ fn text_field(value: &str, max: usize) -> bool {
 impl Catalog {
     pub fn ai_settings(&self) -> CatalogResult<AiSettings> {
         let db = self.connection()?;
-        let current = current_provider(&db)?;
-        let mut query=db.prepare("SELECT id,revision,name,endpoint,model,is_default,credential IS NOT NULL,
-               credential_endpoint,provider_hash,provider_source FROM ai_connections ORDER BY name COLLATE NOCASE,id")?;
+        let (enabled, confirm) = db.query_row(
+            "SELECT enabled,confirm FROM ai_service WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut query = db.prepare(
+            "SELECT id,revision,name,endpoint,model,is_default,credential,
+               credential_endpoint FROM ai_connections ORDER BY name COLLATE NOCASE,id",
+        )?;
         let connections = query
             .query_map([], |r| {
                 let endpoint: String = r.get(3)?;
-                let has_key: bool = r.get(6)?;
+                let credential = r.get_ref(6)?;
+                let has_key = !matches!(credential, rusqlite::types::ValueRef::Null);
                 let bound: Option<String> = r.get(7)?;
-                let hash: Option<String> = r.get(8)?;
-                let provider = hash
-                    .zip(r.get(9)?)
-                    .map(|(hash, source)| AiProviderIdentity { hash, source });
-                let key_ready = has_key
-                    && bound.as_deref() == Some(&endpoint)
-                    && provider.is_some()
-                    && provider == current;
+                let key_ready = bound.as_deref() == Some(&endpoint)
+                    && super::portable_account::readable(credential);
                 Ok(AiConnection {
                     id: r.get(0)?,
                     revision: r.get(1)?,
@@ -162,7 +203,6 @@ impl Catalog {
                     is_default: r.get(5)?,
                     has_key,
                     key_ready,
-                    provider,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -171,6 +211,8 @@ impl Catalog {
             .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(AiSettings {
+            enabled,
+            confirm,
             connections,
             background,
             recent_failure: db.query_row("SELECT strftime('%Y-%m-%d %H:%M', stamp,'unixepoch','localtime'),
@@ -207,10 +249,11 @@ impl Catalog {
     pub fn save_ai_connection(&self, edit: AiEdit) -> CatalogResult<()> {
         let name = edit.name.trim();
         let model = edit.model.trim();
-        if !text_field(name, 256) || model.len() > 512 || model.chars().any(char::is_control) {
+        if !edit.valid_name() || !edit.valid_model() {
             return Err(lesportal_ui::zh!("host.ai.invalidDraft").into());
         }
         let endpoint = endpoint(&edit.endpoint)?;
+        let key_valid = edit.valid_key();
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (id, old_endpoint) = if let Some((id, revision)) = edit.existing {
@@ -234,18 +277,29 @@ impl Catalog {
             (id, None)
         };
         if !edit.clear_key && !edit.key.is_empty() {
-            if edit.key.len() > 8192 || !edit.key.bytes().all(|c| c.is_ascii_graphic()) {
+            if !key_valid {
                 return Err(lesportal_ui::zh!("host.ai.invalidKey").into());
             }
-            let current = current_provider(&tx)?;
-            if current != edit.provider {
-                return Err(lesportal_ui::zh!("host.ai.staleProvider").into());
-            }
             let bytes = crate::private_data::seal(edit.key.as_bytes())?;
-            tx.execute("UPDATE ai_connections SET credential=?2,credential_endpoint=?3,provider_hash=?4,provider_source=?5
-                WHERE id=?1",params![id,bytes,endpoint,current.as_ref().map(|p|&p.hash),current.as_ref().map(|p|&p.source)])?;
-        } else if edit.clear_key || old_endpoint.as_ref().is_some_and(|old| old != &endpoint) {
-            tx.execute("UPDATE ai_connections SET credential=NULL,credential_endpoint=NULL,provider_hash=NULL,provider_source=NULL WHERE id=?1",[&id])?;
+            tx.execute(
+                "UPDATE ai_connections SET credential=?2,credential_endpoint=?3
+                WHERE id=?1",
+                params![id, bytes, endpoint],
+            )?;
+        } else if edit.clear_key
+            || (old_endpoint.as_ref().is_some_and(|old| old != &endpoint)
+                && tx.query_row(
+                    "SELECT credential FROM ai_connections WHERE id=?1",
+                    [&id],
+                    |row| Ok(super::portable_account::readable(row.get_ref(0)?)),
+                )?)
+        {
+            // Preserve a foreign user's ciphertext on unrelated edits. It
+            // stays bound to its original endpoint and cannot be forwarded.
+            tx.execute(
+                "UPDATE ai_connections SET credential=NULL,credential_endpoint=NULL WHERE id=?1",
+                [&id],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -269,30 +323,15 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn bind_ai_key(
+    pub fn set_ai_service(
         &self,
-        id: &str,
-        rev: i64,
-        provider: &AiProviderIdentity,
+        enabled: Option<bool>,
+        confirm: Option<bool>,
     ) -> CatalogResult<()> {
-        let mut db = self.connection()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if current_provider(&tx)?.as_ref() != Some(provider) {
-            return Err(lesportal_ui::zh!("host.ai.identityChanged").into());
-        }
-        let cipher: Vec<u8> = tx
-            .query_row(
-                "SELECT credential FROM ai_connections WHERE id=?1 AND revision=?2
-                AND credential IS NOT NULL AND endpoint=credential_endpoint",
-                params![id, rev],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(lesportal_ui::zh!("host.ai.staleCredential"))?;
-        crate::private_data::open(&cipher)?;
-        tx.execute("UPDATE ai_connections SET provider_hash=?2,provider_source=?3,revision=revision+1 WHERE id=?1",
-            params![id,provider.hash,provider.source])?;
-        tx.commit()?;
+        self.connection()?.execute(
+            "UPDATE ai_service SET enabled=coalesce(?1,enabled),confirm=coalesce(?2,confirm) WHERE singleton=1",
+            params![enabled,confirm],
+        )?;
         Ok(())
     }
 
@@ -307,30 +346,29 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn ai_sealed_key(
-        &self,
-        id: &str,
-        revision: i64,
-        provider: &AiProviderIdentity,
-    ) -> CatalogResult<Vec<u8>> {
-        self.connection()?.query_row("SELECT a.credential FROM ai_connections a JOIN installations i
-            ON i.plugin_id=?3 AND i.content_hash=a.provider_hash AND i.source=a.provider_source
-            WHERE a.id=?1 AND a.revision=?2 AND a.credential IS NOT NULL AND a.endpoint=a.credential_endpoint
-            AND a.provider_hash=?4 AND a.provider_source=?5 AND i.enabled=1 AND i.state='installed'",
-            params![id,revision,AI_PROVIDER,provider.hash,provider.source],|r|r.get(0)).optional()?
-            .ok_or_else(||lesportal_ui::zh!("host.ai.reenterKey").into())
+    pub fn ai_sealed_key(&self, id: &str, revision: i64, endpoint: &str) -> CatalogResult<Vec<u8>> {
+        self.connection()?
+            .query_row(
+                "SELECT credential FROM ai_connections
+            WHERE id=?1 AND revision=?2 AND credential IS NOT NULL AND endpoint=?3
+            AND credential_endpoint=?3 AND (SELECT enabled FROM ai_service WHERE singleton=1)",
+                params![id, revision, endpoint],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| lesportal_ui::zh!("host.ai.reenterKey").into())
     }
 
     pub fn set_ai_background(
         &self,
         plugin: &str,
-        identity: &AiProviderIdentity,
+        identity: &AiPluginIdentity,
         allow: bool,
     ) -> CatalogResult<()> {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = super::installed(&tx, plugin)?;
-        if identity != &AiProviderIdentity::from(&record) {
+        if identity != &AiPluginIdentity::from(&record) {
             return Err(lesportal_ui::zh!("host.ai.pluginChanged").into());
         }
         if allow {
@@ -376,7 +414,6 @@ mod tests {
             model: "fixture".into(),
             key: key.into(),
             clear_key: false,
-            provider: None,
         };
         catalog.save_ai_connection(connection("A", "https://first.example/v1", "synthetic"))?;
         catalog.save_ai_connection(connection("B", "https://second.example", ""))?;

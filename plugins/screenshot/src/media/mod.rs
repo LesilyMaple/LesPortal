@@ -1,8 +1,9 @@
 mod preview;
-mod process;
 mod recording;
 
 use image::RgbaImage;
+pub use lesportal_recording_tool::Ffmpeg;
+use lesportal_recording_tool::process;
 pub use preview::{PREVIEW_FPS, PreviewStream, preview_frame};
 pub use recording::{Recording, RecordingDisplay};
 use std::{

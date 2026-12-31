@@ -31,6 +31,15 @@
     "capability.query"
   ],
   "optionalFeatures": [],
+  "extensions": {
+    "lesportal.actionIcons": {
+      "echo": "message-square-text",
+      "settings-summary": "settings-2",
+      "confirm-receipt": "shield-check",
+      "providers": "list-filter",
+      "require-timer": "timer"
+    }
+  },
   "roles": [
     "actions"
   ],

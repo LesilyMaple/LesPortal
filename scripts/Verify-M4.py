@@ -36,6 +36,11 @@ def check_archives(run):
         "LesPortal-M4-win-x64.zip": {"lesportal-host.exe": release / "lesportal-host.exe"},
         example: {"manifest.json": manifest, entry: release / "lesportal-example.exe"},
     }
+    # The release pointer of a frozen, pre-license M4 generation lacks this field.
+    if "hostLicense" in pointer:
+        if pointer["hostLicense"] != "LICENSE":
+            raise ValueError("M4 发行指针的 Host 许可证名称异常")
+        expected["LesPortal-M4-win-x64.zip"]["LICENSE"] = ROOT / "LICENSE"
     if {f.name for f in dist.glob("*.zip")} != expected.keys():
         raise ValueError(f"M4 发布目录的 ZIP 清单异常 {dist}")
     archives = []
@@ -96,7 +101,7 @@ def main():
         LESPORTAL_M4_EXAMPLE_ZIP=str(package),
     )
     command = [
-        "cargo", "+1.98.1-x86_64-pc-windows-msvc", "test", "--manifest-path",
+        "cargo", "+1.100.1-x86_64-pc-windows-msvc", "test", "--manifest-path",
         str(ROOT / "Cargo.toml"),
         *(["--workspace"] if workspace else ["-p", "lesportal-host", "--bin", "lesportal-host"]),
         "--locked", "--offline", "--release", "--target", TRIPLE,

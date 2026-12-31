@@ -67,7 +67,7 @@ fn log_id(id: &str) -> &str {
 }
 
 pub(crate) fn run(bytes: &[u8]) -> io::Result<()> {
-    let manifest = Manifest::parse(bytes)?;
+    let manifest = Manifest::parse_embedded(bytes)?;
     if env::var("LESPORTAL_RUNTIME_SAMPLE_FAULT").ok().as_deref()
         == Some(&format!("delay-handshake:{}", manifest.plugin_id))
     {

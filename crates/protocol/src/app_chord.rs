@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-/// A single application keystroke. Its portable spelling is independent of keyboard layout.
+/// A single keystroke sent by an action. Its portable spelling is independent of keyboard layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct AppChord {
@@ -10,6 +10,9 @@ pub struct AppChord {
     alt: bool,
     shift: bool,
 }
+
+const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
 
 const NAMED: &[(u16, &str)] = &[
     (0x08, "Backspace"),
@@ -27,6 +30,7 @@ const NAMED: &[(u16, &str)] = &[
     (0x28, "Down"),
     (0x2D, "Insert"),
     (0x2E, "Delete"),
+    (VK_LWIN, "Win"),
     (0xBA, "Semicolon"),
     (0xBB, "Equal"),
     (0xBC, "Comma"),
@@ -52,15 +56,20 @@ fn key_name(vk: u16) -> Option<String> {
 
 impl AppChord {
     pub fn new(vk: u16, ctrl: bool, alt: bool, shift: bool) -> Result<Self, String> {
+        let vk = if vk == VK_RWIN { VK_LWIN } else { vk };
+        if vk == VK_LWIN && (ctrl || alt || shift) {
+            return Err("Win 键仅支持单独发送。".into());
+        }
         if key_name(vk).is_none() {
             return Err("请选择一个受支持的主键，可搭配 Ctrl、Alt 或 Shift。".into());
         }
-        // Windows handles these combinations globally even with an application in focus.
-        if (alt && matches!(vk, 0x09 | 0x1B | 0x20 | 0x73))
+        // Of the reserved Alt+Tab variants, only plain Alt+Tab is supported.
+        if (alt && vk == 0x09 && (ctrl || shift))
+            || (alt && matches!(vk, 0x1B | 0x20 | 0x73))
             || (ctrl && vk == 0x1B)
             || (ctrl && alt && vk == 0x2E)
         {
-            return Err("这个组合键由 Windows 处理，请选择应用内快捷键。".into());
+            return Err("不支持发送这个 Windows 系统组合键。".into());
         }
         Ok(Self {
             vk,
@@ -76,6 +85,9 @@ impl AppChord {
 
     pub fn vk(self) -> u16 {
         self.vk
+    }
+    pub fn is_system_key(self) -> bool {
+        self.vk == VK_LWIN || (self.vk == 0x09 && self.alt)
     }
     pub fn ctrl(self) -> bool {
         self.ctrl
@@ -175,18 +187,38 @@ mod tests {
             ("ctrl+home", "Ctrl+Home"),
             ("F5", "F5"),
             ("Escape", "Escape"),
+            ("win", "Win"),
+            ("alt+tab", "Alt+Tab"),
         ] {
             let chord: AppChord = input.parse().unwrap();
             assert_eq!(chord.to_string(), expected);
             assert_eq!(serde_json::to_value(chord).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_value::<AppChord>(serde_json::json!(expected)).unwrap(),
+                chord
+            );
+        }
+        assert_eq!(
+            AppChord::new(super::VK_RWIN, false, false, false).unwrap(),
+            "Win".parse().unwrap()
+        );
+        for (name, system) in [
+            ("Win", true),
+            ("Alt+Tab", true),
+            ("Tab", false),
+            ("Ctrl+Tab", false),
+        ] {
+            assert_eq!(name.parse::<AppChord>().unwrap().is_system_key(), system);
         }
         for input in [
             "",
             "Alt",
             "Ctrl+Ctrl+A",
             "Win+D",
+            "Ctrl+Win",
             "Ctrl+Alt+Delete",
-            "Alt+Tab",
+            "Ctrl+Alt+Tab",
+            "Alt+Shift+Tab",
             "Ctrl+Shift+Escape",
             "A+B",
         ] {

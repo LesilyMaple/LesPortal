@@ -3,21 +3,14 @@ mod capture;
 use super::Surface;
 use crate::{editor::Run, geometry::Area, native, views};
 use capture::{Command, Event};
-use gpui_kit::{
-    component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
-    },
-    *,
-};
+use gpui_kit::{component::button::ButtonVariants, prelude::FluentBuilder, *};
+use lesportal_ui::design::{self, Disableable};
 use std::{
     rc::Rc,
     sync::{atomic::Ordering, mpsc},
 };
 
-const TEXT_SIZE: f32 = 12.;
-// The WPF Button style's 32-DIP minimum overrides the local 24-DIP height.
-const BUTTON_HEIGHT: f32 = 32.;
+const BUTTON_WIDTH: Pixels = px(48.);
 
 fn fail(run: &Run, code: &'static str, reason: &str, cx: &mut App) {
     if run.ended.get() {
@@ -32,18 +25,14 @@ fn fail(run: &Run, code: &'static str, reason: &str, cx: &mut App) {
 }
 
 fn bar_bounds(surface: &Surface<'_>, text: &str, metrics: &WindowTextSystem, cx: &App) -> Area {
-    let style = TextRun {
-        len: text.len(),
-        font: font(cx.theme().font_family.clone()),
-        ..Default::default()
-    };
-    let text_width = metrics
-        .layout_line(text, px(TEXT_SIZE), &[style], None)
-        .width;
-    // 8-DIP side padding, 14 between status and buttons, 6 between buttons.
+    let text_width = design::window_text_width(text, design::TYPE_CAPTION, metrics, cx);
+    let edges = f32::from(design::TOOLBAR_EDGE.pixels()) * 2.;
     surface.bounds(
-        f32::from(text_width).ceil() + 16. + 14. + 48. * 2. + 6.,
-        BUTTON_HEIGHT + 10.,
+        f32::from(text_width).ceil()
+            + edges
+            + f32::from(design::GROUP_GAP.pixels() + design::FIELD_GAP.pixels())
+            + f32::from(BUTTON_WIDTH) * 2.,
+        f32::from(design::COMPACT_HEIGHT.pixels()) + edges,
     )
 }
 
@@ -86,7 +75,7 @@ impl Controls {
         let run = self.run.clone();
         let handle = w.window_handle();
         cx.spawn(async move |view, cx| {
-            if !run.active(handle)
+            if !run.owns_window(handle)
                 || !matches!(view.read_with(cx, |v, _| v.bounds == bounds), Ok(true))
             {
                 return;
@@ -104,40 +93,13 @@ impl Controls {
 
 impl Render for Controls {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (hover, pressed) = if cx.theme().mode.is_dark() {
-            (rgb(0x60687d), rgb(0x707a8f))
-        } else {
-            (rgb(0xc4d1d8), rgb(0xa8b6c0))
+        let button = |id: &'static str, label: &'static str| {
+            design::tool_button(id).label(label).w(BUTTON_WIDTH).p_0()
         };
-        let style = ButtonCustomVariant::new(cx)
-            .foreground(white())
-            .hover(hover.into())
-            .active(pressed.into());
-        let button = |id: &'static str, label: &'static str, background: Rgba| {
-            Button::new(id)
-                .custom(style)
-                .small()
-                .label(label)
-                .w(px(48.))
-                .h(px(BUTTON_HEIGHT))
-                .p_0()
-                .rounded(px(6.))
-                .bg(background)
-                .cursor_pointer()
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .px(px(8.))
-            .py(px(5.))
-            .rounded(px(4.))
-            .bg(rgba(0x101010e6))
-            .text_color(white())
+        design::floating_toolbar(div().size_full(), cx)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
+                if e.keystroke.key == "escape" && !e.is_held {
                     v.run.finish(Ok(None), cx);
                     cx.stop_propagation();
                 }
@@ -147,18 +109,20 @@ impl Render for Controls {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .mr(px(14.))
-                    .text_size(px(TEXT_SIZE))
+                    .mr(design::GROUP_GAP)
+                    .map(|d| design::caption(d, 1.))
                     .child(self.notice.clone()),
             )
             .child(
-                button("long-finish", "完成", rgb(0x2e9e5b))
+                button("long-finish", "完成")
+                    .primary()
                     .disabled(self.finishing)
                     .on_click(cx.listener(|v, _, _, cx| v.finish(cx))),
             )
             .child(
-                button("long-cancel", "取消", rgba(0x3a3a4ab3))
-                    .ml(px(6.))
+                button("long-cancel", "取消")
+                    .secondary()
+                    .ml(design::FIELD_GAP)
                     .on_click(cx.listener(|v, _, _, cx| v.run.finish(Ok(None), cx))),
             )
     }
@@ -182,8 +146,10 @@ pub(super) fn open(surface: &Surface<'_>, run: Rc<Run>, cx: &mut App) -> Result<
     let bar = bar_bounds(surface, &notice, &metrics, cx);
     let (tx, rx) = mpsc::channel();
     let (events, updates) = async_channel::unbounded();
-    let ready = surface.popup(bar, bar, &run, cx, |w, cx| {
-        let close = run.clone();
+    let controls = surface.owned();
+    let owner = run.clone();
+    let ready = surface.popup(bar, bar, &run, cx, move |w, cx| {
+        let close = owner.clone();
         w.on_window_should_close(cx, move |_, cx| {
             close.finish(Ok(None), cx);
             false
@@ -200,7 +166,7 @@ pub(super) fn open(surface: &Surface<'_>, run: Rc<Run>, cx: &mut App) -> Result<
                     let done = matches!(&event, Event::Image(_) | Event::Error(_));
                     let update = cx.update(|w, app| {
                         view.update(app, |v: &mut Controls, cx| {
-                            if !v.run.active(w.window_handle()) {
+                            if !v.run.owns_window(w.window_handle()) {
                                 return;
                             }
                             match event {
@@ -210,7 +176,7 @@ pub(super) fn open(surface: &Surface<'_>, run: Rc<Run>, cx: &mut App) -> Result<
                                 Event::Status(s) => v.status(s, w, cx),
                                 Event::SampleError(e) => {
                                     v.run.ticket.error("LONG_SAMPLE_FAILED", &e);
-                                    v.status(e, w, cx);
+                                    v.status("采集失败，请重试或保存已捕获内容".into(), w, cx);
                                 }
                                 Event::StitchError(e) => {
                                     v.run.ticket.error("LONG_STITCH_FAILED", &e);
@@ -221,22 +187,30 @@ pub(super) fn open(surface: &Surface<'_>, run: Rc<Run>, cx: &mut App) -> Result<
                                     let run = v.run.clone();
                                     run.clear(cx);
                                     // Dismiss the bar and its owned edges before opening the result.
-                                    cx.defer(move |cx| {
+                                    cx.spawn(async move |_, cx| {
                                         if run.ended.get() {
                                             return;
                                         }
                                         if run.ticket.cancelled.load(Ordering::Acquire) {
-                                            run.finish(Ok(None), cx);
+                                            cx.update(|cx| run.finish(Ok(None), cx));
                                         } else {
-                                            match views::long_preview(image, area, run.clone(), cx)
-                                            {
+                                            let result =
+                                                views::long_preview(image, area, run.clone(), cx)
+                                                    .await;
+                                            if run.ended.get() {
+                                                return;
+                                            }
+                                            match result {
                                                 Ok(()) => run
                                                     .ticket
                                                     .diagnostic("info", "LONG_PREVIEW_READY"),
-                                                Err(e) => fail(&run, "LONG_PREVIEW_FAILED", &e, cx),
+                                                Err(e) => cx.update(|cx| {
+                                                    fail(&run, "LONG_PREVIEW_FAILED", &e, cx)
+                                                }),
                                             }
                                         }
-                                    });
+                                    })
+                                    .detach();
                                 }
                             }
                             cx.notify();
@@ -249,8 +223,8 @@ pub(super) fn open(surface: &Surface<'_>, run: Rc<Run>, cx: &mut App) -> Result<
             })
             .detach();
             Controls {
-                run: run.clone(),
-                surface: surface.owned(),
+                run: owner,
+                surface: controls,
                 commands: tx,
                 notice,
                 bounds: bar,
@@ -258,7 +232,7 @@ pub(super) fn open(surface: &Surface<'_>, run: Rc<Run>, cx: &mut App) -> Result<
                 focus,
             }
         })
-    })?;
+    });
     let cancelled = run.ticket.cancelled.clone();
     if let Err(e) = std::thread::Builder::new()
         .name("screenshot-long-capture".into())

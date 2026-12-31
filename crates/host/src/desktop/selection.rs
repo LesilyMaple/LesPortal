@@ -1,6 +1,6 @@
 //! Metadata used to reject a delayed selection read after the user changes its target.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr::null_mut,
     sync::{
         Arc, Weak,
@@ -19,10 +19,13 @@ use windows_sys::Win32::{
 };
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
+static INPUT: AtomicU64 = AtomicU64::new(0);
 static WATCHING: AtomicBool = AtomicBool::new(false);
 static HOOKS_RUNNING: AtomicBool = AtomicBool::new(false);
 static LEFT_HELD: AtomicBool = AtomicBool::new(false);
 thread_local! {
+    // The mouse and shortcut hooks share a thread. No pointer trail or text.
+    static LEFT_DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
     // Out-of-context WinEvents are delivered on the thread that installed the observer.
     static TRAY: RefCell<Weak<TrayWatch>> = const { RefCell::new(Weak::new()) };
 }
@@ -108,6 +111,7 @@ unsafe extern "system" fn changed(
         }
     {
         REVISION.fetch_add(1, Ordering::SeqCst);
+        super::file_preview::refresh(event == EVENT_SYSTEM_FOREGROUND);
     }
 }
 
@@ -248,23 +252,70 @@ pub(super) fn hooks_running(running: bool) {
     REVISION.fetch_add(1, Ordering::SeqCst);
 }
 
-pub(super) fn pointer_message(message: u32) {
+#[derive(Clone, Copy)]
+enum Drag {
+    Started(usize, [i32; 2]),
+    Finished(usize, u32, [i32; 2]),
+}
+
+pub(super) fn clear_drag() {
+    LEFT_DRAG.set(None);
+}
+
+pub(super) fn pointer_message(message: u32, info: &MSLLHOOKSTRUCT) {
     let changed = match message {
         WM_LBUTTONDOWN => {
+            LEFT_DRAG.set(
+                (WATCHING.load(Ordering::Relaxed) && info.flags & LLMHF_INJECTED == 0).then(|| {
+                    Drag::Started(
+                        unsafe { GetForegroundWindow() } as usize,
+                        [info.pt.x, info.pt.y],
+                    )
+                }),
+            );
             LEFT_HELD.store(true, Ordering::Relaxed);
             true
         }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            LEFT_DRAG.set(None);
+            matches!(message, WM_MBUTTONDOWN | WM_XBUTTONDOWN)
+        }
         WM_LBUTTONUP => LEFT_HELD.swap(false, Ordering::Relaxed),
         WM_MOUSEMOVE => LEFT_HELD.load(Ordering::Relaxed),
-        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => true,
+        WM_RBUTTONDOWN => true,
         _ => false,
     };
     if changed {
         note_input();
+        if message == WM_LBUTTONUP {
+            if let Some(Drag::Started(root, [x, y])) = LEFT_DRAG.take()
+                && info.flags & LLMHF_INJECTED == 0
+                && root == unsafe { GetForegroundWindow() } as usize
+                && (info.pt.x.abs_diff(x) >= 3 || info.pt.y.abs_diff(y) >= 3)
+            {
+                // A single-line drag often ends beyond the last glyph.
+                let point = if info.pt.y.abs_diff(y) <= 12 {
+                    [x.midpoint(info.pt.x), y.midpoint(info.pt.y)]
+                } else {
+                    [info.pt.x, info.pt.y]
+                };
+                LEFT_DRAG.set(Some(Drag::Finished(root, info.time, point)));
+            }
+            // The list may have held mouse capture for the entire click.
+            // Recheck after release even when there was no prior candidate.
+            super::file_preview::refresh(false);
+        } else if message != WM_MOUSEMOVE {
+            super::file_preview::refresh_if_active();
+        }
     }
 }
 
+pub(super) fn input_revision() -> u64 {
+    INPUT.load(Ordering::SeqCst)
+}
+
 pub(super) fn note_input() {
+    INPUT.fetch_add(1, Ordering::SeqCst);
     if WATCHING.load(Ordering::Relaxed) {
         REVISION.fetch_add(1, Ordering::SeqCst);
     }
@@ -280,6 +331,7 @@ pub(super) struct Stamp {
     caret_rect: [i32; 4],
     revision: u64,
     fallback_input: Option<u32>,
+    drag_point: Option<[i32; 2]>,
 }
 
 pub(super) fn revision() -> u64 {
@@ -301,6 +353,34 @@ impl Stamp {
             caret_rect: [0; 4],
             revision: revision(),
             fallback_input: None,
+            drag_point: None,
+        }
+    }
+
+    pub(super) fn copy_focus(self) -> Option<HWND> {
+        let focus = self.focus as HWND;
+        let mut pid = 0;
+        (self.fallback_input.is_none()
+            && HOOKS_RUNNING.load(Ordering::SeqCst)
+            && self.current()
+            && unsafe { GetWindowThreadProcessId(focus, &mut pid) } == self.thread
+            && pid == self.pid
+            && self.ensure_readable().is_ok())
+        .then_some(focus)
+    }
+
+    // A standard edit must provide non-empty native offsets. Never fall
+    // through to a chord when EM_GETSEL failed or returned a caret.
+    pub(super) fn copy_range(self) -> Option<Option<u32>> {
+        let focus = self.copy_focus()?;
+        if !is_native_edit(focus) {
+            return Some(None);
+        }
+        match native_edit_range(focus) {
+            NativeSelection::Range(pair) if (pair >> 16) - (pair & 0xffff) <= 4096 => {
+                Some(Some(pair))
+            }
+            _ => None,
         }
     }
 
@@ -314,7 +394,46 @@ impl Stamp {
         Ok(())
     }
 
+    // A mouse location can only identify a provider within this same
+    // focused surface. Never follow it into another native window.
+    pub(super) fn selection_point(self) -> Option<windows::Win32::Foundation::POINT> {
+        let [x, y] = self.drag_point?;
+        let mut pid = 0;
+        unsafe {
+            let hit = WindowFromPoint(windows_sys::Win32::Foundation::POINT { x, y });
+            if hit.is_null()
+                || GetAncestor(hit, GA_ROOT) as usize != self.window
+                || GetWindowThreadProcessId(hit, &mut pid) == 0
+                || pid != self.pid
+                || (self.focus != self.window
+                    && hit as usize != self.window
+                    && hit as usize != self.focus
+                    && IsChild(self.focus as HWND, hit) == 0)
+            {
+                return None;
+            }
+            Some(windows::Win32::Foundation::POINT { x, y })
+        }
+    }
+
     pub(super) fn pin(window: usize, pid: u32, revision: u64) -> Option<Self> {
+        let drag_point = match LEFT_DRAG.get() {
+            Some(Drag::Finished(root, time, point))
+                if root == window && unsafe { GetTickCount() }.wrapping_sub(time) < 15_000 =>
+            {
+                Some(point)
+            }
+            _ => None,
+        };
+        Self::snapshot(window, pid, revision, drag_point)
+    }
+
+    fn snapshot(
+        window: usize,
+        pid: u32,
+        revision: u64,
+        drag_point: Option<[i32; 2]>,
+    ) -> Option<Self> {
         if !WATCHING.load(Ordering::SeqCst) {
             return None;
         }
@@ -355,6 +474,7 @@ impl Stamp {
             caret_rect: [rect.left, rect.top, rect.right, rect.bottom],
             revision,
             fallback_input,
+            drag_point,
         })
     }
 
@@ -366,6 +486,6 @@ impl Stamp {
     }
 
     pub(super) fn current(self) -> bool {
-        Self::pin(self.window, self.pid, self.revision) == Some(self)
+        Self::snapshot(self.window, self.pid, self.revision, self.drag_point) == Some(self)
     }
 }

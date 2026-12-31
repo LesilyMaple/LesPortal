@@ -1,0 +1,74 @@
+name: Windows cloud build
+on:
+  workflow_dispatch:
+    inputs:
+      plugins:
+        description: "Comma-separated official plugin folders, or all"
+        required: false
+        default: all
+      endings:
+        description: "Optional checkout line ending map from the signing machine"
+        required: false
+      request:
+        description: "Dispatch identifier"
+        required: false
+
+run-name: Windows candidate ${{ inputs.request }}
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'LesilyMaple/LesPortal' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 100
+    env:
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the signed policy and prepare pinned tools
+        shell: powershell
+        run: |
+          ./crates/ui-lint/driver/Trust.ps1 -Root .
+          rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-docs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./crates/ui-lint/driver/Prepare.ps1
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 scripts/check_architecture.py
+      - name: Reconstruct reviewed license and media inputs
+        run: python -X utf8 scripts/cloud_materials.py --output target/cloud-materials
+      - name: Compile public binaries and verify original receipts
+        env:
+          LP_PLUGINS: ${{ inputs.plugins }}
+          LP_ENDINGS: ${{ inputs.endings }}
+        run: python -X utf8 scripts/cloud_build.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: target/windows-candidate.zip
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  provenance:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-${{ github.run_attempt }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: windows-candidate.zip
+          create-storage-record: false

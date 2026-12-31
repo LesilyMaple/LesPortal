@@ -1,6 +1,9 @@
+use super::page_edits::{Field, PluginAction};
+use super::plugin_settings_header::Installation;
 use super::*;
 use crate::{library::RuntimeCommand, main_style};
-use gpui_kit::component::radio::{Radio, RadioGroup};
+
+use lesportal_ui::design;
 
 impl LibraryWindow {
     pub(super) fn background_status(&self, package: &InstalledPackage) -> Option<&'static str> {
@@ -32,81 +35,69 @@ impl LibraryWindow {
     pub(super) fn runtime_controls(
         &self,
         package: &InstalledPackage,
+        policy_action: Option<&str>,
+        policy_selector: Option<gpui_kit::Div>,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let id = &package.manifest.plugin_id;
-        let mut pane = div().flex().flex_col().gap_3();
+        let mut pane = design::group();
         if !package.enabled {
             return pane;
         }
-        if let Some(policy) = &package.manifest.runtime {
-            let label = match policy.mode.as_str() {
-                "resident" => lesportal_ui::zh!("host.runtime.resident"),
-                "scheduled" => lesportal_ui::zh!("host.runtime.scheduled"),
-                _ => lesportal_ui::zh!("host.runtime.onDemand"),
-            };
+        let busy = self.pending.is_some();
+        if package.manifest.runtime.is_some() && self.background_status(package).is_some() {
+            let enabled = self.state.runtime.background_enabled(package);
+            let plugin = id.clone();
+            let hash = package.content_hash.clone();
+            let source = package.source.clone();
             pane = pane.child(
-                Label::new(format!(
-                    lesportal_ui::zh!("host.runtime.mode"),
-                    label = label
-                ))
-                .id("runtime-mode"),
-            );
-            if self.background_status(package).is_some() {
-                let grant = self
-                    .state
-                    .runtime
-                    .choices
-                    .get(&(id.clone(), "background".into()))
-                    .is_some_and(|v| v == "true");
-                let plugin = id.clone();
-                let hash = package.content_hash.clone();
-                let source = package.source.clone();
-                pane = pane.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(Label::new(format!(
-                            lesportal_ui::zh!("detail.policyCurrent"),
-                            label = lesportal_ui::zh!("detail.backgroundPermission"),
-                            current = if grant {
-                                lesportal_ui::zh!("detail.granted")
-                            } else {
-                                lesportal_ui::zh!("detail.notGranted")
-                            }
-                        )))
-                        .child(
-                            main_style::button("runtime-background")
-                                .ghost()
-                                .label(if grant {
-                                    lesportal_ui::zh!("host.runtime.revokeBackground")
+                design::form_row()
+                    .flex_wrap()
+                    .child(
+                        design::body(
+                            Label::new(format!(
+                                lesportal_ui::zh!("detail.policyCurrent"),
+                                label = lesportal_ui::zh!("detail.backgroundPermission"),
+                                current = if enabled {
+                                    lesportal_ui::zh!("detail.granted")
                                 } else {
-                                    lesportal_ui::zh!("host.runtime.allowBackground")
-                                })
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    if v.selected == plugin {
-                                        v.send(
-                                            Command::Runtime(RuntimeCommand::SetBackground {
-                                                plugin: plugin.clone(),
-                                                hash: hash.clone(),
-                                                source: source.clone(),
-                                                enabled: !grant,
-                                            }),
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        ),
-                );
-            }
+                                    lesportal_ui::zh!("detail.notGranted")
+                                }
+                            )),
+                            self.manager.text_scale,
+                        )
+                        .whitespace_normal(),
+                    )
+                    .child(
+                        main_style::button("runtime-background")
+                            .ghost()
+                            .disabled(busy)
+                            .label(if enabled {
+                                lesportal_ui::zh!("host.runtime.revokeBackground")
+                            } else {
+                                lesportal_ui::zh!("host.runtime.allowBackground")
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.selected == plugin {
+                                    v.send(
+                                        Command::Runtime(RuntimeCommand::SetBackground {
+                                            plugin: plugin.clone(),
+                                            hash: hash.clone(),
+                                            source: source.clone(),
+                                            enabled: !enabled,
+                                        }),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            );
         }
         if let Some(action) = package
             .manifest
             .actions
             .iter()
-            .find(|a| a.action_id == self.action)
+            .find(|a| Some(a.action_id.as_str()) == policy_action)
         {
             let choices = [
                 ("queue", lesportal_ui::zh!("host.runtime.queue")),
@@ -124,54 +115,55 @@ impl LibraryWindow {
                 .get(&(id.clone(), format!("concurrency/{}", action.action_id)))
                 .unwrap_or(&action.concurrency);
             let index = choices.iter().position(|(key, _)| *key == current.as_str());
-            let current_label =
-                index.map_or(lesportal_ui::zh!("detail.unknownPolicy"), |i| choices[i].1);
             let plugin = id.clone();
             let action_id = action.action_id.clone();
             let hash = package.content_hash.clone();
-            let policies =
-                RadioGroup::horizontal("runtime-policy")
-                    .selected_index(index)
-                    .children(choices.iter().map(|(key, title)| {
-                        Radio::new(*key).label(*title).text_size(main_style::BODY)
-                    }))
-                    .on_change(cx.listener(move |v, next: &usize, _, cx| {
-                        if v.selected == plugin
-                            && v.action == action_id
-                            && index != Some(*next)
-                            && let Some((key, _)) = choices.get(*next)
-                        {
-                            v.send(
-                                Command::Runtime(RuntimeCommand::SetConcurrency {
-                                    plugin: plugin.clone(),
-                                    hash: hash.clone(),
-                                    action: action_id.clone(),
-                                    policy: (*key).into(),
-                                }),
-                                cx,
-                            );
-                        }
-                    }));
-            pane = pane.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
+            let policies = design::radio_group("runtime-policy")
+                .selected_index(index)
+                .disabled(busy)
+                .children(choices.iter().map(|(key, title)| {
+                    design::radio_with_disabled(*key, *title, self.manager.text_scale, busy)
+                }))
+                .on_change(cx.listener(move |v, next: &usize, _, cx| {
+                    if v.selected == plugin
+                        && v.package().is_some_and(|p| p.content_hash == hash)
+                        && index != Some(*next)
+                        && let Some((key, _)) = choices.get(*next)
+                    {
+                        v.send(
+                            Command::Runtime(RuntimeCommand::SetConcurrency {
+                                plugin: plugin.clone(),
+                                hash: hash.clone(),
+                                action: action_id.clone(),
+                                policy: (*key).into(),
+                            }),
+                            cx,
+                        );
+                    }
+                }));
+            // Keep the selector beside its policies, after any plugin-wide
+            // background permission. Changing action never changes that grant.
+            let scope = policy_selector.unwrap_or_else(|| {
+                div().child(
+                    design::body(
                         Label::new(format!(
                             lesportal_ui::zh!("host.runtime.concurrency"),
-                            current = current_label
-                        ))
-                        .id("runtime-policy-label"),
+                            action = package.manifest.action_title(action)
+                        )),
+                        self.manager.text_scale,
                     )
-                    .child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("detail.scope"),
-                            name = package.manifest.action_title(action)
+                    .whitespace_normal(),
+                )
+            });
+            pane = pane.child(
+                design::field()
+                    .child(scope.id("runtime-policy-label"))
+                    .when(index.is_none(), |d| {
+                        d.child(design::body(
+                            Label::new(lesportal_ui::zh!("detail.unknownPolicy")),
+                            self.manager.text_scale,
                         ))
-                        .text_size(main_style::AUXILIARY)
-                        .text_color(cx.theme().muted_foreground),
-                    )
+                    })
                     .child(policies),
             );
         }
@@ -186,6 +178,7 @@ impl LibraryWindow {
         let id = &package.manifest.plugin_id;
         let session = self.state.sessions.get(id);
         let can_control = package.enabled
+            && self.state.writable
             && self.uninstall_delete_data.is_none()
             && package.pending_uninstall.is_none()
             && !self.state.pending_disables.contains(id)
@@ -195,31 +188,35 @@ impl LibraryWindow {
                 .upgrades
                 .get(id)
                 .is_some_and(|s| s.phase.blocks());
-        let status = div()
-            .flex()
-            .items_center()
+        let count = self.active_tasks(id);
+        let status = design::form_row()
             .flex_wrap()
-            .gap_2()
-            .child(Label::new(format!(
-                lesportal_ui::zh!("detail.tasks"),
-                count = self.active_tasks(id)
-            )))
+            .when(count > 0, |row| {
+                row.child(design::body(
+                    Label::new(format!(lesportal_ui::zh!("detail.tasks"), count = count)),
+                    self.manager.text_scale,
+                ))
+            })
             .when(can_control, |row| {
                 row.child(
                     main_style::button("runtime-resync")
                         .ghost()
                         .label(lesportal_ui::zh!("host.runtime.sync"))
+                        .disabled(self.pending.is_some())
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.send(Command::Runtime(RuntimeCommand::Resync), cx)
                         })),
                 )
             });
-        let mut pane = div().flex().flex_col().gap_2().child(status);
+        let mut pane = design::field().when(count > 0 || can_control, |d| d.child(status));
         if let Some(reason) = session.and_then(|s| s.health.as_ref()) {
             pane = pane.child(
-                Label::new(reason.clone())
-                    .id("runtime-health")
-                    .text_color(cx.theme().danger),
+                design::error(
+                    crate::library::public_error("plugin_runtime", reason),
+                    self.manager.text_scale,
+                    cx,
+                )
+                .id("runtime-health"),
             );
         }
         if let Some(result) = session.and_then(|s| s.task_force_result()) {
@@ -232,11 +229,13 @@ impl LibraryWindow {
                 ForceStopState::Failed(reason) => {
                     format!(
                         lesportal_ui::zh!("host.runtime.stopFailed"),
-                        reason = reason
+                        reason = crate::library::public_error("plugin_runtime", reason)
                     )
                 }
             };
-            pane = pane.child(Label::new(text).id("runtime-force-result"));
+            pane = pane.child(
+                design::body(Label::new(text), self.manager.text_scale).id("runtime-force-result"),
+            );
         }
 
         if !can_control {
@@ -246,6 +245,13 @@ impl LibraryWindow {
             for e in session.executions.iter().filter(|e| e.state.active()) {
                 let plugin = id.clone();
                 let execution = e.id.clone();
+                let mut label = super::activity::task_names(&self.state, id, &e.action_id);
+                if session.executions.iter().any(|other| {
+                    other.state.active() && other.id != e.id && other.action_id == e.action_id
+                }) {
+                    label.push_str(" · ");
+                    label.push_str(&e.id.chars().take(8).collect::<String>());
+                }
                 pane = pane.child(
                     main_style::button(gpui_kit::SharedString::from(format!(
                         "runtime-cancel-{}",
@@ -254,8 +260,9 @@ impl LibraryWindow {
                     .outline()
                     .label(format!(
                         lesportal_ui::zh!("host.runtime.cancelExecution"),
-                        e.action_id, e.id
+                        label
                     ))
+                    .disabled(self.pending.is_some())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if v.selected == plugin {
                             v.send(
@@ -275,18 +282,20 @@ impl LibraryWindow {
                 let details = target
                     .affected
                     .iter()
-                    .map(|(e, a)| format!("{a} · {e}"))
+                    .map(|(_, a)| super::activity::task_names(&self.state, id, a))
                     .collect::<Vec<_>>()
                     .join("，");
                 pane = pane
                     .child(
-                        Label::new(format!(
-                            lesportal_ui::zh!("host.runtime.forceImpact"),
-                            target.pid,
-                            details = details
-                        ))
-                        .id("task-force-impact")
-                        .text_color(cx.theme().danger),
+                        design::error(
+                            format!(
+                                lesportal_ui::zh!("host.runtime.forceImpact"),
+                                details = details
+                            ),
+                            self.manager.text_scale,
+                            cx,
+                        )
+                        .id("task-force-impact"),
                     )
                     .child(
                         main_style::button("task-keep-waiting")
@@ -301,8 +310,10 @@ impl LibraryWindow {
                         main_style::button("confirm-task-force")
                             .danger()
                             .label(lesportal_ui::zh!("host.runtime.confirmStop"))
+                            .disabled(self.pending.is_some())
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                if v.task_force_confirmation.as_ref() == Some(&target)
+                                if v.pending.is_none()
+                                    && v.task_force_confirmation.as_ref() == Some(&target)
                                     && v.state.task_force_target(&v.selected).as_ref()
                                         == Some(&target)
                                 {
@@ -329,17 +340,25 @@ impl LibraryWindow {
             }
         }
         if self.state.runtime.blocked.contains(id) {
-            let plugin = id.clone();
-            pane = pane.child(
-                main_style::button("runtime-recover")
-                    .outline()
-                    .label(lesportal_ui::zh!("host.runtime.resume"))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if v.selected == plugin {
-                            v.send(Command::Enable(plugin.clone()), cx);
-                        }
-                    })),
-            );
+            let target = Installation::new(package);
+            let field = Field::Plugin(target.clone(), PluginAction::Recover);
+            pane = pane
+                .child(
+                    main_style::button("runtime-recover")
+                        .outline()
+                        .label(lesportal_ui::zh!("host.runtime.resume"))
+                        .disabled(self.pending.is_some() || self.page_edits.saving(&field))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.selected == target.id && target.matches(v) {
+                                v.save_edit(
+                                    Field::Plugin(target.clone(), PluginAction::Recover),
+                                    Command::Enable(target.id.clone()),
+                                    cx,
+                                );
+                            }
+                        })),
+                )
+                .children(self.edit_feedback(&field, cx));
         }
 
         pane

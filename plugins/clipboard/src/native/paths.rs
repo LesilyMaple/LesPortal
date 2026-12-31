@@ -79,21 +79,24 @@ fn inspect(path: &str) -> FileState {
         Err(_) => FileState::Unknown,
     }
 }
-pub fn check_files(paths: &[String]) -> Vec<FileCheck> {
+pub fn check_files(paths: Vec<String>) -> Vec<FileCheck> {
     let mut out = paths
-        .iter()
-        .map(|p| FileCheck {
-            path: p.clone(),
+        .into_iter()
+        .map(|path| FileCheck {
+            path,
             state: FileState::Unknown,
         })
         .collect::<Vec<_>>();
     let deadline = Instant::now() + Duration::from_millis(1500);
     let (reply, rx) = mpsc::channel();
     let mut pending = 0;
-    for (index, path) in paths.iter().enumerate() {
+    for (index, check) in out.iter().enumerate() {
+        if Instant::now() >= deadline {
+            break;
+        }
         if workers()
             .try_send(Job {
-                path: path.clone(),
+                path: check.path.clone(),
                 index,
                 deadline,
                 reply: reply.clone(),

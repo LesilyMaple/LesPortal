@@ -22,8 +22,7 @@ impl LibraryState {
         action: &ActionDefinition,
         entry: ActionEntrypoint,
     ) -> bool {
-        target.plugin != lesportal_protocol::AI_PROVIDER
-            && action.supports_entrypoint(entry)
+        action.supports_entrypoint(entry)
             && !self
                 .entrypoint_preferences
                 .get(target)
@@ -32,14 +31,7 @@ impl LibraryState {
 }
 
 impl Library {
-    pub(super) fn set_entrypoint(
-        &mut self,
-        catalog: &Catalog,
-        target: &TargetId,
-        entry: ActionEntrypoint,
-        enabled: bool,
-        expected_contract: &str,
-    ) -> Result<(), String> {
+    pub(super) fn require_target_write(&self, target: &TargetId) -> Result<(), String> {
         if self.state.activity.closing {
             return Err(lesportal_ui::zh!("invoke.quitting").into());
         }
@@ -55,6 +47,18 @@ impl Library {
         if self.state.pending_uninstalls.contains_key(&target.plugin) {
             return Err(lesportal_ui::zh!("host.shell.settingsDuringUninstall").into());
         }
+        Ok(())
+    }
+
+    pub(super) fn set_entrypoint(
+        &mut self,
+        catalog: &Catalog,
+        target: &TargetId,
+        entry: ActionEntrypoint,
+        enabled: bool,
+        expected_contract: &str,
+    ) -> Result<(), String> {
+        self.require_target_write(target)?;
         let pkg = self
             .state
             .packages
@@ -78,15 +82,15 @@ impl Library {
         {
             return Err(lesportal_ui::zh!("invoke.configRemoved").into());
         }
-        if target.plugin == lesportal_protocol::AI_PROVIDER {
-            return Err(lesportal_ui::zh!("host.ai.internalAction").into());
-        }
         if !action.supports_entrypoint(entry) {
             return Err("插件未声明支持此动作入口。".into());
         }
         catalog
             .save_entrypoint(pkg, target, entry, enabled)
             .map_err(|e| e.to_string())?;
+        if self.state.action_entrypoint_enabled(target, action, entry) == enabled {
+            return Ok(());
+        }
         let preferences = Arc::make_mut(&mut self.state.entrypoint_preferences);
         if enabled {
             if let Some(disabled) = preferences.get_mut(target) {

@@ -182,7 +182,7 @@ fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
         },
     ];
     for execution in &executions {
-        library.awaiting_feedback.insert(execution.id.clone());
+        library.completion.track(execution.id.clone());
     }
     let id = &executions[0].id;
     catalog
@@ -190,9 +190,7 @@ fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
         .unwrap();
     library.read_activity(&catalog).unwrap();
     let freeze = |library: &mut Library| {
-        Library::freeze_feedback(
-            &library.awaiting_feedback,
-            &mut library.frozen_feedback,
+        library.completion.freeze(
             &library.state.activity,
             &library.state.packages,
             PLUGIN,
@@ -201,7 +199,7 @@ fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
     };
     freeze(&mut library);
     // The terminal remains pinned and no delivery is exposed before the history handoff.
-    assert!(library.awaiting_feedback.contains(id));
+    assert!(library.completion.pinned().contains(id));
     assert!(library.state.activity.feedback.is_empty());
     catalog
         .set_feedback_mode(PLUGIN, "synthetic", "local", "task")
@@ -214,17 +212,12 @@ fn delayed_history_handoff_keeps_feedback_permissions_at_completion() {
     library.read_activity(&catalog).unwrap();
     freeze(&mut library);
     for _ in 0..2 {
-        Library::publish_feedback(
-            &mut library.awaiting_feedback,
-            &mut library.frozen_feedback,
-            &mut library.feedback_sequence,
-            &mut library.state.activity,
-            PLUGIN,
-            &executions,
-        );
+        library
+            .completion
+            .handoff(&mut library.state.activity, PLUGIN, &executions);
     }
-    assert!(library.awaiting_feedback.is_empty());
-    assert!(library.frozen_feedback.is_empty());
+    assert!(library.completion.pinned().is_empty());
+    assert!(!library.completion.has_frozen_plans());
     let [item] = library.state.activity.feedback.as_slice() else {
         panic!("one handoff expected")
     };
@@ -251,7 +244,12 @@ fn failed_event_read_waits_across_publications_but_resync_reads_immediately() {
         .unwrap();
     db.execute_batch("ALTER TABLE diagnostic_events RENAME TO held_events")
         .unwrap();
-    assert!(library.read_tasks(&catalog).is_some());
+    assert!(
+        library
+            .history
+            .read_tasks(&catalog, &mut library.state)
+            .is_some()
+    );
     assert!(library.state.activity.events.is_empty());
 
     db.execute_batch("ALTER TABLE held_events RENAME TO diagnostic_events")
@@ -263,13 +261,23 @@ fn failed_event_read_waits_across_publications_but_resync_reads_immediately() {
         )])
         .unwrap();
     library.state.activity.failed_feedback_page = Some(0);
-    assert!(library.read_tasks(&catalog).is_some());
+    assert!(
+        library
+            .history
+            .read_tasks(&catalog, &mut library.state)
+            .is_some()
+    );
     assert!(library.state.activity.events.is_empty());
 
     library
         .runtime_command(&catalog, RuntimeCommand::Resync)
         .unwrap();
-    assert!(library.read_tasks(&catalog).is_none());
+    assert!(
+        library
+            .history
+            .read_tasks(&catalog, &mut library.state)
+            .is_none()
+    );
     assert!(
         library
             .state
@@ -315,7 +323,8 @@ fn m3_panel_three_instances_and_definition_keep_identity_after_rename_and_restar
         .clone();
     assert_ne!(a, b);
     c.favorite(&a, true).unwrap();
-    c.rename_config(&a, "新的显示名").unwrap();
+    c.rename_config(&library.state.packages[0], &a, "新的显示名")
+        .unwrap();
     let package = library
         .state
         .packages
@@ -398,6 +407,7 @@ fn selection_preflight_rechecks_denial_binding_and_installation() {
         .insert(0, Some(binding.clone()));
     let hotkey = SelectionTrigger::Hotkey(key, entry.contract.clone());
     let wheel = SelectionTrigger::Wheel(WheelTrigger {
+        wheel_revision: library.state.wheel.revision,
         source: String::new(),
         slot: 0,
         binding,
@@ -602,6 +612,7 @@ fn script_chord_is_pinned_to_the_listed_revision_and_needs_an_external_trigger()
     let (_root, catalog, mut lib) = script_catalog_fixture();
     let mut item = ScriptCatalogItem {
         script_id: uuid::Uuid::new_v4().to_string(),
+        source_icon: None,
         name: "编辑".into(),
         revision: 1,
         chord: Some("Ctrl+S".parse().unwrap()),
@@ -622,7 +633,7 @@ fn script_chord_is_pinned_to_the_listed_revision_and_needs_an_external_trigger()
         .find(|e| e.target == target)
         .unwrap()
         .contract;
-    assert!(lib.state.panel_context_fields().chord);
+    assert!(lib.state.panel_context_fields().foreground_target);
     let mut input = lib.state.panel_input(&target).unwrap().clone();
     assert!(
         lib.request_target(
@@ -649,7 +660,7 @@ fn script_chord_is_pinned_to_the_listed_revision_and_needs_an_external_trigger()
         .sync_script_configs(&lib.state.packages[0], std::slice::from_ref(&item))
         .unwrap();
     lib.refresh(&catalog).unwrap();
-    assert!(!lib.state.panel_context_fields().chord);
+    assert!(!lib.state.panel_context_fields().foreground_target);
     assert!(
         lib.prepare_target(
             &catalog,
@@ -674,6 +685,7 @@ fn script_management_navigates_without_running_and_named_scripts_remain_governed
             &lib.state.packages[0],
             &[ScriptCatalogItem {
                 script_id: id.clone(),
+                source_icon: None,
                 name: "Example script".into(),
                 revision: 3,
                 chord: None,

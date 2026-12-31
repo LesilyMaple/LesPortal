@@ -1,6 +1,37 @@
-use crate::data::{Clean, Item, Kind, Payload, Stats};
+use crate::data::{
+    Payload,
+    search::{Results, Search},
+};
 use crate::native::FileCheck;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
+
+// Queued messages carry a wakeup, not a copy of the search text or rows.
+// An older wakeup must never take a newer query past a pin/delete action.
+#[derive(Clone, Default)]
+pub struct PendingSearch(Arc<Mutex<Option<(u64, Search)>>>);
+impl PendingSearch {
+    pub fn clear(&self) {
+        self.0.lock().unwrap().take();
+    }
+    pub fn put(&self, seq: u64, search: Search, valid: &AtomicBool) -> bool {
+        let mut slot = self.0.lock().unwrap();
+        if !valid.load(Ordering::Acquire) {
+            return false;
+        }
+        *slot = Some((seq, search));
+        true
+    }
+    pub fn take(&self, seq: u64) -> Option<Search> {
+        let mut slot = self.0.lock().unwrap();
+        if slot.as_ref()?.0 != seq {
+            return None;
+        }
+        slot.take().map(|(_, search)| search)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Status {
@@ -26,17 +57,24 @@ pub enum UiEvent {
     Listed {
         execution: String,
         seq: u64,
-        items: Vec<Item>,
+        result: Result<Option<Results>, String>,
     },
     Thumbnails {
         execution: String,
         seq: u64,
-        images: Vec<(i64, Vec<u8>)>,
+        result: Result<Vec<(i64, Vec<u8>)>, String>,
+    },
+    RowImage {
+        execution: String,
+        seq: u64,
+        id: i64,
+        result: Option<Vec<u8>>,
     },
     Detail {
         execution: String,
         id: i64,
-        payload: Payload,
+        request: Weak<()>,
+        result: Result<Payload, String>,
     },
     Status {
         execution: String,
@@ -55,15 +93,11 @@ pub enum UiEvent {
     },
     Files {
         execution: String,
-        checks: Vec<FileCheck>,
-    },
-    Stats {
-        execution: String,
-        scope: Clean,
-        stats: Stats,
+        checks: Arc<[FileCheck]>,
     },
     Refresh {
         execution: String,
+        revision: u64,
     },
     Written {
         execution: String,
@@ -90,45 +124,42 @@ pub enum UiAction {
     Search {
         execution: String,
         seq: u64,
-        kind: Option<Kind>,
-        query: String,
+        pending: PendingSearch,
+        valid: Arc<AtomicBool>,
     },
     Thumbnails {
         execution: String,
         seq: u64,
+        valid: Arc<AtomicBool>,
         ids: Vec<i64>,
+    },
+    RowImage {
+        execution: String,
+        seq: u64,
+        id: i64,
+        request: Weak<()>,
+        width: u32,
+        height: u32,
     },
     Details {
         execution: String,
         id: i64,
+        request: Weak<()>,
     },
     Pin {
         execution: String,
         id: i64,
+        revision: u64,
     },
     Delete {
         execution: String,
         id: i64,
-    },
-    Stats {
-        execution: String,
-        scope: Clean,
-    },
-    Clean {
-        execution: String,
-        scope: Clean,
-    },
-    Pause {
-        execution: String,
-        paused: bool,
-    },
-    AutoPaste {
-        execution: String,
-        enabled: bool,
+        revision: u64,
     },
     Use {
         execution: String,
         ids: Vec<i64>,
+        revision: u64,
         plain: bool,
         copy_only: bool,
         hwnd: u64,
@@ -137,9 +168,6 @@ pub enum UiAction {
         execution: String,
         choice: FileChoice,
         hwnd: u64,
-    },
-    Authorization {
-        execution: String,
     },
     ReturnFocus {
         execution: String,
@@ -160,16 +188,12 @@ impl UiAction {
             | Self::ForegroundAttempted { execution, .. }
             | Self::Search { execution, .. }
             | Self::Thumbnails { execution, .. }
+            | Self::RowImage { execution, .. }
             | Self::Details { execution, .. }
             | Self::Pin { execution, .. }
             | Self::Delete { execution, .. }
-            | Self::Stats { execution, .. }
-            | Self::Clean { execution, .. }
-            | Self::Pause { execution, .. }
-            | Self::AutoPaste { execution, .. }
             | Self::Use { execution, .. }
             | Self::FilesChoice { execution, .. }
-            | Self::Authorization { execution }
             | Self::ReturnFocus { execution }
             | Self::Cancel { execution }
             | Self::Failed { execution, .. } => execution,

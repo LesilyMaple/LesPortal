@@ -5,8 +5,9 @@ from pathlib import Path
 
 
 def main() -> None:
-    design_dir = Path(__file__).resolve().parents[1] / "04_交互与视觉"
-    theme_path = design_dir.parent / "crates/ui/resources/lesportal-pane-theme.json"
+    root = Path(__file__).resolve().parents[1]
+    design_dir = root / "archive/设计原型"
+    theme_path = root / "crates/ui/resources/lesportal-pane-theme.json"
     prototype_path = design_dir / "07_主界面交互原型.html"
 
     theme = json.loads(theme_path.read_text(encoding="utf-8"))

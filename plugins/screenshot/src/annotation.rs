@@ -3,6 +3,7 @@ use crate::{
     native::Dib,
 };
 use image::RgbaImage;
+pub use lesportal_ui::design::media::ANNOTATION_COLORS as COLORS;
 use std::{
     ptr::{null, null_mut},
     sync::{Arc, Mutex, Weak},
@@ -43,7 +44,6 @@ pub struct Mark {
     pub mosaic: Option<Arc<RgbaImage>>,
     pub text: String,
 }
-pub const COLORS: [u32; 6] = [0xe53935, 0xfdd835, 0x43a047, 0x1e88e5, 0x212121, 0xfafafa];
 /// Selection-local area that can receive paint, including GDI stroke overhang.
 pub fn paint_bounds(marks: &[Mark], draft: Option<&Mark>, selection: Area) -> Option<Area> {
     marks
@@ -67,7 +67,7 @@ pub fn paint_bounds(marks: &[Mark], draft: Option<&Mark>, selection: Area) -> Op
                     weight + 2,
                 ),
                 Tool::Arrow => (Area::between(first, last), 4 * weight + 10),
-                Tool::Mosaic => (Area::between(first, last), 0),
+                Tool::Mosaic => (mark.mosaic_area()?, 0),
                 Tool::Rect | Tool::Ellipse => (Area::between(first, last), weight + 2),
             };
             Area::new(
@@ -110,14 +110,17 @@ impl Mark {
         }
     }
 
+    // Mosaic endpoints are clamped pixel positions, not the edges of a crop.
+    fn mosaic_area(&self) -> Option<Area> {
+        self.keep()
+            .then(|| Area::between(self.points[0], *self.points.last().unwrap()))
+    }
+
     pub fn update_mosaic(&mut self, frozen: &RgbaImage, selected: Area, desktop: Area) {
-        let a = self.points[0];
-        let b = *self.points.last().unwrap();
-        let area = Area::from_edges(a, b);
-        if area.w == 0 || area.h == 0 {
+        let Some(area) = self.mosaic_area() else {
             self.mosaic = None;
             return;
-        }
+        };
         let x = (selected.x - desktop.x + area.x) as u32;
         let y = (selected.y - desktop.y + area.y) as u32;
         let src = image::imageops::crop_imm(frozen, x, y, area.w as u32, area.h as u32);
@@ -310,7 +313,7 @@ fn draw(g: *mut gdip::GpGraphics, m: &Mark) -> Result<(), String> {
                 )
             }
             Tool::Mosaic => {
-                let Some(small) = &m.mosaic else {
+                let (Some(r), Some(small)) = (m.mosaic_area(), &m.mosaic) else {
                     return Ok(());
                 };
                 let (w, h) = (small.width() as i32, small.height() as i32);

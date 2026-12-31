@@ -1,8 +1,14 @@
 //! The adapter supplies physical screen coordinates and the work area of the press monitor.
-use std::f64::consts::{FRAC_PI_4, TAU};
+use std::f64::consts::{FRAC_PI_4, FRAC_PI_8, SQRT_2, TAU};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Point(pub i32, pub i32);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Hover {
+    pub slot: Option<u8>,
+    pub progress: u8,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Geometry {
@@ -13,11 +19,13 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
+    pub(super) const DEFAULT_RADIUS_DIP: i32 = 200;
+
     pub fn place(start: Point, work: [i32; 4], dpi: u32) -> Option<Self> {
         let [left, top, right, bottom] = work;
         // Even a cardinal outward drag needs reachable pixels beyond the drawn circle.
         let extension = dip(16, dpi);
-        let radius = dip(174, dpi)
+        let radius = dip(Self::DEFAULT_RADIUS_DIP, dpi)
             .min(right.checked_sub(left)?.checked_sub(1)? / 2 - extension)
             .min(bottom.checked_sub(top)?.checked_sub(1)? / 2 - extension);
         if radius < dip(48, dpi) {
@@ -39,42 +47,76 @@ impl Geometry {
     }
 
     pub fn middle(&self) -> i32 {
-        self.radius * 29 / 100
+        // LesTool's reference disk puts the two boundaries at 18 and 86 out of 150.
+        self.fraction_of_radius(18, 150)
     }
     pub fn inner(&self) -> i32 {
-        self.radius * 63 / 100
+        self.fraction_of_radius(86, 150)
     }
 
-    /// Center offset of a direction marker on the inner, outer or extension ring.
-    pub(crate) fn slot_offset(&self, slot: u8, extension: i32) -> Point {
+    fn fraction_of_radius(&self, part: i32, whole: i32) -> i32 {
+        (self.radius * part + whole / 2) / whole
+    }
+
+    // Scale a nominal dimension to the drawn disk, including when the work area shrinks it.
+    pub(super) fn scaled_dip(&self, dip: i32) -> i32 {
+        self.fraction_of_radius(dip, Self::DEFAULT_RADIUS_DIP)
+    }
+
+    // The inner wedge widens rapidly towards its rim. Place its artwork at
+    // the area centroid of the 45° annular sector, keeping hit radii unchanged.
+    fn inner_label_radius(&self) -> f64 {
+        let a = f64::from(self.middle());
+        let b = f64::from(self.inner());
+        let mean_radius = (2. / 3.) * (a * a + a * b + b * b) / (a + b);
+        mean_radius * FRAC_PI_8.sin() / FRAC_PI_8
+    }
+
+    /// Artwork only. Extension actions preview at the center while the pointer is outside.
+    pub(super) fn label_offset(&self, slot: u8) -> Point {
         let radial = match slot / 8 {
-            0 => (self.middle() + self.inner()) / 2,
-            1 => (self.inner() + self.radius) / 2,
-            _ => self.radius + extension,
+            0 => self.inner_label_radius(),
+            1 => f64::from((self.inner() + self.radius) / 2),
+            _ => return Point(0, 0),
         };
         let angle = f64::from(slot % 8) * FRAC_PI_4;
         Point(
-            (f64::from(radial) * angle.sin()).round() as i32,
-            -(f64::from(radial) * angle.cos()).round() as i32,
+            (radial * angle.sin()).round() as i32,
+            -(radial * angle.cos()).round() as i32,
         )
     }
 
     /// Clockwise from twelve o'clock; both hit testing and painting use these angles/radii.
     pub fn hit(&self, at: Point) -> Option<u8> {
+        self.hit_with_progress(at).slot
+    }
+
+    pub(super) fn hit_with_progress(&self, at: Point) -> Hover {
         let x = f64::from(at.0) - f64::from(self.center.0);
         let y = f64::from(at.1) - f64::from(self.center.1);
         let r = x.hypot(y);
-        let base = if r <= f64::from(self.middle()) {
-            return None;
-        } else if r <= f64::from(self.inner()) {
-            0
+        let middle = f64::from(self.middle());
+        let inner = f64::from(self.inner());
+        // Allow one diagonal pixel step at each edge so both endpoints are
+        // reachable even when no pointer coordinate falls exactly on the rim.
+        let progress = |start: f64, end: f64| {
+            let t = (r - start - SQRT_2) / (end - start - 2. * SQRT_2).max(1.);
+            (t.clamp(0., 1.) * f64::from(u8::MAX)).round() as u8
+        };
+        let (base, progress) = if r <= middle {
+            return Hover::default();
+        } else if r <= inner {
+            (0, progress(middle, inner))
         } else if r <= f64::from(self.radius) {
-            8
+            (8, progress(inner, f64::from(self.radius)))
         } else {
-            16
+            (16, 0)
         };
         let dir = ((x.atan2(-y) + FRAC_PI_4 / 2.).rem_euclid(TAU) / FRAC_PI_4).floor();
-        Some(base + dir as u8 % 8)
+        Hover {
+            slot: Some(base + dir as u8 % 8),
+            progress,
+        }
     }
 }
 
@@ -215,7 +257,7 @@ mod m4_tests {
     use super::*;
     #[test]
     fn odd_work_area_preserves_a_radius_that_fits_exactly() {
-        for (width, radius) in [(381, 174), (129, 48)] {
+        for (width, radius) in [(433, 200), (381, 174), (129, 48)] {
             let reach = radius + 16;
             let work = [-width, 0, 0, width];
             let g = Geometry::place(Point(-1, 0), work, 96).unwrap();
@@ -229,20 +271,27 @@ mod m4_tests {
     fn all_slots_and_monitor_geometry() {
         // Hard-coded physical bounds also check the DIP conversion and the last
         // reachable pixel on the right and bottom of each monitor's work area.
-        for (work, dpi, radius, min, max) in [
+        for (work, dpi, radii, min, max) in [
             (
                 [0, 0, 1920, 1040],
                 96,
-                174,
-                Point(190, 190),
-                Point(1729, 849),
+                (24, 115, 200),
+                Point(216, 216),
+                Point(1703, 823),
+            ),
+            (
+                [0, 0, 1920, 1040],
+                120,
+                (30, 143, 250),
+                Point(270, 270),
+                Point(1649, 769),
             ),
             (
                 [-2560, -360, 0, 1040],
                 144,
-                261,
-                Point(-2275, -75),
-                Point(-286, 754),
+                (36, 172, 300),
+                Point(-2236, -36),
+                Point(-325, 715),
             ),
         ] {
             let [left, top, right, bottom] = work;
@@ -266,7 +315,7 @@ mod m4_tests {
                     let g = Geometry::place(start, work, dpi).unwrap();
                     assert_eq!(g.center, expected, "start={start:?}");
                     assert_eq!(g.relocated, expected != start);
-                    assert_eq!(g.radius, radius);
+                    assert_eq!((g.middle(), g.inner(), g.radius), radii);
                     assert_eq!(g.hit(g.center), None);
                     if g.relocated {
                         let mut phase = Phase::Opening;
@@ -292,7 +341,7 @@ mod m4_tests {
                 }
             }
             println!(
-                "work={work:?} dpi={dpi} nearest_center_bounds={min:?}..={max:?} physical_radius={radius} placements={placements} slots_each=24"
+                "work={work:?} dpi={dpi} nearest_center_bounds={min:?}..={max:?} physical_radii={radii:?} placements={placements} slots_each=24"
             );
         }
     }

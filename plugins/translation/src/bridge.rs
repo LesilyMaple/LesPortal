@@ -1,26 +1,46 @@
 use crate::translation::{Direction, Translation};
 use std::sync::{Arc, atomic::AtomicBool};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    Ai,
-    Youdao,
+pub use lesportal_translation_preferences::Source;
+
+/// The service layer knows why a request failed. The view must not infer
+/// whether repeating the same request is useful from localized text.
+pub struct RequestError {
+    pub message: String,
+    pub retryable: bool,
+    pub service_disabled: bool,
 }
 
-impl Source {
-    pub(crate) fn for_action(id: &str) -> Option<Self> {
-        match id {
-            "translation.open" => Some(Self::Ai),
-            "translation.youdao" => Some(Self::Youdao),
-            _ => None,
+impl RequestError {
+    pub fn new(message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            message: message.into(),
+            retryable,
+            service_disabled: false,
         }
+    }
+
+    pub fn ai(message: impl Into<String>, code: &str) -> Self {
+        let mut error = Self::new(
+            message,
+            matches!(
+                code,
+                "AI_NETWORK"
+                    | "AI_TIMEOUT"
+                    | "AI_STREAM_INTERRUPTED"
+                    | "AI_RATE_LIMIT"
+                    | "QUEUE_FULL"
+                    | "AI_CONFIRMATION_BUSY"
+            ),
+        );
+        error.service_disabled = code == "AI_DISABLED";
+        error
     }
 }
 
 pub enum UiEvent {
     Open {
         execution: String,
-        source: Source,
         text: Option<String>,
         handoff: Option<Arc<AtomicBool>>,
     },
@@ -43,12 +63,13 @@ pub enum UiEvent {
     Translated {
         execution: String,
         request: u64,
-        result: Result<Translation, String>,
+        result: Result<Translation, RequestError>,
     },
     LookedUp {
         execution: String,
         request: u64,
-        result: Result<crate::youdao::LookupResult, String>,
+        provider: Source,
+        result: Result<String, RequestError>,
     },
     Close {
         execution: String,

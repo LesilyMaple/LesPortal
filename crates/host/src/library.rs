@@ -1,5 +1,8 @@
 mod ai_settings;
+mod clipboard;
 mod entrypoints;
+mod icons;
+pub(crate) use icons::IconFavorite;
 mod panel;
 pub(crate) use ai_settings::{AiSettingsCommand, ai_error_hint};
 mod selection;
@@ -7,20 +10,43 @@ pub(crate) use selection::SelectionPermit;
 mod wheel;
 #[cfg(test)]
 mod wheel_tests;
-pub(crate) use wheel::{WheelCommand, WheelTrigger};
+pub(crate) use wheel::{WheelCommand, WheelSlotEdit, WheelTrigger};
 #[cfg(test)]
 mod panel_tests;
 pub(crate) use crate::catalog::TargetId;
-pub(crate) use panel::{ContextFields, PanelCommand, PanelContext, PanelEntry, PanelReceipt};
+pub(crate) use panel::{
+    ConfigDeletion, ContextFields, PanelCommand, PanelContext, PanelEntry, PanelReceipt,
+};
 mod governance;
+mod lifecycle;
+mod stops;
+pub(crate) use stops::{ForceCleanup, ForceUninstallTarget};
+use stops::{ForceUninstallRecord, PendingDisables};
 mod upgrade;
-pub(crate) use governance::GovernanceCommand;
+pub(crate) use governance::{GovernanceCommand, ImportIssue, TranslationReadingChange};
 mod activity;
+mod catalog_sync;
+mod completion;
+mod cycle;
+mod debug_updates;
 mod diagnostics;
+mod dispatch;
 mod exit;
-pub(crate) use activity::{ActivityCommand, SelectionTrigger};
+mod feedback;
+mod file_unlocker;
+mod history;
+mod official;
+mod publication;
+pub(crate) mod quick_preview;
+pub(crate) use activity::{
+    ActivityCommand, HistoryClearTarget, SelectionTrigger, SubmissionFailure, TaskFileError,
+    TaskFileOutput, TaskFileRequest,
+};
 pub(crate) use exit::{ExitHistoryErrors, ExitTarget};
+pub(crate) use official::OfficialCommand;
 mod runtime;
+use completion::CompletionTracker;
+use dispatch::CommandOutcome;
 pub(crate) use runtime::{RuntimeCommand, RuntimeState, TaskForceTarget};
 use upgrade::UpgradeFlow;
 pub(crate) use upgrade::{UpgradeForceTarget, UpgradePhase, UpgradeView};
@@ -29,25 +55,42 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::catalog::{Catalog, InstalledPackage};
+use crate::performance::Stage;
 use crate::plugin_process::host_log;
 use crate::session::{
-    Execution, ExecutionState, ForceStopState, Session, SessionPhase, SessionSnapshot,
+    Execution, ExecutionState, ForceStopState, ManagerWake, Session, SessionPhase, SessionSnapshot,
 };
 
 pub(crate) enum Command {
+    /// A page can have one outstanding request. Desktop commands can interleave
+    /// and snapshots can coalesce, so the global command count is not an ack.
+    FromPage(u64, Box<Command>),
+    /// Independent settings have an ordered snapshot acknowledgement and
+    /// separate results, so coalescing snapshots cannot drop an error.
+    FromPageEdit(u64, Box<Command>, async_channel::Sender<Result<(), String>>),
+    /// Catalog controls can save independently. The snapshot acknowledges the
+    /// ordered requests, while each PanelCommand carries its own result.
+    FromCatalog(u64, PanelCommand),
     PanelActivationFailed(crate::platform_log::PanelFailure),
-    FromForeground(Arc<crate::desktop::foreground::Source>, Box<Command>),
+    FromDesktop(
+        Option<Arc<crate::desktop::foreground::Source>>,
+        std::time::Instant,
+        Box<Command>,
+    ),
     FromSurface(
         std::sync::Weak<crate::desktop::interaction::Origin>,
         Box<Command>,
     ),
+    // Internal scheduling token only. The requests stay in their session queues.
+    SessionsReady(Arc<AtomicBool>),
     SystemEnding,
     FeedbackPresented(u64),
     ExitFeedbackDrained(u64),
@@ -63,17 +106,21 @@ pub(crate) enum Command {
         reply: mpsc::SyncSender<Result<Option<SelectionPermit>, String>>,
     },
     Governance(GovernanceCommand),
+    ClipboardSettings {
+        hash: String,
+        source: String,
+        generation: u64,
+        request: lesportal_protocol::clipboard::ClipboardRequest,
+        reply: crate::session::ClipboardReply,
+    },
     AiSettings(AiSettingsCommand),
     Activity(ActivityCommand),
     Runtime(RuntimeCommand),
+    Official(OfficialCommand),
     Import(PathBuf),
     PrepareUpgrade {
         plugin: String,
         source: PathBuf,
-    },
-    ApproveUpgrade {
-        plugin: String,
-        token: String,
     },
     CancelUpgrade {
         plugin: String,
@@ -106,81 +153,142 @@ pub(crate) enum Command {
     Close,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ForceUninstallTarget {
-    pub plugin: String,
-    pub runtime_id: String,
-    pub generation: u64,
-    pub pid: u32,
-    pub delete_data: bool,
-    pub active_executions: Vec<(String, String)>,
-    operation: u64,
-    revision: u64,
-    previous_attempt: Option<u64>,
+#[derive(Clone, Default)]
+pub(crate) enum PageFeedback {
+    #[default]
+    Silent,
+    Error(String),
 }
 
-#[derive(Clone)]
-pub(crate) enum ForceCleanup {
-    Waiting,
-    Completed,
-    Failed(String),
-}
+impl Command {
+    pub(crate) fn from_desktop(
+        source: Option<Arc<crate::desktop::foreground::Source>>,
+        command: Self,
+    ) -> Self {
+        Self::FromDesktop(source, std::time::Instant::now(), Box::new(command))
+    }
 
-#[derive(Clone)]
-pub(crate) struct ForceUninstallRecord {
-    pub target: ForceUninstallTarget,
-    pub stop: ForceStopState,
-    pub cleanup: ForceCleanup,
-    pub execution_states: BTreeMap<String, String>,
-    attempt: u64,
-}
-
-impl ForceUninstallRecord {
-    fn observe(&mut self, snapshot: &SessionSnapshot) {
-        if self.target.runtime_id != snapshot.runtime_id {
-            return;
-        }
-        if let Some(stop) = &snapshot.force_stop {
-            self.stop = stop.clone();
-        }
-        for (id, _) in &self.target.active_executions {
-            if let Some(entry) = snapshot.executions.iter().find(|entry| &entry.id == id) {
-                let status = match &entry.state {
-                    ExecutionState::Pending => "等待插件接受".into(),
-                    ExecutionState::Queued
-                    | ExecutionState::CancelRequested
-                    | ExecutionState::Cancelled
-                    | ExecutionState::InteractionDismissed => entry.state.label(),
-                    ExecutionState::Running => "执行中".into(),
-                    ExecutionState::Succeeded(_) => "已完成".into(),
-                    ExecutionState::Failed { code, .. } => format!("失败 · {code}"),
-                    ExecutionState::Interrupted => "已中断".into(),
-                    ExecutionState::ForceStopped => "强制中断 · 进程已确认被强制停止".into(),
-                    ExecutionState::OutcomeUnknown => "结果待确认".into(),
-                };
-                self.execution_states.insert(id.clone(), status);
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Import(_) => "plugin_import",
+            Self::Official(OfficialCommand::SetSource { .. }) => "plugin_setting",
+            Self::Official(_) => "official_plugins",
+            Self::PrepareUpgrade { .. }
+            | Self::RetryUpgrade { .. }
+            | Self::ForceUpgrade(_)
+            | Self::CancelUpgrade { .. } => "plugin_upgrade",
+            Self::Uninstall { .. } | Self::ForceUninstall(_) => "plugin_uninstall",
+            Self::Enable(_) => "plugin_enable",
+            Self::Disable(_) => "plugin_disable",
+            Self::Governance(_) | Self::ClipboardSettings { .. } => "plugin_setting",
+            Self::AiSettings(_) => "ai_setting",
+            Self::Activity(ActivityCommand::LoginStart(_)) => "login_start",
+            Self::Activity(ActivityCommand::WriteFile { request, .. }) => match request {
+                TaskFileRequest::Export { .. } => "diagnostics_export",
+                TaskFileRequest::Deliver { .. } => "result_delivery",
+            },
+            Self::Activity(ActivityCommand::Desktop(_) | ActivityCommand::Blacklist(_)) => {
+                "desktop_preferences"
             }
+            Self::Activity(
+                ActivityCommand::HotkeyWithContext(..) | ActivityCommand::QuickPreview(_),
+            ) => "hotkey_submit",
+            Self::Activity(_) => "task_activity",
+            Self::Panel(_) => "panel_command",
+            Self::Wheel(_) => "wheel_command",
+            Self::Runtime(_) => "runtime_command",
+            Self::Invoke { .. } => "action_invoke",
+            Self::Save { .. } => "action_save",
+            _ => "platform_command",
         }
     }
+}
+
+pub(crate) fn public_error(step: &str, reason: &str) -> String {
+    // Preserve actionable validation (including conflicts and data-loss warnings),
+    // but never surface an OS error chain, internal identifier or package path.
+    let reason = reason
+        .split_once(" · ")
+        .filter(|(code, _)| {
+            code.contains('_')
+                && code
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        })
+        .map_or(reason, |(_, advice)| advice);
+    if !reason.is_empty()
+        && reason.chars().count() <= 110
+        && reason.chars().any(|ch| ('一'..='鿿').contains(&ch))
+        && !reason
+            .split(|ch: char| !ch.is_ascii_hexdigit() && ch != '-')
+            .any(|token| token.len() >= 32 && uuid::Uuid::parse_str(token).is_ok())
+        && ![
+            "(os error ",
+            "HRESULT",
+            "0x",
+            "SQLite",
+            "SQLITE_",
+            "PID ",
+            "pid=",
+            "系统错误 ",
+            "执行 ID",
+            "org.lesportal.",
+            ":\\",
+            "\n",
+            "serde_json",
+        ]
+        .iter()
+        .any(|s| reason.contains(s))
+    {
+        return reason.to_owned();
+    }
+    match step {
+        "plugin_import" => "无法安装插件，请检查插件包和目录权限。",
+        "import_enable" => "插件已安装，启用未完成。请在插件详情中检查后重试启用。",
+        "official_bundle" => "预装未完成，请重新获取完整发行包并重启。",
+        "official_plugins" => "操作未完成，请检查插件包、目录权限或网络后重试。",
+        "plugin_upgrade" => "升级未完成，请在插件详情中检查并重试。",
+        "plugin_uninstall" => "卸载未完成，请关闭占用文件的程序后重试。",
+        "ai_setting" => "无法保存连接，请检查服务地址和密钥。",
+        "plugin_setting" | "desktop_preferences" => "未能保存设置，请检查目录权限后重试。",
+        _ => "操作未完成，请查看任务中心的诊断。",
+    }
+    .into()
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StorageWarning {
+    pub records_pending: bool,
+    pub receipts_pending: bool,
+    pub diagnostics_lost: bool,
+    pub panel_log_lost: bool,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct LibraryState {
     pub revision: u64,
+    pub official: official::OfficialState,
     pub ai: crate::catalog::ai::AiSettings,
+    pub translation_sources: Option<Result<lesportal_translation_preferences::Sources, String>>,
+    pub translation_reading:
+        Option<Result<lesportal_translation_preferences::ReadingPreferences, String>>,
+    pub recording_tool: Option<Result<Arc<lesportal_recording_tool::FfmpegSettings>, String>>,
+    pub ai_running: usize,
     pub ai_probe: BTreeMap<String, (String, bool, Option<Result<Vec<String>, String>>)>,
-    pub install_review: Option<governance::InstallReview>,
     pub activity: activity::ActivityState,
     pub wheel: Arc<crate::catalog::wheel::WheelLayout>,
     pub runtime: RuntimeState,
     pub favorites: Arc<BTreeSet<TargetId>>,
+    pub(crate) icons: Arc<BTreeMap<TargetId, lesportal_ui::ScriptIcon>>,
+    pub(crate) icon_history: Arc<lesportal_ui::IconHistory>,
     entrypoint_preferences: Arc<crate::catalog::EntrypointPreferences>,
     usage: Arc<sum_tree::TreeMap<TargetId, (u64, i64)>>,
     dependencies: governance::DependencyCache,
     pub packages: Vec<InstalledPackage>,
     pub retained: Vec<InstalledPackage>,
     pub upgrades: BTreeMap<String, UpgradeView>,
-    pub pending_disables: BTreeSet<String>,
+    waiting_dependencies: BTreeSet<String>,
+    pub pending_disables: PendingDisables,
     pub pending_uninstalls: BTreeMap<String, bool>,
     uninstall_operations: BTreeMap<String, u64>,
     pub force_uninstalls: BTreeMap<String, ForceUninstallRecord>,
@@ -188,86 +296,141 @@ pub(crate) struct LibraryState {
     pub previous: BTreeMap<String, Vec<Execution>>,
     pub issues: BTreeMap<String, String>,
     pub completed: u64,
+    pub page_ack: u64,
+    pub page_edit_ack: u64,
+    pub catalog_ack: u64,
+    pub page_ok: bool,
+    pub page_feedback: PageFeedback,
+    pub storage_warning: StorageWarning,
     pub imported: Option<(u64, String)>,
+    pub import_issues: BTreeMap<String, governance::ImportNotice>,
     pub notice: Option<Result<String, String>>,
     pub writable: bool,
 }
 
 impl LibraryState {
-    pub(crate) fn force_uninstall_target(&self, plugin: &str) -> Option<ForceUninstallTarget> {
-        self.force_target_for_snapshot(plugin, self.sessions.get(plugin)?)
+    // Resolve the destination before writing so publication after commit cannot fail.
+    fn package_mut(&mut self, id: &str) -> Result<&mut InstalledPackage, String> {
+        self.packages
+            .iter_mut()
+            .find(|p| p.manifest.plugin_id == id)
+            .ok_or_else(|| lesportal_ui::zh!("invoke.uninstalled").into())
     }
 
-    fn force_target_for_snapshot(
-        &self,
-        plugin: &str,
-        snapshot: &SessionSnapshot,
-    ) -> Option<ForceUninstallTarget> {
-        let delete_data = *self.pending_uninstalls.get(plugin)?;
-        let operation = *self.uninstall_operations.get(plugin)?;
-        let process = snapshot.process?;
-        if matches!(snapshot.phase, SessionPhase::Exited { .. })
-            || matches!(
-                snapshot.force_stop,
-                Some(ForceStopState::Requested | ForceStopState::Stopped | ForceStopState::Exited)
-            )
-        {
-            return None;
+    fn action_destination(
+        &mut self,
+        id: &str,
+        action: &str,
+        contract: &str,
+    ) -> Result<&mut InstalledPackage, String> {
+        let package = self.package_mut(id)?;
+        if package.action_contract(action).as_deref() != Some(contract) {
+            return Err(lesportal_ui::zh!("invoke.replaced").into());
         }
-        let active_executions = snapshot
-            .executions
-            .iter()
-            .filter(|e| e.state.affected_by_force())
-            .map(|e| (e.id.clone(), e.action_id.clone()))
-            .collect();
-        Some(ForceUninstallTarget {
-            plugin: plugin.to_owned(),
-            runtime_id: snapshot.runtime_id.clone(),
-            generation: snapshot.generation,
-            pid: process.pid,
-            delete_data,
-            active_executions,
-            operation,
-            revision: snapshot.revision,
-            previous_attempt: self
-                .force_uninstalls
-                .get(plugin)
-                .filter(|record| record.target.operation == operation)
-                .map(|record| record.attempt),
+        Ok(package)
+    }
+}
+
+// Timestamp the actual channel handoff, including commands without a desktop
+// origin. Preserve the channel's disconnect semantics and return the original
+// command on send failure.
+#[derive(Clone)]
+pub(crate) struct CommandSender(Arc<Sender<(Instant, Command)>>);
+
+impl CommandSender {
+    pub(crate) fn channel() -> (Self, Receiver<(Instant, Command)>) {
+        let (commands, requests) = mpsc::channel();
+        (Self(Arc::new(commands)), requests)
+    }
+
+    fn manager_wake(&self) -> ManagerWake {
+        // One outstanding token for the entire library. A live session must
+        // not keep the command channel connected after the last owner leaves.
+        let commands = Arc::downgrade(&self.0);
+        let pending = Arc::new(AtomicBool::new(false));
+        Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel)
+                && let Some(tx) = commands.upgrade()
+            {
+                let _ = tx.send((Instant::now(), Command::SessionsReady(Arc::clone(&pending))));
+            }
         })
+    }
+
+    pub(crate) fn send(&self, command: Command) -> Result<(), mpsc::SendError<Command>> {
+        self.0
+            .send((Instant::now(), command))
+            .map_err(|mpsc::SendError((_, command))| mpsc::SendError(command))
     }
 }
 
 pub(crate) struct Connection {
-    pub commands: Sender<Command>,
+    pub commands: CommandSender,
     pub updates: async_channel::Receiver<Arc<LibraryState>>,
     pub platform_dir: PathBuf,
 }
 
 pub(crate) struct LibraryService {
-    commands: Sender<Command>,
+    commands: CommandSender,
     worker: JoinHandle<io::Result<()>>,
 }
 
 impl LibraryService {
     pub fn open(root: PathBuf) -> io::Result<(Self, Connection)> {
-        let platform_dir = root.join("data").join("platform");
-        let (commands, requests) = mpsc::channel();
+        Self::open_platform(root, None)
+    }
+
+    pub fn open_debug(profile: PathBuf, inbox: PathBuf) -> io::Result<(Self, Connection)> {
+        Self::open_platform(profile, Some(inbox))
+    }
+
+    fn open_platform(root: PathBuf, inbox: Option<PathBuf>) -> io::Result<(Self, Connection)> {
+        let platform_dir = root.join("Data/Platform");
+        let (commands, requests) = CommandSender::channel();
+        let manager_wake = commands.manager_wake();
         let (updates, stream) = async_channel::bounded(1);
         let worker = thread::Builder::new()
             .name("plugin-library".into())
             .spawn(move || {
-                let mut library = Library::default();
-                match Catalog::open(&root).and_then(|catalog| {
+                let _diagnostics = crate::platform_log::start(root.join("Data/Platform"));
+                let mut library = Library {
+                    manager_wake: Some(manager_wake),
+                    ..Default::default()
+                };
+                let catalog = if let Some(inbox) = inbox {
+                    library.debug_updates = Some(debug_updates::Inbox::new(inbox));
+                    Catalog::open_debug(&root)
+                } else {
+                    library.debug_updates = Some(debug_updates::Inbox::new(
+                        if crate::installation::switchable() {
+                            root.join("Updates")
+                        } else {
+                            root.join("plugin-updates/release")
+                        },
+                    ));
+                    Catalog::open(&root)
+                };
+                match catalog.and_then(|catalog| {
                     catalog.reopen_tasks().map_err(|e| e.to_string())?;
                     library.activity_store = Some(catalog.clone());
+                    if !catalog.debug_profile {
+                        library.load_official(&catalog);
+                    }
                     library.refresh(&catalog)?;
                     library.resume_upgrades(&catalog)?;
+                    if let Some(notice) = &catalog.portable_notice {
+                        library.state.notice = Some(Ok(notice.clone()));
+                    }
                     Ok(catalog)
                 }) {
                     Ok(catalog) => {
-                        // 恢复的是用户保存的逐包授权；全新便携目录没有默认插件。
+                        // 按插件的启用状态和后台运行开关恢复服务。
                         library.state.writable = true;
+                        crate::host_update::health(false);
+                        if !catalog.debug_profile && crate::installation::login::available() {
+                            library.state.activity.login_start =
+                                Some(crate::installation::login::initialize());
+                        }
                         for package in library
                             .state
                             .packages
@@ -276,20 +439,24 @@ impl LibraryService {
                             .filter(|p| p.enabled)
                         {
                             let id = package.manifest.plugin_id;
-                            if library.state.upgrade_blocks(&id) || !library.start_on_enable(&id) {
+                            if !library.start_on_enable(&id) {
                                 continue;
                             }
                             if let Err(reason) = library.start(&catalog, &id) {
                                 library.state.issues.insert(id, reason);
                             }
                         }
+                        crate::performance::Stage::HostReady.record(crate::performance::start());
                         library.serve(&catalog, requests, updates)
                     }
                     Err(reason) => {
+                        crate::platform_log::record_failure("catalog_open", &reason);
+                        if std::env::var_os("LESPORTAL_UPDATE_HEALTH").is_some() {
+                            // The waiting updater still owns the recovery point.
+                            std::process::exit(1);
+                        }
                         host_log(format_args!("event=catalog_open_failed"));
-                        library.state.revision = 1;
-                        library.state.notice = Some(Err(reason));
-                        let _ = updates.force_send(Arc::new(library.state));
+                        library.publish_open_failure(&updates, reason);
                         Ok(())
                     }
                 }
@@ -312,31 +479,23 @@ impl LibraryService {
 
 #[derive(Default)]
 struct Library {
+    preview: Option<(String, crate::desktop::file_preview::Request)>,
+    manager_wake: Option<ManagerWake>,
+    official: official::Manager,
     entry_foreground: Option<Arc<crate::desktop::foreground::Source>>,
     entry_surface: std::sync::Weak<crate::desktop::interaction::Origin>,
-    exit_started: Option<std::time::Instant>,
-    skipped_exit_history: ExitHistoryErrors,
-    waiting_dependencies: BTreeSet<String>,
+    exit: exit::ExitControl,
     activity_store: Option<Catalog>,
     submission_db: Option<rusqlite::Connection>,
-    awaiting_feedback: BTreeSet<String>,
-    frozen_feedback: BTreeMap<String, Option<activity::FeedbackPlan>>,
-    feedback_sequence: u64,
-    feedback_receipt_revision: u64,
-    exit_feedback_ack: Option<u64>,
-    pending_feedback: BTreeMap<
-        (String, crate::catalog::activity::FeedbackChannel),
-        crate::catalog::activity::FeedbackStatus,
-    >,
-    // The current snapshot remains in state.sessions. Unpersisted terminal calls stay
-    // pinned by awaiting_feedback until the write succeeds or shutdown hands them off.
-    history_retries: BTreeMap<String, std::time::Instant>,
+    completion: CompletionTracker,
+    feedback_receipts: feedback::FeedbackReceipts,
+    history: history::HistoryState,
     diagnostics: diagnostics::Diagnostics,
+    debug_updates: Option<debug_updates::Inbox>,
     lifecycle_retries: BTreeMap<String, std::time::Instant>,
-    cleared_history: BTreeSet<String>,
-    next_detail_expiry: Option<SystemTime>,
-    loaded_tasks: activity::HistoryRead<(Option<String>, Option<u32>)>,
-    loaded_events: activity::HistoryRead<Option<String>>,
+    catalog_sync: catalog_sync::CatalogSync,
+
+    recovery: runtime::RecoveryState,
     runtime: runtime::Coordinator,
     state: LibraryState,
     live: BTreeMap<String, Session>,
@@ -344,358 +503,78 @@ struct Library {
 }
 
 impl Library {
-    fn view_snapshot(&mut self) -> Arc<LibraryState> {
-        let mut view = self.state.clone();
-        if !self.cleared_history.is_empty() {
-            // Keep protocol results available to active child calls, but never
-            // publish cleared records, including after a session is archived.
-            let mut still_cached = BTreeSet::new();
-            for records in view
-                .sessions
-                .values_mut()
-                .map(|s| &mut s.executions)
-                .chain(view.previous.values_mut())
-            {
-                records.retain(|e| {
-                    if self.cleared_history.contains(&e.id) {
-                        still_cached.insert(e.id.clone());
-                        return false;
-                    }
-                    true
-                });
-            }
-            self.cleared_history = still_cached;
-        }
-        Arc::new(view)
-    }
-
     fn serve(
         mut self,
         catalog: &Catalog,
-        requests: Receiver<Command>,
-        updates: async_channel::Sender<Arc<LibraryState>>,
+        requests: Receiver<(Instant, Command)>,
+        updates: publication::Updates,
     ) -> io::Result<()> {
         let mut changed = true;
         let mut service_closed = false;
         let mut selection_permits = selection::SelectionPermits::default();
-        let mut retry_feedback: Option<std::time::Instant> = None;
+        let mut publishing_import = None;
         loop {
-            let mut observing = false;
-            self.lifecycle_retries
-                .retain(|_, at| *at > std::time::Instant::now());
-            if self.pending_feedback.is_empty() {
-                retry_feedback = None;
-            } else if retry_feedback.is_none_or(|at| at <= std::time::Instant::now()) {
-                match self.flush_feedback(catalog, false) {
-                    Ok(()) => {
-                        retry_feedback = None;
-                        changed = true;
-                    }
-                    Err(error) => {
-                        if retry_feedback.is_none() {
-                            self.state.notice = Some(Err(error.to_string()));
-                            changed = true;
-                        }
-                        retry_feedback = Some(std::time::Instant::now() + Duration::from_secs(1));
-                    }
-                }
-            }
-            for (id, session) in &self.live {
-                // 撤销动作注册可能早于进程回收。先读线程状态，再取快照，
-                // 保证窗口收到了在途任务的最终状态才停止观察。
-                observing |= !session.is_finished();
-                observing |= self.force_awaits_exit(id);
-                let mut revision = self.state.sessions.get(id).map_or(0, |s| s.revision);
-                if let Some(snapshot) = session.snapshot_if_changed(&mut revision) {
-                    if self
-                        .state
-                        .sessions
-                        .get(id)
-                        .is_none_or(|old| old.phase != snapshot.phase)
-                    {
-                        let category = match &snapshot.phase {
-                            SessionPhase::Starting => Some("PLUGIN_STARTING"),
-                            SessionPhase::Handshaking { .. } => Some("PLUGIN_CONNECTING"),
-                            SessionPhase::Ready { .. } => Some("PLUGIN_READY"),
-                            SessionPhase::Failed(_) => Some("PLUGIN_FAILED"),
-                            SessionPhase::Exited { .. } => None,
-                        };
-                        if let Some(category) = category {
-                            self.diagnostics.host(id, category);
-                        }
-                    }
-                    if let Some(record) = self.state.force_uninstalls.get_mut(id) {
-                        record.observe(&snapshot);
-                    }
-                    Self::freeze_feedback(
-                        &self.awaiting_feedback,
-                        &mut self.frozen_feedback,
-                        &self.state.activity,
-                        &self.state.packages,
-                        id,
-                        &snapshot.executions,
-                    );
-                    self.state.sessions.insert(id.clone(), snapshot);
-                    changed = true;
-                } else if !self.history_retries.contains_key(id) {
-                    continue;
-                }
-                let snapshot = &self.state.sessions[id];
-                let errors = &mut self.state.activity.exit_history_errors.sessions;
-                let final_snapshot = self.exit_started.is_some() && session.exited_for_shutdown();
-                let final_attempt_due =
-                    final_snapshot && !errors.get(id).is_some_and(|e| e.matches(snapshot));
-                if !final_attempt_due
-                    && self
-                        .history_retries
-                        .get(id)
-                        .is_some_and(|at| *at > std::time::Instant::now())
-                {
-                    continue;
-                }
-                if let Err(error) = catalog.observe_executions(id, snapshot) {
-                    let retry_at = std::time::Instant::now() + Duration::from_secs(1);
-                    if self.history_retries.insert(id.clone(), retry_at).is_none() {
-                        self.state.notice = Some(Err(format!("保存任务状态失败：{error}")));
-                        changed = true;
-                    }
-                    if !final_snapshot {
-                        continue;
-                    }
-                    let failure = exit::ExitHistoryError::new(snapshot, error.to_string());
-                    changed |= errors.get(id) != Some(&failure);
-                    errors.insert(id.clone(), failure);
-                } else {
-                    changed |= self.history_retries.remove(id).is_some();
-                    errors.remove(id);
-                }
-                Self::publish_feedback(
-                    &mut self.awaiting_feedback,
-                    &mut self.frozen_feedback,
-                    &mut self.feedback_sequence,
-                    &mut self.state.activity,
-                    id,
-                    &snapshot.executions,
-                );
-            }
-            if self.exit_started.is_none() {
-                changed |= self.advance_stops(catalog);
-                changed |= self.advance_dependencies(catalog);
-                changed |= self.advance_upgrades(catalog);
-            }
-            changed |= self.advance_runtime(catalog);
-            match self.diagnostics.flush(catalog, std::time::Instant::now()) {
-                Ok(persisted) => changed |= persisted,
-                Err(error) => {
-                    self.state.notice = Some(Err(format!("保存诊断失败：{error}")));
-                    changed = true;
-                }
-            }
-            // 依赖恢复或故障恢复可能刚创建新运行代，须继续轮询它的首次注册或失败。
-            observing |= self
-                .live
-                .iter()
-                .any(|(id, s)| !s.is_finished() || !self.state.sessions.contains_key(id));
-            observing |= self.upgrades.values().any(UpgradeFlow::observing);
-            changed |= self.history_wakeup_in() == Some(Duration::ZERO);
-            if self.state.activity.closing {
-                // Close is queued after receipts already emitted by the UI. Dropping
-                // its snapshot receiver alone does not mean the command queue is empty.
-                changed |= self.advance_exit(service_closed);
-                observing |= self.exit_started.is_some();
-            }
-            if changed && !updates.is_closed() {
-                self.state.activity.history_read_error = self.read_tasks(catalog);
-                self.state.revision += 1;
-                // Reuse this index in every reader of the immutable published snapshot.
-                let _ = self.state.published_actions();
-                // 窗口先销毁也要消费此前入队的命令；服务由 Close 或请求端断开结束。
-                let _ = updates.force_send(self.view_snapshot());
-            }
+            let mut cycle = Stage::ManagerCycle.timer();
+            let progress = self.advance_cycle(catalog, service_closed);
+            changed |= progress.changed;
+            self.publish_if_changed(catalog, &updates, changed, &mut publishing_import);
             if self.state.activity.exit_ready {
                 // For a normal exit the UI barrier has already ordered all receipts.
                 break;
             }
             changed = false;
-            let poll = if observing {
-                Duration::from_millis(120)
-            } else {
-                Duration::from_secs(15)
-            };
-            let wait = self
-                .history_wakeup_in()
-                .filter(|_| !updates.is_closed())
-                .map_or(poll, |until| poll.min(until));
-            let wait = retry_feedback.map_or(wait, |at| {
-                wait.min(at.saturating_duration_since(std::time::Instant::now()))
-            });
-            let wait = self
-                .history_retries
-                .values()
-                .chain(self.diagnostics.retry_at.iter())
-                .chain(self.runtime.recovery_deadlines())
-                .chain(self.lifecycle_retries.values())
-                .min()
-                .map_or(wait, |at| {
-                    wait.min(at.saturating_duration_since(std::time::Instant::now()))
-                });
+            let wait = self.next_wakeup_in(progress.observing, &updates);
             // Publish eligibility only between mutations. Read-only queries can share
             // this idle interval and do not restart the deadline for scheduled work.
             selection_permits.revalidate(&self.state);
             let until = std::time::Instant::now() + wait;
             let next_command = loop {
-                match requests
-                    .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
-                {
-                    Ok(Command::SelectionNeeded { trigger, reply }) => {
-                        let _ = reply.try_send(selection_permits.issue(&self.state, trigger));
-                        if std::time::Instant::now() >= until {
-                            break Err(RecvTimeoutError::Timeout);
-                        }
+                // Selection queries share this idle interval. Exclude every wait,
+                // but keep the work and the original timer deadline intact.
+                let received = cycle.excluding(|| {
+                    requests.recv_timeout(until.saturating_duration_since(Instant::now()))
+                });
+                let (queued, command) = match received {
+                    Ok((_, Command::SessionsReady(pending))) => {
+                        // Rearm before the next scan. Later enqueues can then wake
+                        // us even if their particular queue was already drained.
+                        pending.store(false, Ordering::Release);
+                        break Err(RecvTimeoutError::Timeout);
                     }
-                    other => break other,
+                    Ok(request) => request,
+                    Err(error) => break Err(error),
+                };
+                Stage::ManagerQueue.record(queued);
+                let processing = Stage::ManagerCommand.timer();
+                let Command::SelectionNeeded { trigger, reply } = command else {
+                    break Ok((command, processing));
+                };
+                let _ = reply.try_send(selection_permits.issue(&self.state, trigger));
+                if Instant::now() >= until {
+                    break Err(RecvTimeoutError::Timeout);
                 }
             };
-            // Includes autonomous runtime/upgrade/exit progress on a timer tick.
+            // Suspend permits before any mutation, including timer and session wakes.
             selection_permits.suspend();
-            let command = match next_command {
-                Ok(command) => command,
+            let (command, _processing) = match next_command {
+                Ok(request) => request,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            if let Command::PanelActivationFailed(failure) = command {
-                if let Err(error) = failure.write(catalog.platform_dir()) {
-                    host_log(format_args!(
-                        "event=panel_diagnostic_write_failed request_id={} system_code={:?}",
-                        failure.request_id,
-                        error.raw_os_error()
-                    ));
-                    self.state.notice = Some(Err(format!("命令面板唤起诊断写入失败：{error}")));
-                    changed = true;
-                }
-                continue;
-            }
-            let (foreground, command) = match command {
-                Command::FromForeground(source, inner) => (Some(source), *inner),
-                other => (None, other),
-            };
-            let (origin, command) = match command {
-                Command::FromSurface(origin, inner) => (origin, *inner),
-                command => (
-                    foreground.as_ref().map(|s| s.surface()).unwrap_or_default(),
-                    command,
-                ),
-            };
-            if matches!(command, Command::SystemEnding) {
-                return self.end_system_session(catalog.clone(), &updates);
-            }
-            if matches!(command, Command::Close) {
-                service_closed = true;
-                self.begin_exit(false);
-                changed = true;
-                continue;
-            }
-            if let Command::FeedbackPresented(through) = command {
-                let queue = &mut self.state.activity.feedback;
-                if queue.first().is_some_and(|f| f.sequence <= through) {
-                    Arc::make_mut(queue).retain(|f| f.sequence > through);
-                    changed = true;
-                }
-                continue;
-            }
-            if let Command::ExitFeedbackDrained(through) = command {
-                if self.state.activity.exit_feedback_barrier == Some(through)
-                    && self.exit_feedback_ack != Some(through)
-                {
-                    self.exit_feedback_ack = Some(through);
-                    changed = true;
-                }
-                continue;
-            }
-            if let Command::FeedbackOutcome {
-                execution,
-                channel,
-                status,
-            } = command
-            {
-                if self.pending_feedback.insert((execution, channel), status) != Some(status) {
-                    self.feedback_receipt_revision += 1;
-                    // A previous confirmation cannot authorize dropping a different batch.
-                    if let Some(error) = &mut self.state.activity.exit_history_errors.receipts {
-                        error.revision = self.feedback_receipt_revision;
-                        error.count = self.pending_feedback.len();
-                        changed |= self.exit_started.is_some();
-                    }
-                }
-                continue;
-            }
-            self.state.completed += 1;
-            let exit_decision = self.state.activity.choosing_exit
-                && matches!(
-                    command,
-                    Command::Activity(
-                        ActivityCommand::KeepRunning | ActivityCommand::BeginExit { .. }
-                    )
-                );
-            if self.state.activity.closing
-                && !exit_decision
-                && !matches!(
-                    command,
-                    Command::Panel(_)
-                        | Command::Wheel(_)
-                        | Command::Activity(
-                            ActivityCommand::ForceExit(_)
-                                | ActivityCommand::RetryExitHistory
-                                | ActivityCommand::ExitWithoutHistory(_)
-                        )
-                        | Command::Runtime(
-                            RuntimeCommand::ScriptEditorClose { .. }
-                                | RuntimeCommand::Cancel { .. }
-                                | RuntimeCommand::Force(_)
-                                | RuntimeCommand::Resync
-                        )
-                )
-            {
-                if let Some(source) = foreground {
-                    source.finish("cancelled", None);
-                }
-                self.state.notice = Some(Err("正在退出，已停止接收新请求。".into()));
-                changed = true;
-                continue;
-            }
-            self.entry_surface = origin;
-            self.entry_foreground = foreground;
-            let result = self.apply(command, catalog);
-            if let Some(source) = self.entry_foreground.take() {
-                if !source.enrolled() {
-                    source.finish("legacy", None);
-                } else if result.is_err() {
-                    source.finish("unavailable", None);
+            // Keep the command timer alive through synchronous shutdown. All
+            // ordinary changes are published after the next runtime pass.
+            match self.dispatch_command(catalog, command) {
+                CommandOutcome::Unchanged => continue,
+                CommandOutcome::Publish => {}
+                CommandOutcome::PublishImport(id) => publishing_import = Some(id),
+                CommandOutcome::ServiceClosed => service_closed = true,
+                CommandOutcome::SystemEnding => {
+                    return self.end_system_session(catalog.clone(), &updates);
                 }
             }
-            self.entry_surface = Default::default();
-            self.state.notice = result.transpose();
             changed = true;
         }
         self.finish_sessions(catalog, None)
-    }
-
-    fn flush_feedback(&mut self, catalog: &Catalog, final_attempt: bool) -> io::Result<()> {
-        if !self.pending_feedback.is_empty() {
-            if let Err(error) =
-                catalog.write_feedback_outcomes(&self.pending_feedback, final_attempt)
-            {
-                self.state.activity.exit_history_errors.receipts = Some(exit::ExitFeedbackError {
-                    revision: self.feedback_receipt_revision,
-                    count: self.pending_feedback.len(),
-                    message: error.to_string(),
-                });
-                return Err(io::Error::other(error));
-            }
-            self.pending_feedback.clear();
-            self.state.activity.exit_history_errors.receipts = None;
-        }
-        Ok(())
     }
 
     fn finish_sessions(
@@ -703,49 +582,28 @@ impl Library {
         catalog: &Catalog,
         system_deadline: Option<std::time::Instant>,
     ) -> io::Result<()> {
-        let mut first_error = self.flush_feedback(catalog, true).err();
+        // System shutdown and channel disconnect can bypass begin_exit. Drop
+        // staged downloads here, outside the system-ending snapshot path.
+        self.stop_official_updates();
+        let mut first_error = self
+            .feedback_receipts
+            .flush(
+                catalog,
+                &mut self.state.activity.exit_history_errors.receipts,
+                true,
+            )
+            .err();
         self.close_upgrade_workers();
         for (id, mut session) in self.live {
             let result = session.shutdown_with_snapshot().and_then(|snapshot| {
-                let already_saved = !self.history_retries.contains_key(&id)
-                    && !self
-                        .state
-                        .activity
-                        .exit_history_errors
-                        .sessions
-                        .contains_key(&id)
-                    && self.state.sessions.get(&id).is_some_and(|saved| {
-                        saved.runtime_id == snapshot.runtime_id
-                            && saved.revision == snapshot.revision
-                    });
-                if already_saved
-                    || self
-                        .skipped_exit_history
-                        .sessions
-                        .get(&id)
-                        .is_some_and(|error| error.matches(&snapshot))
-                {
-                    return Ok(());
-                }
-                loop {
-                    match catalog.observe_executions(&id, &snapshot) {
-                        Ok(()) => return Ok(()),
-                        Err(error) => {
-                            let remaining = system_deadline
-                                .map(|deadline| {
-                                    deadline.saturating_duration_since(std::time::Instant::now())
-                                })
-                                .unwrap_or_default();
-                            if remaining.is_zero() || !crate::catalog::storage_busy(error.as_ref())
-                            {
-                                return Err(io::Error::other(error));
-                            }
-                            // Release the SQLite transaction between attempts. Every plugin
-                            // shares the absolute Windows session-ending deadline.
-                            thread::sleep(remaining.min(Duration::from_millis(25)));
-                        }
-                    }
-                }
+                self.history.write_on_shutdown(
+                    catalog,
+                    &id,
+                    &snapshot,
+                    &self.state,
+                    self.exit.confirmed_session(&id),
+                    system_deadline,
+                )
             });
             self.diagnostics.collect(&id, &session, usize::MAX);
             if let Err(error) = result {
@@ -802,9 +660,10 @@ impl Library {
             return prepare();
         };
         let snapshot = session.shutdown_with_snapshot()?;
-        Self::freeze_feedback(
-            &self.awaiting_feedback,
-            &mut self.frozen_feedback,
+        if id == quick_preview::PLUGIN {
+            self.preview = None;
+        }
+        self.completion.freeze(
             &self.state.activity,
             &self.state.packages,
             id,
@@ -818,33 +677,26 @@ impl Library {
         if let Some(record) = self.state.force_uninstalls.get_mut(id) {
             record.observe(&snapshot);
         }
-        Self::publish_feedback(
-            &mut self.awaiting_feedback,
-            &mut self.frozen_feedback,
-            &mut self.feedback_sequence,
-            &mut self.state.activity,
-            id,
-            &snapshot.executions,
-        );
-        // An unresolved result from a reaped process can no longer arrive.
-        for execution in &snapshot.executions {
-            self.awaiting_feedback.remove(&execution.id);
-        }
-        if let SessionPhase::Failed(reason) = snapshot.phase {
-            self.state.issues.insert(id.to_owned(), reason);
-        } else {
-            self.state.issues.remove(id);
+        self.completion
+            .retire(&mut self.state.activity, id, &snapshot.executions);
+        // Dependency retirement may follow a pause or a failed pause write.
+        // Its process status must not clear the reason for manual recovery.
+        if !self.state.runtime.blocked.contains(id) {
+            if let SessionPhase::Failed(reason) = snapshot.phase {
+                self.state.issues.insert(id.to_owned(), reason);
+            } else {
+                self.state.issues.remove(id);
+            }
         }
         self.diagnostics.collect(id, session, usize::MAX);
         self.live.remove(id);
-        self.history_retries.remove(id);
-        self.state.activity.exit_history_errors.sessions.remove(id);
+        self.history
+            .forget_session(id, &mut self.state.activity.exit_history_errors.sessions);
         self.state.sessions.remove(id);
-        let history = self.state.previous.entry(id.to_owned()).or_default();
-        history.extend(snapshot.executions);
-        if history.len() > 100 {
-            history.drain(..history.len() - 100);
-        }
+        CompletionTracker::retain_archived(
+            self.state.previous.entry(id.to_owned()).or_default(),
+            snapshot.executions,
+        );
         Ok(prepared)
     }
 
@@ -863,7 +715,7 @@ impl Library {
         id: &str,
         package: crate::catalog::RuntimePackage,
     ) -> io::Result<()> {
-        let session = Session::enable(package)?;
+        let session = Session::enable(package, self.manager_wake.clone())?;
         self.live.insert(id.to_owned(), session);
         self.state.issues.remove(id);
         Ok(())
@@ -892,189 +744,14 @@ impl Library {
         Ok(())
     }
 
-    fn refresh(&mut self, catalog: &Catalog) -> Result<(), String> {
-        self.state.runtime.choices = catalog
-            .runtime_choices()?
-            .into_iter()
-            .map(|(p, k, v)| ((p, k), v))
-            .collect();
-        self.state.runtime.blocked = self
-            .state
-            .runtime
-            .choices
-            .iter()
-            .filter(|((_, key), value)| key == "recoveryPaused" && *value == "true")
-            .map(|((id, _), _)| id.clone())
-            .collect();
-        let packages = catalog.list()?;
-        let retained = catalog.list_retained()?;
-        self.state.entrypoint_preferences = Arc::new(
-            catalog
-                .entrypoint_preferences()
-                .map_err(|e| e.to_string())?,
-        );
-        self.state.ai = catalog.ai_settings().map_err(|e| e.to_string())?;
-        self.state.favorites = Arc::new(catalog.favorites().map_err(|e| e.to_string())?);
-        self.state.wheel = Arc::new(catalog.wheel_layout().map_err(|e| e.to_string())?);
-        self.state.usage = Arc::new(catalog.usage().map_err(|e| e.to_string())?);
-        self.state.activity.load_preferences(catalog, &packages)?;
-        self.state.packages = packages;
-        self.state.retained = retained;
-        Ok(())
-    }
-
-    fn force_awaits_exit(&self, id: &str) -> bool {
-        self.state.pending_uninstalls.contains_key(id)
-            && self.state.sessions.get(id).is_some_and(|s| {
-                matches!(
-                    s.force_stop,
-                    Some(ForceStopState::Requested | ForceStopState::Failed(_))
-                )
-            })
-    }
-
-    fn advance_stops(&mut self, catalog: &Catalog) -> bool {
-        let mut ready = Vec::new();
-        // 若停用后又确认卸载，保留先前的排空承诺，但同一会话只回收一次。
-        let disabling = self.state.pending_disables.iter().filter(|id| {
-            !self.state.pending_uninstalls.contains_key(*id) && !self.state.issues.contains_key(*id)
-        });
-        for id in self.state.pending_uninstalls.keys().chain(disabling) {
-            if let Some(session) = self.live.get(id)
-                && !session.is_finished()
-            {
-                if !session.has_active_execution() {
-                    session.request_stop();
-                }
-            } else if !self.force_awaits_exit(id) {
-                ready.push(id.clone());
-            }
-        }
-        let mut changed = false;
-        for id in ready {
-            if let Some(&delete_data) = self.state.pending_uninstalls.get(&id) {
-                changed |= self.finish_uninstall(catalog, &id, delete_data);
-                continue;
-            }
-            self.state.notice = Some(match self.background_archive(&id) {
-                Ok(false) => continue,
-                Ok(true) => {
-                    self.state.pending_disables.remove(&id);
-                    host_log(format_args!("event=plugin_disabled plugin_id={id:?}"));
-                    Ok(format!("已停用 {id}，保存的参数仍可在下次启用时使用。"))
-                }
-                Err(reason) => {
-                    // 保留原会话；用户重试时继续核对同一个进程的退出结果。
-                    self.state.issues.insert(id, reason.clone());
-                    Err(reason)
-                }
-            });
-            changed = true;
-        }
-        changed
-    }
-
-    fn finish_uninstall(&mut self, catalog: &Catalog, id: &str, delete_data: bool) -> bool {
-        let result = match self.background_storage(id, |lib| {
-            lib.archive_preparing(id, || {
-                catalog.uninstall_with_timeout(id, delete_data, Duration::ZERO)
-            })
-        }) {
-            Ok(false) => return false,
-            Ok(true) => Ok(()),
-            Err(error) => Err(format!("卸载未完成：{error}。排除问题后可按原选择重试。")),
-        };
-        self.state.pending_uninstalls.remove(id);
-        self.state.pending_disables.remove(id);
-        if let Some(record) = self.state.force_uninstalls.get_mut(id)
-            && self.state.uninstall_operations.get(id) == Some(&record.target.operation)
-        {
-            record.cleanup = match &result {
-                Ok(()) => ForceCleanup::Completed,
-                Err(error) => ForceCleanup::Failed(error.clone()),
-            };
-        }
-        if let Err(error) = &result {
-            self.state.issues.insert(id.to_owned(), error.clone());
-        } else {
-            self.state.uninstall_operations.remove(id);
-            self.state.issues.remove(id);
-            if delete_data {
-                self.diagnostics.discard(id);
-                self.state.previous.remove(id);
-                Arc::make_mut(&mut self.state.activity.feedback).retain(|f| f.plugin != id);
-            }
-            host_log(format_args!(
-                "event=package_uninstalled plugin_id={id:?} delete_data={delete_data}"
-            ));
-        }
-        let refresh = self.refresh(catalog);
-        self.state.notice = Some(result.and(refresh).map(|()| {
-            if delete_data {
-                format!("已卸载 {id} 并清除其配置和标准数据。")
-            } else {
-                format!("已卸载 {id}，已保留配置和标准数据。")
-            }
-        }));
-        true
-    }
-
-    fn force_uninstall(
-        &mut self,
-        catalog: &Catalog,
-        target: ForceUninstallTarget,
-    ) -> Result<String, String> {
-        let id = &target.plugin;
-        let stale = "卸载范围、进程或在途调用已改变，请重新查看当前状态。";
-        let session = self.live.get_mut(id).ok_or(stale)?;
-        let snapshot = session.snapshot();
-        if self.state.force_target_for_snapshot(id, &snapshot).as_ref() != Some(&target) {
-            return Err(stale.into());
-        }
-        let identity = snapshot.process.ok_or(stale)?;
-        // 先持久化需要核实退出的进程身份。强停授权仅属于当前会话的本次确认。
-        catalog.guard_force_uninstall(id, target.delete_data, &identity)?;
-        session.request_force_stop(target.revision, target.active_executions.iter().map(|(id, _)| id.clone()).collect(), || {
-            host_log(format_args!(
-                "event=uninstall_force_confirmed plugin_id={id:?} runtime_id={} generation={} plugin_pid={} operation={} delete_data={} active_executions={:?}",
-                target.runtime_id,
-                target.generation,
-                target.pid,
-                target.operation,
-                target.delete_data,
-                target.active_executions
-            ));
-        })?;
-        let snapshot = session.snapshot();
-        let notice = match &snapshot.force_stop {
-            Some(ForceStopState::Failed(reason)) => Err(format!(
-                "强制停止失败：{reason}。可继续等待，或重新确认强制停止。"
-            )),
-            _ => Ok(format!(
-                "已确认强制停止 {id}，核实原进程退出后将按原选择清理。"
-            )),
-        };
-        let mut record = ForceUninstallRecord {
-            target,
-            stop: ForceStopState::Requested,
-            cleanup: ForceCleanup::Waiting,
-            execution_states: BTreeMap::new(),
-            attempt: self.state.completed,
-        };
-        record.observe(&snapshot);
-        self.state
-            .force_uninstalls
-            .insert(record.target.plugin.clone(), record);
-        notice
-    }
-
     fn apply(&mut self, command: Command, catalog: &Catalog) -> Result<Option<String>, String> {
         match &command {
-            Command::Enable(id)
-            | Command::Disable(id)
-            | Command::Invoke { plugin: id, .. }
-            | Command::Save { plugin: id, .. }
-            | Command::Uninstall { plugin: id, .. }
+            Command::Enable(id) | Command::Disable(id) | Command::Uninstall { plugin: id, .. }
+                if self.state.upgrade_pending(id) =>
+            {
+                return Err("该插件已有升级任务，请等待结束或先取消升级。".into());
+            }
+            Command::Invoke { plugin: id, .. } | Command::Save { plugin: id, .. }
                 if self.state.upgrade_blocks(id) =>
             {
                 return Err("该插件正在升级或等待恢复，暂不接受此操作。".into());
@@ -1093,16 +770,22 @@ impl Library {
             _ => {}
         }
         match command {
-            Command::FromSurface(..) | Command::FromForeground(..) => {
+            Command::FromPage(..)
+            | Command::FromPageEdit(..)
+            | Command::FromCatalog(..)
+            | Command::FromSurface(..)
+            | Command::FromDesktop(..) => {
                 unreachable!("source extracted before admission")
             }
-            Command::PanelActivationFailed(_) | Command::SelectionNeeded { .. } => {
-                unreachable!("handled by serve")
+            Command::PanelActivationFailed(_)
+            | Command::SelectionNeeded { .. }
+            | Command::SessionsReady(_) => {
+                unreachable!("handled before command execution")
             }
             Command::FeedbackOutcome { .. }
             | Command::FeedbackPresented(_)
             | Command::ExitFeedbackDrained(_) => {
-                unreachable!("feedback is handled by serve")
+                unreachable!("feedback is handled by dispatch_command")
             }
             Command::Panel(command) => return self.panel_command(catalog, command),
             Command::Wheel(command) => return self.wheel_command(catalog, command),
@@ -1113,18 +796,44 @@ impl Library {
                     .map(|notice| (!notice.is_empty()).then_some(notice));
             }
             Command::Governance(cmd) => return self.governance_command(catalog, cmd),
+            Command::ClipboardSettings {
+                hash,
+                source,
+                generation,
+                request,
+                reply,
+            } => {
+                if let Err(reason) = self.clipboard_settings(
+                    catalog,
+                    &hash,
+                    &source,
+                    generation,
+                    request,
+                    reply.clone(),
+                ) {
+                    let _ = reply.try_send(Err(public_error("plugin_setting", &reason)));
+                }
+                return Ok(None);
+            }
+            Command::Official(cmd) => return self.official_command(catalog, cmd),
             Command::AiSettings(cmd) => self.ai_settings_command(catalog, cmd),
-            Command::Import(path) => self.inspect_import(catalog, path),
+            Command::Import(path) => return self.inspect_import(catalog, path),
             Command::PrepareUpgrade { plugin, source } => {
                 self.preview_upgrade(catalog, plugin, source)
             }
-            Command::ApproveUpgrade { plugin, token } => {
-                self.approve_upgrade(catalog, plugin, &token)
+            Command::CancelUpgrade { plugin, token } => {
+                self.cancel_upgrade(catalog, &plugin, &token)
             }
-            Command::CancelUpgrade { plugin, token } => self.cancel_upgrade(&plugin, &token),
             Command::RetryUpgrade { plugin, token } => self.retry_upgrade(catalog, &plugin, &token),
             Command::ForceUpgrade(target) => self.force_upgrade(catalog, target),
             Command::Enable(id) => {
+                // A manual retry now owns its error. Keep only the outstanding activation.
+                if let Some(notice) = self.state.import_issues.get_mut(&id)
+                    && matches!(notice.issue, ImportIssue::Failed(_))
+                {
+                    notice.issue = ImportIssue::Enable;
+                }
+                self.ensure_import_ready(catalog, &id)?;
                 if let Some(issue) = self.state.dependency_issue(&id) {
                     return Err(issue);
                 }
@@ -1146,47 +855,11 @@ impl Library {
                 }
                 Ok("已保存此插件的启用选择。".into())
             }
-            Command::Disable(id) => {
-                self.set_enabled(catalog, &id, false)?;
-                self.state.issues.remove(&id);
-                if let Some(session) = self.live.get(&id) {
-                    session.require_graceful_exit();
-                    self.state.pending_disables.insert(id.clone());
-                    host_log(format_args!(
-                        "event=plugin_disable_requested plugin_id={id:?}"
-                    ));
-                    Ok(format!(
-                        "已停止接收 {id} 的新调用，正在等待现有调用和插件进程结束。"
-                    ))
-                } else {
-                    Ok("已停用，保存的参数仍可在下次启用时使用。".into())
-                }
-            }
+            Command::Disable(id) => self.begin_disable(catalog, id),
             Command::Uninstall {
                 plugin,
                 delete_data,
-            } => {
-                if self.state.pending_uninstalls.contains_key(&plugin) {
-                    return Err("本次卸载正在等待插件退出。".into());
-                }
-                catalog.begin_uninstall(&plugin, delete_data)?;
-                self.invalidate_upgrade_preview(&plugin);
-                if let Some(session) = self.live.get(&plugin) {
-                    session.require_graceful_exit();
-                }
-                self.state
-                    .pending_uninstalls
-                    .insert(plugin.clone(), delete_data);
-                self.state
-                    .uninstall_operations
-                    .entry(plugin.clone())
-                    .or_insert(self.state.completed);
-                self.state.issues.remove(&plugin);
-                self.state.packages = catalog.list()?;
-                Ok(format!(
-                    "正在等待 {plugin} 的在途调用和插件进程结束，随后卸载。"
-                ))
-            }
+            } => self.begin_uninstall(catalog, plugin, delete_data),
             Command::ForceUninstall(target) => self.force_uninstall(catalog, target),
             Command::Save {
                 plugin,
@@ -1194,8 +867,10 @@ impl Library {
                 contract,
                 input,
             } => {
-                catalog.save_config(&plugin, &action, &contract, &input)?;
-                self.state.packages = catalog.list()?;
+                let package = self.state.action_destination(&plugin, &action, &contract)?;
+                catalog
+                    .save_config(&plugin, &action, &contract, &input)?
+                    .apply_to(package);
                 Ok("已保存此动作的参数。".into())
             }
             Command::Invoke {

@@ -1,86 +1,55 @@
-//! Main-window metrics and reading surfaces. Detached windows keep their Kit theme.
+//! Main-window adapters. Shared controls and reading surfaces live in lesportal-ui.
 use gpui_kit::{
-    App, Div, ElementId, Entity, Hsla, Pixels, Window,
-    component::{ActiveTheme, button::Button, input::InputState},
-    div,
+    App, Context, ElementId, Empty, Global, Window, WindowId,
+    base::{Root, RootPlugin},
+    component::button::Button,
     prelude::*,
-    px,
+};
+use lesportal_ui::design;
+pub(crate) use lesportal_ui::design::{
+    CARD_PADDING, CONTROL_HEIGHT, CONTROL_RADIUS, PAGE_PADDING, ROW_MIN_HEIGHT, Surfaces, input,
 };
 
-pub(crate) const PAGE_TITLE: Pixels = px(24.);
-pub(crate) const CARD_TITLE: Pixels = px(18.);
-pub(crate) const BODY: Pixels = px(16.);
-pub(crate) const AUXILIARY: Pixels = px(14.);
-pub(crate) const CONTROL_HEIGHT: Pixels = px(36.);
-pub(crate) const ROW_MIN_HEIGHT: Pixels = px(56.);
-pub(crate) use lesportal_ui::MAIN_CONTROL_RADIUS as CONTROL_RADIUS;
-pub(crate) const STATUS_RADIUS: Pixels = px(4.);
-pub(crate) const CARD_RADIUS: Pixels = px(12.);
-pub(crate) const CARD_PADDING: Pixels = px(16.);
-pub(crate) const CARD_GAP: Pixels = px(20.);
-pub(crate) const PAGE_PADDING: Pixels = px(24.);
+struct MainWindowId(WindowId);
+impl Global for MainWindowId {}
 
-pub(crate) fn prepare(window: &mut Window) {
-    // Kit sizes button labels and other inner elements in rem. Set the rem on this
-    // window after the Kit root prepares the frame, without changing the app theme.
-    window.set_rem_size(BODY);
+struct MainTypography {
+    is_main: bool,
+}
+
+/// Kit builds the application view before constructing its Root. Identify the
+/// main window here, so later palette and result windows keep the Kit theme.
+pub(crate) fn install(window: &Window, cx: &mut App) {
+    cx.set_global(MainWindowId(window.window_handle().window_id()));
+    Root::register_plugin(cx, |window, cx| MainTypography {
+        is_main: window.window_handle().window_id() == cx.global::<MainWindowId>().0,
+    });
+}
+
+impl RootPlugin for MainTypography {
+    fn prepare(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        // Run after Kit resets rem, before Fast records any subtree's layout.
+        // Rendering just the dialog can skip the main content view entirely.
+        if self.is_main {
+            design::prepare_main_window(window);
+        }
+    }
+
+    fn has_open_layers(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Render for MainTypography {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
 }
 
 pub(crate) fn button(id: impl Into<ElementId>) -> Button {
     lesportal_ui::main_window_button(id).h(CONTROL_HEIGHT)
 }
 
-pub(crate) fn input(state: &Entity<InputState>) -> lesportal_ui::Input {
-    style_input(lesportal_ui::Input::new(state))
-}
-
-pub(crate) fn style_input(input: lesportal_ui::Input) -> lesportal_ui::Input {
-    input.frame(CONTROL_HEIGHT, CONTROL_RADIUS)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Surfaces {
-    pub(crate) glass: bool,
-    card_fill: Hsla,
-    pub(crate) list: Hsla,
-    pub(crate) badge: Hsla,
-}
-
-impl Surfaces {
-    pub(crate) fn for_window(window: &Window, cx: &App) -> Self {
-        let theme = cx.theme();
-        let Some(card_fill) = lesportal_ui::ReadingSurface::Group.glass_color(window, cx) else {
-            return Self {
-                glass: false,
-                card_fill: theme.popover,
-                list: theme.colors.list,
-                badge: theme.muted,
-            };
-        };
-
-        Self {
-            glass: true,
-            card_fill,
-            list: theme.colors.list.alpha(0.28),
-            badge: theme.foreground.alpha(0.08),
-        }
-    }
-
-    pub(crate) fn card(self, cx: &App) -> Div {
-        let theme = cx.theme();
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .gap_3()
-            .p(CARD_PADDING)
-            .rounded(CARD_RADIUS)
-            .bg(self.card_fill)
-            .border_1()
-            .border_color(if self.glass {
-                theme.foreground.alpha(0.15)
-            } else {
-                theme.border
-            })
-    }
+pub(crate) fn back_button(id: impl Into<ElementId>, destination: &'static str) -> Button {
+    design::back_button(button(id), destination)
 }

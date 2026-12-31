@@ -1,336 +1,415 @@
+use super::super::{detail::InfoTab, plugin_settings_header::Installation};
 use super::*;
-use crate::library::GovernanceCommand;
-use gpui_kit::{component::Icon, relative};
+use crate::library::{ActivityCommand, OfficialCommand, TargetId};
+use gpui_kit::{Anchor, Role};
 
-impl LibraryWindow {
-    pub(super) fn manager_row(
-        &self,
-        package: &InstalledPackage,
-        summary: &Summary,
-        index: usize,
-        previous: Option<String>,
-        next: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let m = &package.manifest;
-        let id = &m.plugin_id;
-        let focus = &self.manager.rows[id];
-        let open_id = id.clone();
-        let key_id = id.clone();
-        let status = summary.row_text(package.enabled);
-        let label = match summary.action {
-            RowAction::Disable => zh!("manager.disable"),
-            RowAction::Enable => zh!("manager.enable"),
-            RowAction::Inspect => zh!("manager.seeReason"),
-            RowAction::Details => zh!("manager.seeDetails"),
-        };
-        let duplicate_name = self
-            .state
-            .packages
-            .iter()
-            .any(|p| p.manifest.name == m.name && p.manifest.plugin_id != *id);
-        let scale = self.manager.text_scale;
-        let line_height = px(20.) * scale;
-        let mut text = div().flex().flex_col().min_w_0().gap_1().child(
-            div()
-                .flex()
-                .items_center()
-                .min_w_0()
-                .gap(px(8.))
-                .child(
-                    Label::new(m.name.clone())
-                        .min_w_0()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(BODY * scale)
-                        .line_height(line_height),
-                )
-                .child(
-                    Icon::default()
-                        .path("icons/chevron-right.svg")
-                        .size_4()
-                        .flex_shrink_0()
-                        .text_color(cx.theme().muted_foreground),
-                ),
-        );
-        if duplicate_name {
-            text = text.child(
-                Label::new(id.clone())
-                    .text_size(AUXILIARY * scale)
-                    .line_height(line_height)
-                    .text_color(cx.theme().muted_foreground),
-            );
-        }
-        let name = ListItem::new(format!("manager-row-{id}"))
-            .track_focus(&focus.name)
-            .min_w_0()
-            .flex_1()
-            .min_h(ROW_MIN_HEIGHT)
-            .px_2()
-            .rounded(CONTROL_RADIUS)
-            .cursor_pointer()
-            .border_2()
-            .border_color(cx.theme().transparent)
-            .focus(|s| s.border_color(cx.theme().ring))
-            .accessibility_label(format!(zh!("manager.openRow"), m.name, status))
-            .child(text)
-            .on_click(
-                cx.listener(move |v, _, win, cx| v.open_manager_detail(open_id.clone(), win, cx)),
-            )
-            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, win, cx| {
-                if e.keystroke.modifiers != Default::default() {
-                    return;
-                }
-                match e.keystroke.key.as_str() {
-                    "enter" | "space" => v.open_manager_detail(key_id.clone(), win, cx),
-                    "up" | "down" => {
-                        let target = if e.keystroke.key == "up" {
-                            previous.as_ref()
-                        } else {
-                            next.as_ref()
-                        };
-                        if let Some(target) = target {
-                            v.focus_manager_row(target, win, cx);
-                        }
-                    }
-                    _ => return,
-                }
-                cx.stop_propagation();
-                win.prevent_default();
-            }));
-        let action = summary.action;
-        let action_id = id.clone();
-        let disabled = matches!(action, RowAction::Enable | RowAction::Disable)
-            && (!self.state.writable || self.pending.is_some());
-        let on_action = cx.listener(move |view, _, win, cx| {
-            let Some(current) = view
-                .state
-                .packages
-                .iter()
-                .find(|p| p.manifest.plugin_id == action_id)
-            else {
-                return;
-            };
-            if view.manager_summary(current).action != action {
-                return;
-            }
-            if matches!(action, RowAction::Enable | RowAction::Disable)
-                && (!view.state.writable || view.pending.is_some())
-            {
-                return;
-            }
-            match action {
-                RowAction::Disable => {
-                    view.send(Command::Disable(action_id.clone()), cx);
-                    view.track_manager_toggle(&action_id, index, false, win, cx);
-                }
-                RowAction::Enable => {
-                    view.manager.trust = Some((
-                        action_id.clone(),
-                        current.content_hash.clone(),
-                        current.source.clone(),
-                    ));
-                    cx.notify();
-                }
-                RowAction::Inspect | RowAction::Details => {
-                    view.open_manager_detail(action_id.clone(), win, cx)
-                }
-            }
-        });
-        let action_button = compact_button(
-            format!("manager-action-{id}"),
-            label,
-            CompactButtonStyle::Outline,
-            disabled,
-            self.manager.control_size(),
-            cx,
-            |button| {
-                button
-                    .w_full()
-                    .track_focus(&focus.action)
-                    .accessibility_label(format!(zh!("manager.rowAction"), m.name, label))
-                    .on_click(on_action)
-            },
-        )
-        .w(px(96.) * scale)
-        .flex_shrink_0();
-        let status_id = id.clone();
-        let status = div()
-            .id(format!("manager-status-area-{id}"))
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _, win, cx| {
-                view.open_manager_detail(status_id.clone(), win, cx);
-            }))
-            .flex()
-            .items_center()
-            .min_w_0()
-            .child(
-                div()
-                    .min_w_0()
-                    .max_w_full()
-                    .rounded(STATUS_RADIUS)
-                    .bg(self.surfaces.badge)
-                    .px_2()
-                    .py_0p5()
-                    .child(
-                        Label::new(status)
-                            .id(format!("manager-status-{id}"))
-                            .text_size(AUXILIARY * scale)
-                            .line_height(line_height),
-                    ),
-            );
-        let controls = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .min_w_0()
-            .min_h(ROW_MIN_HEIGHT)
-            .child(name);
-        let content = if self.manager.wide_rows {
-            controls
-                .child(status.w(relative(0.4)).flex_shrink_0().self_stretch())
-                .child(action_button)
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .gap(px(8.))
-                .pb_2()
-                .child(controls.child(action_button))
-                // Match the name's focus border so both text lines start together.
-                .child(status.ml(px(2.)))
-        };
-        let mut row = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(content);
-        if action == RowAction::Enable
-            && self
-                .manager
-                .trust
-                .as_ref()
-                .is_some_and(|(current, hash, source)| {
-                    current == id && hash == &package.content_hash && source == &package.source
-                })
-        {
-            row = row.child(self.manager_trust_review(package, index, cx));
-        }
-        row
+#[derive(Clone, Copy)]
+enum RowAction {
+    Settings,
+    Actions,
+    RepairAction,
+    Info(InfoTab),
+    Tasks,
+    Maintenance,
+    Upgrade { zip: bool },
+    Uninstall,
+}
+
+fn invalid_action(package: &InstalledPackage) -> Option<TargetId> {
+    let manifest = &package.manifest;
+    let first = package.unavailable_configs.keys().next()?;
+    let action = manifest
+        .actions
+        .iter()
+        .find(|action| package.unavailable_configs.contains_key(&action.action_id));
+    let id = action.map_or(first, |a| &a.action_id);
+    let mut target = TargetId::action(&manifest.plugin_id, id);
+    // Only the base action's JSON editor can replace a legacy saved slot.
+    // When the action or that editor is gone, show the broken slot itself.
+    if manifest.plugin_id == lesportal_protocol::SCRIPT_PLUGIN
+        || !action
+            .and_then(palette::ParameterForm::for_action)
+            .is_some_and(|form| form.can_save_json)
+    {
+        target.config = Some(crate::catalog::LEGACY_CONFIG.into());
+    }
+    Some(target)
+}
+
+impl RowAction {
+    fn blocked(view: &LibraryWindow, cx: &App) -> bool {
+        view.page != ShellPage::Manage
+            || view.state.activity.closing
+            || view.picking
+            || view.plugin_has_draft(cx)
+            || view.uninstall_delete_data.is_some()
     }
 
-    fn manager_trust_review(
+    fn run(
+        self,
+        target: &Installation,
+        view: &mut LibraryWindow,
+        window: &mut Window,
+        cx: &mut Context<LibraryWindow>,
+    ) {
+        if Self::blocked(view, cx) {
+            return;
+        }
+        // A popup may survive a package replacement, a re-sort or an uninstall.
+        if !target.matches(view) {
+            view.local_error = Some(zh!("manager.outdated").into());
+            cx.notify();
+            return;
+        }
+        let id = &target.id;
+        match self {
+            Self::Settings => {
+                view.navigate_window(ShellPage::Plugin(id.clone()), window, cx);
+            }
+            Self::Actions => view.open_plugin_actions(id, window, cx),
+            Self::RepairAction => {
+                if let Some(action) = target.current(view).and_then(invalid_action) {
+                    view.locate_action_repair(&action, window, cx);
+                }
+            }
+            Self::Info(section) => view.open_managed_info(id, section, window, cx),
+            Self::Maintenance => view.manage_plugin(id, window, cx),
+            Self::Tasks => {
+                if view.pending.is_some() {
+                    return;
+                }
+                view.navigate_window(ShellPage::Tasks, window, cx);
+                if view.page == ShellPage::Tasks {
+                    view.send(
+                        Command::Activity(ActivityCommand::Filter(Some(id.clone()))),
+                        cx,
+                    );
+                }
+            }
+            Self::Upgrade { zip } if target.can_change(view, cx) => {
+                view.manage_plugin(id, window, cx);
+                view.pick_package_source(Some(id.clone()), zip, window, cx);
+            }
+            Self::Uninstall if target.can_change(view, cx) => {
+                view.manage_plugin(id, window, cx);
+                view.uninstall_delete_data = Some(false);
+                view.local_error = None;
+                cx.notify();
+            }
+            Self::Upgrade { .. } | Self::Uninstall => {}
+        }
+    }
+}
+
+impl LibraryWindow {
+    fn installed_menu(
         &self,
         package: &InstalledPackage,
-        index: usize,
+        name: &str,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let m = &package.manifest;
-        let plugin = m.plugin_id.clone();
-        let hash = package.content_hash.clone();
-        let source = package.source.clone();
-        let permissions = if m.requested_permissions.is_empty() {
-            zh!("host.library.none").to_owned()
-        } else {
-            m.requested_permissions.join("、")
-        };
-        let size = self.manager.control_size();
-        let secondary = |text: String| {
-            Label::new(text)
-                .text_size(size.text_size())
-                .line_height(size.line_height())
-                .text_color(cx.theme().muted_foreground)
-        };
-        let mut review = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_2()
-            .py_2()
-            .child(
-                Label::new(format!(zh!("manager.trustTitle"), m.name, m.version))
-                    .text_size(BODY * self.manager.text_scale)
-                    .line_height(size.line_height())
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(secondary(format!(
-                zh!("host.library.pluginIdentifier"),
-                plugin
-            )))
-            .child(secondary(format!(
-                zh!("host.library.publisher"),
-                m.publisher.name
-            )))
-            .child(secondary(format!(zh!("host.library.source"), source)))
-            .child(secondary(format!(zh!("library.fingerprint"), hash)))
-            .child(secondary(format!(
-                zh!("host.library.permissions"),
-                permissions = permissions
-            )));
-        for line in self.state.dependency_details(m) {
-            review = review.child(secondary(line));
-        }
-        let on_confirm = cx.listener(move |v, _, win, cx| {
-            if v.pending.is_some()
-                || !v.state.writable
-                || !v.state.packages.iter().any(|p| {
-                    !p.enabled
-                        && p.manifest.plugin_id == plugin
-                        && p.content_hash == hash
-                        && p.source == source
-                })
-            {
-                return;
-            }
-            v.manager.trust = None;
-            v.send(
-                Command::Governance(GovernanceCommand::Trust {
-                    plugin: plugin.clone(),
-                    hash: hash.clone(),
-                    source: source.clone(),
-                }),
-                cx,
-            );
-            v.track_manager_toggle(&plugin, index, true, win, cx);
-        });
-        review
-            .child(secondary(zh!("library.trustDetails").into()))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(compact_button(
-                        "manager-trust-confirm",
-                        zh!("library.trust"),
-                        CompactButtonStyle::Outline,
-                        self.pending.is_some() || !self.state.writable,
-                        size,
-                        cx,
-                        |button| {
-                            button
-                                .track_focus(&self.manager.confirm_focus)
-                                .on_click(on_confirm)
-                        },
+    ) -> impl IntoElement + use<> {
+        let target = Installation::new(package);
+        let actions = !package.manifest.actions.is_empty();
+        let owner = cx.weak_entity();
+        let busy = self.pending.is_some();
+        let locked = !target.can_change(self, cx);
+        let sources = self.state.official.available;
+        let source_locked = locked || self.official_busy();
+        main_style::button(format!("installed-more-{}", target.id))
+            .ghost()
+            .w(main_style::CONTROL_HEIGHT)
+            .icon(palette::kit_icon(IconName::Ellipsis))
+            .tooltip(zh!("palette.more"))
+            .accessibility_label(format!(zh!("manager.rowAction"), name, zh!("palette.more")))
+            .disabled(RowAction::blocked(self, cx))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                let item = |label: &'static str, action: RowAction| {
+                    let target = target.clone();
+                    let owner = owner.clone();
+                    design::menu_item(label).on_click(move |_, window, app| {
+                        let _ = owner.update(app, |view, cx| action.run(&target, view, window, cx));
+                    })
+                };
+                if actions {
+                    menu = menu.item(item(zh!("manager.showActions"), RowAction::Actions));
+                }
+                menu = menu
+                    .item(item(
+                        zh!("plugin.info.runtime"),
+                        RowAction::Info(InfoTab::Runtime),
                     ))
-                    .child(compact_button(
-                        "manager-trust-cancel",
-                        zh!("library.cancel"),
-                        CompactButtonStyle::Outline,
-                        false,
-                        size,
-                        cx,
-                        |button| {
-                            button.on_click(cx.listener(|v, _, win, cx| {
-                                if let Some((id, _, _)) = v.manager.trust.take() {
-                                    v.focus_manager_row(&id, win, cx);
-                                }
-                                cx.notify();
-                            }))
-                        },
-                    )),
+                    .item(item(
+                        zh!("plugin.info.feedback"),
+                        RowAction::Info(InfoTab::Diagnostics),
+                    ))
+                    .item(item(zh!("detail.taskHistory"), RowAction::Tasks).disabled(busy))
+                    .separator();
+                if sources {
+                    let owner = owner.clone();
+                    let target = target.clone();
+                    menu = menu.item(
+                        design::menu_item(zh!("manager.sourceMenu"))
+                            .disabled(source_locked)
+                            .on_click(move |event, window, app| {
+                                let _ = owner.update(app, |view, cx| {
+                                    view.edit_update_source(
+                                        &target,
+                                        modal::origin(event),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    );
+                }
+                menu.item(
+                    item(zh!("manager.upgradeZip"), RowAction::Upgrade { zip: true })
+                        .disabled(locked),
+                )
+                .item(
+                    item(
+                        zh!("manager.upgradeDirectory"),
+                        RowAction::Upgrade { zip: false },
+                    )
+                    .disabled(locked),
+                )
+                .separator()
+                .item(item(zh!("plugin.info.uninstall"), RowAction::Uninstall).disabled(locked))
+            })
+    }
+
+    pub(super) fn installed_row(
+        &self,
+        index: usize,
+        segment: design::ListSegment,
+        narrow: bool,
+        same_name: bool,
+        show_tooltips: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let package = &self.state.packages[index];
+        let m = &package.manifest;
+        let id = &m.plugin_id;
+        let name = if same_name {
+            format!("{} · {id}", m.name)
+        } else {
+            m.name.clone()
+        };
+        let official = &self.state.official;
+        let update = official.updates.get(id);
+        let version = match update {
+            Some(entry) => format!("v{} → v{}", m.version, entry.version),
+            None => format!("v{}", m.version),
+        };
+        let summary = self.installed_summary(index);
+        let rolled_back = self
+            .state
+            .upgrades
+            .get(id)
+            .is_some_and(|u| u.phase == UpgradePhase::RolledBack);
+        let repair_settings =
+            summary.operation.is_none() && !package.unavailable_settings.is_empty();
+        let repair_actions = summary.operation.is_none() && !package.unavailable_configs.is_empty();
+        let status = if repair_settings || repair_actions {
+            format!(
+                zh!("detail.needsRepair"),
+                settings = package.unavailable_settings.len(),
+                configs = package.unavailable_configs.len(),
             )
+        } else if rolled_back && summary.operation.is_none() && !summary.attention {
+            zh!("host.upgrade.rolledBack").to_owned()
+        } else {
+            summary.row_text(package.enabled)
+        };
+        let status_line = summary.attention || summary.operation.is_some() || rolled_back;
+        let scale = self.manager.text_scale;
+        let title = design::inline_row()
+            .flex_wrap()
+            .gap_y_0()
+            .child(
+                design::section_title(name.clone(), scale)
+                    .min_w_0()
+                    .max_w_full()
+                    .whitespace_normal(),
+            )
+            .child(
+                design::caption(Label::new(version.clone()), scale)
+                    .text_color(cx.theme().muted_foreground)
+                    .min_w_0()
+                    .max_w_full()
+                    .whitespace_normal(),
+            )
+            .when(
+                (!status_line && (!package.enabled || summary.show_status(package.enabled)))
+                    || (!package.enabled && (repair_settings || repair_actions || rolled_back)),
+                |row| {
+                    let state = if package.enabled {
+                        status.as_str()
+                    } else {
+                        zh!("manager.disabled")
+                    };
+                    row.child(design::muted(state.to_owned(), scale, cx))
+                },
+            );
+        let description = if m.description.trim().is_empty() {
+            m.actions
+                .iter()
+                .take(3)
+                .map(|a| m.action_title(a))
+                .collect::<Vec<_>>()
+                .join("、")
+        } else {
+            m.description.trim().to_owned()
+        };
+        let text = design::compact_field()
+            .child(title)
+            .when(!description.is_empty(), |d| {
+                d.child(design::muted(description, scale, cx).w_full().line_clamp(2))
+            })
+            .when(
+                !package.enabled
+                    && id == "org.lesportal.clipboard"
+                    && self.state.runtime.background_enabled(package),
+                |d| d.child(design::muted(zh!("official.clipboard"), scale, cx)),
+            )
+            .children(self.toggle_feedback(package, cx))
+            .when_some(update.map(|u| u.repository.as_str()), |d, repo| {
+                d.child(design::muted(
+                    format!(zh!("manager.sourceRelease"), repo),
+                    scale,
+                    cx,
+                ))
+            })
+            .children(self.manager_feedback(package, cx))
+            .when_some(official.update_error(id), |d, error| {
+                d.child(design::error(error.to_owned(), scale, cx))
+            })
+            .when(status_line, |d| {
+                d.child(if summary.attention {
+                    design::error(status.clone(), scale, cx)
+                } else {
+                    design::muted(status.clone(), scale, cx)
+                })
+            });
+        let target = Installation::new(package);
+        let action = RowAction::Info(InfoTab::Overview);
+        let facts = format!("{version} · {status}");
+        let label = format!(zh!("manager.openRow"), name, facts);
+        // Give only the identity area the row's pointer and keyboard handlers.
+        // Controls below are siblings so Enter, Space and clicks stay local.
+        let blocked = RowAction::blocked(self, cx);
+        let details = design::list_row(format!("installed-row-{id}"), false, blocked, cx)
+            .role(Role::Button)
+            .accessibility_label(label)
+            .child(plugin_identity(id, text, cx))
+            .when(!blocked, |item| {
+                item.focusable()
+                    .tab_stop(true)
+                    .when(show_tooltips, |item| {
+                        let tooltip = format!("{} · {id}\n{}", m.name, zh!("manager.seeDetails"));
+                        item.tooltip(move |window, cx| design::tooltip(tooltip.clone(), window, cx))
+                    })
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        action.run(&target, view, window, cx);
+                    }))
+            });
+
+        let mut controls = plugin_controls(narrow);
+        if summary.operation.is_some() || rolled_back || summary.attention {
+            let target = Installation::new(package);
+            let (label, action) = if repair_settings {
+                (zh!("manager.repair"), RowAction::Settings)
+            } else if repair_actions {
+                (zh!("manager.repair"), RowAction::RepairAction)
+            } else if summary.operation.is_none() && summary.attention {
+                (
+                    zh!("manager.seeReason"),
+                    RowAction::Info(InfoTab::Diagnostics),
+                )
+            } else if summary.attention || rolled_back {
+                (zh!("manager.maintenance"), RowAction::Maintenance)
+            } else {
+                (zh!("manager.processing"), RowAction::Maintenance)
+            };
+            controls = controls.child(
+                main_style::button(format!("installed-operation-{id}"))
+                    .outline()
+                    .label(label)
+                    .accessibility_label(format!(zh!("manager.rowAction"), name, label))
+                    .disabled(blocked)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        action.run(&target, view, window, cx);
+                    })),
+            );
+        }
+        if let Some(entry) = update {
+            let target = Installation::new(package);
+            let sha256 = entry.sha256.clone();
+            let working = matches!(official.busy.as_deref(), Some(job) if job == id || job == "*");
+            let label = if working {
+                zh!("official.working")
+            } else {
+                zh!("official.update")
+            };
+            controls = controls.child(
+                main_style::button(format!("installed-update-{id}"))
+                    .outline()
+                    .label(label)
+                    .accessibility_label(format!(zh!("manager.rowAction"), name, label))
+                    .disabled(self.official_busy() || !target.can_change(self, cx))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.official_busy()
+                            || view.page != ShellPage::Manage
+                            || !target.can_change(view, cx)
+                        {
+                            return;
+                        }
+                        let state = &view.state.official;
+                        if state
+                            .updates
+                            .get(&target.id)
+                            .is_some_and(|u| u.sha256 == sha256)
+                        {
+                            if view.selected != target.id {
+                                view.select(target.id.clone(), window, cx);
+                            }
+                            view.send(
+                                Command::Official(OfficialCommand::Update {
+                                    plugin: target.id.clone(),
+                                    sha256: sha256.clone(),
+                                }),
+                                cx,
+                            );
+                        }
+                    })),
+            );
+        }
+        if has_settings(package) && !repair_settings {
+            let target = Installation::new(package);
+            let label = zh!("manager.settings");
+            controls = controls.child(
+                main_style::button(format!("installed-settings-{id}"))
+                    .ghost()
+                    .label(label)
+                    .accessibility_label(format!(zh!("manager.rowAction"), name, label))
+                    .disabled(blocked)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        RowAction::Settings.run(&target, view, window, cx);
+                    })),
+            );
+        }
+        controls = controls
+            .child(self.managed_toggle(index, cx))
+            .child(self.installed_menu(package, &name, cx));
+        self.plugin_row_surface(
+            segment,
+            narrow,
+            design::SplitContent::Details {
+                row: details,
+                controls,
+                located: self.manager.located.as_ref() == Some(id),
+            },
+            cx,
+        )
     }
 }

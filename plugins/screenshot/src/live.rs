@@ -7,11 +7,12 @@ mod scroll;
 pub use record::cancel;
 
 use crate::{
-    editor::Run,
+    editor::{Run, popup},
     geometry::{Area, Pt},
     native,
 };
 use gpui_kit::*;
+use lesportal_ui::design;
 use std::{borrow::Cow, rc::Rc, sync::mpsc};
 use windows_sys::Win32::{
     Foundation::POINT,
@@ -26,7 +27,7 @@ use windows_sys::Win32::{
 };
 
 pub fn open(
-    id: &'static str,
+    tool: Option<crate::media::Ffmpeg>,
     selected: Area,
     monitors: &[Area],
     displays: &[crate::media::RecordingDisplay],
@@ -38,7 +39,7 @@ pub fn open(
         .filter_map(|m| selected.intersect(*m).map(|r| (*m, r)))
         .max_by_key(|(_, r)| i64::from(r.w) * i64::from(r.h))
         .ok_or("选区未覆盖可用显示器")?;
-    let recording = id == "录屏";
+    let recording = tool.is_some();
     let region = if recording {
         Area::new(clipped.x, clipped.y, clipped.w & !1, clipped.h & !1)
     } else {
@@ -65,9 +66,9 @@ pub fn open(
         monitors: Cow::Borrowed(monitors),
         recording,
     };
-    if recording {
+    if let Some(tool) = tool {
         let display = displays.iter().find(|d| d.bounds == monitor).cloned();
-        record::open(&surface, display, run, cx)
+        record::open(&surface, display, tool, run, cx)
     } else {
         long::open(&surface, run, cx)
     }
@@ -181,93 +182,83 @@ impl Surface<'_> {
         capture_bar: Area,
         run: &Rc<Run>,
         cx: &mut App,
-        build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
-    ) -> Result<mpsc::Receiver<()>, String> {
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> mpsc::Receiver<()> {
         let (presented, ready) = mpsc::channel();
-        let dpi = scale(bar);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                size(px(bar.w as f32 / dpi), px(bar.h as f32 / dpi)),
-                cx,
-            )),
-            show: false,
-            focus: false,
-            titlebar: None,
             kind: WindowKind::PopUp,
             window_background: WindowBackgroundAppearance::Transparent,
-            is_resizable: false,
-            is_minimizable: false,
-            ..Default::default()
+            ..popup::options(bar)
         };
-        let handle: AnyWindowHandle = cx
-            .open_window(options, |window, cx| {
-                let view = build(window, cx);
-                cx.new(|cx| {
-                    let mut root = gpui_kit::base::Root::new(view, window, cx);
-                    root.style().background = Some(transparent_black().into());
-                    root
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .into();
-        run.views.borrow_mut().push(handle);
-        let hwnd = handle
-            .update(cx, |_, w, _| native::hwnd(w))
-            .map_err(|e| e.to_string())?;
+        let opening = cx.open_window(options, move |window, cx| {
+            let view = build(window, cx);
+            cx.new(|cx| design::media::overlay_root(gpui_kit::base::Root::new(view, window, cx)))
+        });
         let recording = self.recording;
-        let thickness = (2. * scale(self.monitor)).round().max(1.) as i32;
+        let thickness = design::capture_outline_width(scale(self.monitor));
         let region = self.region;
         let monitors = self.monitors.to_vec();
         let run = run.clone();
         // SetWindowPos delivers WM_SIZE, WM_MOVE and potentially WM_DPICHANGED
         // synchronously. GPUI must be free to update the viewport and swap chain.
         cx.spawn(async move |cx| {
+            let handle: AnyWindowHandle = match opening.await {
+                Ok(window) => window.into(),
+                Err(e) => {
+                    cx.update(|cx| run.finish(Err(e.to_string()), cx));
+                    return;
+                }
+            };
+            if run.ended.get() {
+                let _ = handle.update(cx, |_, w, _| w.remove_window());
+                return;
+            }
+            run.views.borrow_mut().push(handle);
             if !cx.update(|cx| bar_active(&run, handle, cx)) {
                 return;
             }
-            let cloaked = cloak(hwnd, true);
-            let placed = place_bar(hwnd, bar).and_then(|()| {
+            let hwnd = match handle.update(cx, |_, w, _| native::hwnd(w)) {
+                Ok(hwnd) => hwnd,
+                Err(e) => {
+                    cx.update(|cx| run.finish(Err(e.to_string()), cx));
+                    return;
+                }
+            };
+            let result: Result<(), String> = async {
+                let staged = popup::Staged::place(&run, handle, hwnd, bar, cx)?;
                 native::protect(hwnd);
                 if capture_bar.intersect(region).is_some() && !excluded_from_capture(hwnd) {
                     return Err("本机无法从画面排除控制条，请缩小选区以留出控制空间".into());
                 }
-                if recording {
-                    Ok(())
-                } else {
-                    frame::show(hwnd, region, &monitors, rgb(0x43a047).into(), thickness)
+                let windows = [(handle, hwnd)];
+                popup::paint(&run, &windows, cx).await?;
+                staged.show(&run, cx)?;
+                // The outline has its own top-level HWNDs, outside the bar's mask.
+                if !recording {
+                    frame::show(
+                        hwnd,
+                        region,
+                        &monitors,
+                        design::CaptureOutline::Scrolling,
+                        thickness,
+                    )?;
                 }
-            });
-            if let Err(e) = placed {
+                // Present once more while exposed before capture or countdown.
+                popup::paint(&run, &windows, cx).await
+            }
+            .await;
+            if !cx.update(|cx| bar_active(&run, handle, cx)) {
+                return;
+            }
+            if let Err(e) = result {
                 cx.update(|cx| run.finish(Err(e), cx));
                 return;
             }
-            let _ = handle.update(cx, |_, w, cx| {
-                w.bounds_changed(cx);
-                w.on_next_frame(move |w, _| {
-                    // Frame callbacks precede painting. Prime at the new DPI, reveal,
-                    // and present again while exposed before starting the countdown.
-                    w.refresh();
-                    w.on_next_frame(move |w, cx| {
-                        if !bar_active(&run, handle, cx) {
-                            return;
-                        }
-                        if cloaked && !cloak(native::hwnd(w), false) {
-                            run.finish(Err("无法显示采集控制条".into()), cx);
-                            return;
-                        }
-                        w.refresh();
-                        w.on_next_frame(move |_, cx| {
-                            if bar_active(&run, handle, cx) {
-                                native::flush();
-                                let _ = presented.send(());
-                            }
-                        });
-                    });
-                });
-            });
+            native::flush();
+            let _ = presented.send(());
         })
         .detach();
-        Ok(ready)
+        ready
     }
 }
 
@@ -290,7 +281,7 @@ fn place_bar(hwnd: windows_sys::Win32::Foundation::HWND, bar: Area) -> Result<()
     native::popup(hwnd, bar, false)
 }
 
-fn cloak(hwnd: windows_sys::Win32::Foundation::HWND, enabled: bool) -> bool {
+pub(crate) fn cloak(hwnd: windows_sys::Win32::Foundation::HWND, enabled: bool) -> bool {
     let value = i32::from(enabled);
     unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as u32, (&raw const value).cast(), 4) >= 0 }
 }

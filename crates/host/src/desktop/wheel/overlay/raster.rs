@@ -1,18 +1,30 @@
 //! Coverage of the wheel in physical pixels, with premultiplied alpha for the layered window.
-use super::{Background, Frame};
-use lesportal_ui::wheel_backdrop_inset;
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_8};
+use super::{Background, Colors, Frame, Geometry};
+use lesportal_ui::{
+    design::{WHEEL_MARKER_HALF_WIDTH, WHEEL_MARKER_INSET},
+    wheel_backdrop_inset,
+};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, FRAC_PI_8};
 
 pub(super) fn stroke_width(radius: i32) -> f32 {
-    (radius as f32 / 174.).max(1.)
+    (radius as f32 / Geometry::DEFAULT_RADIUS_DIP as f32).max(1.)
+}
+
+pub(super) fn marker_clearance(radius: i32) -> i32 {
+    ((WHEEL_MARKER_INSET + WHEEL_MARKER_HALF_WIDTH + 1.) * stroke_width(radius)).ceil() as i32
 }
 
 pub(super) fn paint(pixels: &mut [u32], frame: &Frame, background: Background) {
     let geometry = frame.geometry;
     let radius = geometry.radius;
     let side = (2 * radius + 1) as usize;
-    let interior = Fills::new(frame, background.interior);
-    let fringe = Fills::new(frame, background.fringe);
+    let tint = match frame.selected_sector() {
+        Some((_, true)) => frame.colors.active,
+        Some((_, false)) => frame.colors.empty,
+        None => 0,
+    };
+    let interior = Fills::new(frame.colors, background.interior, tint);
+    let fringe = Fills::new(frame.colors, background.fringe, tint);
     let (sin, cos) = FRAC_PI_8.sin_cos();
     let wheel = Wheel {
         middle: geometry.middle() as f32,
@@ -21,7 +33,7 @@ pub(super) fn paint(pixels: &mut [u32], frame: &Frame, background: Background) {
         half_width: stroke_width(radius) * 0.5,
         sin,
         cos,
-        selected: frame.selected,
+        selected: frame.hover.slot,
     };
     for (y, row) in pixels.chunks_exact_mut(side).enumerate() {
         // The native backdrop covers only complete pixels. Paint the missing
@@ -39,10 +51,10 @@ pub(super) fn paint(pixels: &mut [u32], frame: &Frame, background: Background) {
             } else {
                 &fringe
             };
-            *pixel = wheel.pixel(
+            *pixel = antialias(
                 (x as i32 - radius) as f32,
                 (y as i32 - radius) as f32,
-                fills,
+                |x, y| wheel.sample(x, y, fills),
             );
         }
     }
@@ -54,12 +66,12 @@ struct Fills {
 }
 
 impl Fills {
-    fn new(frame: &Frame, background: u32) -> Self {
+    fn new(colors: Colors, background: u32, tint: u32) -> Self {
         let base = source_over(background, 0);
-        let active = source_over(frame.colors.active, base);
+        let active = source_over(tint, base);
         Self {
-            normal: Fill::new(base, frame.colors.border),
-            active: Fill::new(active, frame.colors.border),
+            normal: Fill::new(base, colors.border),
+            active: Fill::new(active, colors.border),
         }
     }
 }
@@ -90,6 +102,96 @@ fn source_over(source: u32, destination: u32) -> u32 {
     }))
 }
 
+struct Marker {
+    radius: f32,
+    half_width: f32,
+    axis: (f32, f32),
+    end: (f32, f32),
+}
+
+impl Marker {
+    fn new(g: Geometry, slot: u8, progress: f32) -> Self {
+        // A shrunken center must still leave room between the marker and the icon.
+        let scale = if slot >= 16 {
+            g.radius as f32 / Geometry::DEFAULT_RADIUS_DIP as f32
+        } else {
+            stroke_width(g.radius)
+        };
+        let rim = match slot / 8 {
+            0 => g.inner(),
+            1 => g.radius,
+            _ => g.middle(),
+        };
+        let radius = rim as f32 - WHEEL_MARKER_INSET * scale;
+        let (sin, cos) = (f32::from(slot % 8) * FRAC_PI_4).sin_cos();
+        let mut half_width = WHEEL_MARKER_HALF_WIDTH * scale;
+        let angle = if slot < 16 {
+            // Include the round caps in the requested sweep. A very short
+            // arc starts as a growing dot and a full arc stays in its sector.
+            let sweep = FRAC_PI_8 * progress;
+            half_width = half_width.min(radius * sweep.sin());
+            (sweep - (half_width / radius).asin()).max(0.)
+        } else {
+            // The center preview still points along the middle 44% of a sector.
+            FRAC_PI_4 * 0.22 * progress
+        };
+        let (side, along) = angle.sin_cos();
+        Self {
+            radius,
+            half_width,
+            axis: (sin, -cos),
+            end: (radius * along, radius * side),
+        }
+    }
+
+    fn distance(&self, x: f32, y: f32) -> f32 {
+        let radial = ((x * x + y * y).sqrt() - self.radius).abs();
+        if radial > self.half_width + FRAC_1_SQRT_2 {
+            return radial;
+        }
+        // Fold about the sector axis. Beyond the arc use distance to its endpoint.
+        let (dx, dy) = self.axis;
+        let along = x * dx + y * dy;
+        let side = (x * dy - y * dx).abs();
+        let (ex, ey) = self.end;
+        if side * ex <= along * ey {
+            radial
+        } else {
+            ((along - ex).powi(2) + (side - ey).powi(2)).sqrt()
+        }
+    }
+}
+
+/// Composite only the arc over the cached board. A material or selection change
+/// can redraw the same progress without adding animation frames to the cache.
+pub(super) fn paint_marker(pixels: &mut [u32], frame: &Frame, slot: u8, progress: f32) {
+    let marker = Marker::new(frame.geometry, slot, progress);
+    let r = frame.geometry.radius;
+    let (dx, dy) = marker.axis;
+    // Bound each projection by half the chord, the sagitta and the round caps.
+    let pad = marker.radius - marker.end.0 + marker.half_width + FRAC_1_SQRT_2;
+    let span = |axis: f32, tangent: f32| {
+        let middle = axis * marker.radius;
+        let half = tangent.abs() * marker.end.1 + pad;
+        ((middle - half).floor() as i32).max(-r)..=((middle + half).ceil() as i32).min(r)
+    };
+    let columns = span(dx, dy);
+    for y in span(dy, dx) {
+        for x in columns.clone() {
+            let pixel = &mut pixels[((y + r) * (2 * r + 1) + (x + r)) as usize];
+            let base = *pixel;
+            let ink = source_over(frame.colors.marker, base);
+            *pixel = antialias(x as f32, y as f32, |sx, sy| {
+                let edge = marker.distance(sx, sy) - marker.half_width;
+                (
+                    if edge <= 0. { ink } else { base },
+                    edge.abs() <= FRAC_1_SQRT_2,
+                )
+            });
+        }
+    }
+}
+
 struct Wheel {
     middle: f32,
     inner: f32,
@@ -100,30 +202,30 @@ struct Wheel {
     selected: Option<u8>,
 }
 
-impl Wheel {
-    fn pixel(&self, x: f32, y: f32, fills: &Fills) -> u32 {
-        let (color, near_stroke) = self.sample(x, y, fills);
-        if !near_stroke {
-            return color;
-        }
-        // Only pixels touched by an edge need subpixel samples. Average the
-        // final premultiplied colors so intersecting strokes are applied once.
-        const GRID: u16 = 8;
-        let mut sum = [0u16; 4];
-        for row in 0..GRID {
-            let sy = y + (f32::from(row) + 0.5) / f32::from(GRID) - 0.5;
-            for col in 0..GRID {
-                let sx = x + (f32::from(col) + 0.5) / f32::from(GRID) - 0.5;
-                let (color, _) = self.sample(sx, sy, fills);
-                for (sum, channel) in sum.iter_mut().zip(color.to_be_bytes()) {
-                    *sum += u16::from(channel);
-                }
+fn antialias(x: f32, y: f32, sample: impl Fn(f32, f32) -> (u32, bool)) -> u32 {
+    let (color, near_stroke) = sample(x, y);
+    if !near_stroke {
+        return color;
+    }
+    // Only pixels touched by an edge need subpixel samples. Average the
+    // final premultiplied colors so intersecting strokes are applied once.
+    const GRID: u16 = 8;
+    let mut sum = [0u16; 4];
+    for row in 0..GRID {
+        let sy = y + (f32::from(row) + 0.5) / f32::from(GRID) - 0.5;
+        for col in 0..GRID {
+            let sx = x + (f32::from(col) + 0.5) / f32::from(GRID) - 0.5;
+            let (color, _) = sample(sx, sy);
+            for (sum, channel) in sum.iter_mut().zip(color.to_be_bytes()) {
+                *sum += u16::from(channel);
             }
         }
-        let count = GRID * GRID;
-        u32::from_be_bytes(sum.map(|c| ((c + count / 2) / count) as u8))
     }
+    let count = GRID * GRID;
+    u32::from_be_bytes(sum.map(|c| ((c + count / 2) / count) as u8))
+}
 
+impl Wheel {
     fn sample(&self, x: f32, y: f32, fills: &Fills) -> (u32, bool) {
         let radius = (x * x + y * y).sqrt();
         if radius > self.outer + FRAC_1_SQRT_2 {
@@ -149,6 +251,9 @@ impl Wheel {
             return (0, near_stroke);
         }
         let active = self.selected.is_some_and(|slot| {
+            if slot >= 16 {
+                return radius <= self.middle;
+            }
             radius > self.middle
                 && (radius <= self.inner) == (slot < 8)
                 && direction(x, y, divider >= 0.) == slot % 8

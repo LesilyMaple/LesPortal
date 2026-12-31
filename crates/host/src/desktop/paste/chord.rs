@@ -6,7 +6,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -67,7 +67,8 @@ impl Keys {
                         dwFlags: flags
                             | if matches!(
                                 vk,
-                                VK_HOME
+                                VK_LWIN
+                                    | VK_HOME
                                     | VK_END
                                     | VK_LEFT
                                     | VK_RIGHT
@@ -131,6 +132,42 @@ mod tests {
             trigger_key: None,
         };
         assert_eq!(plain.input(1).len(), 2);
+    }
+
+    #[test]
+    fn system_keys_send_one_press_and_release_each_key() {
+        for (name, expected) in [
+            (
+                "Win",
+                vec![
+                    (VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+                    (VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                ],
+            ),
+            (
+                "Alt+Tab",
+                vec![
+                    (VK_MENU, 0),
+                    (VK_TAB, 0),
+                    (VK_TAB, KEYEVENTF_KEYUP),
+                    (VK_MENU, KEYEVENTF_KEYUP),
+                ],
+            ),
+        ] {
+            let keys = Keys {
+                chord: name.parse().unwrap(),
+                trigger_key: None,
+            };
+            let events: Vec<_> = keys
+                .input(42)
+                .iter()
+                .map(|event| {
+                    let key = unsafe { event.Anonymous.ki };
+                    (key.wVk, key.dwFlags)
+                })
+                .collect();
+            assert_eq!(events, expected, "{name}");
+        }
     }
 }
 
@@ -222,9 +259,31 @@ impl Batch {
 
 thread_local! { static CURRENT: RefCell<Option<Arc<Batch>>> = const { RefCell::new(None) }; }
 static SENDING: AtomicBool = AtomicBool::new(false);
+// The observer receives the same batch as the verifier. Ignore only our
+// ordered Ctrl-down, C-down, C-up, Ctrl-up while this batch is in flight.
+static COPY_STEP: AtomicU64 = AtomicU64::new(0);
+
+pub(in crate::desktop) fn copy_event(info: &KBDLLHOOKSTRUCT) -> bool {
+    if info.flags & LLKHF_INJECTED == 0 || info.dwExtraInfo == 0 {
+        return false;
+    }
+    let step = match (info.vkCode as u16, info.flags & LLKHF_UP != 0) {
+        (VK_CONTROL | VK_LCONTROL, false) => 0,
+        (VK_C, false) => 1,
+        (VK_C, true) => 2,
+        (VK_CONTROL | VK_LCONTROL, true) => 3,
+        _ => return false,
+    };
+    let expected = ((info.dwExtraInfo as u64) << 8) | step;
+    COPY_STEP
+        .compare_exchange(expected, expected + 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
 struct Sending;
 impl Drop for Sending {
     fn drop(&mut self) {
+        COPY_STEP.store(0, Ordering::Release);
         SENDING.store(false, Ordering::Release);
     }
 }
@@ -244,7 +303,7 @@ unsafe extern "system" fn verify_event(code: i32, w: WPARAM, l: LPARAM) -> LRESU
 
 // Install a fresh hook for this submission. An old low-level hook can have been
 // silently removed by Windows after a timeout. No probe keystrokes are emitted.
-fn start_verifier(batch: Arc<Batch>) -> Result<u32, Failure> {
+fn start_verifier(batch: Arc<Batch>, timeout: Duration) -> Result<u32, Failure> {
     if SENDING.swap(true, Ordering::AcqRel) {
         return Err(("INPUT_BUSY", None));
     }
@@ -305,7 +364,7 @@ fn start_verifier(batch: Arc<Batch>) -> Result<u32, Failure> {
             )
         })?;
     ready
-        .recv_timeout(Duration::from_millis(500))
+        .recv_timeout(timeout)
         .map_err(|_| ("START_KEYBOARD_THREAD", None))?
 }
 
@@ -317,8 +376,50 @@ impl Target {
         guard: impl Fn() -> Result<bool, &'static str> + Send + Sync + 'static,
         running: impl Fn() -> bool,
     ) -> Report {
-        let keys = Keys { chord, trigger_key };
-        let until = Instant::now() + Duration::from_millis(500);
+        let Some(_output) = crate::desktop::context::copy::reserve_output() else {
+            return ("cancelled", "INPUT_BUSY", None);
+        };
+        self.dispatch(Keys { chord, trigger_key }, guard, running, None)
+    }
+
+    // The caller already holds the shared output slot through restoration.
+    pub(in crate::desktop) fn copy_chord(
+        &self,
+        deadline: Instant,
+        guard: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Report {
+        let keys = Keys {
+            chord: "Ctrl+C".parse().expect("standard copy chord"),
+            trigger_key: None,
+        };
+        self.dispatch(
+            keys,
+            move || guard().then_some(true).ok_or("TARGET_CHANGED"),
+            || Instant::now() < deadline,
+            Some(deadline),
+        )
+    }
+
+    fn dispatch(
+        &self,
+        keys: Keys,
+        guard: impl Fn() -> Result<bool, &'static str> + Send + Sync + 'static,
+        running: impl Fn() -> bool,
+        copy: Option<Instant>,
+    ) -> Report {
+        let remaining = |ms| {
+            let limit = Duration::from_millis(ms);
+            copy.map_or(limit, |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(limit)
+            })
+        };
+        let released = |k: &Keys| {
+            k.released()
+                && (copy.is_none() || (1..=254).all(|vk| unsafe { GetAsyncKeyState(vk) } >= 0))
+        };
+        let until = Instant::now() + remaining(if copy.is_some() { 48 } else { 500 });
         loop {
             if !running() {
                 return ("cancelled", "EXECUTION_INACTIVE", None);
@@ -329,7 +430,7 @@ impl Target {
             let wait_for = match guard() {
                 Err(step) => return ("cancelled", step, None),
                 Ok(false) => "WAIT_FOR_FOREGROUND",
-                Ok(true) if !keys.released() => "WAIT_FOR_KEY_RELEASE",
+                Ok(true) if !released(&keys) => "WAIT_FOR_KEY_RELEASE",
                 Ok(true) => break,
             };
             if Instant::now() >= until {
@@ -346,24 +447,28 @@ impl Target {
             observed: Condvar::new(),
         });
         let input = batch.keys.input(batch.tag);
-        let thread = match start_verifier(batch.clone()) {
+        let thread = match start_verifier(batch.clone(), remaining(500)) {
             Ok(thread) => thread,
             Err((step, code)) => return ("cancelled", step, code),
         };
         let mut expected = 0;
         // An A -> B -> A round trip may still be queued on the foreground
         // observer's UI thread even though GetForegroundWindow already reads A.
-        let mut result = if let Err((step, code)) = crate::desktop::foreground::sync_chord_history()
+        let mut result = if let Err((step, code)) =
+            crate::desktop::foreground::sync_chord_history(remaining(180))
         {
             ("cancelled", step, code)
         } else if !running() {
             ("cancelled", "EXECUTION_INACTIVE", None)
         } else if let Err((step, code)) = batch.verify() {
             ("cancelled", step, code)
-        } else if !batch.keys.released() {
+        } else if !released(&batch.keys) {
             ("cancelled", "WAIT_FOR_KEY_RELEASE", None)
         } else {
             unsafe { SetLastError(0) };
+            if copy.is_some() {
+                COPY_STEP.store((batch.tag as u64) << 8, Ordering::Release);
+            }
             let count = unsafe {
                 SendInput(
                     input.len() as u32,
@@ -407,7 +512,7 @@ impl Target {
         unsafe { PostThreadMessageW(thread, WM_NULL, 0, 0) };
         let (mut receipt, _) = batch
             .observed
-            .wait_timeout_while(receipt, Duration::from_millis(250), |r| !r.complete())
+            .wait_timeout_while(receipt, remaining(250), |r| !r.complete())
             .unwrap();
         if !receipt.complete() {
             receipt.failure = Some(("CONFIRM_INPUT_DISPATCH", None));

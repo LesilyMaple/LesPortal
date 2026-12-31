@@ -1,5 +1,5 @@
 //! Pin an external foreground window across plugin dispatch and transient UI.
-mod chord;
+pub(super) mod chord;
 use std::{
     sync::Arc,
     thread,
@@ -56,24 +56,37 @@ impl WindowMark {
     }
 }
 
+/// Shell backgrounds and taskbars do not represent application windows.
+pub(super) fn shell_window(hwnd: HWND) -> bool {
+    if unsafe { GetShellWindow() == hwnd || GetDesktopWindow() == hwnd } {
+        return true;
+    }
+    let mut class = [0; 64];
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    matches!(
+        String::from_utf16_lossy(&class[..len.max(0) as usize]).as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+    )
+}
+
 impl Target {
-    pub(crate) fn pin(window: usize, pid: u32) -> Option<Self> {
-        let hwnd = window as HWND;
-        if hwnd.is_null() || unsafe { GetShellWindow() == hwnd || GetDesktopWindow() == hwnd } {
-            return None;
-        }
-        let mut class = [0; 64];
-        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
-        if matches!(
-            String::from_utf16_lossy(&class[..len.max(0) as usize]).as_str(),
-            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
-        ) {
-            return None;
-        }
-        Self::pin_chord(window, pid).ok()
+    pub(super) fn checked_window(&self) -> Result<HWND, (&'static str, Option<u32>)> {
+        self.0.verify()?;
+        Ok(self.0.window as HWND)
     }
 
-    pub(crate) fn pin_chord(window: usize, pid: u32) -> Result<Self, (&'static str, Option<u32>)> {
+    pub(crate) fn pin(window: usize, pid: u32) -> Option<Self> {
+        let hwnd = window as HWND;
+        if hwnd.is_null() || shell_window(hwnd) {
+            return None;
+        }
+        Self::pin_foreground(window, pid).ok()
+    }
+
+    pub(crate) fn pin_foreground(
+        window: usize,
+        pid: u32,
+    ) -> Result<Self, (&'static str, Option<u32>)> {
         let hwnd = window as HWND;
         if hwnd.is_null() || pid == 0 || pid == std::process::id() {
             return Err(("PIN_EXTERNAL_WINDOW", None));
@@ -116,6 +129,9 @@ impl Target {
         sequence: u32,
         running: impl Fn() -> bool,
     ) -> (&'static str, Option<u32>) {
+        let Some(_output) = super::context::copy::reserve_output() else {
+            return ("targetUnavailable", None);
+        };
         let target = self.0.window as HWND;
         let panel = panel_window as HWND;
         let mut owner = 0;

@@ -1,11 +1,11 @@
-use super::{geometry::Point, target};
+use super::geometry::Point;
 use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{HWND, RECT, S_OK},
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 
@@ -24,7 +24,7 @@ struct Snapshot {
     started: Instant,
     foreground: Foreground,
     available: bool,
-    tray: Option<(usize, Option<RECT>)>,
+    tray_icon: Option<RECT>,
 }
 
 struct Probe {
@@ -83,7 +83,7 @@ impl ShellMonitor {
         Ok(Self { snapshot, requests })
     }
 
-    pub(super) fn press(&self, tray_surface: Option<usize>, p: Point) -> ShellState {
+    pub(super) fn press(&self, tray_point: Option<Point>) -> ShellState {
         let foreground = foreground();
         let snapshot = self.snapshot.try_lock().ok();
         let Some(current) = snapshot
@@ -91,20 +91,10 @@ impl ShellMonitor {
             .and_then(Option::as_ref)
             .filter(|s| s.started.elapsed() <= MAX_AGE && Some(s.foreground) == foreground)
         else {
-            return if tray_surface.is_some() {
-                ShellState::Native
-            } else {
-                ShellState::Unavailable
-            };
+            return ShellState::Unavailable;
         };
-        if let Some(surface) = tray_surface {
-            let rect = current
-                .tray
-                .filter(|(root, _)| *root == surface)
-                .and_then(|(_, rect)| rect);
-            if rect.is_none_or(|rect| contains(rect, p)) {
-                return ShellState::Native;
-            }
+        if tray_point.is_some_and(|p| hits_icon(current.tray_icon, p)) {
+            return ShellState::Native;
         }
         if current.available {
             ShellState::Available
@@ -136,7 +126,7 @@ fn monitor(owner: usize, snapshot: &Mutex<Option<Snapshot>>, inbox: mpsc::Receiv
                 if probe.started.elapsed() < CHECK_LIMIT {
                     state = if probe
                         .tray_point
-                        .is_some_and(|p| tray_rect(owner).is_none_or(|rect| contains(rect, p)))
+                        .is_some_and(|p| hits_icon(tray_rect(owner), p))
                     {
                         ShellState::Native
                     } else if notifications_available() {
@@ -155,12 +145,13 @@ fn monitor(owner: usize, snapshot: &Mutex<Option<Snapshot>>, inbox: mpsc::Receiv
                 let started = Instant::now();
                 let sample = foreground().and_then(|before| {
                     let available = notifications_available();
-                    let tray = cursor_tray_surface().map(|root| (root, tray_rect(owner)));
+                    // Cache the icon independently of where the cursor was at refresh time.
+                    let tray_icon = tray_rect(owner);
                     (Some(before) == foreground()).then_some(Snapshot {
                         started,
                         foreground: before,
                         available,
-                        tray,
+                        tray_icon,
                     })
                 });
                 if let Ok(mut slot) = snapshot.lock() {
@@ -196,21 +187,6 @@ fn foreground() -> Option<Foreground> {
     })
 }
 
-fn cursor_tray_surface() -> Option<usize> {
-    unsafe {
-        let mut p = POINT::default();
-        if GetPhysicalCursorPos(&mut p) == 0 {
-            return None;
-        }
-        let hwnd = GetAncestor(WindowFromPhysicalPoint(p), GA_ROOT);
-        let mut pid = 0;
-        if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || !target::tray_surface(hwnd, pid) {
-            return None;
-        }
-        Some(hwnd as usize)
-    }
-}
-
 fn tray_rect(owner: usize) -> Option<RECT> {
     let icon = NOTIFYICONIDENTIFIER {
         cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -219,14 +195,15 @@ fn tray_rect(owner: usize) -> Option<RECT> {
         ..Default::default()
     };
     let mut rect = RECT::default();
-    (unsafe { Shell_NotifyIconGetRect(&icon, &mut rect) } == 0
+    // S_FALSE can return the overflow arrow's bounds when our icon is hidden.
+    (unsafe { Shell_NotifyIconGetRect(&icon, &mut rect) } == S_OK
         && rect.left < rect.right
         && rect.top < rect.bottom)
         .then_some(rect)
 }
 
-fn contains(rect: RECT, p: Point) -> bool {
-    (rect.left..rect.right).contains(&p.0) && (rect.top..rect.bottom).contains(&p.1)
+fn hits_icon(icon: Option<RECT>, p: Point) -> bool {
+    icon.is_some_and(|r| (r.left..r.right).contains(&p.0) && (r.top..r.bottom).contains(&p.1))
 }
 
 fn notifications_available() -> bool {

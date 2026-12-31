@@ -99,6 +99,7 @@ fn entrypoint_choices_isolate_named_configs_and_keep_their_existing_bindings() {
     library.refresh(&catalog).unwrap();
     let key = catalog.bindings().unwrap().pop().unwrap();
     let gesture = WheelTrigger {
+        wheel_revision: library.state.wheel.revision,
         source: String::new(),
         slot: 0,
         binding: wheel.clone(),

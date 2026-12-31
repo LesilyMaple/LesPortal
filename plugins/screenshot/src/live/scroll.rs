@@ -256,22 +256,31 @@ impl Stitcher {
         if size > MAX_BYTES {
             return Err("长图首帧超过 512 MiB，请缩小选区".into());
         }
-        let mut data = Vec::new();
-        data.try_reserve_exact(size)
-            .map_err(|_| "可用内存不足，请缩小长图选区")?;
-        data.extend_from_slice(first.as_raw());
         Ok(Self {
             stride: first.width() as usize * 4,
             last: first,
-            data,
+            data: Vec::new(),
         })
     }
 
+    // Until a join is accepted, the original viewport is the entire result.
+    // Keep the last real viewport for duplicate and fixed-footer checks.
+    fn accumulated(&self) -> &[u8] {
+        if self.data.is_empty() {
+            self.last.as_raw()
+        } else {
+            &self.data
+        }
+    }
+
     pub fn height(&self) -> usize {
-        self.data.len() / self.stride
+        self.accumulated().len() / self.stride
     }
 
     pub fn finish(self) -> Result<RgbaImage, String> {
+        if self.data.is_empty() {
+            return Ok(self.last);
+        }
         RgbaImage::from_raw(self.last.width(), self.height() as u32, self.data)
             .ok_or_else(|| "长图尺寸无效".into())
     }
@@ -293,13 +302,14 @@ impl Stitcher {
             .take_while(|(a, b)| a == b)
             .count();
         let bottom = height - fixed;
-        let end = self.data.len() - fixed * self.stride;
+        let pixels = self.accumulated();
+        let end = pixels.len() - fixed * self.stride;
         let source = frame.as_raw();
         let profile: Vec<_> = source[..bottom * self.stride]
             .chunks_exact(self.stride)
             .map(RowProfile::new)
             .collect();
-        let align = |skip| match_tail(&self.data[..end], source, &profile, self.stride, skip);
+        let align = |skip| match_tail(&pixels[..end], source, &profile, self.stride, skip);
         let Some((shift, skip)) = align(0)
             .map(|s| (s, 0))
             .or_else(|| align(FALLBACK_SHIFT).map(|s| (s, FALLBACK_SHIFT)))
@@ -309,13 +319,12 @@ impl Stitcher {
         if shift == 0 {
             return Ok(Progress::Duplicate);
         }
-        let extra = shift * self.stride;
-        let required = self.data.len() + extra;
+        let required = pixels.len() + shift * self.stride;
         if required > MAX_BYTES {
             return Err("长图达到 512 MiB，请完成并保存已捕获内容".into());
         }
         self.data
-            .try_reserve_exact(extra)
+            .try_reserve_exact(required - self.data.len())
             .map_err(|_| "可用内存不足，请保存已捕获内容")?;
         Ok(Progress::Extend(Join {
             keep_bytes: end - skip * self.stride,
@@ -326,7 +335,12 @@ impl Stitcher {
     // The matching frame also supplies the rows below a shifted template.
     // This replaces old footer/hover pixels while growing by exactly the shift.
     pub fn append(&mut self, frame: RgbaImage, join: Join) {
-        self.data.truncate(join.keep_bytes);
+        if self.data.is_empty() {
+            self.data
+                .extend_from_slice(&self.last.as_raw()[..join.keep_bytes]);
+        } else {
+            self.data.truncate(join.keep_bytes);
+        }
         self.data
             .extend_from_slice(&frame.as_raw()[join.frame_start..]);
         self.last = frame;

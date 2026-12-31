@@ -1,0 +1,82 @@
+{
+  "manifestVersion": {
+    "major": 1,
+    "minor": 0
+  },
+  "pluginId": "org.lesportal.sdk.minimal",
+  "name": "最小回显示例",
+  "version": "0.1.0",
+  "publisher": {
+    "name": "LesPortal 开发示例"
+  },
+  "description": "返回输入的文本，默认使用合成示例，不读取实际选区。",
+  "license": "LicenseRef-Development-Sample",
+  "entrypoint": "lesportal-sdk-minimal.exe",
+  "target": {
+    "os": "windows",
+    "arch": "x86_64"
+  },
+  "hostApi": {
+    "minInclusive": "0.1.0",
+    "maxExclusive": "0.2.0"
+  },
+  "wireProtocol": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "requiredFeatures": [
+    "actions.invoke"
+  ],
+  "optionalFeatures": [],
+  "roles": [
+    "actions"
+  ],
+  "actions": [
+    {
+      "actionId": "echo",
+      "contractVersion": "1.0.0",
+      "titleKey": "action.echo",
+      "visibility": "public",
+      "input": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 24
+          }
+        }
+      },
+      "defaults": {
+        "text": "合成选中文字"
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "required": true,
+            "maxLength": 4096
+          }
+        }
+      },
+      "risk": "readOnly",
+      "concurrency": "rejectDuplicate",
+      "cancellation": "unsupported",
+      "retrySafety": "idempotent"
+    }
+  ],
+  "resources": {
+    "zh-CN": {
+      "action.echo": "回显文本"
+    }
+  },
+  "dependencies": [],
+  "requestedPermissions": [],
+  "dataSchemaVersion": 0
+}

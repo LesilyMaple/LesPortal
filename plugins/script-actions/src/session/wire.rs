@@ -30,7 +30,7 @@ impl Wire {
             generation: setting("LESPORTAL_GENERATION")?
                 .parse()
                 .map_err(io::Error::other)?,
-            manifest: Manifest::parse(include_bytes!("../../package/manifest.json"))?,
+            manifest: Manifest::parse_embedded(include_bytes!("../../package/manifest.json"))?,
             features: Vec::new(),
         };
         let Message::Hello { host_api, features } = wire.read()? else {

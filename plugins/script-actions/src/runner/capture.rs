@@ -3,6 +3,7 @@ use super::{
     prepare::{Spec, internal},
 };
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env,
     ffi::OsStr,
@@ -14,7 +15,6 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -33,11 +33,17 @@ pub(super) fn wide(s: &OsStr) -> Vec<u16> {
 
 // CreateProcess takes one command line. Preserve each argument using the
 // Windows CRT rules, including a trailing backslash before a closing quote.
-pub(super) fn quote(s: &OsStr) -> Vec<u16> {
-    if !s.is_empty() && !s.encode_wide().any(|c| matches!(c, 9 | 32 | 34)) {
-        return s.encode_wide().collect();
+fn append_quoted(out: &mut Vec<u16>, s: &OsStr) {
+    if !s.is_empty()
+        && !s
+            .as_encoded_bytes()
+            .iter()
+            .any(|&c| matches!(c, 9 | 32 | 34))
+    {
+        out.extend(s.encode_wide());
+        return;
     }
-    let mut out = vec![34];
+    out.push(34);
     let mut slashes = 0;
     for c in s.encode_wide() {
         if c == 92 {
@@ -54,14 +60,14 @@ pub(super) fn quote(s: &OsStr) -> Vec<u16> {
     }
     out.extend(std::iter::repeat_n(92, 2 * slashes));
     out.push(34);
-    out
 }
 
 fn command_line(spec: &Spec) -> Result<Vec<u16>> {
-    let mut line = quote(spec.exe.as_os_str());
+    let mut line = Vec::new();
+    append_quoted(&mut line, spec.exe.as_os_str());
     for a in &spec.args {
         line.push(32);
-        line.extend(quote(a));
+        append_quoted(&mut line, a);
     }
     if let Some(tail) = &spec.cmd_tail {
         line.push(32);
@@ -79,14 +85,16 @@ fn command_line(spec: &Spec) -> Result<Vec<u16>> {
 
 fn environment(spec: &Spec) -> Vec<u16> {
     let mut values = BTreeMap::new();
-    for (k, v) in env::vars_os()
+    for pair in env::vars_os()
         .filter(|(k, _)| !internal(k))
-        .chain(spec.vars.iter().cloned())
+        .map(Cow::Owned)
+        .chain(spec.vars.iter().map(Cow::Borrowed))
     {
-        values.insert(k.to_string_lossy().to_uppercase(), (k, v));
+        values.insert(pair.0.to_string_lossy().to_uppercase(), pair);
     }
     let mut block = vec![];
-    for (_, (k, v)) in values {
+    for pair in values.into_values() {
+        let (k, v) = pair.as_ref();
         block.extend(k.encode_wide());
         block.push(61);
         block.extend(v.encode_wide());
@@ -150,6 +158,7 @@ impl Drop for Attributes {
 
 struct Pipe {
     reader: io::PipeReader,
+    closed: bool,
     bytes: Vec<u8>,
     clipped: bool,
 }
@@ -159,13 +168,17 @@ impl Pipe {
         Ok((
             Self {
                 reader,
+                closed: false,
                 bytes: vec![],
                 clipped: false,
             },
             writer,
         ))
     }
-    fn available(&self) -> io::Result<u32> {
+    fn available(&mut self) -> io::Result<u32> {
+        if self.closed {
+            return Ok(0);
+        }
         let mut n = 0;
         if unsafe {
             PeekNamedPipe(
@@ -180,18 +193,19 @@ impl Pipe {
         {
             let e = io::Error::last_os_error();
             if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                // Anonymous pipes cannot reconnect once the last writer is gone.
+                self.closed = true;
                 return Ok(0);
             }
             return Err(e);
         }
         Ok(n)
     }
-    fn pump(&mut self) -> io::Result<bool> {
+    fn pump(&mut self, buffer: &mut [u8; 8192]) -> io::Result<bool> {
         // Only drain what was buffered at the start. A descendant may keep the
         // write handle open after the actual script exits.
         let mut available = self.available()? as usize;
         let had_output = available != 0;
-        let mut buffer = [0; 8192];
         while available > 0 {
             let want = available.min(buffer.len());
             let n = self.reader.read(&mut buffer[..want])?;
@@ -207,7 +221,7 @@ impl Pipe {
     }
 }
 
-fn decode(bytes: &[u8], clipped: bool) -> String {
+fn decode(mut bytes: Vec<u8>, clipped: bool) -> String {
     for (bom, le) in [(&[0xff, 0xfe][..], true), (&[0xfe, 0xff][..], false)] {
         if let Some(b) = bytes.strip_prefix(bom) {
             let u = b
@@ -223,14 +237,22 @@ fn decode(bytes: &[u8], clipped: bool) -> String {
             return String::from_utf16_lossy(&u);
         }
     }
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    match std::str::from_utf8(bytes) {
-        Ok(utf) => return utf.to_owned(),
-        Err(e) if clipped && e.error_len().is_none() => {
-            return String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned();
-        }
-        _ => {}
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        bytes.drain(..3);
     }
+    // Keep a valid UTF-8 capture in its original allocation, but do not
+    // retain growth beyond the per-stream limit in the preview history.
+    if bytes.capacity() > LIMIT {
+        bytes.shrink_to_fit();
+    }
+    let bytes = match String::from_utf8(bytes) {
+        Ok(utf) => return utf,
+        Err(e) if clipped && e.utf8_error().error_len().is_none() => {
+            return String::from_utf8_lossy(&e.as_bytes()[..e.utf8_error().valid_up_to()])
+                .into_owned();
+        }
+        Err(e) => e.into_bytes(),
+    };
     let mut units = vec![0u16; bytes.len()];
     let n = unsafe {
         MultiByteToWideChar(
@@ -245,7 +267,7 @@ fn decode(bytes: &[u8], clipped: bool) -> String {
     if n > 0 {
         String::from_utf16_lossy(&units[..n as usize])
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }
 
@@ -265,7 +287,7 @@ fn job_limits(job: &OwnedHandle, flags: u32) -> io::Result<()> {
 fn spawn_in_job(
     spec: &Spec,
     handles: [HANDLE; 3],
-    cancel: &AtomicBool,
+    cancelled: impl Fn() -> bool,
     leases: &AssetLeases,
     flags: u32,
     job_flags: u32,
@@ -295,7 +317,7 @@ fn spawn_in_job(
     let mut pi = PROCESS_INFORMATION::default();
     let mut line = command_line(spec)?;
     let args = environment(spec);
-    if cancel.load(Ordering::Acquire) {
+    if cancelled() {
         return Err(RunError::cancelled());
     }
     win(unsafe {
@@ -328,7 +350,7 @@ fn spawn_in_job(
         leases
             .keep_in(&process)
             .map_err(io_error("PASS_SCRIPT_ASSETS"))?;
-        if cancel.load(Ordering::Acquire) {
+        if cancelled() {
             return Err(RunError::cancelled());
         }
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
@@ -341,7 +363,7 @@ fn spawn_in_job(
 pub(super) fn spawn_with_assets(
     spec: &Spec,
     stdio: &[File; 3],
-    cancel: &AtomicBool,
+    cancelled: impl Fn() -> bool,
     leases: &AssetLeases,
     terminal: bool,
 ) -> Result<OwnedHandle> {
@@ -349,7 +371,7 @@ pub(super) fn spawn_with_assets(
     let (target, guard) = spawn_in_job(
         spec,
         stdio.each_ref().map(AsRawHandle::as_raw_handle),
-        cancel,
+        cancelled,
         leases,
         flags,
         JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
@@ -358,7 +380,11 @@ pub(super) fn spawn_with_assets(
     Ok(target)
 }
 
-pub(super) fn run(spec: &Spec, cancel: &AtomicBool, leases: &AssetLeases) -> Result<RunResult> {
+pub(super) fn run(
+    spec: &Spec,
+    cancelled: impl Fn() -> bool,
+    leases: &AssetLeases,
+) -> Result<RunResult> {
     let (mut out, ow) = Pipe::new().map_err(io_error("OUTPUT_PIPE"))?;
     let (mut err, ew) = Pipe::new().map_err(io_error("OUTPUT_PIPE"))?;
     let input = File::open("NUL").map_err(io_error("INPUT_HANDLE"))?;
@@ -367,21 +393,22 @@ pub(super) fn run(spec: &Spec, cancel: &AtomicBool, leases: &AssetLeases) -> Res
         ow.as_raw_handle(),
         ew.as_raw_handle(),
     ];
-    let (process, job) = spawn_in_job(spec, handles, cancel, leases, CREATE_NO_WINDOW, 0)?;
+    let (process, job) = spawn_in_job(spec, handles, &cancelled, leases, CREATE_NO_WINDOW, 0)?;
     drop((ow, ew, input));
+    let mut buffer = [0; 8192];
     let mut wait_ms = 0;
     loop {
         let status = unsafe { WaitForSingleObject(process.as_raw_handle(), wait_ms) };
         if status == WAIT_FAILED {
             return Err(io_error("WAIT_PROCESS")(io::Error::last_os_error()));
         }
-        let stdout_ready = out.pump().map_err(io_error("READ_STDOUT"))?;
-        let stderr_ready = err.pump().map_err(io_error("READ_STDERR"))?;
+        let stdout_ready = out.pump(&mut buffer).map_err(io_error("READ_STDOUT"))?;
+        let stderr_ready = err.pump(&mut buffer).map_err(io_error("READ_STDERR"))?;
         wait_ms = if stdout_ready || stderr_ready { 0 } else { 8 };
         if status == WAIT_OBJECT_0 {
             break;
         }
-        if cancel.load(Ordering::Acquire) {
+        if cancelled() {
             win(unsafe { TerminateJobObject(job.as_raw_handle(), 1223) })
                 .map_err(io_error("CANCEL_PROCESS"))?;
             return Err(RunError::cancelled());
@@ -395,8 +422,8 @@ pub(super) fn run(spec: &Spec, cancel: &AtomicBool, leases: &AssetLeases) -> Res
         .map_err(io_error("EXIT_CODE"))?;
     Ok(RunResult {
         exit_code: Some(code as i32),
-        stdout: decode(&out.bytes, out.clipped),
-        stderr: decode(&err.bytes, err.clipped),
+        stdout: decode(out.bytes, out.clipped),
+        stderr: decode(err.bytes, err.clipped),
         truncated: out.clipped || err.clipped,
     })
 }

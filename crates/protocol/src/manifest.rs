@@ -68,6 +68,11 @@ struct Extensions {
         skip_serializing_if = "Option::is_none"
     )]
     chords: Option<BTreeMap<String, ForegroundChord>>,
+    #[serde(
+        rename = "windows.foregroundTopmost",
+        skip_serializing_if = "Option::is_none"
+    )]
+    topmost: Option<Vec<String>>,
     #[serde(rename = "palette.textInput", skip_serializing_if = "Option::is_none")]
     palette_text: Option<BTreeMap<String, PaletteTextInput>>,
     #[serde(flatten)]
@@ -325,6 +330,36 @@ fn semver_at(text: &str, field: &str) -> io::Result<Version> {
     Version::parse(text).map_err(|_| at(field, "需要完整 SemVer 版本"))
 }
 
+/// Parse a public GitHub repository URL into the two path segments used by the
+/// Releases API. Keep the original URL in the manifest for serialization.
+pub fn github_repository(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
+    if !scheme.eq_ignore_ascii_case("https") || !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    if !(1..=39).contains(&owner.len())
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+        || owner.contains("--")
+        || !owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        || repo.len() > 100
+        || repo.trim_matches('.').is_empty()
+        || repo.ends_with(".git")
+        || !repo
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
 fn valid_id(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 128
@@ -357,6 +392,14 @@ fn distinct(list: &[String], field: &str) -> io::Result<()> {
 }
 
 impl Manifest {
+    /// Repository suggested by the author. A local override belongs to the Host.
+    pub fn update_source(&self) -> Option<&str> {
+        self.extensions
+            .other
+            .get("lesportal.updateSource")?
+            .as_str()
+    }
+
     // Presentation fields are optional. Keep the full extension intact when a
     // package is serialized, including unknown keys and malformed old values.
     fn metadata_text(&self, field: &str) -> Option<&str> {
@@ -374,6 +417,18 @@ impl Manifest {
         self.metadata_text("author")
     }
 
+    /// Preserve the optional declaration for SDK diagnostics. Presentation
+    /// data never changes action registration, permissions or compatibility.
+    pub fn action_icons(&self) -> Option<&Value> {
+        self.extensions.other.get("lesportal.actionIcons")
+    }
+
+    /// A suggested catalog ID. The renderer must resolve it against its own
+    /// bundled icons and fall back when this Host does not know the ID.
+    pub fn action_icon(&self, action_id: &str) -> Option<&str> {
+        self.action_icons()?.get(action_id)?.as_str()
+    }
+
     /// Returns the declared version release time with its original UTC offset.
     pub fn published_at(&self) -> Option<&str> {
         self.metadata_text("publishedAt")
@@ -382,6 +437,57 @@ impl Manifest {
 
     pub fn foreground_chord(&self, action: &str) -> Option<ForegroundChord> {
         self.extensions.chords.as_ref()?.get(action).copied()
+    }
+
+    pub fn foreground_topmost(&self, action: &str) -> bool {
+        self.extensions
+            .topmost
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| id == action))
+    }
+
+    fn check_foreground_topmost(&self) -> io::Result<()> {
+        let feature = crate::FOREGROUND_TOPMOST;
+        let required = self.required_features.iter().any(|f| f == feature);
+        let permission = self.requested_permissions.iter().any(|p| p == feature);
+        let field = "/extensions/windows.foregroundTopmost";
+        let Some(actions) = &self.extensions.topmost else {
+            return if required || permission {
+                Err(at(field, "需要至少一个前台窗口置顶动作绑定"))
+            } else {
+                Ok(())
+            };
+        };
+        if actions.is_empty() || !required || !permission {
+            return Err(at(field, "需要声明前台窗口置顶权限、必需特性和动作绑定"));
+        }
+        distinct(actions, field)?;
+        for id in actions {
+            if self.foreground_window(id).is_some()
+                || self.foreground_chord(id).is_some()
+                || !self.actions.iter().any(|a| {
+                    &a.action_id == id
+                        && a.visibility == "public"
+                        && a.risk == "privileged"
+                        && a.cancellation == "cooperative"
+                        && a.retry_safety == "notDeclared"
+                })
+            {
+                return Err(at(
+                    field,
+                    "窗口置顶切换需要可取消的非幂等高风险公开动作，且不能同时绑定窗口交接或前台组合键",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn supports_translation_sources(&self) -> bool {
+        self.plugin_id == crate::TRANSLATION_PLUGIN
+            && self
+                .required_features
+                .iter()
+                .any(|f| f == crate::TRANSLATION_SOURCES)
     }
 
     pub fn supports_script_chords(&self) -> bool {
@@ -397,6 +503,33 @@ impl Manifest {
             && [crate::FOREGROUND_CHORD, crate::SCRIPT_CATALOG]
                 .iter()
                 .all(|permission| self.requested_permissions.iter().any(|p| p == permission))
+    }
+
+    pub fn supports_script_system_keys(&self) -> bool {
+        self.supports_script_chords()
+            && self
+                .required_features
+                .iter()
+                .any(|f| f == crate::SCRIPT_SYSTEM_KEYS)
+    }
+
+    pub fn supports_script_icons(&self) -> bool {
+        self.plugin_id == crate::SCRIPT_PLUGIN
+            && [
+                crate::SCRIPT_ICONS,
+                crate::SCRIPT_CATALOG,
+                crate::script_editor::FEATURE,
+            ]
+            .iter()
+            .all(|feature| self.required_features.iter().any(|f| f == feature))
+    }
+
+    pub fn supports_script_icon_style(&self) -> bool {
+        self.supports_script_icons()
+            && self
+                .required_features
+                .iter()
+                .any(|f| f == crate::SCRIPT_ICON_STYLE)
     }
 
     fn check_foreground_chords(&self) -> io::Result<()> {
@@ -566,6 +699,17 @@ impl Manifest {
             .contains(&semver_at(version, "/hostApi")?, "/hostApi")
     }
 
+    /// The plugin registers its compiled contract during the handshake. Development
+    /// builds stamp the same version into this contract and the package manifest.
+    pub fn parse_embedded(bytes: &[u8]) -> io::Result<Self> {
+        let mut manifest = Self::parse(bytes)?;
+        if let Some(version) = option_env!("LESPORTAL_DEV_PLUGIN_VERSION") {
+            semver_at(version, "/version")?;
+            manifest.version = version.to_owned();
+        }
+        Ok(manifest)
+    }
+
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(at("/", "清单超过 256 KiB"));
@@ -609,6 +753,14 @@ impl Manifest {
         }
         if let Some(url) = &self.publisher.url {
             text_field(url, "/publisher/url")?;
+        }
+        if let Some(source) = self.extensions.other.get("lesportal.updateSource")
+            && source.as_str().and_then(github_repository).is_none()
+        {
+            return Err(at(
+                "/extensions/lesportal.updateSource",
+                "请填写 GitHub 仓库地址 https://github.com/owner/repo",
+            ));
         }
         semver_at(&self.version, "/version")?;
         if self.target.os != "windows" || self.target.arch != "x86_64" {
@@ -762,12 +914,37 @@ impl Manifest {
         }
         self.check_foreground_windows()?;
         self.check_foreground_chords()?;
+        self.check_foreground_topmost()?;
         self.check_palette_text()?;
         if self
             .required_features
             .iter()
             .chain(&self.optional_features)
-            .any(|f| f == crate::SCRIPT_CHORD)
+            .any(|f| f == crate::SCRIPT_ICON_STYLE)
+            && !self.supports_script_icon_style()
+        {
+            return Err(at(
+                "/requiredFeatures",
+                "脚本图标配色仅供脚本动作插件使用，须同时声明脚本图标同步与配色为必需特性",
+            ));
+        }
+        if self
+            .required_features
+            .iter()
+            .chain(&self.optional_features)
+            .any(|f| f == crate::SCRIPT_ICONS)
+            && !self.supports_script_icons()
+        {
+            return Err(at(
+                "/requiredFeatures",
+                "脚本图标仅供脚本动作插件使用，须同时声明脚本目录、编辑器和图标为必需特性",
+            ));
+        }
+        if self
+            .required_features
+            .iter()
+            .chain(&self.optional_features)
+            .any(|f| f == crate::SCRIPT_CHORD || f == crate::SCRIPT_SYSTEM_KEYS)
             && (!self.supports_script_chords()
                 || self.foreground_chord(crate::SCRIPT_RUN).is_some()
                 || self.foreground_window(crate::SCRIPT_RUN).is_some()

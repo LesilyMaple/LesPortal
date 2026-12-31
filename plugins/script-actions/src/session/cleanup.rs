@@ -94,7 +94,7 @@ impl Session<'_> {
             self.cleanup.worker = None;
             match outcome {
                 Ok((store, retry)) => {
-                    self.store = Ok(store);
+                    self.replace_store(store);
                     self.cleanup.due = retry.then(|| Instant::now() + RETRY);
                     if !retry {
                         self.cleanup.owner = None;
@@ -105,7 +105,10 @@ impl Session<'_> {
             // Edits queued during cleanup must start with the newly committed index.
             self.resume_library_work()?;
         }
-        if self.transfer.busy() || !self.cleanup.due.is_some_and(|due| due <= Instant::now()) {
+        if self.transfer.busy()
+            || self.icon_sync.publishing()
+            || !self.cleanup.due.is_some_and(|due| due <= Instant::now())
+        {
             return Ok(());
         }
         self.cleanup.due = None;

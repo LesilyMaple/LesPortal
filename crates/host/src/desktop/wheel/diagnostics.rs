@@ -1,4 +1,4 @@
-use super::{Notices, WheelNotice, replay::ReplayFailure};
+use super::{Notices, WheelNotice, replay::ReplayFailure, target::TargetError};
 use lesportal_ui::zh;
 use std::{
     cell::RefCell,
@@ -17,9 +17,15 @@ struct Record {
     failure: ReplayFailure,
 }
 
+enum Event {
+    Performance(super::performance::Record),
+    Replay(Record),
+    Skipped(TargetError),
+}
+
 #[derive(Clone)]
 pub(super) struct Reporter {
-    send: SyncSender<Record>,
+    send: SyncSender<Event>,
     notices: Notices,
 }
 
@@ -36,23 +42,59 @@ pub(super) fn report_from_hook(issue: &ReplayFailure) {
     });
 }
 
+// An ineligible gesture did not submit an action. Keep the hook free of
+// logging locks and file I/O, even if the diagnostic queue is saturated.
+pub(super) fn skipped(reason: TargetError) {
+    HOOK_REPORTER.with_borrow(|reporter| {
+        if let Some(reporter) = reporter {
+            let _ = reporter.send.try_send(Event::Skipped(reason));
+        }
+    });
+}
+
+pub(super) fn performance(record: super::performance::Record) {
+    HOOK_REPORTER.with_borrow(|reporter| {
+        if let Some(reporter) = reporter {
+            let _ = reporter.send.try_send(Event::Performance(record));
+        }
+    });
+}
+
 impl Reporter {
     pub(super) fn start(
         platform_dir: PathBuf,
         notices: Notices,
     ) -> io::Result<(Self, JoinHandle<()>)> {
-        let (send, records) = mpsc::sync_channel::<Record>(256);
+        let (send, records) = mpsc::sync_channel::<Event>(256);
         let output = notices.clone();
         let worker = thread::Builder::new()
             .name("lesportal-wheel-diagnostics".into())
             .spawn(move || {
-                for record in records {
-                    let result = write_record(&platform_dir, &record);
-                    notify(
-                        &output,
-                        record.failure.stale,
-                        result.err().map(|e| e.to_string()),
-                    );
+                for event in records {
+                    match event {
+                        Event::Performance(sample) => {
+                            if let Err(e) = sample.write(&platform_dir) {
+                                crate::platform_log::record(
+                                    "wheel_performance_write",
+                                    None,
+                                    e.raw_os_error(),
+                                );
+                            }
+                        }
+                        Event::Skipped(reason) => crate::platform_log::record(
+                            reason.stage,
+                            None,
+                            reason.win32.map(|code| code as i32),
+                        ),
+                        Event::Replay(record) => {
+                            let result = write_record(&platform_dir, &record);
+                            notify(
+                                &output,
+                                record.failure.stale,
+                                result.err().map(|e| e.to_string()),
+                            );
+                        }
+                    }
                 }
             })?;
         Ok((Self { send, notices }, worker))
@@ -63,7 +105,7 @@ impl Reporter {
             at: SystemTime::now(),
             failure: *issue,
         };
-        let reason = match self.send.try_send(record) {
+        let reason = match self.send.try_send(Event::Replay(record)) {
             Ok(()) => return,
             Err(TrySendError::Full(_)) => zh!("wheel.runtime.replayLogBusy"),
             Err(TrySendError::Disconnected(_)) => zh!("wheel.runtime.replayLogStopped"),
@@ -82,7 +124,11 @@ fn notify(notices: &Notices, stale: bool, error: Option<String>) {
         message.push_str(&format!(zh!("wheel.runtime.replayLogFailed"), error));
     }
     if !message.is_empty() {
-        let _ = notices.try_send(WheelNotice::platform(message));
+        if stale {
+            crate::platform_log::record_failure("wheel_replay_log", &message);
+        } else {
+            let _ = notices.try_send(WheelNotice::system(super::WheelFailure::Replay, message));
+        }
     }
 }
 

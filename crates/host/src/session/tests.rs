@@ -58,6 +58,7 @@ fn pipe_backpressure_closes_admission_and_cancel_but_drains_the_first_result() {
         session
             .requests
             .send(Invocation {
+                timing: CallTiming::default(),
                 origin: Default::default(),
                 foreground: None,
                 id: id.into(),

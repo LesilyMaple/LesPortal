@@ -4,21 +4,117 @@ use gpui_kit::{Pixels, Window};
 use std::{cell::Cell, ptr::null_mut};
 use windows::core::{Error, Result};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_OR, SetRectRgn,
-        SetWindowRgn,
+        ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject,
+        GetWindowRgnBox, HRGN, RGN_OR, SetRectRgn, SetWindowRgn,
     },
     UI::{
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        Input::KeyboardAndMouse::GetCapture,
         Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
 
 const SUBCLASS: usize = 0x4c504652;
+// gpui-fast-windows 0.1.24, events.rs. Fast posts this to each of its HWNDs.
+const WM_GPUI_CURSOR_STYLE_CHANGED: u32 = WM_USER + 1;
 
-pub(crate) fn extend_client_frame(window: &Window, radius: Pixels) {
+/// GPUI already captures the pointer on a client press. Keep the press
+/// and release in the editor, routing only the intervening motion here.
+#[derive(Clone, Copy)]
+pub(super) struct HeaderDrag {
+    start: POINT,
+    offset: POINT,
+    threshold: POINT,
+    moving: bool,
+}
+
+pub(crate) fn arm_header_drag(window: &Window) {
+    let Some(hwnd) = super::window_hwnd(window) else {
+        return;
+    };
+    let Some(binding) = super::binding(hwnd) else {
+        return;
+    };
+    let mut start = POINT::default();
+    let mut rect = RECT::default();
+    unsafe {
+        if GetCapture() != hwnd
+            || GetCursorPos(&mut start) == 0
+            || GetWindowRect(hwnd, &mut rect) == 0
+        {
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        binding.header_drag.set(Some(HeaderDrag {
+            start,
+            offset: POINT {
+                x: start.x - rect.left,
+                y: start.y - rect.top,
+            },
+            threshold: POINT {
+                x: GetSystemMetricsForDpi(SM_CXDRAG, dpi).max(1),
+                y: GetSystemMetricsForDpi(SM_CYDRAG, dpi).max(1),
+            },
+            moving: false,
+        }));
+    }
+}
+
+fn handle_header_move(hwnd: HWND, keys: WPARAM) -> bool {
+    let Some(binding) = super::binding(hwnd) else {
+        return false;
+    };
+    let Some(mut drag) = binding.header_drag.get() else {
+        return false;
+    };
+    let mut cursor = POINT::default();
+    let mut rect = RECT::default();
+    const LEFT_BUTTON: WPARAM = 1; // MK_LBUTTON
+    if keys & LEFT_BUTTON == 0
+        || unsafe { GetCapture() } != hwnd
+        || unsafe { GetCursorPos(&mut cursor) } == 0
+        || unsafe { GetWindowRect(hwnd, &mut rect) } == 0
+    {
+        binding.header_drag.set(None);
+        return false;
+    }
+    if !drag.moving {
+        if (cursor.x - drag.start.x).abs() < drag.threshold.x
+            && (cursor.y - drag.start.y).abs() < drag.threshold.y
+        {
+            return true;
+        }
+        drag.moving = true;
+        binding.header_drag.set(Some(drag));
+    }
+    // Window movement can generate another WM_MOUSEMOVE at the same screen
+    // point. Do not reposition again, or borrow GPUI during WM_WINDOWPOSCHANGED.
+    let x = cursor.x - drag.offset.x;
+    let y = cursor.y - drag.offset.y;
+    if rect.left != x || rect.top != y {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    true
+}
+
+pub(crate) fn extend_client_frame(
+    window: &Window,
+    radius: Pixels,
+    minimum: Option<gpui_kit::Size<Pixels>>,
+) {
     let Some(hwnd) = super::window_hwnd(window) else {
         return;
     };
@@ -26,6 +122,7 @@ pub(crate) fn extend_client_frame(window: &Window, radius: Pixels) {
         return;
     };
     binding.corner_radius.set(f32::from(radius));
+    binding.minimum_client.set(minimum);
     let mut data = 0;
     unsafe {
         if GetWindowSubclass(hwnd, Some(frame_proc), SUBCLASS, &mut data) != 0 {
@@ -47,6 +144,7 @@ pub(crate) fn extend_client_frame(window: &Window, radius: Pixels) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowRegion {
     Unclipped,
+    Empty,
     Rounded {
         width: i32,
         height: i32,
@@ -102,6 +200,7 @@ impl WindowRegion {
         }
         let region = match self {
             Self::Unclipped => null_mut(),
+            Self::Empty => unsafe { CreateRectRgn(0, 0, 0, 0) },
             Self::Rounded {
                 width,
                 height,
@@ -143,6 +242,38 @@ impl WindowRegion {
         }
         // User32 owns the supplied HRGN after a successful call.
         Ok(())
+    }
+}
+
+/// Prevent a fresh capture popup from exposing any pixels or taking pointer
+/// input while it is being sized and painted without DWM cloaking.
+/// Dropping the token deliberately leaves an aborted popup masked until teardown.
+#[must_use]
+pub struct CapturePopupMask(HWND);
+
+impl CapturePopupMask {
+    /// # Safety
+    /// Use only on a new, hidden, unshaped capture HWND on its owning thread.
+    /// SetWindowRgn can reenter the window procedure. Release GPUI borrows first.
+    pub unsafe fn install(hwnd: HWND) -> Option<Self> {
+        if hwnd.is_null()
+            || unsafe {
+                IsWindowVisible(hwnd) != 0 || GetWindowRgnBox(hwnd, &mut RECT::default()) != 0
+            }
+        {
+            return None;
+        }
+        WindowRegion::Empty.apply(hwnd, &Cell::new(None)).ok()?;
+        Some(Self(hwnd))
+    }
+
+    /// # Safety
+    /// Recheck that the original window is still alive and owned by this
+    /// capture session. Call outside GPUI updates on the same thread.
+    pub unsafe fn reveal(self) -> bool {
+        WindowRegion::Unclipped
+            .apply(self.0, &Cell::new(None))
+            .is_ok()
     }
 }
 
@@ -243,20 +374,69 @@ unsafe extern "system" fn frame_proc(
     recalc: usize,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEMOVE if handle_header_move(hwnd, w) => return 0,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS
+        | WM_SHOWWINDOW => {
+            if let Some(binding) = super::binding(hwnd) {
+                binding.header_drag.set(None);
+            }
+        }
         msg if msg == recalc as u32 => {
             unsafe {
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                // GPUI created a client rect with invisible resize borders.
+                // When those become client pixels, preserve that first layout
+                // and its screen origin. Read live bounds in case the owner
+                // has already positioned a hidden window before this message.
+                let mut client = RECT::default();
+                let mut origin = POINT::default();
+                let flags = SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE;
+                let regular = IsIconic(hwnd) == 0 && FrameState::of(hwnd) == FrameState::Restored;
+                if !regular
+                    || GetClientRect(hwnd, &mut client) == 0
+                    || client.right <= 0
+                    || client.bottom <= 0
+                    || ClientToScreen(hwnd, &mut origin) == 0
+                    || SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        origin.x,
+                        origin.y,
+                        client.right,
+                        client.bottom,
+                        flags,
+                    ) == 0
+                {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        flags | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
             }
             return 0;
         }
+        WM_GETMINMAXINFO if l != 0 => unsafe {
+            let result = DefSubclassProc(hwnd, msg, w, l);
+            // GPUI adds the normal resize borders to the minimum client size.
+            // Our restored HWND is all client, including those bands. Preserve
+            // the platform's maximize bounds and any plugin-specific upper cap.
+            if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_SYSMENU != 0
+                && let Some(size) = super::binding(hwnd).and_then(|b| b.minimum_client.get())
+            {
+                let dpi = GetDpiForWindow(hwnd);
+                if dpi != 0 {
+                    let physical = |dip: Pixels| (dip.as_f32() * dpi as f32 / 96.).round() as i32;
+                    let min = &mut (*(l as *mut MINMAXINFO)).ptMinTrackSize;
+                    min.x = physical(size.width);
+                    min.y = physical(size.height);
+                }
+            }
+            return result;
+        },
         WM_NCDESTROY => unsafe {
             RemoveWindowSubclass(hwnd, Some(frame_proc), id);
         },
@@ -278,7 +458,36 @@ unsafe extern "system" fn frame_proc(
         }
         _ => {}
     }
-    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
+    if msg == WM_GPUI_CURSOR_STYLE_CHANGED {
+        refresh_cursor(hwnd);
+    }
+    result
+}
+
+// Fast updates its cursor cache first, but a visible-to-visible change waits
+// for WM_SETCURSOR. The pointer may have stopped moving or a save just ended.
+// Ask Fast to apply its own cached value only at the actual pointer target.
+fn refresh_cursor(hwnd: HWND) {
+    let mut point = POINT::default();
+    unsafe {
+        if GetCursor().is_null()
+            || !GetCapture().is_null()
+            || GetCursorPos(&mut point) == 0
+            || WindowFromPoint(point) != hwnd
+        {
+            return;
+        }
+        let position = point.x as u16 as LPARAM | ((point.y as u16 as LPARAM) << 16);
+        let hit = SendMessageW(hwnd, WM_NCHITTEST, 0, position) as u32;
+        // Preserve native resize handles and non-client areas outside the Kit frame.
+        if matches!(
+            hit,
+            HTCLIENT | HTCAPTION | HTMINBUTTON | HTMAXBUTTON | HTCLOSE
+        ) {
+            SendMessageW(hwnd, WM_SETCURSOR, hwnd as WPARAM, hit as LPARAM);
+        }
+    }
 }
 
 fn resize_edge(hwnd: HWND, position: LPARAM) -> Option<u32> {

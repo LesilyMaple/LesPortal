@@ -14,13 +14,10 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
     ptr::{null, null_mut},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -47,14 +44,34 @@ struct Request {
     leases: Vec<LeaseFile>,
 }
 
-fn send<T: Serialize>(file: &mut File, value: &T) -> io::Result<()> {
+fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > LIMIT {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "执行消息过长"));
     }
+    Ok(bytes)
+}
+
+fn write_frame(file: &mut File, bytes: Vec<u8>) -> io::Result<()> {
     file.write_all(&(bytes.len() as u32).to_le_bytes())?;
     file.write_all(&bytes)
 }
+
+struct WorkerPipe {
+    file: File,
+    reply_started: bool,
+}
+
+impl WorkerPipe {
+    fn reply(&mut self, outcome: Result<RunResult>) -> io::Result<()> {
+        let bytes = encode(&outcome)?;
+        // From the first attempted header write, the stream cannot accept
+        // another frame, even if the first one was only partially delivered.
+        self.reply_started = true;
+        write_frame(&mut self.file, bytes)
+    }
+}
+
 fn receive<T: DeserializeOwned>(file: &mut File) -> io::Result<T> {
     let mut size = [0; 4];
     file.read_exact(&mut size)?;
@@ -98,7 +115,7 @@ impl Drop for ComApartment {
     }
 }
 
-fn launch(id: Uuid, elevated: bool) -> Result<OwnedHandle> {
+fn launch(id: Uuid, elevated: bool, cancel: &AtomicBool) -> Result<OwnedHandle> {
     let exe = env::current_exe().map_err(io_error("WORKER_PATH"))?;
     let pid = std::process::id().to_string();
     if !elevated {
@@ -135,6 +152,9 @@ fn launch(id: Uuid, elevated: bool) -> Result<OwnedHandle> {
     info.lpParameters = arguments.as_ptr();
     info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     info.nShow = SW_HIDE;
+    if cancel.load(Ordering::Acquire) {
+        return Err(RunError::cancelled());
+    }
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
@@ -155,8 +175,8 @@ fn launch(id: Uuid, elevated: bool) -> Result<OwnedHandle> {
 }
 
 pub(super) fn dispatch(
-    script: &Script,
-    temp: &Path,
+    script: Script,
+    temp: PathBuf,
     cancel: &AtomicBool,
     leases: &AssetLeases,
 ) -> Result<RunResult> {
@@ -178,7 +198,10 @@ pub(super) fn dispatch(
         return Err(io_error("WORKER_PIPE")(io::Error::last_os_error()));
     }
     let mut pipe = unsafe { File::from_raw_handle(handle) };
-    let process = launch(id, script.elevated)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(RunError::cancelled());
+    }
+    let process = launch(id, script.elevated, cancel)?;
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut peer = 0;
     loop {
@@ -214,31 +237,39 @@ pub(super) fn dispatch(
     if cancel.load(Ordering::Acquire) {
         return Err(RunError::cancelled());
     }
-    send(
-        &mut pipe,
-        &Request {
-            script: script.clone(),
-            temp: temp.to_owned(),
-            home: prepare::home()?,
-            leases: leases.handoff(),
-        },
-    )
+    let request = encode(&Request {
+        script,
+        temp,
+        home: prepare::home()?,
+        leases: leases.handoff(),
+    })
     .map_err(io_error("WORKER_SEND"))?;
+    // The request can be large. Only commit the frame if it is still wanted.
+    if cancel.load(Ordering::Acquire) {
+        return Err(RunError::cancelled());
+    }
+    write_frame(&mut pipe, request).map_err(io_error("WORKER_SEND"))?;
     let mut notified = false;
     loop {
         if available(&pipe).map_err(io_error("WORKER_RESULT"))? != 0 {
-            return receive(&mut pipe).map_err(io_error("WORKER_RESULT"))?;
+            break;
         }
-        thread::sleep(POLL);
-        if cancel.load(Ordering::Acquire) && !notified {
+        if !notified && cancel.load(Ordering::Acquire) {
             // The worker owns the privileged process. Cooperative cancellation
             // doesn't require a lower-integrity process to terminate it.
             notified = true;
             if let Err(e) = pipe.write_all(&[1]) {
+                // A short-lived worker can reply and close between the peek
+                // and the cancel write. Its buffered result still takes priority.
+                if matches!(available(&pipe), Ok(1..)) {
+                    break;
+                }
                 return Err(io_error("WORKER_CANCEL")(e));
             }
         }
+        thread::sleep(POLL);
     }
+    receive(&mut pipe).map_err(io_error("WORKER_RESULT"))?
 }
 
 fn verify_parent(pipe: &File, pid: u32) -> io::Result<OwnedHandle> {
@@ -293,12 +324,13 @@ fn console_line(line: &str) {
     }
 }
 
-fn execute(
-    request: Request,
-    pipe: &mut File,
-    cancel: &AtomicBool,
-    parent: OwnedHandle,
-) -> Result<()> {
+fn execute(request: Request, pipe: &mut WorkerPipe, parent: OwnedHandle) -> Result<()> {
+    // After the request frame the only incoming byte means cancel. Check at
+    // the launch boundary itself, including loss of the parent connection.
+    let cancelled = || !matches!(available(&pipe.file), Ok(0));
+    if cancelled() {
+        return Err(RunError::cancelled());
+    }
     let leases =
         AssetLeases::accept(&request.leases, &parent).map_err(io_error("ACQUIRE_SCRIPT_ASSETS"))?;
     drop(parent);
@@ -316,13 +348,13 @@ fn execute(
         .then(super::elevated_temp::ElevatedTemp::new)
         .transpose()?;
     let temp = protected.as_ref().map(|t| &t.path).unwrap_or(&request.temp);
-    let spec = prepare::prepare(&s, temp, &request.home)?;
-    if cancel.load(Ordering::Acquire) {
+    let spec = prepare::prepare(prepare::validate_process(&s)?, temp, &request.home)?;
+    if cancelled() {
         return Err(RunError::cancelled());
     }
     if s.mode == RunMode::Silent {
-        let outcome = capture::run(&spec, cancel, &leases);
-        return send(pipe, &outcome).map_err(io_error("WORKER_REPLY"));
+        let outcome = capture::run(&spec, cancelled, &leases);
+        return pipe.reply(outcome).map_err(io_error("WORKER_REPLY"));
     }
     let terminal = s.mode == RunMode::Terminal;
     if terminal {
@@ -344,7 +376,7 @@ fn execute(
         console_file(output, true).map_err(io_error("OUTPUT_HANDLE"))?,
         console_file(output, true).map_err(io_error("OUTPUT_HANDLE"))?,
     ];
-    if cancel.load(Ordering::Acquire) {
+    if cancelled() {
         return Err(RunError::cancelled());
     }
     let target: OwnedHandle = if leases.is_empty() {
@@ -353,19 +385,19 @@ fn execute(
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let [input, out, err] = stdio;
-        cmd.stdin(input)
-            .stdout(out)
-            .stderr(err)
-            .spawn()
-            .map_err(io_error("START_PROCESS"))?
-            .into()
+        cmd.stdin(input).stdout(out).stderr(err);
+        if cancelled() {
+            return Err(RunError::cancelled());
+        }
+        cmd.spawn().map_err(io_error("START_PROCESS"))?.into()
     } else {
-        capture::spawn_with_assets(&spec, &stdio, cancel, &leases, terminal)?
+        capture::spawn_with_assets(&spec, &stdio, cancelled, &leases, terminal)?
     };
     // The actual target process exists now. Terminal sessions and launched
     // applications continue after the original invocation, or the Host, exits.
-    let reply =
-        send(pipe, &Ok::<_, RunError>(RunResult::default())).map_err(io_error("WORKER_REPLY"));
+    let reply = pipe
+        .reply(Ok(RunResult::default()))
+        .map_err(io_error("WORKER_REPLY"));
     if terminal || spec.temp.is_some() || !leases.is_empty() {
         if unsafe { WaitForSingleObject(target.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
             return Err(io_error("WAIT_PROCESS")(io::Error::last_os_error()));
@@ -377,10 +409,14 @@ fn execute(
         if unsafe { GetExitCodeProcess(target.as_raw_handle(), &mut code) } == 0 {
             return Err(io_error("EXIT_CODE")(io::Error::last_os_error()));
         }
-        console_line(&format!(
-            "\r\n进程已结束，退出码 {}。按 Enter 关闭此窗口。\r\n",
-            code as i32
-        ));
+        if code == 0 {
+            console_line("\r\n按 Enter 关闭此窗口。\r\n");
+        } else {
+            console_line(&format!(
+                "\r\n退出码 {}。按 Enter 关闭此窗口。\r\n",
+                code as i32
+            ));
+        }
         if let Ok(input) = console_file("CONIN$", false) {
             let _ = io::BufReader::new(input).read_until(b'\n', &mut vec![]);
         }
@@ -398,19 +434,17 @@ fn worker(pid: u32, id: Uuid) -> io::Result<()> {
         .open(pipe_name(id))?;
     let parent = verify_parent(&pipe, pid)?;
     let request: Request = receive(&mut pipe)?;
-    let control = pipe.try_clone()?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let flag = cancel.clone();
-    thread::spawn(move || {
-        // Polling leaves the synchronous duplex pipe available to write the
-        // launch receipt while an interactive terminal is still open.
-        while matches!(available(&control), Ok(0)) {
-            thread::sleep(POLL);
+    let mut pipe = WorkerPipe {
+        file: pipe,
+        reply_started: false,
+    };
+    if let Err(error) = execute(request, &mut pipe, parent) {
+        if pipe.reply_started {
+            // A terminal can outlive its launch receipt. Its subsequent
+            // cleanup failure is local to this worker.
+            return Err(io::Error::other(error.step));
         }
-        flag.store(true, Ordering::Release);
-    });
-    if let Err(error) = execute(request, &mut pipe, &cancel, parent) {
-        send(&mut pipe, &Err::<RunResult, _>(error))?;
+        pipe.reply(Err(error))?;
     }
     Ok(())
 }

@@ -1,27 +1,29 @@
 //! Device controls stay above the scrolling sessions. Names use the foreground
 //! token, levels use secondary text, and a label accompanies the muted fill.
-mod icon;
+use lesportal_ui::application_icon;
 
 use crate::{
     audio::{AudioMixer, Change, Row, Snapshot, Target},
     diagnostics,
+    window::Event,
 };
 use gpui_kit::{
+    assets::IconName,
     component::{
-        ActiveTheme, Disableable, Selectable,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Selectable,
         label::Label,
-        slider::{Slider, SliderEvent, SliderState},
+        slider::{SliderEvent, SliderState},
     },
     prelude::*,
     *,
 };
-use lesportal_ui::{RESULT_ROW_HEIGHT, ReadingSurface, SECONDARY_TEXT_SIZE, ScrollContainer};
+use lesportal_ui::design::Disableable;
+use lesportal_ui::{RESULT_ROW_HEIGHT, ScrollContainer, design};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::Path,
+    rc::Rc,
     sync::Arc,
-    time::Duration,
 };
 
 const DEVICE_HEIGHT: f32 = 76.;
@@ -32,20 +34,66 @@ struct Control {
     slider: Entity<SliderState>,
     _events: Subscription,
     held: bool,
+    drag_applied: Option<u8>,
+    drag_deferred: bool,
     wheel_remainder: f32,
-    notice: Option<&'static str>,
+    failed_volume: Option<u8>,
+    failed_mute: Option<bool>,
 }
 
 impl Control {
-    fn status(&self, row: &Row) -> Option<&'static str> {
-        self.notice
-            .or(match (row.volume_writable, row.mute_writable, row.muted) {
-                (false, false, _) => Some("控制不可用"),
-                (false, _, _) => Some("音量不可用"),
-                (_, false, _) => Some("静音不可用"),
-                (_, _, true) => Some("已静音"),
-                _ => None,
-            })
+    fn status(row: &Row) -> Option<&'static str> {
+        match (row.volume_writable, row.mute_writable, row.muted) {
+            (false, false, _) => Some("控制不可用"),
+            (false, true, true) => Some("音量不可用 · 已静音"),
+            (false, _, _) => Some("音量不可用"),
+            (_, false, _) => Some("静音不可用"),
+            (_, _, true) => Some("已静音"),
+            _ => None,
+        }
+    }
+
+    fn reconcile(&mut self, row: &Row) -> bool {
+        let mut changed = false;
+        if row.volume_consistent && self.failed_volume == Some(row.volume) {
+            self.failed_volume = None;
+            changed = true;
+        }
+        if row.mute_consistent && self.failed_mute == Some(row.muted) {
+            self.failed_mute = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn header(&self, title: &str, name: Label, row: &Row, cx: &App) -> Stateful<Div> {
+        // One trailing status keeps the fixed-height row legible. Preserve both
+        // the current restrictions and any outstanding writes in the full hint.
+        let error = match (self.failed_volume.is_some(), self.failed_mute.is_some()) {
+            (true, true) => Some("音量和静音未完成"),
+            (true, false) => Some("音量未完成"),
+            (false, true) => Some("静音切换未完成"),
+            _ => None,
+        };
+        let status = Self::status(row);
+        let full = [Some(title), status, error]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let mut line = design::inline_row()
+            .w_full()
+            .child(name.truncate().min_w_0().flex_1());
+        if let Some(error) = error {
+            if row.muted {
+                line = line.child(design::hint("已静音", cx).flex_none());
+            }
+            line = line.child(design::error(error, 1., cx).flex_none());
+        } else if let Some(status) = status {
+            line = line.child(design::hint(status, cx).flex_none());
+        }
+        line.id(("audio-state", self.slider.entity_id()))
+            .tooltip(move |w, cx| design::tooltip(full.clone(), w, cx))
     }
 }
 
@@ -53,38 +101,30 @@ pub(crate) struct MixerView {
     execution: String,
     mixer: AudioMixer,
     snapshot: Snapshot,
-    controls: HashMap<Target, Control>,
-    icons: HashMap<PathBuf, Option<Arc<RenderImage>>>,
-    _poll: Task<()>,
+    controls: HashMap<Rc<Target>, Control>,
+    icons: HashMap<Arc<Path>, Option<application_icon::ApplicationIcon>>,
+    queue: async_channel::Sender<Event>,
 }
 
 impl MixerView {
-    pub(crate) fn new(execution: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let poll = cx.spawn_in(window, async move |view, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                if !matches!(
-                    cx.update(|w, cx| view.update(cx, |v: &mut Self, cx| v.refresh(w, cx))),
-                    Ok(Ok(()))
-                ) {
-                    break;
-                }
-            }
-        });
+    pub(crate) fn new(
+        execution: String,
+        queue: async_channel::Sender<Event>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut view = Self {
             execution,
             mixer: AudioMixer::default(),
             snapshot: Snapshot::default(),
             controls: HashMap::new(),
             icons: HashMap::new(),
-            _poll: poll,
+            queue,
         };
         view.refresh(window, cx);
         cx.on_release(|view, cx| {
             for image in view.icons.drain().filter_map(|(_, image)| image) {
-                cx.drop_image(image, None);
+                cx.drop_image(image.into_image(), None);
             }
         })
         .detach();
@@ -97,8 +137,11 @@ impl MixerView {
         } else {
             (self.snapshot.apps.len() as f32 * f32::from(RESULT_ROW_HEIGHT)).min(LIST_MAX_HEIGHT)
         };
-        // Two border pixels, 12 DIP top/bottom padding and 8 DIP between sections.
-        2. + 24. + DEVICE_HEIGHT + 8. + list_height
+        // Keep the native popup and its GPUI content on the same height budget.
+        f32::from(design::COMPACT_PADDING.pixels()) * 2.
+            + DEVICE_HEIGHT
+            + f32::from(design::ROW_GAP.pixels())
+            + list_height
     }
 
     fn record_issues(&mut self) {
@@ -111,13 +154,11 @@ impl MixerView {
         }
     }
 
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let snapshot = self.mixer.refresh();
+    pub(crate) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let snapshot = self.mixer.refresh(&self.execution, &self.snapshot);
         self.record_issues();
         let mut changed = snapshot != self.snapshot;
-        let mut live = HashSet::new();
         for row in snapshot.master.iter().chain(&snapshot.apps) {
-            live.insert(row.target.clone());
             let control = self.controls.entry(row.target.clone()).or_insert_with(|| {
                 let slider = cx.new(|_| SliderState::new().default_value(f32::from(row.volume)));
                 let key = row.target.clone();
@@ -129,10 +170,20 @@ impl MixerView {
                     slider,
                     _events: events,
                     held: false,
+                    drag_applied: None,
+                    drag_deferred: false,
                     wheel_remainder: 0.,
-                    notice: None,
+                    failed_volume: None,
+                    failed_mute: None,
                 }
             });
+            changed |= control.reconcile(row);
+            control.drag_applied = None;
+            // A fresh, consistent reading lets Release use the usual comparison.
+            // A single stream's level cannot confirm a mixed group.
+            if row.volume_consistent || !row.volume_writable {
+                control.drag_deferred = false;
+            }
             if !row.volume_writable {
                 control.held = false;
             }
@@ -143,9 +194,26 @@ impl MixerView {
                 changed = true;
             }
         }
-        self.controls.retain(|target, _| live.contains(target));
+        // Every current row has a control now. Only a removal or replacement
+        // can leave the map with more entries than the snapshot.
+        if self.controls.len() > snapshot.apps.len() + snapshot.master.iter().len() {
+            let live: HashSet<_> = snapshot
+                .master
+                .iter()
+                .chain(&snapshot.apps)
+                .map(|r| &r.target)
+                .collect();
+            self.controls.retain(|target, _| live.contains(target));
+        }
         if changed {
-            self.update_icons(&snapshot, window, cx);
+            if snapshot.apps.iter().map(|r| &r.exe_path).ne(self
+                .snapshot
+                .apps
+                .iter()
+                .map(|r| &r.exe_path))
+            {
+                self.update_icons(&snapshot, window, cx);
+            }
             cx.notify();
         }
         self.snapshot = snapshot;
@@ -162,7 +230,7 @@ impl MixerView {
                 return true;
             }
             if let Some(image) = image.take() {
-                let _ = window.drop_image(image);
+                let _ = window.drop_image(image.into_image());
             }
             false
         });
@@ -173,18 +241,25 @@ impl MixerView {
             self.icons.insert(path.clone(), None);
             let path = path.clone();
             let load = cx.background_executor().spawn(async move {
-                let icon = icon::load(&path);
+                let icon = application_icon::load(&path);
                 (path, icon)
             });
             cx.spawn(async move |view, cx| {
                 let (path, result) = load.await;
                 let _ = view.update(cx, |view, cx| {
-                    let Some(entry) = view.icons.get_mut(&path) else {
+                    let std::collections::hash_map::Entry::Occupied(mut entry) =
+                        view.icons.entry(path.clone())
+                    else {
                         return;
                     };
+                    // A process can leave and reappear at the same path while
+                    // the shell is loading its icon. Only fill the original slot.
+                    if !Arc::ptr_eq(entry.key(), &path) {
+                        return;
+                    }
                     match result {
                         Ok(image) => {
-                            *entry = Some(image);
+                            entry.insert(Some(image));
                             cx.notify();
                         }
                         Err((step, code)) => diagnostics::record(Some(&view.execution), step, code),
@@ -200,7 +275,7 @@ impl MixerView {
             .master
             .iter()
             .chain(&self.snapshot.apps)
-            .find(|r| &r.target == target)
+            .find(|r| r.target.as_ref() == target)
     }
 
     fn write(
@@ -221,24 +296,34 @@ impl MixerView {
         let applied = self.mixer.write(target, change);
         self.record_issues();
         if !applied {
-            self.refresh(window, cx);
+            // The target may have disappeared. Reconcile the controls and
+            // the popup height together, outside this input dispatch.
+            let _ = self.queue.try_send(Event::Inspect {
+                id: self.execution.clone(),
+                refresh_audio: true,
+            });
         }
         let Some(control) = self.controls.get_mut(target) else {
             return;
         };
+        control.drag_applied = None;
+        if matches!(change, Change::Volume(_)) {
+            control.drag_deferred = false;
+        }
         if applied {
-            control.notice = None;
             let Some(row) = self
                 .snapshot
                 .master
                 .iter_mut()
                 .chain(&mut self.snapshot.apps)
-                .find(|r| &r.target == target)
+                .find(|r| r.target.as_ref() == target)
             else {
                 return;
             };
             match change {
                 Change::Volume(level) => {
+                    control.failed_volume = None;
+                    control.drag_applied = control.held.then_some(level);
                     row.volume = level;
                     if control.slider.read(cx).value().end() != f32::from(level) {
                         control
@@ -246,17 +331,27 @@ impl MixerView {
                             .update(cx, |s, cx| s.set_value(f32::from(level), window, cx));
                     }
                 }
-                Change::Mute(muted) => row.muted = muted,
+                Change::Mute(muted) => {
+                    control.failed_mute = None;
+                    row.muted = muted;
+                }
             }
         } else {
-            let (step, notice) = match change {
-                Change::Mute(_) => ("MUTE_NOT_APPLIED", "静音设置失败"),
-                Change::Volume(_) => ("VOLUME_NOT_APPLIED", "音量设置失败"),
+            let (step, first) = match change {
+                Change::Mute(muted) => (
+                    "MUTE_NOT_APPLIED",
+                    control.failed_mute.replace(muted).is_none(),
+                ),
+                Change::Volume(level) => (
+                    "VOLUME_NOT_APPLIED",
+                    control.failed_volume.replace(level).is_none(),
+                ),
             };
-            if control.notice != Some(notice) {
+            if first {
                 diagnostics::record(Some(&self.execution), step, None);
-                control.notice = Some(notice);
             }
+            // Only the queued refresh can reconcile a failed write against
+            // a fresh system reading. This snapshot predates the attempt.
         }
         cx.notify();
     }
@@ -273,14 +368,24 @@ impl MixerView {
         };
         let value = match event {
             SliderEvent::Change(value) => {
+                // Kit emits for every drag position, even after snapping to
+                // the same step. Reuse only a complete write since the last poll.
+                if control.held && control.drag_applied == Some(value.end().round() as u8) {
+                    control.drag_deferred = true;
+                    return;
+                }
                 control.held = true;
                 value
             }
             SliderEvent::Release(value) => {
                 control.held = false;
-                if self
-                    .row(target)
-                    .is_some_and(|r| f32::from(r.volume) == value.end())
+                control.drag_applied = None;
+                // A stream may have joined (or changed its level) after the last
+                // write. Flush coalesced input once through the normal target checks.
+                if !std::mem::take(&mut control.drag_deferred)
+                    && self
+                        .row(target)
+                        .is_some_and(|r| f32::from(r.volume) == value.end())
                 {
                     return;
                 }
@@ -316,35 +421,16 @@ impl MixerView {
         let target = row.target.clone();
         let view = cx.weak_entity();
         let enabled = row.volume_writable;
-        let wheel = canvas(
-            |bounds, w, _| w.insert_hitbox(bounds, HitboxBehavior::Normal).id,
-            move |_, hitbox, w, _| {
-                // ScrollContainer routes wheel input in capture after painting its child.
-                // Consume an adjustable slider's physical notches before the parent scrolls.
-                w.on_mouse_event(move |event: &ScrollEvent, phase, w, cx| {
-                    if enabled
-                        && phase == DispatchPhase::Capture
-                        && hitbox.should_handle_scroll(w)
-                        && let Some(ticks) = ScrollContainer::vertical_wheel_ticks(event, w)
-                    {
-                        ScrollContainer::cancel(w, cx);
-                        let _ = view.update(cx, |v, cx| v.wheel(&target, ticks, w, cx));
-                        cx.stop_propagation();
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size_full();
-        let slider = Slider::new(&control.slider)
-            .disabled(!enabled)
-            .tab_stop(enabled)
-            .accessibility_label(format!("{}音量", row.name))
-            .bg(if row.muted || !enabled {
-                cx.theme().muted_foreground
-            } else {
-                cx.theme().primary
-            });
+        let wheel = design::slider_wheel(enabled, move |ticks, w, cx| {
+            let _ = view.update(cx, |v, cx| v.wheel(&target, ticks, w, cx));
+        });
+        let slider = design::level_slider(
+            &control.slider,
+            format!("{}音量", row.name),
+            enabled,
+            row.muted,
+            cx,
+        );
         let down = row.target.clone();
         let up = row.target.clone();
         let outside = row.target.clone();
@@ -358,6 +444,8 @@ impl MixerView {
                     && let Some(c) = v.controls.get_mut(&down)
                 {
                     c.held = true;
+                    c.drag_applied = None;
+                    c.drag_deferred = false;
                 }
             }))
             .capture_any_mouse_up(cx.listener(move |v, e: &MouseUpEvent, _, _| {
@@ -388,7 +476,7 @@ impl MixerView {
             .and_then(|p| self.icons.get(p))
             .and_then(Option::as_ref);
         let graphic = if let Some(image) = image {
-            img(image.clone()).size(px(20.)).into_any_element()
+            design::app_icon(Some(image.clone())).into_any_element()
         } else if master || row.system {
             let glyph = match (row.muted, row.volume) {
                 (true, _) => "\u{e74f}",
@@ -397,14 +485,9 @@ impl MixerView {
                 (_, 34..=66) => "\u{e994}",
                 _ => "\u{e995}",
             };
-            div()
-                .font_family("Segoe MDL2 Assets")
-                .text_size(px(16.))
-                .child(glyph)
-                .into_any_element()
+            lesportal_ui::IconView::windows_symbol(glyph).into_any_element()
         } else {
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
+            design::emphasized_auxiliary(div(), 1.)
                 .child(
                     row.name
                         .chars()
@@ -415,15 +498,18 @@ impl MixerView {
                 )
                 .into_any_element()
         };
-        let action = if row.muted { "取消静音" } else { "静音" };
-        let button = Button::new(("mute", control.slider.entity_id()))
-            .ghost()
-            .compact()
-            .size(px(32.))
-            .p_0()
+        let action = if !row.mute_writable {
+            "静音不可用"
+        } else if row.muted {
+            "取消静音"
+        } else {
+            "静音"
+        };
+        let button = design::icon_button(("mute", control.slider.entity_id()))
             .selected(row.muted)
             .toggled(row.muted)
             .disabled(!row.mute_writable)
+            .tab_stop(row.mute_writable)
             .accessibility_label(format!("{}，{action}", row.name))
             .tooltip(format!("{} · {action}", row.name))
             .child(graphic)
@@ -437,52 +523,21 @@ impl MixerView {
         } else {
             "—".into()
         };
-        let track = div()
+        let track = design::inline_row()
             .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.))
             .child(self.slider(row, control, cx))
-            .child(
-                Label::new(level)
-                    .w(px(42.))
-                    .text_right()
-                    .text_size(SECONDARY_TEXT_SIZE)
-                    .text_color(if row.muted {
-                        cx.theme().danger
-                    } else {
-                        cx.theme().muted_foreground
-                    }),
-            );
-        let mut details = div().flex_1().min_w_0().flex().flex_col();
+            .child(design::hint(level, cx).w(px(42.)).text_right().flex_none());
+        let mut details = design::field().gap_0().flex_1().min_w_0();
         if !master {
-            details = details.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Label::new(row.name.clone())
-                            .truncate()
-                            .min_w_0()
-                            .flex_1()
-                            .text_size(SECONDARY_TEXT_SIZE),
-                    )
-                    .when_some(control.status(row), |header, status| {
-                        header.child(
-                            Label::new(status)
-                                .text_size(SECONDARY_TEXT_SIZE)
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    }),
-            );
+            details = details.child(control.header(
+                &row.name,
+                design::caption(Label::new(row.name.clone()), 1.),
+                row,
+                cx,
+            ));
         }
-        div()
-            .flex()
+        design::inline_row()
             .w_full()
-            .min_w_0()
-            .items_center()
-            .gap(px(8.))
             .child(button)
             .child(details.child(track))
     }
@@ -490,60 +545,56 @@ impl MixerView {
 
 impl Render for MixerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let surface = lesportal_ui::window_surface(window, cx);
-        let mut device = div()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .px(px(12.))
-            .h(px(DEVICE_HEIGHT))
-            .flex_shrink_0()
-            .bg(cx.theme().popover)
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border);
-        let master_status = self
-            .snapshot
-            .master
-            .as_ref()
-            .and_then(|row| self.controls[&row.target].status(row));
-        device = device.child(
+        let name = self.snapshot.device_name.clone();
+        let title = design::section_title(name.clone(), 1.);
+        let heading = if let Some(row) = &self.snapshot.master {
+            self.controls[&row.target].header(&name, title, row, cx)
+        } else {
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    Label::new(self.snapshot.device_name.clone())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                )
-                .when_some(master_status, |line, status| {
-                    line.child(
-                        Label::new(status)
-                            .text_size(SECONDARY_TEXT_SIZE)
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                }),
-        );
-        device = if let Some(row) = &self.snapshot.master {
+                .id("device-name")
+                .child(title.truncate())
+                .tooltip(move |w, cx| design::tooltip(name.clone(), w, cx))
+        };
+        // Keep the close action and the entire slider row outside native caption hit testing.
+        let header = design::inline_row()
+            .flex_none()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(lesportal_ui::floating_header(heading, window, cx)),
+            )
+            .child(
+                design::icon_button("mixer-close")
+                    .icon(lesportal_ui::kit_icon(IconName::Close))
+                    .accessibility_label("关闭音量混音器")
+                    .tooltip("关闭音量混音器  Esc")
+                    .tab_stop(true)
+                    .on_click(cx.listener(|view, _, _, _| {
+                        let _ = view.queue.try_send(Event::Dismiss(view.execution.clone()));
+                    })),
+            );
+        let device = design::card(
+            design::ColorToken::popup(cx),
+            design::ColorToken::outline(cx),
+        )
+        .justify_center()
+        .gap_0()
+        .py_0()
+        .px(design::LIST_INSET)
+        .h(px(DEVICE_HEIGHT))
+        .flex_shrink_0()
+        .child(header);
+        let device = if let Some(row) = &self.snapshot.master {
             device.child(self.controls(row, true, cx))
         } else {
-            device.child(
-                Label::new("主音量控制不可用")
-                    .text_size(SECONDARY_TEXT_SIZE)
-                    .text_color(cx.theme().muted_foreground),
-            )
+            device.child(design::hint("主音量控制不可用", cx))
         };
-        let mut list = div()
+        let mut list = design::list_background(window, cx)
             .id("mixer-sessions")
             .flex_1()
-            .min_h_0()
-            .w_full()
-            .bg(ReadingSurface::List.color(window, cx))
-            .rounded(cx.theme().radius)
-            .px(px(8.));
+            // The 32 DIP button in a 48 DIP row already leaves 8 DIP at both ends.
+            .px(design::LIST_INSET);
         if self.snapshot.apps.is_empty() {
             let hint = if self.snapshot.sessions_available {
                 "当前没有在发声的应用"
@@ -551,41 +602,21 @@ impl Render for MixerView {
                 "无法读取音频会话"
             };
             list = list.child(
-                div()
+                design::inline_row()
                     .h(px(EMPTY_HEIGHT))
-                    .flex()
-                    .items_center()
                     .justify_center()
-                    .child(
-                        Label::new(hint)
-                            .text_size(SECONDARY_TEXT_SIZE)
-                            .text_color(cx.theme().muted_foreground),
-                    ),
+                    .child(design::hint(hint, cx)),
             );
         } else {
             for row in &self.snapshot.apps {
-                list = list.child(
-                    div()
-                        .h(RESULT_ROW_HEIGHT)
-                        .flex()
-                        .items_center()
-                        .child(self.controls(row, false, cx)),
-                );
+                list = list.child(self.controls(row, false, cx).h(RESULT_ROW_HEIGHT));
             }
         }
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
+        design::compact_page()
             .overflow_hidden()
-            .p(px(12.))
-            .gap(px(8.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().window_radius)
-            .bg(surface)
+            .gap(design::ROW_GAP)
             .text_color(cx.theme().foreground)
             .child(device)
-            .child(ScrollContainer::vertical(list))
+            .child(ScrollContainer::vertical(list).with_subtle_scrollbar())
     }
 }

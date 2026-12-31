@@ -1,6 +1,6 @@
 mod display;
 use super::{
-    asset_dir,
+    Ffmpeg, asset_dir,
     process::{self, Child},
 };
 use crate::geometry::Area;
@@ -12,7 +12,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle},
+        io::AsRawHandle,
     },
     path::{Component, Path, PathBuf, Prefix},
     process::Command,
@@ -21,9 +21,9 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, ReOpenFile,
-    SetFileInformationByHandle,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileIdInfo,
+    GetFileInformationByHandleEx, SetFileInformationByHandle,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -113,12 +113,6 @@ const ENCODERS: &[Encoder] = &[
     },
 ];
 
-pub(super) fn ffmpeg() -> Result<Command, String> {
-    let mut cmd = Command::new(asset_dir()?.join("ffmpeg.exe"));
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostats"]);
-    Ok(cmd)
-}
-
 // FFmpeg's file protocol strips this prefix and opens the remaining native path
 // verbatim. In particular, this is not a percent-encoded file:// URL.
 pub(super) fn file_url(path: &Path) -> OsString {
@@ -194,8 +188,8 @@ fn add_recording_input(
         }
     }
 }
-fn capture_cmd(r: RecordingRegion, dda: bool, enc: Encoder) -> Result<Command, String> {
-    let mut cmd = ffmpeg()?;
+fn capture_cmd(tool: &Ffmpeg, r: RecordingRegion, dda: bool, enc: Encoder) -> Command {
+    let mut cmd = tool.command();
     let size = format!("{}x{}", r.width, r.height);
     if dda {
         cmd.args(["-f", "lavfi", "-i"]).arg(format!(
@@ -213,7 +207,7 @@ fn capture_cmd(r: RecordingRegion, dda: bool, enc: Encoder) -> Result<Command, S
             .args(["-video_size", &size, "-i", "desktop"]);
     }
     cmd.args(["-an", "-c:v", enc.name]).args(enc.args);
-    Ok(cmd)
+    cmd
 }
 fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
@@ -241,7 +235,11 @@ fn run_cancellable(cmd: &Command, cancel: &AtomicBool, timeout: Duration) -> Res
     }
     child.finish(Duration::ZERO).map(|_| ())
 }
-fn choose_encoder(r: RecordingRegion, cancel: &AtomicBool) -> Result<(bool, Encoder), String> {
+fn choose_encoder(
+    tool: &Ffmpeg,
+    r: RecordingRegion,
+    cancel: &AtomicBool,
+) -> Result<(bool, Encoder), String> {
     let mut error = String::new();
     for dda in [true, false] {
         if dda && r.monitor_index == u32::MAX {
@@ -252,7 +250,7 @@ fn choose_encoder(r: RecordingRegion, cancel: &AtomicBool) -> Result<(bool, Enco
             if !dda && enc.gpu {
                 continue;
             }
-            let mut cmd = capture_cmd(r, dda, enc)?;
+            let mut cmd = capture_cmd(tool, r, dda, enc);
             cmd.args(["-frames:v", "1", "-f", "null", "-"]);
             match run_cancellable(&cmd, cancel, Duration::from_secs(4)) {
                 Ok(_) => return Ok((dda, enc)),
@@ -268,9 +266,10 @@ fn choose_encoder(r: RecordingRegion, cancel: &AtomicBool) -> Result<(bool, Enco
 }
 
 pub struct Recording {
+    tool: Ffmpeg,
     dir: PathBuf,
-    _parent_guard: fs::File,
-    dir_guard: Option<fs::File>,
+    _parent_guard: PinnedDirectory,
+    dir_guard: Option<PinnedDirectory>,
     area: Area,
     display: RecordingDisplay,
     dda: bool,
@@ -282,18 +281,32 @@ pub struct Recording {
     next_segment: u32,
     finished: bool,
 }
-fn pin_directory(path: &Path) -> io::Result<fs::File> {
+
+struct PinnedDirectory {
+    file: fs::File,
+    path: PathBuf,
+}
+
+fn pin_directory(path: &Path) -> io::Result<PinnedDirectory> {
     // Allow creation and editing of children while pinning the directory's name.
     let file = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    check_directory(&file)?;
+    Ok(PinnedDirectory {
+        file,
+        path: path.to_owned(),
+    })
+}
+
+fn check_directory(file: &fs::File) -> io::Result<()> {
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::other("录屏会话目录已被替换"));
     }
-    Ok(file)
+    Ok(())
 }
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -340,9 +353,12 @@ impl CleanupError {
             ticket.error("MP4_CLEANUP_ROLLBACK_FAILED", &cause.to_string());
         }
     }
+    pub fn cause_is_in_use(&self) -> bool {
+        matches!(self.cause.raw_os_error(), Some(32 | 33))
+    }
     pub fn message(&self) -> String {
         let name = self.part.labels().0;
-        if matches!(self.cause.raw_os_error(), Some(32 | 33)) {
+        if self.cause_is_in_use() {
             if self.part == CleanupPart::Preview {
                 return "录像文件正在使用，请关闭占用它的程序后重试，也可尝试另存录像。".into();
             }
@@ -426,32 +442,56 @@ fn delete_media_files(
     Ok(true)
 }
 
-fn remove_session_directory(guard: fs::File) -> io::Result<()> {
-    fn reopen(file: &fs::File, access: u32) -> io::Result<fs::File> {
-        let handle = unsafe {
-            ReOpenFile(
-                file.as_raw_handle(),
-                access,
-                SHARE_ALL,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            )
-        };
-        if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(unsafe { fs::File::from_raw_handle(handle) })
+fn directory_id(file: &fs::File) -> io::Result<FILE_ID_INFO> {
+    let mut id = FILE_ID_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of_val(&id) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
     }
-    // The lifetime guard denies DELETE. Keep a sharing handle to the same
-    // directory while releasing that guard, then reopen the object by handle.
-    let anchor = reopen(&guard, FILE_READ_ATTRIBUTES)?;
-    drop(guard);
-    let delete = reopen(&anchor, DELETE)?;
+    if id.FileId.Identifier == [0; 16] {
+        return Err(io::Error::other("无法确认录屏会话目录身份"));
+    }
+    Ok(id)
+}
+
+fn remove_session_directory(guard: PinnedDirectory) -> io::Result<()> {
+    // ReOpenFile can reject directories. Use the path only to locate candidates,
+    // and require the pinned volume and file ID before acting on a new handle.
+    let id = directory_id(&guard.file)?;
+    let reopen = |access| -> io::Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | access)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&guard.path)?;
+        check_directory(&file)?;
+        let actual = directory_id(&file)?;
+        if actual.VolumeSerialNumber != id.VolumeSerialNumber
+            || actual.FileId.Identifier != id.FileId.Identifier
+        {
+            return Err(io::Error::other("录屏会话目录已被替换"));
+        }
+        Ok(file)
+    };
+    // Keep the original directory alive across the handoff so its ID cannot
+    // be reused. External locks must still prevent the DELETE open.
+    let _anchor = reopen(0)?;
+    drop(guard.file);
+    let delete = reopen(DELETE)?;
     match disposition(&delete, true) {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         other => other,
     }
 }
 pub struct PreparedRecording {
+    tool: Ffmpeg,
     area: Area,
     display: RecordingDisplay,
     dda: bool,
@@ -460,13 +500,15 @@ pub struct PreparedRecording {
 
 impl Recording {
     pub fn prepare(
+        tool: Ffmpeg,
         area: Area,
         display: RecordingDisplay,
         cancel: &AtomicBool,
     ) -> Result<PreparedRecording, String> {
         let region = recording_region(area, &display)?;
-        let (dda, encoder) = choose_encoder(region, cancel)?;
+        let (dda, encoder) = choose_encoder(&tool, region, cancel)?;
         Ok(PreparedRecording {
+            tool,
             area,
             display,
             dda,
@@ -481,6 +523,7 @@ impl Recording {
         let cancel = ticket.cancelled.as_ref();
         check_cancel(cancel)?;
         let PreparedRecording {
+            tool,
             area,
             display,
             dda,
@@ -496,6 +539,7 @@ impl Recording {
         fs::create_dir(&dir).map_err(|e| format!("创建本次录屏目录失败 · {e}"))?;
         let dir_guard = pin_directory(&dir).map_err(|e| format!("打开本次录屏目录失败 · {e}"))?;
         let mut rec = Self {
+            tool,
             dir,
             _parent_guard: parent_guard,
             dir_guard: Some(dir_guard),
@@ -523,11 +567,14 @@ impl Recording {
         Ok(rec)
     }
     pub fn recovery_directory(&self) -> PathBuf {
+        Self::shell_path(&self.dir)
+    }
+    fn shell_path(path: &Path) -> PathBuf {
         // Explorer accepts drive/UNC display names. File I/O keeps the verbatim
         // canonical path, including when an individual segment exceeds MAX_PATH.
-        let mut components = self.dir.components();
+        let mut components = path.components();
         let Some(Component::Prefix(prefix)) = components.next() else {
-            return self.dir.clone();
+            return path.to_owned();
         };
         let mut display = match prefix.kind() {
             Prefix::VerbatimDisk(letter) => PathBuf::from(format!("{}:\\", char::from(letter))),
@@ -536,7 +583,7 @@ impl Recording {
                 server_name.push(server);
                 PathBuf::from(server_name).join(share)
             }
-            _ => return self.dir.clone(),
+            _ => return path.to_owned(),
         };
         for component in components {
             if let Component::Normal(name) = component {
@@ -584,7 +631,7 @@ impl Recording {
         }
         self.next_segment += 1;
         let name = format!("segment-{:06}.mkv", self.next_segment);
-        let mut cmd = capture_cmd(region, self.dda, self.encoder)?;
+        let mut cmd = capture_cmd(&self.tool, region, self.dda, self.encoder);
         // Matroska keeps completed clusters recoverable if Windows interrupts the process before the trailer.
         cmd.args([
             "-n",
@@ -623,7 +670,11 @@ impl Recording {
         exit.map(|_| ())
             .map_err(|e| format!("结束录屏分段失败 · {e}"))
     }
-    pub fn finish(&mut self, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    pub fn finish(
+        &mut self,
+        cancel: &AtomicBool,
+        capture_stopped: impl FnOnce(),
+    ) -> Result<PathBuf, String> {
         check_cancel(cancel)?;
         let file = self.dir.join("recording.mp4");
         if self.finished {
@@ -631,7 +682,10 @@ impl Recording {
         }
         self.pause()?;
         check_cancel(cancel)?;
-        let mut cmd = ffmpeg()?;
+        // Only the encoder's confirmed exit makes it safe to show a status
+        // above the captured area on systems without capture exclusion.
+        capture_stopped();
+        let mut cmd = self.tool.command();
         let _index_guard = add_recording_input(&mut cmd, &self.dir, &self.segments)?;
         let candidate = tempfile::Builder::new()
             .prefix(".merging-")
@@ -662,6 +716,26 @@ impl Recording {
         self.captured = duration;
         self.finished = true;
         Ok(file)
+    }
+    pub fn clipboard_copy(&self, ticket: &Ticket) -> Result<tempfile::TempPath, String> {
+        let cache = std::env::var_os("LESPORTAL_PLUGIN_CACHE_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("缺少插件缓存目录")?;
+        let cache = Self::shell_path(&cache).join("recordings");
+        fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
+        let _guard = pin_directory(&cache).map_err(|e| e.to_string())?;
+        // Reserve a unique name. The regular export atomically replaces the empty
+        // file. Until publication, dropping the TempPath rolls back this copy.
+        let path = tempfile::Builder::new()
+            .prefix("record-")
+            .rand_bytes(12)
+            .suffix(".mp4")
+            .tempfile_in(cache)
+            .map_err(|e| e.to_string())?
+            .into_temp_path();
+        self.save(&path, ticket)?;
+        Ok(path)
     }
     pub fn save(&self, destination: &Path, ticket: &Ticket) -> Result<(), String> {
         let cancel = ticket.cancelled.as_ref();

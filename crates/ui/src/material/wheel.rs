@@ -9,7 +9,6 @@ use windows::{
 use windows_future::AsyncStatus;
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
-    Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
     UI::WindowsAndMessaging::*,
 };
 
@@ -17,8 +16,10 @@ thread_local! {
     static APARTMENT: Cell<bool> = const { Cell::new(false) };
 }
 
-const REVEAL_FLAGS: SET_WINDOW_POS_FLAGS =
-    SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+const PAIR_FLAGS: SET_WINDOW_POS_FLAGS =
+    SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+const REVEAL_FLAGS: SET_WINDOW_POS_FLAGS = PAIR_FLAGS | SWP_SHOWWINDOW;
+const HIDE_FLAGS: SET_WINDOW_POS_FLAGS = PAIR_FLAGS | SWP_HIDEWINDOW | SWP_NOZORDER;
 
 /// First fully covered pixel of this row, symmetric about the wheel's center pixel.
 /// Only these pixels receive a native backdrop. The layered foreground paints the fringe.
@@ -189,15 +190,7 @@ pub struct WheelBackdrop {
 impl WheelBackdrop {
     /// Use the same immediate show/hide behavior for both halves of the wheel.
     pub fn disable_transitions(hwnd: HWND) {
-        let disabled = 1i32;
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-                (&raw const disabled).cast(),
-                size_of::<i32>() as u32,
-            );
-        }
+        let _ = super::set_transitions_disabled(hwnd, true);
     }
 
     /// Returns the visible material and whether an asynchronous Gaussian commit needs another tick.
@@ -313,22 +306,42 @@ impl WheelBackdrop {
         }
     }
 
+    fn prepared_disk(&mut self) -> Option<&mut Disk> {
+        let disk = match &mut self.gaussian {
+            Some(g) => {
+                g.scene.confirmed_sigma()?;
+                &mut g.disk
+            }
+            None => self.frosted.as_mut()?,
+        };
+        disk.origin.is_some().then_some(disk)
+    }
+
     /// Reveal the uploaded foreground and its prepared disk in one screen refresh.
     pub fn show_with_foreground(&mut self, foreground: HWND) -> bool {
-        let disk = match &self.gaussian {
-            Some(g) => g.scene.confirmed_sigma().map(|_| &g.disk),
-            None => self.frosted.as_ref(),
-        };
-        let shown = if let Some(disk) = disk.filter(|disk| disk.origin.is_some()) {
-            show_pair(foreground, disk.window.0)
+        let shown = if let Some(disk) = self.prepared_disk() {
+            position_pair(foreground, disk.window.0, REVEAL_FLAGS)
         } else {
             unsafe { SetWindowPos(foreground, HWND_TOPMOST, 0, 0, 0, 0, REVEAL_FLAGS) != 0 }
         };
         if !shown {
-            self.hide();
-            unsafe { ShowWindow(foreground, SW_HIDE) };
+            self.hide_with_foreground(foreground);
         }
         shown
+    }
+
+    /// Retire both halves together, including after a partially failed reveal.
+    pub fn hide_with_foreground(&mut self, foreground: HWND) {
+        if let Some(disk) = self.prepared_disk()
+            && position_pair(foreground, disk.window.0, HIDE_FLAGS)
+        {
+            disk.origin = None;
+            return;
+        }
+        // A solid wheel has only one HWND. If batching failed, remove the
+        // translucent foreground first so its labels cannot outlive the disk.
+        unsafe { ShowWindow(foreground, SW_HIDE) };
+        self.hide();
     }
 
     /// Called after the input hooks, foreground window and its backdrop have been released.
@@ -357,20 +370,23 @@ impl WheelBackdrop {
                 }
             }
         }
+        // Keep the owner alive through dispatcher shutdown, then release it on
+        // its original apartment before uninitializing WinRT.
+        drop(super::COMPOSITOR.take());
         unsafe { RoUninitialize() };
     }
 }
 
-fn show_pair(foreground: HWND, backdrop: HWND) -> bool {
-    // Both popups are unowned, top-level siblings. Keep the foreground on top
-    // and place the disk immediately below it within the same positioning batch.
+fn position_pair(foreground: HWND, backdrop: HWND, flags: SET_WINDOW_POS_FLAGS) -> bool {
+    // Both popups are unowned, top-level siblings. Reveal places the disk
+    // directly behind the foreground. Hiding preserves the existing Z order.
     unsafe {
         let mut batch = BeginDeferWindowPos(2);
         for (window, above) in [(foreground, HWND_TOPMOST), (backdrop, foreground)] {
             if batch.is_null() {
                 return false;
             }
-            batch = DeferWindowPos(batch, window, above, 0, 0, 0, 0, REVEAL_FLAGS);
+            batch = DeferWindowPos(batch, window, above, 0, 0, 0, 0, flags);
         }
         // A failed DeferWindowPos invalidates the batch.
         !batch.is_null() && EndDeferWindowPos(batch) != 0

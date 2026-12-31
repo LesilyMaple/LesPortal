@@ -1,4 +1,9 @@
 use super::*;
+use lesportal_protocol::{AI_CAPABILITY, AI_STREAM};
+
+// Only sample more often for one normal poll interval after a successful write.
+const ACK_POLL: Duration = Duration::from_millis(2);
+const FRAMES_PER_TURN: usize = 16;
 
 pub(crate) struct PublicCall {
     pub request_id: String,
@@ -18,13 +23,104 @@ struct Interaction {
     paste_panel: bool,
     paste: Option<crate::desktop::paste::Target>,
     paste_reply: Option<Message>,
-    chord_origin: Option<crate::desktop::foreground::ChordOrigin>,
+    foreground_target: Option<crate::desktop::foreground::ForegroundTarget>,
     chord: Option<lesportal_protocol::AppChord>,
     script_chord: Option<ScriptChordGrant>,
     chord_reply: Option<Message>,
+    topmost_reply: Option<Message>,
 }
 
 impl Interaction {
+    fn topmost_failure(&self) -> Option<String> {
+        let Message::ForegroundTopmostResult {
+            status,
+            step,
+            system_code,
+            ..
+        } = self.topmost_reply.as_ref()?
+        else {
+            return None;
+        };
+        if status != "failed" {
+            return None;
+        }
+        let reason = match (step.as_str(), *system_code) {
+            ("PERMISSION", _) => "本次调用的窗口置顶授权已撤销",
+            ("OTHER_OWNER", _) => lesportal_ui::zh!("host.topmost.otherOwner"),
+            ("PIN_PENDING", _) => lesportal_ui::zh!("host.topmost.pending"),
+            ("RELEASE_PREVIOUS" | "VERIFY_PREVIOUS", _) => {
+                lesportal_ui::zh!("host.topmost.releaseFailed")
+            }
+            ("USER_SCOPE" | "FIND_PREVIOUS" | "MARK_PIN" | "UNMARK_PIN", _) => {
+                lesportal_ui::zh!("host.topmost.trackingFailed")
+            }
+            (_, Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED)) => {
+                "Windows 拒绝了对该窗口的访问"
+            }
+            ("VERIFY_TOPMOST", _) => "已提交层级变更，但窗口未及时回应，请先核实当前置顶状态",
+            ("SET_WINDOW_POS", _) => "Windows 未接受窗口层级变更",
+            ("READ_WINDOW_STYLE", _) => "无法读取窗口的置顶状态",
+            _ => "无法确认触发窗口，已停止置顶操作",
+        };
+        Some(match system_code {
+            Some(code) => format!("{reason}（系统错误 {code}）"),
+            None => reason.into(),
+        })
+    }
+
+    fn toggle_topmost_once(
+        &mut self,
+        id: &str,
+        state: &Shared,
+        stopping: &StopSignal,
+        runtime: &str,
+    ) -> Message {
+        if let Some(reply) = &self.topmost_reply {
+            return reply.clone();
+        }
+        let policy = stopping.risk.lock().unwrap();
+        let running = || {
+            state_of(state, id) == Some(ExecutionState::Running)
+                && !stopping.requested.load(Ordering::Acquire)
+                && !stopping.wait_for_exit.load(Ordering::Acquire)
+        };
+        let outcome = match &self.foreground_target {
+            _ if !self.risk.is_some_and(|r| policy.valid(r)) => Err(("failed", "PERMISSION", None)),
+            _ if !running() => Err(("cancelled", "EXECUTION_STOPPED", None)),
+            None => Err(("cancelled", "NO_TRIGGER_TARGET", None)),
+            Some(origin) => origin.toggle_topmost(running),
+        };
+        drop(policy);
+        let (status, step, system_code) = match outcome {
+            Ok((topmost, point)) => {
+                if let Err(error) = crate::library_ui::show_topmost_hint(point, topmost, id) {
+                    host_log(format_args!(
+                        "event=topmost_hint_failed execution_id={id} step=QUEUE_HINT system_code={:?} error_kind={:?}",
+                        error.raw_os_error(),
+                        error.kind()
+                    ));
+                }
+                (
+                    if topmost { "pinned" } else { "unpinned" },
+                    "VERIFIED",
+                    None,
+                )
+            }
+            Err(error) => error,
+        };
+        host_log(format_args!(
+            "event=foreground_topmost runtime_id={runtime} execution_id={id} status={status} step={step} system_code={system_code:?}"
+        ));
+        let reply = Message::ForegroundTopmostResult {
+            execution_id: id.to_owned(),
+            status: status.to_owned(),
+            step: step.to_owned(),
+            system_code,
+        };
+        self.topmost_reply = Some(reply.clone());
+        reply
+    }
+
     fn chord_once(
         &mut self,
         id: &str,
@@ -46,7 +142,7 @@ impl Interaction {
                 && !stopping.requested.load(Ordering::Acquire)
                 && !stopping.wait_for_exit.load(Ordering::Acquire)
         };
-        let (status, step, system_code) = match self.chord_origin.take() {
+        let (status, step, system_code) = match self.foreground_target.take() {
             _ if !self.risk.is_some_and(|r| policy.valid(r)) => ("cancelled", "PERMISSION", None),
             _ if current.as_deref() == Some(&false) => {
                 ("cancelled", "SCRIPT_VERSION_CHANGED", None)
@@ -76,10 +172,24 @@ impl Interaction {
         reply
     }
 
+    fn foreground_block(
+        &self,
+        stopping: &StopSignal,
+        policy: &DispatchRisk,
+    ) -> Option<&'static str> {
+        if self.risk.is_some_and(|r| !policy.valid(r)) {
+            Some("permission_revoked")
+        } else if stopping.requested.load(Ordering::Acquire)
+            || stopping.wait_for_exit.load(Ordering::Acquire)
+        {
+            Some("session_stopping")
+        } else {
+            None
+        }
+    }
+
     fn foreground_allowed(&self, stopping: &StopSignal, policy: &DispatchRisk) -> bool {
-        self.risk.is_none_or(|r| policy.valid(r))
-            && !stopping.requested.load(Ordering::Acquire)
-            && !stopping.wait_for_exit.load(Ordering::Acquire)
+        self.foreground_block(stopping, policy).is_none()
     }
 
     fn presentation_complete(&self) -> bool {
@@ -181,7 +291,8 @@ struct InFlight {
     interaction: Interaction,
     action: String,
     limit: usize,
-    sent: Instant,
+    timing: CallTiming,
+    written_at: Instant,
     accepted: bool,
     cancelling: bool,
     child_requests: BTreeMap<String, Option<Message>>,
@@ -226,6 +337,7 @@ fn receive(
         | Message::ForegroundReady { execution_id, .. }
         | Message::ForegroundAttempted { execution_id, .. }
         | Message::ForegroundChordRequest { execution_id }
+        | Message::ForegroundTopmostRequest { execution_id }
         | Message::ClipboardPasteRequest { execution_id, .. }
         | Message::EndInteraction { execution_id } => execution_id.clone(),
         Message::OpenBackgroundSettings { execution_id } => execution_id.clone(),
@@ -240,12 +352,26 @@ fn receive(
         }
         return Err(invalid("响应未绑定到本运行代的执行"));
     };
+    if let Some(handoff) = &call.interaction.foreground {
+        match &message {
+            Message::Cancelled { .. } if call.cancelling => handoff.closing("cancel_requested"),
+            Message::Cancelled { .. } => handoff.closing("peer_cancelled"),
+            Message::Error { .. } => handoff.closing("peer_error"),
+            Message::Result { .. } => handoff.closing("premature_result"),
+            _ => {}
+        }
+    }
     let next = match message {
         Message::Accepted { .. } => {
             if call.accepted {
                 return Ok(());
             }
             call.accepted = true;
+            let accepted_at = Instant::now();
+            call.timing.accepted(call.written_at, accepted_at);
+            if let Some(handoff) = &mut call.interaction.foreground {
+                handoff.accepted(accepted_at);
+            }
             ExecutionState::Running
         }
         Message::Result { output, .. } if call.accepted => {
@@ -255,6 +381,10 @@ fn receive(
                 && !matches!(&call.interaction.chord_reply, Some(Message::ForegroundChordResult { status, .. }) if status == "sent")
             {
                 ExecutionState::platform_error("CHORD_NOT_SENT", "未确认向原目标窗口发出按键")
+            } else if manifest.foreground_topmost(&call.action)
+                && !matches!(&call.interaction.topmost_reply, Some(Message::ForegroundTopmostResult { status, .. }) if matches!(status.as_str(), "pinned" | "unpinned"))
+            {
+                ExecutionState::platform_error("TOPMOST_UNCONFIRMED", "未确认原窗口的置顶状态")
             } else if !call.interaction.presentation_complete() {
                 ExecutionState::platform_error("WINDOW_NOT_FOREGROUND", "窗口未确认在前台")
             } else if action.output.validate(&output).is_ok() {
@@ -270,9 +400,14 @@ fn receive(
             window_id, hwnd, ..
         } if call.accepted => {
             let policy = stopping.risk.lock().unwrap();
-            let allowed = !call.cancelling
-                && call.interaction.foreground_allowed(stopping, &policy)
-                && state_of(state, &id) == Some(ExecutionState::Running);
+            let block = call
+                .cancelling
+                .then_some("cancel_requested")
+                .or_else(|| call.interaction.foreground_block(stopping, &policy))
+                .or_else(|| {
+                    (state_of(state, &id) != Some(ExecutionState::Running))
+                        .then_some("execution_not_running")
+                });
             let handoff = call
                 .interaction
                 .foreground
@@ -281,16 +416,17 @@ fn receive(
             if handoff.status().is_some() {
                 return Ok(());
             }
-            let reply = if allowed {
-                handoff.ready(&window_id, hwnd)
-            } else {
+            let reply = if let Some(reason) = block {
+                handoff.closing(reason);
                 Some(handoff.finish("cancel", "cancelled", None))
+            } else {
+                handoff.ready(&window_id, hwnd)
             };
             if handoff.status().is_some() {
                 call.interaction.lease.take();
             }
             if let Some(reply) = reply {
-                stopping.public_replies.lock().unwrap().push_back(reply);
+                stopping.reply_local(reply);
             }
             return Ok(());
         }
@@ -306,8 +442,21 @@ fn receive(
                 .ok_or_else(|| invalid("窗口不属于本次交接"))?;
             if let Some(reply) = handoff.attempted(activated, system_code) {
                 call.interaction.lease.take();
-                stopping.public_replies.lock().unwrap().push_back(reply);
+                stopping.reply_local(reply);
             }
+            return Ok(());
+        }
+        Message::ForegroundTopmostRequest { .. }
+            if call.accepted
+                && manifest.foreground_topmost(&call.action)
+                && negotiated
+                    .iter()
+                    .any(|f| f == lesportal_protocol::FOREGROUND_TOPMOST) =>
+        {
+            let reply =
+                call.interaction
+                    .toggle_topmost_once(&id, state, stopping, &identity.runtime_id);
+            stopping.reply_local(reply);
             return Ok(());
         }
         Message::ForegroundChordRequest { .. }
@@ -323,7 +472,7 @@ fn receive(
             let reply =
                 call.interaction
                     .chord_once(&id, chord, state, stopping, &identity.runtime_id);
-            stopping.public_replies.lock().unwrap().push_back(reply);
+            stopping.reply_local(reply);
             return Ok(());
         }
         Message::ClipboardPasteRequest {
@@ -339,7 +488,7 @@ fn receive(
                 stopping,
                 &identity.runtime_id,
             );
-            stopping.public_replies.lock().unwrap().push_back(reply);
+            stopping.reply_local(reply);
             return Ok(());
         }
         Message::BeginInteraction { .. }
@@ -377,7 +526,7 @@ fn receive(
                     && let Err(reply) = handoff.grant_capture()
                 {
                     call.interaction.lease.take();
-                    stopping.public_replies.lock().unwrap().push_back(reply);
+                    stopping.reply_local(reply);
                     return Ok(());
                 }
                 result
@@ -385,11 +534,7 @@ fn receive(
                 Some(Err("INTERACTION_DENIED"))
             };
             if let Some(result) = result {
-                stopping
-                    .public_replies
-                    .lock()
-                    .unwrap()
-                    .push_back(interaction_reply(&id, result));
+                stopping.reply_local(interaction_reply(&id, result));
             }
             return Ok(());
         }
@@ -410,6 +555,9 @@ fn receive(
             ExecutionState::InteractionDismissed
         }
         Message::Cancelled { .. } if matches!(&call.interaction.chord_reply, Some(Message::ForegroundChordResult { status, .. }) if status == "cancelled") => {
+            ExecutionState::InteractionDismissed
+        }
+        Message::Cancelled { .. } if matches!(&call.interaction.topmost_reply, Some(Message::ForegroundTopmostResult { status, .. }) if status == "cancelled") => {
             ExecutionState::InteractionDismissed
         }
         Message::Cancelled { .. } if call.accepted && call.interaction.foreground.is_some() => {
@@ -435,10 +583,35 @@ fn receive(
             {
                 return Err(invalid("错误说明无效"));
             }
+            // A screenshot toolbar can acknowledge only its own completed,
+            // user-dismissed recording error. Ordinary errors keep all fallbacks.
+            let mut code = code;
+            let mut acknowledged = false;
+            if identity.plugin_id == "org.lesportal.screenshot"
+                && call.action == "screenshot.region"
+                && call.accepted
+                && !call.cancelling
+                && call.interaction.used
+                && call.interaction.presentation_complete()
+                && let Some(original) = code.strip_suffix("_ACK")
+                && matches!(
+                    original,
+                    "RECORDING_START_FAILED"
+                        | "RECORDING_CAPTURE_FAILED"
+                        | "RECORDING_FINALIZE_FAILED"
+                        | "RECORDING_PREVIEW_FAILED"
+                )
+            {
+                code = original.to_owned();
+                acknowledged = true;
+            }
             ExecutionState::Failed {
+                acknowledged,
                 namespace,
                 code,
-                message: message.unwrap_or_else(|| "插件报告动作失败".into()),
+                message: message
+                    .or_else(|| call.interaction.topmost_failure())
+                    .unwrap_or_else(|| "插件报告动作失败".into()),
             }
         }
         Message::OpenBackgroundSettings { .. }
@@ -476,37 +649,32 @@ fn receive(
         {
             if let Some(prior) = call.child_requests.get(&request_id) {
                 if let Some(reply) = prior {
-                    stopping
-                        .public_replies
-                        .lock()
-                        .unwrap()
-                        .push_back(reply.clone());
+                    stopping.reply_local(reply.clone());
                 }
                 return Ok(());
             }
-            let mut queue = stopping.public_calls.lock().unwrap();
+            let queue = stopping.public_calls.lock().unwrap();
             if queue.len() >= 32 || call.child_requests.len() >= 1024 {
-                stopping
-                    .public_replies
-                    .lock()
-                    .unwrap()
-                    .push_back(Message::PublicResult {
-                        request_id,
-                        parent,
-                        child: None,
-                        output: None,
-                        error: Some("QUEUE_FULL".into()),
-                    });
+                stopping.reply_local(Message::PublicResult {
+                    request_id,
+                    parent,
+                    child: None,
+                    output: None,
+                    error: Some("QUEUE_FULL".into()),
+                });
                 return Ok(());
             }
             call.child_requests.insert(request_id.clone(), None);
-            queue.push_back(PublicCall {
-                request_id,
-                parent,
-                plugin,
-                action,
-                input,
-            });
+            stopping.enqueue_for_manager(
+                queue,
+                PublicCall {
+                    request_id,
+                    parent,
+                    plugin,
+                    action,
+                    input,
+                },
+            );
             return Ok(());
         }
         _ => return Err(invalid("应答顺序、错误命名空间或取消确认无效")),
@@ -522,7 +690,19 @@ fn receive(
         "event=execution_state runtime_id={} execution_id={id} state={code}",
         identity.runtime_id
     ));
+    let dismissed = matches!(next, ExecutionState::InteractionDismissed);
     record_state(state, stopping, &id, next)?;
+    // A blocked shortcut is acknowledged as cancelled, so the ordinary failure
+    // channel will not explain it. Only use a verified, local input receipt.
+    if dismissed
+        && !call.cancelling
+        && call.interaction.script_chord.is_some()
+        && let Some(Message::ForegroundChordResult { status, step, .. }) =
+            &call.interaction.chord_reply
+        && status == "cancelled"
+    {
+        crate::library_ui::report_blocked_chord(&identity.plugin_id, &id, step);
+    }
     if terminal {
         pending.remove(&id);
         completed.insert(id, &identity.runtime_id);
@@ -556,6 +736,24 @@ pub(super) fn drive(
     let stop = &stopping.requested;
     let controlled =
         identity.probe_from.is_none() && features.iter().any(|f| f == "runtime.control");
+    let clipboard = controlled
+        && identity.plugin_id == crate::catalog::CLIPBOARD_PLUGIN
+        && manifest
+            .required_features
+            .iter()
+            .any(|f| f == lesportal_protocol::clipboard::FEATURE)
+        && features
+            .iter()
+            .any(|f| f == lesportal_protocol::clipboard::FEATURE);
+    let clipboard_privacy =
+        clipboard && lesportal_protocol::clipboard::privacy_negotiated(manifest, features);
+    let selection_guard =
+        clipboard && lesportal_protocol::clipboard::selection_negotiated(manifest, features);
+    let history = (identity.probe_from.is_none()
+        && identity.plugin_id == crate::catalog::CLIPBOARD_PLUGIN)
+        .then(|| {
+            crate::desktop::copy_history::Peer::register(identity.generation, selection_guard)
+        });
     let sent = |message| {
         write_frame(
             &mut pipe.until(Instant::now() + ACK, stop),
@@ -573,9 +771,7 @@ pub(super) fn drive(
     let mut ai_request_ids = std::collections::BTreeSet::<String>::new();
     let mut recent_ai_ids = std::collections::BTreeSet::<String>::new();
     let mut ai_expiry = VecDeque::<(Instant, String)>::new();
-    let handles_ai = features
-        .iter()
-        .any(|f| matches!(f.as_str(), "ai.chat" | "ai.provider"));
+    let handles_ai = features.iter().any(|f| f == AI_CAPABILITY);
     // Ignore replayed recent run requests within this negotiated session.
     let mut recent_script_runs = VecDeque::<String>::new();
     let mut final_lookup_deadline = None;
@@ -615,7 +811,7 @@ pub(super) fn drive(
             })?;
         }
         let mut frames = 0;
-        while frames < 16 && now.elapsed() < POLL && !stop.load(Ordering::Acquire) {
+        while frames < FRAMES_PER_TURN && now.elapsed() < POLL && !stop.load(Ordering::Acquire) {
             // This thread is the only producer. Reserve one slot before reading
             // a frame, so even a control request can be delivered without loss.
             // While waiting for the manager, keep sending replies and cancellations.
@@ -640,6 +836,10 @@ pub(super) fn drive(
                 Err(error) => return Err(error),
             }
             frames += 1;
+            let readable_at = Instant::now();
+            for call in pending.values_mut().filter(|call| !call.accepted) {
+                call.timing.readable(call.written_at, readable_at);
+            }
             let frame = identity.receive(pipe, deadline, stop)?;
             if write_drain.is_some() {
                 // Only finish invocations whose complete frames were written. Never
@@ -656,6 +856,33 @@ pub(super) fn drive(
                 }
             }
             match frame {
+                Message::ClipboardSelectionReady { request_id } if selection_guard => {
+                    if let Some(peer) = &history {
+                        peer.ready(request_id);
+                    }
+                }
+                Message::ClipboardSettingsResult { request_id, result } if clipboard => {
+                    stopping.clipboard_result(request_id, result, clipboard_privacy);
+                }
+                message @ (Message::ScriptIconData { .. } | Message::ScriptIconNext) => {
+                    if identity.plugin_id != lesportal_protocol::SCRIPT_PLUGIN
+                        || identity.probe_from.is_some()
+                        || !manifest.supports_script_icons()
+                        || !features
+                            .iter()
+                            .any(|f| f == lesportal_protocol::SCRIPT_ICONS)
+                    {
+                        return Err(invalid("脚本图标会话未经协商"));
+                    }
+                    // Finish a stream even while an upgrade is waiting for exit.
+                    // Rollback can reuse this session. The catalog gate below still
+                    // rejects writes during draining and discards their staged data.
+                    super::script_icons::receive(
+                        stopping,
+                        message,
+                        manifest.supports_script_icon_style(),
+                    )?;
+                }
                 message @ (Message::ScriptEditorData { .. }
                 | Message::ScriptEditorNext { .. }
                 | Message::ScriptEditorUnavailable { .. }
@@ -738,6 +965,9 @@ pub(super) fn drive(
                         None
                     };
                     if let Some(code) = error {
+                        if matches!(message, Message::ScriptCatalogSync { .. }) {
+                            super::script_icons::discard(stopping, request_id);
+                        }
                         if write_failed(
                             sent(Message::ScriptHostResult {
                                 request_id: request_id.chars().take(128).collect(),
@@ -756,19 +986,18 @@ pub(super) fn drive(
                                 recent_script_runs.pop_front();
                             }
                         }
-                        stopping.script_requests.lock().unwrap().push_back(message);
+                        stopping
+                            .enqueue_for_manager(stopping.script_requests.lock().unwrap(), message);
                     }
                 }
-                message @ (Message::AiChatStart { .. }
-                | Message::AiChatCancel { .. }
-                | Message::AiProviderOpen { .. }
-                | Message::AiProviderDelta { .. }) => {
-                    let declared = |feature: &str| {
-                        identity.probe_from.is_none()
-                            && (!identity.standby || stopping.published.load(Ordering::Acquire))
-                            && features.iter().any(|f| f == feature)
-                            && manifest.requested_permissions.iter().any(|p| p == feature)
-                    };
+                message @ (Message::AiChatStart { .. } | Message::AiChatCancel { .. }) => {
+                    let declared = handles_ai
+                        && identity.probe_from.is_none()
+                        && (!identity.standby || stopping.published.load(Ordering::Acquire))
+                        && manifest
+                            .requested_permissions
+                            .iter()
+                            .any(|p| p == AI_CAPABILITY);
                     match &message {
                         Message::AiChatStart {
                             request_id,
@@ -785,9 +1014,9 @@ pub(super) fn drive(
                                         && stopping.desired_background.load(Ordering::Acquire)
                                 }
                             };
-                            let error = if !declared("ai.chat")
+                            let error = if !declared
                                 || !accepted
-                                || (*stream && !features.iter().any(|f| f == "ai.chat.stream"))
+                                || (*stream && !features.iter().any(|f| f == AI_STREAM))
                             {
                                 Some("AI_PERMISSION_DENIED")
                             } else if request_id.is_empty()
@@ -834,41 +1063,13 @@ pub(super) fn drive(
                             ai_request_ids.insert(request_id.clone());
                         }
                         Message::AiChatCancel { request_id } => {
-                            if !declared("ai.chat") || !ai_request_ids.contains(request_id) {
-                                continue;
-                            }
-                        }
-                        Message::AiProviderOpen { execution_id }
-                        | Message::AiProviderDelta { execution_id, .. } => {
-                            if identity.plugin_id != lesportal_protocol::AI_PROVIDER
-                                || !declared("ai.provider")
-                                || !pending
-                                    .get(execution_id)
-                                    .is_some_and(|p| p.accepted && !p.cancelling)
-                            {
-                                if let Message::AiProviderOpen { .. } = message
-                                    && write_failed(
-                                        sent(Message::AiProviderConfig {
-                                            execution_id: execution_id.clone(),
-                                            base_url: None,
-                                            model: None,
-                                            api_key: None,
-                                            error: Some("AI_PERMISSION_DENIED".into()),
-                                        }),
-                                        &mut write_drain,
-                                    )
-                                {
-                                    continue 'drive;
-                                }
+                            if !declared || !ai_request_ids.contains(request_id) {
                                 continue;
                             }
                         }
                         _ => unreachable!(),
                     }
-                    let mut queue = stopping.ai_requests.lock().unwrap();
-                    if !merge_ai_delta(&mut queue, &message) {
-                        queue.push_back(message);
-                    }
+                    stopping.enqueue_for_manager(stopping.ai_requests.lock().unwrap(), message);
                 }
                 Message::Diagnostic {
                     level,
@@ -912,11 +1113,11 @@ pub(super) fn drive(
                     && request_id.len() <= 128
                     && capability_id.len() <= 128 =>
                 {
-                    let mut requests = stopping.capability_queries.lock().unwrap();
+                    let requests = stopping.capability_queries.lock().unwrap();
                     if requests.len() >= 32 {
                         return Err(invalid("能力查询超过队列容量"));
                     }
-                    requests.push_back((request_id, capability_id));
+                    stopping.enqueue_for_manager(requests, (request_id, capability_id));
                 }
                 Message::ReadSecret { request_id, key }
                     if request_id.len() <= 128 && key.len() <= 128 =>
@@ -988,6 +1189,10 @@ pub(super) fn drive(
         if child_exited()? {
             let buffered = pipe.has_data().unwrap_or(false);
             if buffered {
+                // The manager can still be backpressuring a full AI inbox.
+                if frames == 0 {
+                    thread::park_timeout(POLL);
+                }
                 continue;
             }
             if completed.has_checks() {
@@ -1007,7 +1212,10 @@ pub(super) fn drive(
             return Ok(());
         }
         let desired = stopping.desired_background.load(Ordering::Acquire);
-        if controlled && desired != background {
+        if controlled
+            && desired != background
+            && (!desired || history.as_ref().is_none_or(|peer| peer.can_listen()))
+        {
             if write_failed(
                 sent(Message::SetBackground { enabled: desired }),
                 &mut write_drain,
@@ -1016,23 +1224,34 @@ pub(super) fn drive(
             }
             background = desired;
         }
+        if let Some(request) = history.as_ref().and_then(|peer| peer.next())
+            && write_failed(sent(request), &mut write_drain)
+        {
+            continue;
+        }
+        if clipboard
+            && let Some(request) = stopping.clipboard_request(background, clipboard_privacy)
+            && write_failed(sent(request), &mut write_drain)
+        {
+            continue;
+        }
         if controlled && ping_at.elapsed() >= Duration::from_secs(5) {
             sequence += 1;
             if write_failed(sent(Message::Ping { sequence }), &mut write_drain) {
                 continue;
             }
-            ping_at = now;
+            ping_at = Instant::now();
         }
         let warning = if controlled && sequence - last_pong >= 3 {
             Some("RUNTIME_UNRESPONSIVE · 连续三次心跳未确认，进程和业务结果仍待核实".into())
         } else if pending
             .values()
-            .any(|p| !p.accepted && p.sent.elapsed() >= ACK)
+            .any(|p| !p.accepted && p.written_at.elapsed() >= ACK)
         {
             Some("REQUEST_TIMEOUT · 插件尚未确认接受，等待当前执行的证据".into())
         } else if pending
             .values()
-            .any(|p| p.action == "open-window" && p.sent.elapsed() >= Duration::from_secs(10))
+            .any(|p| p.action == "open-window" && p.written_at.elapsed() >= Duration::from_secs(10))
         {
             Some("WINDOW_OPEN_TIMEOUT · 等待窗口创建结果".into())
         } else if completed.degraded() {
@@ -1049,15 +1268,23 @@ pub(super) fn drive(
                 .is_some_and(|f| f.status().is_none())
             {
                 let policy = stopping.risk.lock().unwrap();
-                let revoked = call.cancelling
-                    || !call.interaction.foreground_allowed(stopping, &policy)
-                    || state_of(state, id) == Some(ExecutionState::CancelRequested);
+                let block = call
+                    .cancelling
+                    .then_some("cancel_requested")
+                    .or_else(|| call.interaction.foreground_block(stopping, &policy))
+                    .or_else(|| {
+                        (state_of(state, id) == Some(ExecutionState::CancelRequested))
+                            .then_some("cancel_requested")
+                    });
                 let handoff = call.interaction.foreground.as_mut().unwrap();
-                if let Some(reply) = handoff.poll(revoked) {
+                if let Some(reason) = block {
+                    handoff.closing(reason);
+                }
+                if let Some(reply) = handoff.poll(block.is_some()) {
                     if handoff.status().is_some_and(|s| s != "activated") {
                         call.interaction.lease.take();
                     }
-                    stopping.public_replies.lock().unwrap().push_back(reply);
+                    stopping.reply_local(reply);
                 }
             }
             if (call.interaction.used || call.interaction.paste_panel)
@@ -1091,7 +1318,7 @@ pub(super) fn drive(
                 .interaction
                 .lease
                 .as_mut()
-                .and_then(|lease| lease.poll())
+                .and_then(|lease| lease.poll(id))
             {
                 let risk = stopping.risk.lock().unwrap();
                 if !call
@@ -1131,7 +1358,7 @@ pub(super) fn drive(
                 }
             }
         }
-        let replies: Vec<_> = stopping.public_replies.lock().unwrap().drain(..).collect();
+        let replies = TransferQueue::take(&stopping.public_replies, Stage::ManagerToSession);
         for mut reply in replies {
             if let Message::AiChatResult {
                 request_id,
@@ -1155,36 +1382,6 @@ pub(super) fn drive(
                     *output = None;
                     *error = Some("AI_RESPONSE_TOO_LARGE".into());
                 }
-            }
-            if let Message::AiProviderConfig {
-                execution_id,
-                api_key: Some(_),
-                ..
-            } = &reply
-            {
-                let policy = stopping.risk.lock().unwrap();
-                let granted = pending.get(execution_id).is_some_and(|p| {
-                    p.accepted
-                        && !p.cancelling
-                        && p.interaction.risk.is_some_and(|r| policy.valid(r))
-                }) && !stopping.requested.load(Ordering::Acquire)
-                    && !stopping.wait_for_exit.load(Ordering::Acquire)
-                    && state_of(state, execution_id) == Some(ExecutionState::Running);
-                let guarded = if granted {
-                    reply
-                } else {
-                    Message::AiProviderConfig {
-                        execution_id: execution_id.clone(),
-                        base_url: None,
-                        api_key: None,
-                        model: None,
-                        error: Some("AI_PERMISSION_DENIED".into()),
-                    }
-                };
-                if write_failed(sent(guarded), &mut write_drain) {
-                    continue 'drive;
-                }
-                continue;
             }
             // Cancellation or revocation can win after Ready was read but before this write.
             if let Message::ForegroundProceed { execution_id, .. } = &reply {
@@ -1213,6 +1410,10 @@ pub(super) fn drive(
                 child,
             } = &mut reply
             {
+                // The parent can finish between manager handoff and this write.
+                let Some(call) = pending.get_mut(parent) else {
+                    continue;
+                };
                 if output.as_ref().is_some_and(|v| {
                     serde_json::to_vec(v).map_or(true, |b| {
                         b.len() > lesportal_protocol::MAX_FRAME_BYTES - 1024
@@ -1221,9 +1422,7 @@ pub(super) fn drive(
                     *output = None;
                     *error = Some("RESULT_UNAVAILABLE".into());
                 }
-                if let Some(slot) = pending
-                    .get_mut(parent)
-                    .and_then(|p| p.child_requests.get_mut(request_id))
+                if let Some(slot) = call.child_requests.get_mut(request_id)
                     && slot.is_none()
                 {
                     *slot = Some(Message::PublicResult {
@@ -1265,10 +1464,20 @@ pub(super) fn drive(
         if !queue.is_empty() {
             let snapshot = state.lock().unwrap();
             queue.retain(|request| {
-                snapshot
+                let queued = snapshot
                     .executions
                     .iter()
-                    .any(|e| e.id == request.id && e.state == ExecutionState::Queued)
+                    .any(|e| e.id == request.id && e.state == ExecutionState::Queued);
+                if !queued && let Some(launch) = &request.foreground {
+                    launch.removed_from_queue(
+                        snapshot
+                            .executions
+                            .iter()
+                            .find(|e| e.id == request.id)
+                            .map(|e| &e.state),
+                    );
+                }
+                queued
             });
         }
         let dispatchable = if completed.saturated() {
@@ -1276,8 +1485,18 @@ pub(super) fn drive(
         } else {
             queue.len()
         };
+        // Leave blocked requests in place so yielding cannot reorder them.
+        // Allow one ready invocation even if the read side spent this turn's budget.
+        let mut skipped = 0;
+        let mut written = 0;
         for _ in 0..dispatchable {
-            let request = queue.pop_front().unwrap();
+            if stop.load(Ordering::Acquire)
+                || written >= FRAMES_PER_TURN
+                || (written > 0 && now.elapsed() >= POLL)
+            {
+                break;
+            }
+            let request = &queue[skipped];
             let mut count = 0usize;
             let mut limit = request.limit;
             for running in pending
@@ -1288,20 +1507,29 @@ pub(super) fn drive(
                 limit = limit.min(running.limit);
             }
             if count >= limit {
-                queue.push_back(request);
+                skipped += 1;
                 continue;
             }
+            let request = queue.remove(skipped).unwrap();
             {
                 let mut snapshot = state.lock().unwrap();
                 let Some(e) = snapshot.executions.iter_mut().find(|e| e.id == request.id) else {
+                    if let Some(launch) = &request.foreground {
+                        launch.removed_from_queue(None);
+                    }
                     continue;
                 };
                 if e.state != ExecutionState::Queued {
+                    if let Some(launch) = &request.foreground {
+                        launch.removed_from_queue(Some(&e.state));
+                    }
                     continue;
                 }
                 e.state = ExecutionState::Pending;
                 snapshot.revision += 1;
             }
+            request.timing.dispatching();
+            let dispatching = Instant::now();
             let id = request.id;
             let action = request.action_id;
             let chord = if let Some(grant) = &request.origin.script_chord {
@@ -1350,7 +1578,7 @@ pub(super) fn drive(
                 record_state(state, stopping, &id, end)?;
                 continue;
             }
-            let foreground = launch.and_then(|mut launch| {
+            let mut foreground = launch.and_then(|mut launch| {
                 let phase = state.lock().unwrap().phase.clone();
                 if let SessionPhase::Ready { pid } = phase
                     && features
@@ -1364,6 +1592,21 @@ pub(super) fn drive(
                     None
                 }
             });
+            if foreground
+                .as_mut()
+                .is_some_and(foreground::Handoff::pregrant_failed)
+            {
+                record_state(
+                    state,
+                    stopping,
+                    &id,
+                    ExecutionState::platform_error(
+                        "WINDOW_NOT_FOREGROUND",
+                        "窗口未能取得前台，请重新呼出",
+                    ),
+                )?;
+                continue;
+            }
             let msg = if foreground.is_some() {
                 Message::ForegroundInvoke {
                     execution_id: id.clone(),
@@ -1388,7 +1631,14 @@ pub(super) fn drive(
                 continue;
             }
             // A committed revocation and the bounded IPC send share this admission boundary.
-            let risk_guard = request.risk.map(|_| stopping.risk.lock().unwrap());
+            let risk_guard = (request.risk.is_some() || request.origin.policy_bound)
+                .then(|| stopping.risk.lock().unwrap());
+            if request.origin.policy_bound
+                && state_of(state, &id) == Some(ExecutionState::CancelRequested)
+            {
+                record_state(state, stopping, &id, ExecutionState::Cancelled)?;
+                continue;
+            }
             if let (Some(receipt), Some(risk)) = (request.risk, risk_guard.as_ref())
                 && !risk.valid(receipt)
             {
@@ -1420,7 +1670,7 @@ pub(super) fn drive(
                     windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid)
                 };
             }
-            let sent = pipe.until(now + ACK, stop).write_all(&bytes);
+            let sent = pipe.until(Instant::now() + ACK, stop).write_all(&bytes);
             drop(risk_guard);
             if write_failed(sent, &mut write_drain) {
                 record_state(
@@ -1431,14 +1681,21 @@ pub(super) fn drive(
                 )?;
                 continue 'drive;
             }
+            let written_at = Instant::now();
+            written += 1;
+            request
+                .timing
+                .written(written_at.duration_since(dispatching));
             pending.insert(
                 id,
                 InFlight {
+                    timing: request.timing,
+                    written_at,
                     interaction: Interaction {
                         foreground,
                         origin: request.origin.surface,
                         paste: request.origin.paste,
-                        chord_origin: request.origin.chord,
+                        foreground_target: request.origin.foreground_target,
                         chord,
                         script_chord: request.origin.script_chord,
                         paste_panel,
@@ -1447,15 +1704,25 @@ pub(super) fn drive(
                     },
                     action,
                     limit: request.limit,
-                    sent: now,
                     accepted: false,
                     cancelling: false,
                     child_requests: BTreeMap::new(),
                 },
             );
         }
-        if frames == 0 && !stop.load(Ordering::Acquire) {
-            thread::sleep(POLL);
+        // Recheck the pipe once immediately after sending. The pipe itself cannot
+        // unpark this thread, so retain a bounded fallback for late replies.
+        if frames == 0 && written == 0 && !stop.load(Ordering::Acquire) {
+            let awaiting_ack = pending
+                .values()
+                .any(|call| !call.accepted && !call.cancelling && call.written_at.elapsed() < POLL);
+            for call in pending
+                .values_mut()
+                .filter(|call| !call.accepted && !call.cancelling)
+            {
+                call.timing.waiting(awaiting_ack);
+            }
+            thread::park_timeout(if awaiting_ack { ACK_POLL } else { POLL });
         }
     }
     Ok(())
@@ -1468,12 +1735,9 @@ mod tests {
     #[test]
     fn ai_interleaved_streams_preserve_text_order_across_control_messages() {
         fn enqueue(queue: &mut VecDeque<Message>, id: usize, text: String) {
-            let delta = Message::AiProviderDelta {
-                execution_id: id.to_string(),
-                text,
-            };
-            if !merge_ai_delta(queue, &delta) {
-                queue.push_back(delta);
+            let request_id = id.to_string();
+            if !merge_ai_delta(queue, &request_id, &text) {
+                queue.push_back(Message::AiChatDelta { request_id, text });
             }
         }
         let mut queue = VecDeque::new();
@@ -1485,20 +1749,21 @@ mod tests {
         assert_eq!(queue.len(), 8);
         let expected = (0..64).map(|i| format!("{i},")).collect::<String>();
         for (i, msg) in queue.iter().enumerate() {
-            assert!(matches!(msg,Message::AiProviderDelta {execution_id,text}
-                if execution_id == &i.to_string() && text == &expected));
+            assert!(matches!(msg, Message::AiChatDelta { request_id, text }
+                if request_id == &i.to_string() && text == &expected));
         }
-        queue.push_back(Message::AiProviderOpen {
-            execution_id: "0".into(),
+        queue.push_back(Message::AiChatResult {
+            request_id: "1".into(),
+            child: None,
+            output: None,
+            error: Some("AI_CANCELLED".into()),
         });
         enqueue(&mut queue, 0, "after".into());
-        assert!(
-            matches!(queue.back(), Some(Message::AiProviderDelta { text, .. }) if text == "after")
-        );
+        assert!(matches!(queue.back(), Some(Message::AiChatDelta { text, .. }) if text == "after"));
         enqueue(&mut queue, 0, "x".repeat(128 * 1024));
         enqueue(&mut queue, 0, "last".into());
         assert_eq!(queue.len(), 12);
-        assert!(matches!(queue.back(),Some(Message::AiProviderDelta{text,..}) if text=="last"));
+        assert!(matches!(queue.back(), Some(Message::AiChatDelta { text, .. }) if text == "last"));
     }
 
     #[test]
@@ -1561,7 +1826,8 @@ mod tests {
                 interaction: Interaction::default(),
                 action: "relay".into(),
                 limit: 1,
-                sent: Instant::now(),
+                timing: CallTiming::default(),
+                written_at: Instant::now(),
                 accepted: true,
                 cancelling: false,
                 child_requests: BTreeMap::new(),

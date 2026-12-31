@@ -49,6 +49,13 @@ fn check_member_path(name: &str) -> bool {
         .as_slice()
     {
         ["manifest.json"] => !name.ends_with('/'),
+        ["icons"] => name == "icons/",
+        ["icons", leaf] => {
+            !name.ends_with('/')
+                && leaf
+                    .strip_suffix(".png")
+                    .is_some_and(super::format::valid_id)
+        }
         ["files"] => name == "files/",
         ["files", id] => name.ends_with('/') && super::format::valid_id(id),
         ["files", id, leaf] => {
@@ -105,7 +112,8 @@ impl Archive {
         let central = u64::from(u32at(b, 16));
         let central_end = size - tail_size + end as u64;
         if count == 0
-            || count > 2 * MAX_SCRIPT_ITEMS + 2
+            // manifest, files/, icons/, and at most one directory, script and icon per ID.
+            || count > 3 * MAX_SCRIPT_ITEMS + 3
             || u32at(b, 4) != 0
             || u16at(b, 8) != u16at(b, 10)
             || central + u64::from(u32at(b, 12)) != central_end
@@ -153,6 +161,8 @@ impl Archive {
             let size = u32at(&b, 24);
             let limit = if name == "manifest.json" {
                 MAX_MANIFEST_BYTES
+            } else if name.starts_with("icons/") {
+                super::MAX_ICON_BYTES
             } else {
                 MAX_FILE_BYTES
             };
