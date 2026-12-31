@@ -21,6 +21,10 @@ jobs:
     if: github.repository == 'LesilyMaple/LesPortal' && github.ref == 'refs/heads/main'
     runs-on: windows-2025
     timeout-minutes: 100
+    defaults:
+      run:
+        # Cargo calls powershell.exe. Inherit Windows PowerShell's module path.
+        shell: powershell
     env:
       CARGO_BUILD_JOBS: '3'
       CARGO_INCREMENTAL: '0'
@@ -31,7 +35,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify the signed policy and prepare pinned tools
-        shell: powershell
         run: |
           ./crates/ui-lint/driver/Trust.ps1 -Root .
           rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-docs

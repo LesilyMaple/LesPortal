@@ -12,6 +12,12 @@ permissions:
 jobs:
   ui-lint:
     runs-on: windows-latest
+    defaults:
+      run:
+        # Cargo calls powershell.exe. Inherit Windows PowerShell's module path.
+        shell: powershell
+    env:
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
