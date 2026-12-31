@@ -4,6 +4,7 @@ mod ai_settings;
 mod app_blacklist;
 mod app_picker;
 mod clipboard_settings;
+mod cloud_page;
 mod config_shortcuts;
 mod desktop_settings;
 mod detail;
@@ -88,6 +89,7 @@ pub(crate) struct LibraryWindow {
     recording_edit: recording_settings::RecordingEdit,
     clipboard_page: Option<clipboard_settings::Page>,
     ai_editor: Option<ai_settings::AiEditor>,
+    cloud_page: Option<cloud_page::Editor>,
     ai_models_page: Option<(String, usize)>,
     prompt_presentation: Option<(String, crate::desktop::PromptPresentation)>,
     prompt_origin: Option<(String, Arc<crate::desktop::interaction::Origin>)>,
@@ -580,6 +582,7 @@ impl LibraryWindow {
             recording_edit: Default::default(),
             clipboard_page: None,
             ai_editor: None,
+            cloud_page: None,
             ai_models_page: None,
             prompt_presentation: None,
             prompt_origin: None,

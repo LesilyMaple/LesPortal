@@ -124,6 +124,15 @@ impl LibraryWindow {
                 )
                 .child(design::muted(zh!("official.setupHint"), scale, cx))
                 .children(self.official_error(cx))
+                .child(
+                    design::actions().child(
+                        main_style::button("cloud-restore")
+                            .outline()
+                            .label("从云端或备份恢复")
+                            .disabled(self.official_busy())
+                            .on_click(cx.listener(|v, _, _, cx| v.navigate(ShellPage::Cloud, cx))),
+                    ),
+                )
                 .when(self.can_switch_profile(), |d| {
                     d.child(self.profile_card(cx))
                 })

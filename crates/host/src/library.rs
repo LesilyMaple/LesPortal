@@ -70,6 +70,8 @@ use crate::session::{
 };
 
 pub(crate) enum Command {
+    Cloud(crate::cloud::Action),
+    AppearanceSaved,
     /// A page can have one outstanding request. Desktop commands can interleave
     /// and snapshots can coalesce, so the global command count is not an ack.
     FromPage(u64, Box<Command>),
@@ -266,6 +268,7 @@ pub(crate) struct StorageWarning {
 
 #[derive(Clone, Default)]
 pub(crate) struct LibraryState {
+    pub cloud: Arc<crate::cloud::View>,
     pub revision: u64,
     pub official: official::OfficialState,
     pub ai: crate::catalog::ai::AiSettings,
@@ -426,6 +429,8 @@ impl LibraryService {
                     Ok(catalog) => {
                         // 按插件的启用状态和后台运行开关恢复服务。
                         library.state.writable = true;
+                        library.cloud.init(&root);
+                        library.state.cloud = Arc::new(library.cloud.view.clone());
                         crate::host_update::health(false);
                         if !catalog.debug_profile && crate::installation::login::available() {
                             library.state.activity.login_start =
@@ -479,6 +484,8 @@ impl LibraryService {
 
 #[derive(Default)]
 struct Library {
+    cloud: crate::cloud::Manager,
+    cloud_installations: Option<BTreeMap<String, (String, bool)>>,
     preview: Option<(String, crate::desktop::file_preview::Request)>,
     manager_wake: Option<ManagerWake>,
     official: official::Manager,
@@ -770,6 +777,11 @@ impl Library {
             _ => {}
         }
         match command {
+            Command::Cloud(action) => {
+                let result = self.cloud.command(catalog, action);
+                self.state.cloud = Arc::new(self.cloud.view.clone());
+                return result.map(|_| None);
+            }
             Command::FromPage(..)
             | Command::FromPageEdit(..)
             | Command::FromCatalog(..)
@@ -778,6 +790,7 @@ impl Library {
                 unreachable!("source extracted before admission")
             }
             Command::PanelActivationFailed(_)
+            | Command::AppearanceSaved
             | Command::SelectionNeeded { .. }
             | Command::SessionsReady(_) => {
                 unreachable!("handled before command execution")

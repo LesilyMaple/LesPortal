@@ -175,6 +175,7 @@ impl LibraryWindow {
         let controls = design::actions()
             .max_w_full()
             .child(self.managed_toggle(index, cx))
+            .children(self.plugin_cloud_control(package, cx))
             .child(link);
         design::field()
             .child(

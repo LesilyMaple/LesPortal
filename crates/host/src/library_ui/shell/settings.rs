@@ -187,6 +187,7 @@ impl LibraryWindow {
             (ShellPage::AppBlacklist, IconName::Ban),
             (ShellPage::Ai, IconName::Bot),
             (ShellPage::Storage, IconName::Database),
+            (ShellPage::Cloud, IconName::RefreshCw),
             (ShellPage::Tasks, IconName::Activity),
             (ShellPage::About, IconName::Info),
         ]
@@ -207,6 +208,7 @@ impl LibraryWindow {
             let title = page.title(&self.state);
             let update = page == ShellPage::About && self.platform.has_update();
             let status = match page {
+                ShellPage::Cloud => Some(self.cloud_status().to_owned()),
                 ShellPage::AppBlacklist => Some(format!(
                     zh!("host.blacklist.count"),
                     self.state.activity.desktop.app_blacklist.len()

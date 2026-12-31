@@ -145,6 +145,18 @@ impl Library {
             // Keep the bounded receiver intact while exit can still be cancelled.
             if !self.exit.is_closing() {
                 progress.changed |= self.poll_official();
+                progress.changed |= self.check_cloud_installations();
+                if self.cloud.poll(catalog) {
+                    if std::mem::take(&mut self.cloud.imported) && self.refresh(catalog).is_err() {
+                        self.cloud
+                            .view
+                            .status
+                            .push_str(" 部分设置须重新启动后生效。");
+                    }
+                    self.state.cloud = std::sync::Arc::new(self.cloud.view.clone());
+                    progress.changed = true;
+                }
+                progress.observing |= self.cloud.view.busy;
                 progress.observing |= self.state.official.busy.is_some();
             }
             progress.changed |= self.poll_debug_updates(catalog);
@@ -157,6 +169,11 @@ impl Library {
             Duration::from_millis(120)
         } else {
             Duration::from_secs(15)
+        };
+        let poll = if self.exit.is_closing() {
+            poll
+        } else {
+            self.cloud.wait(poll)
         };
         let poll = self
             .debug_updates
