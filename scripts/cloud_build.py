@@ -32,7 +32,7 @@ def line_endings(request=None):
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Expected a regular source file: {path}")
         data = path.read_bytes()
-        if b"\x00" in data or b"\n" not in data:
+        if raw == b"crates/host/catalog-key.bin" or b"\x00" in data or b"\n" not in data:
             continue
         normalized = data.replace(b"\r\n", b"\n")
         if request is None:
@@ -52,13 +52,39 @@ def packages(plugins):
     return ["lesportal-host", "lesportal-sdk", *(cargo["name"] for _, cargo, _ in selected.values())]
 
 
+def checkout_inputs(commit):
+    """Compare the actual Windows build bytes independently of Git's EOL settings."""
+    if git("rev-parse", "HEAD").decode().strip() != commit:
+        raise ValueError("Checkout moved during build")
+    staged = git("diff", "--cached", "--name-only", "-z", commit)
+    extra = git("ls-files", "--others", "--exclude-standard", "-z")
+    if staged or extra:
+        raise ValueError(f"Unexpected index changes or untracked paths: {staged!r} {extra!r}")
+    result = {}
+    for raw in git("ls-files", "-z").split(b"\0")[:-1]:
+        path = ROOT / raw.decode("utf-8")
+        if not path.is_file() or path.resolve(strict=True) != path or path.is_symlink():
+            raise ValueError(f"Missing or redirected source: {path}")
+        result[raw] = hashlib.sha256(path.read_bytes()).digest()
+    return result
+
+
 def build():
     commit = os.environ["GITHUB_SHA"]
     if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REF") != "refs/heads/main"
-            or git("rev-parse", "HEAD").decode().strip() != commit or git("status", "--porcelain")):
+            or git("rev-parse", "HEAD").decode().strip() != commit):
         raise ValueError("A clean main checkout from the requested run is required")
+    if changes := git("status", "--porcelain", "--untracked-files=all"):
+        raise ValueError(f"Unexpected changes before applying line endings: {changes!r}")
     if endings := os.environ.get("LP_ENDINGS"):
         line_endings(endings)
+        if line_endings() != endings:
+            raise ValueError("Checkout differs from the requested line ending map")
+    before = checkout_inputs(commit)
+    # A checkout may use a different EOL filter from the signing machine.
+    # Show Git's view before compiling, then require byte-for-byte stability.
+    if changes := git("status", "--porcelain"):
+        print("Status after applying requested line endings:", changes, flush=True)
     names = os.environ["LP_PLUGINS"]
     plugins = [folder.name for folder, _, _ in discover([]).values()] if names == "all" else (
         names.split(",") if names else [])
@@ -77,8 +103,10 @@ def build():
                 proof = receipt_path(hashlib.file_digest(stream, "sha256").hexdigest())
             archive.write(exe, exe.name)
             archive.write(BIN / proof, proof.as_posix())
-    if git("-c", "core.autocrlf=true", "status", "--porcelain"):
-        raise ValueError("Build changed tracked inputs")
+    after = checkout_inputs(commit)
+    if before != after:
+        paths = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        raise ValueError(f"Build changed tracked inputs: {paths!r}")
 
 
 if __name__ == "__main__":
